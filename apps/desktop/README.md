@@ -54,3 +54,36 @@ cargo build
 - **未完成项**：M1-B 完整 Suite A / Suite B 报告待补齐；基础设置区域（`config.get/patch` 表单）尚未做进 GUI（可用 CLI/RPC 调用）。
 - Windows 构建若遇 `ort-sys` DirectML 符号链接 error 5/32，按 `docs/acceptance/windows-m0-checklist.md` 的 `ort-directml-guard.ps1` 预置真实 `DirectML.dll` 副本，不要删整个 `target`。
 - `icons/icon.ico` / `icons/icon.png` 是为 Windows 可执行文件资源生成的最小占位图标。
+
+## M2-UX：避免误测旧 `maa-desktop.exe`
+
+`apps/desktop/src/*` 是 `frontendDist`，**在编译期嵌入 exe**。只改了 `main.js/index.html/styles.css` 却没重新 `cargo build`，运行的仍是旧前端。三种做法任选：
+
+1. **推荐**：`powershell -ExecutionPolicy Bypass -File scripts\windows\build-desktop.ps1`。它会比较 `src/` 与 `src-tauri/src/` 的最新修改时间和 exe 时间，过旧就执行 `cargo build`（失败时以非零退出码退出），最后打印 exe 路径、时间戳，以及前端 `main.js` 的 SHA-256 前 12 位。加 `-Run` 构建后直接启动。
+2. `cargo tauri dev`：每次都从源码热加载前端，不会误用旧 exe。
+3. 手动：`cd apps\desktop\src-tauri; cargo build`，再运行 `.\target\debug\maa-desktop.exe`。
+
+验收截图时请在 README/报告里附上脚本打印的 `main.js sha256` 前缀，以便和交付包对照。
+
+## M2-UX：GUI 区块与状态表
+
+| 区块 | 位置 | 内容 |
+| --- | --- | --- |
+| 运行卡（固定） | 左栏顶部，不随下方滚动 | 控制权徽章（可写/只读）+ 人类可读说明 + 接管/接回/释放；开始/暂停/恢复/停止；截图按钮与**就地结果**（帧 ID/尺寸，失败原因）；当前运行、当前节点、**最近动作（下发状态 + 验证状态）**、最近事件 |
+| 设备连接（可折叠） | 左栏 | ADB 参数、连接/断开；core 状态徽章在折叠标题上；**ADB 断开后显示「daemon 不会自动重连，恢复后点连接」提示** |
+| 任务（可折叠） | 左栏 | catalog 勾选；队列分「待执行 / 历史 / 全部」；移除全部待执行（逐个 `task.remove`）；隐藏已结束（仅视图） |
+| 基础设置（默认折叠） | 左栏 | 「可编辑」与「只读」两组；字段级校验、**未保存**标记、撤销修改；无修改或输入非法时保存按钮禁用 |
+| 诊断条 | 右上 | 标签化：任务/状态/run/最后命中/首个失败/原因码/证据不完整/历史截断；证据、动作（下发→验证、前后帧）、建议恢复动作；候选列表折叠；**复制原文 / 复制 JSON** |
+| Trace 表 | 右上 | 视图：当前 run（自动跟随）/ 本会话全部 / 指定 run（来自 `trace.runs`）；锁定；清空视图（仅视图）；新增 run 列与验证列；当前运行行左侧高亮 |
+| 事件 / 日志 | 右下 | 搜索、最低级别、保留条数（200–2000，记住选择）、暂停滚动、复制可见行、清屏（仅视图） |
+
+控制权状态与按钮：
+
+| `control.status` | 本窗口 | 显示 | 按钮行为 |
+| --- | --- | --- | --- |
+| `owner=""` | — | 只读 · 无人持有控制权 | 「获取控制权」直接获取 |
+| `owner=gui` 且 epoch 与本窗口一致 | 持有 | **可写** · 本窗口持有控制权 · epoch N | 「重置租约」需**二次点击**（轮换 epoch 会停止任务、清空待执行）；「停止、清空并释放」也需二次点击 |
+| `owner=gui` 但本窗口未持有（重开 GUI） | 不持有 | 只读 · 已有 GUI 租约 · epoch N（本窗口未持有） | 「接回 GUI 租约」：同 owner 重新 `control.acquire`，**沿用现有租约，不停止任务、不清队列** |
+| `owner=cli/ai` | 不持有 | 只读 · 由 命令行 CLI / AI 客户端 控制 · epoch N | 「接管（停止对方任务）」需**二次点击** |
+
+内部码到人类标签的映射集中在 `src/main.js` 的 `LABELS / ACTION_LABELS / RECOVERY_LABELS`；界面上每个标签的 `title` 仍是原始机器字段，复制 JSON 拿到的是未改写的 RPC 原文。

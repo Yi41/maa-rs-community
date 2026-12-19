@@ -38,6 +38,9 @@ const TRACE_RING: usize = 4096;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Minimum spacing between read-only `observe.screenshot` captures (shared by all clients).
+pub const OBSERVE_MIN_INTERVAL: Duration = Duration::from_millis(2000);
+
 struct Inner {
     state: CoreState,
     connection: ConnectionStatus,
@@ -205,6 +208,8 @@ impl Controller for RecordingController {
 pub struct CoreService {
     admission: control::Admission,
     operation: Mutex<()>,
+    /// Last accepted `observe.screenshot`; global rate gate for read-only captures.
+    observe_gate: Mutex<Option<Instant>>,
     inner: Mutex<Inner>,
     state_cv: Condvar,
     events_tx: broadcast::Sender<EventEnvelope>,
@@ -304,6 +309,7 @@ impl CoreService {
             }),
             admission: Default::default(),
             operation: Mutex::new(()),
+            observe_gate: Mutex::new(None),
             state_cv: Condvar::new(),
             events_tx,
             logs_tx,
@@ -710,6 +716,36 @@ impl CoreService {
         since_seq: Option<u64>,
         limit: Option<usize>,
     ) -> Result<TraceQueryResult, MaaError> {
+        self.trace_query_page(run_id, task_id, node, since_seq, limit, false)
+    }
+
+    /// Retained runs, newest first (`trace.runs`). Lets an AI or the GUI pick a run_id
+    /// without scanning trace rows or reading trace.jsonl.
+    pub fn trace_runs(&self, limit: Option<usize>) -> Vec<RunSummary> {
+        let limit = limit.unwrap_or(20).clamp(1, 200);
+        let inner = self.inner.lock().unwrap();
+        inner
+            .run_order
+            .iter()
+            .rev()
+            .filter_map(|rid| inner.runs.get(rid).cloned())
+            .take(limit)
+            .collect()
+    }
+
+    /// `trace.query` with paging. `tail=false` keeps the historical semantics (first `limit`
+    /// rows after `since_seq`); `tail=true` returns the most recent `limit` matching rows.
+    /// Paging metadata lives in the free-form `query` object so the result schema is unchanged:
+    /// `matched_total`, `returned`, `has_more`, and `next_since_seq` (forward paging only).
+    pub fn trace_query_page(
+        &self,
+        run_id: Option<&str>,
+        task_id: Option<i32>,
+        node: Option<&str>,
+        since_seq: Option<u64>,
+        limit: Option<usize>,
+        tail: bool,
+    ) -> Result<TraceQueryResult, MaaError> {
         let limit = limit.unwrap_or(200).clamp(1, 2000);
         let inner = self.inner.lock().unwrap();
         let summary = if let Some(rid) = run_id {
@@ -730,16 +766,27 @@ impl CoreService {
                 .and_then(|rid| inner.runs.get(rid).cloned())
         };
         let effective_run = summary.as_ref().map(|s| s.run_id.as_str());
-        let traces: Vec<NodeTrace> = inner
+        let matched: Vec<&NodeTrace> = inner
             .traces
             .iter()
             .filter(|t| effective_run.map(|rid| t.run_id == rid).unwrap_or(true))
             .filter(|t| task_id.map(|tid| t.task_id == tid).unwrap_or(true))
             .filter(|t| node.map(|n| t.node == n).unwrap_or(true))
             .filter(|t| since_seq.map(|s| t.seq > s).unwrap_or(true))
+            .collect();
+        let matched_total = matched.len();
+        let skip = if tail {
+            matched_total.saturating_sub(limit)
+        } else {
+            0
+        };
+        let traces: Vec<NodeTrace> = matched
+            .into_iter()
+            .skip(skip)
             .take(limit)
             .cloned()
             .collect();
+        let has_more = matched_total > traces.len();
         let mut query = serde_json::Map::new();
         if let Some(rid) = run_id {
             query.insert("run_id".to_string(), json!(rid));
@@ -757,6 +804,17 @@ impl CoreService {
             query.insert("since_seq".to_string(), json!(s));
         }
         query.insert("limit".to_string(), json!(limit));
+        if tail {
+            query.insert("tail".to_string(), json!(true));
+        }
+        query.insert("matched_total".to_string(), json!(matched_total));
+        query.insert("returned".to_string(), json!(traces.len()));
+        query.insert("has_more".to_string(), json!(has_more));
+        if has_more && !tail {
+            if let Some(last) = traces.last() {
+                query.insert("next_since_seq".to_string(), json!(last.seq));
+            }
+        }
         Ok(TraceQueryResult {
             schema_version: 1,
             query: Value::Object(query),
@@ -1186,6 +1244,93 @@ impl CoreService {
                 info.frame_id, info.width, info.height, ms
             ),
             json!({"frame_id": info.frame_id, "path": info.path, "capture_ms": ms}),
+        );
+        Ok(info)
+    }
+
+    /// Read-only diagnostic capture (`observe.screenshot`).
+    ///
+    /// Never clicks, swipes, or touches the queue, and never flips core/connection state on
+    /// failure: a failed observation is returned to the caller only, so a read-only client
+    /// cannot push the core into `error`. Refused while a run owns capture (use the run's
+    /// trace frame ids + `frame.get` instead). Globally rate limited by [`OBSERVE_MIN_INTERVAL`].
+    pub fn observe_screenshot(&self) -> Result<FrameInfo, MaaError> {
+        {
+            let mut gate = self.observe_gate.lock().unwrap();
+            if let Some(last) = *gate {
+                let elapsed = last.elapsed();
+                if elapsed < OBSERVE_MIN_INTERVAL {
+                    let retry_after_ms = (OBSERVE_MIN_INTERVAL - elapsed).as_millis() as u64;
+                    return Err(MaaError::new(
+                        MaaCode::Busy,
+                        "observe_rate_limited: read-only capture is limited to one frame per interval",
+                    )
+                    .context(json!({
+                        "reason_code": "observe_rate_limited",
+                        "retry_after_ms": retry_after_ms,
+                        "min_interval_ms": OBSERVE_MIN_INTERVAL.as_millis() as u64,
+                    })));
+                }
+            }
+            *gate = Some(Instant::now());
+        }
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
+        let controller =
+            {
+                let inner = self.inner.lock().unwrap();
+                if inner.current_run.is_some() || inner.run_finish_pending {
+                    return Err(MaaError::new(MaaCode::Busy, "capture owned by task").context(
+                    json!({
+                        "reason_code": "observe_capture_owned_by_task",
+                        "hint": "use trace.query frame ids with frame.get while a run is active",
+                    }),
+                ));
+                }
+                match (&inner.active_controller, inner.connection.state.as_str()) {
+                    (Some(c), "connected") => c.clone(),
+                    (_, state) => return Err(MaaError::new(
+                        MaaCode::NotConnected,
+                        "device is not connected; observe.screenshot never connects or reconnects",
+                    )
+                    .context(json!({
+                        "reason_code": "observe_not_connected",
+                        "connection_state": state,
+                    }))),
+                }
+            };
+        // A previous task.stop leaves the cancel flag raised; no run owns the controller here.
+        controller.clear_cancel();
+        let started = Instant::now();
+        let mut frame = match controller.capture() {
+            Ok(f) => f,
+            Err(e) => {
+                self.push_log(
+                    "warn",
+                    "maa-core",
+                    format!(
+                        "observe.screenshot failed (core state unchanged): {}",
+                        e.message
+                    ),
+                    json!({"maa_code": e.code, "read_only": true}),
+                );
+                return Err(e);
+            }
+        };
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let info = self
+            .artifacts
+            .store_frame("observe", &mut frame, Some(ms))?;
+        self.push_log(
+            "info",
+            "maa-core",
+            format!(
+                "observe.screenshot frame_id={} {}x{} in {:.1} ms",
+                info.frame_id, info.width, info.height, ms
+            ),
+            json!({"frame_id": info.frame_id, "capture_ms": ms, "read_only": true}),
         );
         Ok(info)
     }

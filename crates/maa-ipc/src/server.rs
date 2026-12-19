@@ -43,6 +43,16 @@ fn opt_u64(m: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64>,
     }
 }
 
+fn opt_bool(m: &serde_json::Map<String, Value>, key: &str) -> Result<Option<bool>, RpcError> {
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| RpcError::new(INVALID_PARAMS, format!("`{key}` must be a boolean"))),
+    }
+}
+
 fn opt_i32(m: &serde_json::Map<String, Value>, key: &str) -> Result<Option<i32>, RpcError> {
     match m.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -167,7 +177,9 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name": "task.pause", "introduced": "M1-A2", "description": "请求暂停，在下一个决策边界生效（paused 事件）"},
         {"name": "task.resume", "introduced": "M1-A2", "description": "从暂停边界继续运行"},
         {"name": "task.stop", "introduced": "M1-A2", "description": "停止当前运行并等待回到 connected（≤2s）"},
-        {"name": "trace.query", "introduced": "M1-A2", "description": "按 run_id/task_id/node/since_seq/limit 查询 NodeTrace，返回含 run_summary 的自足 JSON"},
+        {"name": "trace.query", "introduced": "M1-A2", "description": "按 run_id/task_id/node/since_seq/limit 查询 NodeTrace，返回含 run_summary 的自足 JSON；tail=true 取最近 limit 条；query 内含 matched_total/returned/has_more/next_since_seq 分页信息"},
+        {"name": "trace.runs", "introduced": "M2-UX", "read_only": true, "description": "已保留运行的 RunSummary 列表（新→旧），参数 {limit?=20, ≤200}；用于选择 run_id，无需翻 trace.jsonl"},
+        {"name": "observe.screenshot", "introduced": "M2-UX", "read_only": true, "description": "只读诊断抓帧：无需租约，不点击/不滑动/不改队列，失败不改变 core 状态；运行中拒绝（请用 trace 帧 + frame.get）；全局限流 2000 ms，超限返回 Busy + context.reason_code=observe_rate_limited/retry_after_ms"},
         {"name": "frame.get", "introduced": "M1-A2", "description": "按 frame_id 取帧或按实际像素 roi 裁剪，返回 FrameInfo（path/crop_path/roi/可 base64）"},
         {"name": "config.patch", "introduced": "M1-A2", "description": "运行时校验并应用配置补丁 {patch}，返回完整 CoreConfig"}
     ]);
@@ -178,7 +190,8 @@ fn discover_doc(core: &CoreService) -> Value {
         "methods": methods,
         "control":{"default":"read_only","writes":WRITES,"cache":"4096 per epoch, no eviction; rotate with expected_epoch",
         "params._control":{"type":"object","required":["lease_id","epoch","command_id"],"properties":{"lease_id":{"type":"string"},"epoch":{"type":"integer"},"command_id":{"type":"string","minLength":1,"maxLength":128}}},
-        "ai":["control.release","task.append","task.start","task.pause","task.resume","task.stop","core.screenshot"]},
+        "ai":["control.release","task.append","task.start","task.pause","task.resume","task.stop","core.screenshot"],
+        "read_only_observe":{"methods":["observe.screenshot"],"min_interval_ms":maa_core::OBSERVE_MIN_INTERVAL.as_millis() as u64,"requires":"connected device, no active run","never":["click","swipe","task control","connect/reconnect","core state change"]}},
         "not_implemented": not_implemented,
         "schemas": schemas,
     })
@@ -353,10 +366,22 @@ fn execute(
             let node = opt_str(&m, "node")?;
             let since = opt_u64(&m, "since_seq")?;
             let limit = opt_u64(&m, "limit")?.map(|v| v as usize);
+            let tail = opt_bool(&m, "tail")?.unwrap_or(false);
             let result = core
-                .trace_query(run_id, task_id, node, since, limit)
+                .trace_query_page(run_id, task_id, node, since, limit, tail)
                 .map_err(|e| maa_error_to_rpc(&e))?;
             Ok(serde_json::to_value(result).unwrap_or(Value::Null))
+        }
+        "trace.runs" => {
+            let m = parse_params_obj(&params)?;
+            let limit = opt_u64(&m, "limit")?.map(|v| v as usize);
+            Ok(serde_json::to_value(core.trace_runs(limit)).unwrap_or(Value::Null))
+        }
+        "observe.screenshot" => {
+            let info = core
+                .observe_screenshot()
+                .map_err(|e| maa_error_to_rpc(&e))?;
+            Ok(serde_json::to_value(info).unwrap_or(Value::Null))
         }
         "frame.get" => {
             let m = parse_params_obj(&params)?;

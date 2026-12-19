@@ -8,7 +8,7 @@
   </head>
   <body>
     <header class="topbar">
-      <div class="brand">maa-rs <span class="tag">非官方 · 单设备</span></div>
+      <div class="brand">maa-rs <span class="tag">非官方社区重写 · 单设备</span></div>
       <div class="statusbar" id="statusbar">
         <span class="dot" id="dot"></span>
         <span id="phase">连接中…</span>
@@ -24,118 +24,164 @@
     <div id="error-banner" class="error-banner" hidden>
       <b>错误</b>
       <span id="error-text"></span>
+      <button id="error-dismiss" class="link" title="清除界面错误提示（daemon 的 last_error 会在下一次成功操作后清除）">关闭</button>
     </div>
 
     <main class="workspace">
       <aside class="sidebar">
-        <section class="card">
-          <h2>设备连接</h2>
-          <label class="field">
-            <span>ADB 路径</span>
-            <input id="adb-path" type="text" spellcheck="false" placeholder="adb 或 D:\MuMuPlayer\nx_main\adb.exe" />
-          </label>
-          <label class="field">
-            <span>序列号 / 地址</span>
-            <input id="serial" type="text" spellcheck="false" placeholder="127.0.0.1:16384" />
-          </label>
-          <label class="field">
-            <span>触控模式</span>
-            <select id="touch-mode">
-              <option value="auto">auto（minitouch/maatouch 优先，回退 adb input）</option>
-              <option value="minitouch">minitouch</option>
-              <option value="maatouch">maatouch</option>
-              <option value="adbinput">adbinput</option>
-            </select>
-          </label>
-          <div class="row">
-            <button id="btn-connect" class="primary">连接</button>
-            <button id="btn-disconnect">断开</button>
+        <!-- 固定区：控制权 + 运行控制 + 当前运行。始终在首屏，不随下方分区滚走。 -->
+        <section class="card sticky-card" id="run-card">
+          <div class="authority-box" id="authority-box">
+            <div class="authority-head">
+              <span id="authority-badge" class="state-badge">只读</span>
+              <span id="authority" class="authority-text" role="status">只读</span>
+            </div>
+            <div id="authority-hint" class="hint small"></div>
+            <div class="row">
+              <button id="take-control">获取控制权</button>
+              <button id="release-control" hidden>停止、清空并释放</button>
+            </div>
           </div>
-          <div class="kv"><span>Core 状态</span><span id="core-state" class="state-badge">—</span></div>
-          <div class="kv"><span>设备连接</span><span id="conn-info">—</span></div>
-        </section>
-
-        <section class="card">
-          <h2>任务选择</h2>
-          <div id="catalog-list" class="catalog-list muted">等待 daemon…</div>
-          <div class="row">
-            <button id="btn-add-selected" class="primary">添加所选任务到队列</button>
-            <button id="btn-refresh-queue">刷新队列</button>
-          </div>
-          <h3>任务队列 <span id="queue-count" class="muted"></span></h3>
-          <ul id="task-queue" class="queue"></ul>
-        </section>
-
-        <section class="card">
-          <h2>运行控制</h2>
-          <div class="row"><button id="take-control">获取控制权</button><button id="release-control" hidden>停止、清空并释放</button><span id="authority" class="muted" role="status">只读</span></div>
           <div class="row controls">
             <button id="btn-start" class="primary">开始</button>
             <button id="btn-pause">暂停</button>
             <button id="btn-resume">恢复</button>
-            <button id="btn-stop" class="danger">停止并清空待执行</button>
-            <button id="recapture" disabled>重新截图</button>
-            <span id="capture-result" role="status"></span>
+            <button id="btn-stop" class="danger" title="停止当前运行并清空待执行任务">停止</button>
           </div>
-          <div class="kv"><span>当前运行</span><span id="current-run">—</span></div>
-          <div class="kv"><span>当前节点</span><span id="current-node">—</span></div>
-          <div class="kv"><span>最近事件</span><span id="last-event">—</span></div>
+          <div class="row capture-row">
+            <button id="recapture" disabled title="持有控制权时用 core.screenshot；只读时用 observe.screenshot（无需租约、限流 2 秒、不改变状态）">截图</button>
+            <span id="capture-result" class="capture-result small" role="status"></span>
+          </div>
+          <div class="run-grid">
+            <span class="k">当前运行</span><span id="current-run" class="v">—</span>
+            <span class="k">当前节点</span><span id="current-node" class="v">—</span>
+            <span class="k">最近动作</span><span id="last-action" class="v">—</span>
+            <span class="k">最近事件</span><span id="last-event" class="v">—</span>
+          </div>
         </section>
 
-        <section class="card" id="settings-card">
-          <h2>基础设置 <span class="muted small">config.get / patch</span></h2>
-          <label class="field">
-            <span>ADB 路径（connection.adb_path）</span>
-            <input id="cfg-adb-path" type="text" spellcheck="false" placeholder="D:\MuMuPlayer\nx_main\adb.exe" />
-          </label>
-          <label class="field">
-            <span>序列号 / 地址（connection.address）</span>
-            <input id="cfg-address" type="text" spellcheck="false" placeholder="127.0.0.1:16384" />
-          </label>
-          <label class="field">
-            <span>日志级别（log_level）</span>
-            <select id="cfg-log-level">
-              <option value="trace">trace</option>
-              <option value="debug">debug</option>
-              <option value="info">info</option>
-              <option value="warn">warn</option>
-              <option value="error">error</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>保留帧数（trace.keep_frames，1..512）</span>
-            <input id="cfg-keep-frames" type="number" min="1" max="512" step="1" />
-          </label>
-          <div class="kv"><span>resource variant</span><span id="cfg-variant">—</span></div>
-          <div class="kv"><span>resource root</span><span id="cfg-resource-root">—</span></div>
-          <div class="kv"><span>节点 / 模板</span><span id="cfg-resource-counts">—</span></div>
-          <div class="kv"><span>OCR</span><span id="cfg-ocr">—</span></div>
-          <div class="kv"><span>trace_dir（只读）</span><span id="cfg-trace-dir">—</span></div>
-          <div class="row">
-            <button id="btn-config-refresh">读取配置</button>
-            <button id="btn-config-save" class="primary">保存设置</button>
-          </div>
-          <div id="config-msg" class="settings-msg" hidden></div>
-        </section>
+        <div class="sidebar-scroll">
+          <details class="card fold" id="device-card" open>
+            <summary><h2>设备连接</h2><span id="core-state" class="state-badge">—</span></summary>
+            <div id="device-hint" class="hint warn-hint" hidden></div>
+            <label class="field">
+              <span>ADB 路径</span>
+              <input id="adb-path" type="text" spellcheck="false" placeholder="adb 或 D:\MuMuPlayer\nx_main\adb.exe" />
+            </label>
+            <label class="field">
+              <span>序列号 / 地址</span>
+              <input id="serial" type="text" spellcheck="false" placeholder="127.0.0.1:16384" />
+            </label>
+            <label class="field">
+              <span>触控模式</span>
+              <select id="touch-mode">
+                <option value="auto">auto（minitouch/maatouch 优先，回退 adb input）</option>
+                <option value="minitouch">minitouch</option>
+                <option value="maatouch">maatouch</option>
+                <option value="adbinput">adbinput</option>
+              </select>
+            </label>
+            <div class="row">
+              <button id="btn-connect" class="primary">连接</button>
+              <button id="btn-disconnect">断开</button>
+            </div>
+            <div class="kv"><span>设备连接</span><span id="conn-info">—</span></div>
+          </details>
+
+          <details class="card fold" id="task-card" open>
+            <summary><h2>任务</h2><span id="queue-count" class="muted small"></span></summary>
+            <div id="catalog-list" class="catalog-list muted">等待 daemon…</div>
+            <div class="row">
+              <button id="btn-add-selected" class="primary">添加所选任务</button>
+              <button id="btn-refresh-queue">刷新队列</button>
+            </div>
+            <div class="row seg" id="queue-filter">
+              <button data-qf="pending" class="seg-btn active">待执行 <span id="qf-pending"></span></button>
+              <button data-qf="history" class="seg-btn">历史 <span id="qf-history"></span></button>
+              <button data-qf="all" class="seg-btn">全部</button>
+            </div>
+            <ul id="task-queue" class="queue"></ul>
+            <div class="row">
+              <button id="btn-remove-pending" title="逐个调用 task.remove 移除全部待执行任务（需控制权）">移除全部待执行</button>
+              <button id="btn-hide-finished" title="只从本窗口视图隐藏已结束项，daemon 队列不变">隐藏已结束</button>
+            </div>
+          </details>
+
+          <details class="card fold" id="settings-card">
+            <summary><h2>基础设置</h2><span id="settings-dirty" class="pill warn small" hidden>未保存</span></summary>
+            <fieldset class="group">
+              <legend>可编辑（config.patch）</legend>
+              <label class="field">
+                <span>ADB 路径（connection.adb_path）</span>
+                <input id="cfg-adb-path" type="text" spellcheck="false" placeholder="D:\MuMuPlayer\nx_main\adb.exe" />
+              </label>
+              <label class="field">
+                <span>序列号 / 地址（connection.address）</span>
+                <input id="cfg-address" type="text" spellcheck="false" placeholder="127.0.0.1:16384" />
+              </label>
+              <label class="field">
+                <span>日志级别（log_level）</span>
+                <select id="cfg-log-level">
+                  <option value="trace">trace</option>
+                  <option value="debug">debug</option>
+                  <option value="info">info</option>
+                  <option value="warn">warn</option>
+                  <option value="error">error</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>保留帧数（trace.keep_frames，整数 1..512）</span>
+                <input id="cfg-keep-frames" type="number" min="1" max="512" step="1" />
+              </label>
+              <div id="cfg-errors" class="field-errors" hidden></div>
+              <div class="row">
+                <button id="btn-config-refresh">重新读取</button>
+                <button id="btn-config-reset" title="放弃未保存的修改">撤销修改</button>
+                <button id="btn-config-save" class="primary">保存设置</button>
+              </div>
+              <div id="config-msg" class="settings-msg" hidden></div>
+            </fieldset>
+            <fieldset class="group readonly">
+              <legend>只读（resource / 运行时）</legend>
+              <div class="kv"><span>resource variant</span><span id="cfg-variant">—</span></div>
+              <div class="kv"><span>resource root</span><span id="cfg-resource-root">—</span></div>
+              <div class="kv"><span>节点 / 模板</span><span id="cfg-resource-counts">—</span></div>
+              <div class="kv"><span>OCR</span><span id="cfg-ocr">—</span></div>
+              <div class="kv"><span>trace_dir</span><span id="cfg-trace-dir">—</span></div>
+            </fieldset>
+          </details>
+        </div>
       </aside>
 
       <section class="content">
         <section class="panel trace-panel">
           <div class="panel-head">
             <h2>NodeTrace · 运行诊断</h2>
-            <span id="trace-count" class="muted">0 条</span>
+            <div class="toolbar">
+              <label class="inline">视图
+                <select id="trace-view" title="当前 run：自动跟随正在运行/最近一次运行；本会话：本窗口收到的全部 trace">
+                  <option value="current">当前 run</option>
+                  <option value="all">本会话全部</option>
+                </select>
+              </label>
+              <label class="inline" title="锁定后不再自动切换到新的 run"><input id="trace-lock" type="checkbox" /> 锁定</label>
+              <button id="trace-clear" title="只清空本窗口视图，不影响 daemon 与 trace.jsonl">清空视图</button>
+              <span id="trace-count" class="muted">0 条</span>
+            </div>
           </div>
-          <div id="diagnosis" role="status">等待运行记录</div>
+          <div id="diagnosis" class="diagnosis" role="status">等待运行记录</div>
           <div class="table-wrap" id="trace-wrap">
             <table>
               <thead>
                 <tr>
                   <th>seq</th>
+                  <th>run</th>
                   <th>node</th>
                   <th>attempt</th>
                   <th>结果</th>
-                  <th>reason_code</th>
+                  <th>原因</th>
                   <th>动作</th>
+                  <th>验证</th>
                   <th>识别耗时</th>
                 </tr>
               </thead>
@@ -143,7 +189,7 @@
             </table>
           </div>
           <details class="trace-detail">
-            <summary>选中 trace 详情（完整 NodeTrace JSON，供 AI 可读性检查）</summary>
+            <summary>选中 trace 详情（完整 NodeTrace JSON，供 AI 可读性检查）<button id="copy-trace" class="link">复制 JSON</button></summary>
             <pre id="trace-detail">点击上方任意一行查看完整 trace</pre>
           </details>
         </section>
@@ -152,12 +198,33 @@
           <div class="tabs">
             <button class="tab active" data-tab="events">结构化事件 <span id="event-count" class="muted"></span></button>
             <button class="tab" data-tab="logs">实时日志 <span id="log-count" class="muted"></span></button>
+            <div class="toolbar stream-toolbar">
+              <input id="log-search" type="search" placeholder="搜索（target / 消息 / kind）" spellcheck="false" />
+              <select id="log-level" title="最低显示级别（仅日志）">
+                <option value="trace">≥ trace</option>
+                <option value="debug">≥ debug</option>
+                <option value="info" selected>≥ info</option>
+                <option value="warn">≥ warn</option>
+                <option value="error">≥ error</option>
+              </select>
+              <select id="log-keep" title="本窗口最多保留条数">
+                <option value="200">保留 200</option>
+                <option value="500" selected>保留 500</option>
+                <option value="1000">保留 1000</option>
+                <option value="2000">保留 2000</option>
+              </select>
+              <label class="inline" title="暂停自动滚动到底部"><input id="log-pause" type="checkbox" /> 暂停滚动</label>
+              <button id="log-copy" title="复制当前筛选后可见的行">复制</button>
+              <button id="log-clear" title="只清空本窗口视图">清屏</button>
+            </div>
           </div>
           <div id="events-view" class="stream-list"></div>
           <div id="logs-view" class="stream-list" hidden></div>
         </section>
       </section>
     </main>
+
+    <div id="toasts" class="toasts" aria-live="polite"></div>
 
     <script src="main.js"></script>
   </body>

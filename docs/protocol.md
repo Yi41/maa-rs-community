@@ -56,7 +56,7 @@
 | `-32603` | Internal error |
 | `-32000` | 应用错误：`data={maa_code,category,retriable,context,detail}`，来自 `MaaError`（含 `InvalidParams`/`NotFound`/`InvalidState`/`DeviceError`/`Timeout`/`VisionError`…） |
 
-## 4. 方法表（27 个）
+## 4. 方法表（29 个；M2-UX 新增 `trace.runs`、`observe.screenshot`）
 
 ### 4.1 M0 基础方法
 
@@ -93,9 +93,20 @@
 | `task.pause` | `{}` | 仅 `running/paused`；立即返回 `{ok:true, requested:true, state}`，在**下一个决策边界**生效（当前节点 trace/动作不丢，不打断进行中的单次步骤）：置 `state=paused`，发 `task.paused{run_id,task_id,node}` + `state.changed{state:"paused",previous:"running"}`；等待用 Condvar，无 sleep 轮询。 |
 | `task.resume` | `{}` | 要求 `state=paused`；唤醒边界，边界处先发 `task.resumed{run_id,task_id,node}` + `state.changed{running,previous:"paused"}` 再继续；立即返回 `{ok:true, state:"paused"}`（实际状态切换在边界完成）。 |
 | `task.stop` | `{}` | 仅 `running/paused`；请求停止，**A4 起硬保证 2 s 内**事件驱动等待至 `state=connected` 且 `run.finished(stopped)` 已发出（等待上限 2 s），完成 trace 注明 `status="stopped"`，返回 `{ok:true, stopped, state}`。取消令牌（`RunControl.cancel`）置位并调用 `Controller::cancel_inflight()`，ADB 控制器 kill 活跃子进程（`touch_timeout_ms=4000`、capture timeout=4000；`command_timeout_ms=10000` 仅用于 `get-state`）；任务引擎在 capture/observe/动作前后检查取消，被取消的操作返回 `Cancelled("stopped")`，不产生 `action_failed`/`capture_failed` 假错误 trace；结束后 `clear_cancel()`，可继续下一次运行。 |
-| `trace.query` | `{run_id?, task_id?, node?, since_seq?, limit?}` | `limit` 默认 200，clamp 1..2000；run 选择：显式 `run_id`（不存在 `NotFound`）→ 最新含该 `task_id` 的 run → 最新 run（无任何 run 时 `run_summary:null, traces:[]`）。返回 `TraceQueryResult{schema_version:1, query, run_summary?, traces[]}`；按 `run_id/task_id/node` 过滤并应用 `seq > since_seq` 后，按 `seq` 升序取前 `limit` 条（环形缓冲 4096 条内）。`query` 记录过滤条件；未传 `run_id` 而推断时写 `run_id` + `run_id_inferred:true`。 |
+| `trace.query` | `{run_id?, task_id?, node?, since_seq?, limit?}` | `limit` 默认 200，clamp 1..2000；run 选择：显式 `run_id`（不存在 `NotFound`）→ 最新含该 `task_id` 的 run → 最新 run（无任何 run 时 `run_summary:null, traces:[]`）。返回 `TraceQueryResult{schema_version:1, query, run_summary?, traces[]}`；按 `run_id/task_id/node` 过滤并应用 `seq > since_seq` 后，按 `seq` 升序取前 `limit` 条（环形缓冲 4096 条内）。`query` 记录过滤条件；未传 `run_id` 而推断时写 `run_id` + `run_id_inferred:true`。**M2-UX**：可选 `tail: bool`（默认 false，保持旧语义）；`tail=true` 时取匹配集合的**最后** `limit` 条。`query` 额外给出 `matched_total`、`returned`、`has_more`，正向分页且 `has_more` 时给 `next_since_seq`（下一页传 `since_seq=next_since_seq`）；`tail` 非布尔返回 `-32602`。`diagnostic` 始终基于整段已保留 run 计算，与分页无关。 |
 | `frame.get` | `{frame_id, roi?: [x,y,w,h], delivery?: "file"\|"base64"}` | `roi` 为**原帧实际像素**（1280×720 基线即帧像素）整数坐标；宽高必须 >0，越界自动 clamp，裁后为空返回 `InvalidParams`；`delivery` 默认 `"file"`（`base64` 时附 `bytes_base64`）。返回 `FrameInfo`：无 ROI 时 `path=original_path`；有 ROI 时写 `frames/<run>/<id>.roi-<x>-<y>-<w>-<h>.png`，`path=crop_path`、`roi=[实际x,y,w,h]`、`source_frame_id=<原 frame_id>`。未知 `frame_id` 返回 `NotFound`。 |
 | `config.patch` | `{patch:{...}}` | 校验并深度合并后写回内存配置（不落盘），返回完整 `CoreConfig`。允许顶层 `log_level`、`ocr`、`vision`、`trace`、`daemon`、`connection`、`keep_artifacts`；嵌套仅允许 `ocr.{max_concurrency,intra_threads,preload}`、`vision.max_concurrency`、`trace.{keep_frames,save_all_frames}`、`daemon.keep_alive_on_gui_exit`、`connection`（对象或 null）。`log_level ∈ trace|debug|info|warn|error`；`ocr/vision.max_concurrency ∈ 1..=8`；`trace.keep_frames ∈ 1..=512`。`trace.trace_dir` 运行期不可改（改则 `InvalidParams`）；`resource_root/client_variant` 及未知 key 拒绝。 |
+
+### 4.2a M2-UX 新增只读方法（不在 `control.writes` 中，无需租约）
+
+| 方法 | 参数 | 语义 |
+| --- | --- | --- |
+| `trace.runs` | `{limit?}` | 已保留 run 的 `RunSummary[]`，**新→旧**；`limit` 默认 20，clamp 1..200。用于先选 `run_id` 再 `trace.query`，不必翻 `trace.jsonl`。 |
+| `observe.screenshot` | `{}` | **只读诊断抓帧**。要求设备已连接且无运行中任务；不点击、不滑动、不改队列、不连接/重连；抓帧失败**不**改 `state`/`connection.state`/`last_error`，只把错误返回给调用方（日志记 `warn`，`read_only:true`）。帧落在 `frames/observe/`，返回 `FrameInfo`。全局限流 `OBSERVE_MIN_INTERVAL = 2000 ms`（所有连接共享），超限返回 `Busy` + `context{reason_code:"observe_rate_limited", retry_after_ms, min_interval_ms}`；运行中返回 `Busy` + `reason_code:"observe_capture_owned_by_task"`（请用 trace 的 `frame_id` + `frame.get`）；未连接返回 `NotConnected` + `reason_code:"observe_not_connected"`。 |
+
+- `core.screenshot` **仍是写操作**（失败会把 core 置 `error`，与旧行为一致），AI allowlist 不变。
+- `rpc.discover.control.read_only_observe` 自描述上述约束：`{methods:["observe.screenshot"], min_interval_ms, requires, never[]}`。
+- 脱敏：返回值只含 `frame_id/尺寸/路径`，不含 token / write_key / lease_id；路径位于 `state_dir` 下，与 `frame.get` 同级暴露面。
 
 ### 4.3 `TraceQueryResult` / `RunSummary` 字段（AI 自足契约）
 

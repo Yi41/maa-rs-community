@@ -1,0 +1,153 @@
+{
+  "images": [
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-11-26_22-08-09.930_raw.png",
+      "sha256": "005492732ecb160e76a71171ef5cbb3a328e570491e7a4f5519b9542f9867190",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.459_raw.png",
+      "sha256": "00582fefb382133da5fb37897688daacf93a2cd3497a507b2fe59c504e68b423",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-07-28_19-12-32.024_raw.png",
+      "sha256": "016555948b1901f0f6255ac9b20b7574173ca0e6bc19c41ec8ffc5048ccca0ed",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.746_raw.png",
+      "sha256": "035e6ee47b8c0fefd8258b9830f6febd2bb37f78ac906c8638d3a32e1cdaae45",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-48-17.373_raw.png",
+      "sha256": "050f355a5575dd6610d5dc3472cb5ed70135224e03ef3ab9c740a76411604c17",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png",
+      "sha256": "0bef546b21b03f333eb21eb6bfd60c88dd0935603ae17444d98ff62d73de6446",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-22-22.542_raw.png",
+      "sha256": "0d011d4060e71f0a818279f6aaf95d2bae997294dbbe7907fd5e0d60f4fc732f",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "sha256": "0f5346d08fdc2bc0f1162edd187908e02819ea5d579566a1863133e1fa1f65cd",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "sha256": "1020e3a23b70b6365d8f94268253f9bde39c9f476a7392c22cc1c4f9aef76940",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-26-01.651_raw.png",
+      "sha256": "133a8e0c4c9aeedbf557aaf2c9d64384d249e2e79b9cc2b13a783fc9b9b4a5f7",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-51.758_raw.png",
+      "sha256": "13c8049e02a2ade1868e549d72b3ae36fe05148e218e12737671e06f211b7176",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-41.935_raw.png",
+      "sha256": "1d6a7429229a47a9d127af3d97b9bbe361a71ad3f8b805126fba01831f95cd79",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/OF-F4.png",
+      "sha256": "2101d3dfbdda1217b53cba60e6f990130e397b559094aec67a4047b633f43c6a",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-07-23_16-45-52.929_raw.png",
+      "sha256": "28273d4dda699644f2dcdc80e3edc551f5bcec4bc5d6161141d50f8880f70971",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-09-12_09-21-27.054_raw.png",
+      "sha256": "2bbdefb332dc5ac16e914f59a2c4c36544aacfb6ed5203f752710921424c9c7a",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-07-20_21-29-36.169_raw.png",
+      "sha256": "31733c14446d6952f006c2c08a63f961a75136a7bf322de41919b09cf8c5302c",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-09-12_08-36-00.792_raw.png",
+      "sha256": "31dd3a91f71db61b542fcc2c9f24679e30607956f0765a1f14abb4681c599326",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-44-09.137_raw.png",
+      "sha256": "39018b6565505a1e88aeca20c3737a1eaf56c2fc62360e3f43c8e7fca4a9bf39",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-48-10.310_raw.png",
+      "sha256": "3d230e7200536e05baf2dbdf7e50e4b9ab58aa41885c6c902350655bc10ce56a",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-57.899_raw.png",
+      "sha256": "4099bb13d96bc35404aa295876fdbc939e1b9d42876a16114240f6935a76831d",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "depot/screenshots/zh_cn/2022-09-11_01-48-47.666_raw.png",
+      "sha256": "454de5251a8c42815478d96eb341d6026a7152bde3ad2702cac68427710e7b20",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-07-25_01-54-56.001_raw.png",
+      "sha256": "4751a3b16f4a378c375870537bc431ad7f4366dbc76aa08ba5019d486833af01",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-59.700_raw.png",
+      "sha256": "4a7391a6718aecf8b08d045158722ddc02b95e11dc26219efc8b313af7ba27ac",
+      "width": 1280
+    },
+    {
+      "height": 720,
+      "path": "drops/screenshots/zh_cn/2022-09-11_15-03-31.002_raw.png",
+      "sha256": "55f0de88e50ecdfb3e46ab0aaba56d61154fd0afb42990ac4dd970d69e30f7b3",
+      "width": 1280
+    }
+  ],
+  "limit": 24,
+  "resource_commit": "bf524a20b2c1028940f9fa00aeb46e11de65bde9",
+  "schema_version": 1,
+  "selection_rule": "all 1280x720 PNGs under depot/screenshots/zh_cn and drops/screenshots/zh_cn, sorted by file SHA-256 ascending, first N",
+  "testset_commit": "dfb2238c3882a396026d9963e0b5c6fcc6c858c4"
+}

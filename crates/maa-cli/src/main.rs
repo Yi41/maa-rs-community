@@ -1,0 +1,718 @@
+//! `maa` — CLI over the `maad` JSON-RPC interface (M1-A5: all core/task/event/query subcommands).
+//!
+//! Every subcommand prints JSON so scripts / AI agents can consume results directly.
+//! `maa events --follow --json` streams event/log notifications as NDJSON until timeout/Ctrl-C.
+//! Endpoint resolution: `--url` + `--token`, else the discovery file (`--daemon-file` or `MAA_RS_DAEMON`).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use maa_ipc::client::{call_once, follow_events};
+use maa_ipc::discovery::{self, DiscoveryFile};
+use serde_json::{json, Value};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "maa",
+    version,
+    about = "maa-rs control CLI (JSON-RPC client for maad)"
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    url: Option<String>,
+    #[arg(long, global = true)]
+    token: Option<String>,
+    #[arg(long, global = true)]
+    daemon_file: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Show core.status (human-readable unless --json)
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// system.ping
+    Ping,
+    /// rpc.discover
+    Discover,
+    /// daemon.shutdown
+    Shutdown,
+    /// Call an arbitrary JSON-RPC method with a JSON params object (power-user / AI escape hatch)
+    Rpc {
+        method: String,
+        #[arg(default_value = "{}")]
+        params: String,
+    },
+    /// Connect device (core.connect; ADB or injected mock)
+    Connect {
+        #[arg(long)]
+        adb_path: Option<String>,
+        #[arg(long)]
+        serial: Option<String>,
+        #[arg(long)]
+        address: Option<String>,
+        #[arg(long)]
+        touch_mode: Option<String>,
+        #[arg(long)]
+        minitouch_root: Option<String>,
+    },
+    /// Disconnect device (running run is stopped first; returns idle)
+    Disconnect,
+    /// Capture one frame and persist it (core.screenshot)
+    Screenshot,
+    /// Resource queries
+    Resource {
+        #[command(subcommand)]
+        cmd: ResourceCmd,
+    },
+    /// Task queue / catalog operations
+    Task {
+        #[command(subcommand)]
+        cmd: TaskCmd,
+    },
+    /// Frame retrieval / ROI crop
+    Frame {
+        #[command(subcommand)]
+        cmd: FrameCmd,
+    },
+    /// Log queries
+    Log {
+        #[command(subcommand)]
+        cmd: LogCmd,
+    },
+    /// NodeTrace queries
+    Trace {
+        #[command(subcommand)]
+        cmd: TraceCmd,
+    },
+    /// Event / log subscription
+    Events {
+        /// Keep the WebSocket open and print pushed notifications (NDJSON with --json)
+        #[arg(long)]
+        follow: bool,
+        /// Emit compact JSON lines for follow mode (and JSON ack for non-follow)
+        #[arg(long)]
+        json: bool,
+        /// Replay events with seq > since_seq
+        #[arg(long)]
+        since_seq: Option<u64>,
+        /// Filter event kinds (comma separated, may be repeated)
+        #[arg(long, value_delimiter = ',')]
+        kinds: Vec<String>,
+        /// Subscribe to structured log notifications
+        #[arg(long)]
+        logs: bool,
+        /// Log level filter (implies --logs, sends {level: ...})
+        #[arg(long)]
+        log_level: Option<String>,
+        /// Stop follow mode after N event/log notifications (0 = unlimited)
+        #[arg(long)]
+        max_events: Option<usize>,
+        /// Stop follow mode after N seconds (0 = unlimited)
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+    },
+    /// Config queries / runtime patch
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ResourceCmd {
+    Info,
+    Validate {
+        #[arg(long)]
+        root: Option<String>,
+    },
+    Resolve {
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TaskCmd {
+    Catalog,
+    /// Append a task to the queue (alias: add)
+    #[command(alias = "add")]
+    Append {
+        #[arg(long = "type")]
+        task_type: String,
+        #[arg(long, default_value = "{}")]
+        params: String,
+    },
+    List,
+    Update {
+        #[arg(long)]
+        task_id: i32,
+        #[arg(long)]
+        params: String,
+    },
+    Remove {
+        #[arg(long)]
+        task_id: i32,
+    },
+    Start,
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[derive(Subcommand, Debug)]
+enum FrameCmd {
+    /// frame.get: retrieve a frame or crop an actual-pixel ROI (e.g. --roi 600,300,80,60)
+    Get {
+        #[arg(long)]
+        frame_id: String,
+        #[arg(long)]
+        roi: Option<String>,
+        #[arg(long)]
+        delivery: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum LogCmd {
+    Query {
+        #[arg(long)]
+        since_seq: Option<u64>,
+        #[arg(long)]
+        level: Option<String>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TraceCmd {
+    Last {
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+    Query {
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        task_id: Option<i32>,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        since_seq: Option<u64>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigCmd {
+    Get,
+    Patch {
+        #[arg(long)]
+        patch: String,
+    },
+}
+
+fn parse_json_arg(raw: &str) -> Result<Value> {
+    serde_json::from_str(raw).with_context(|| format!("invalid JSON argument: {raw}"))
+}
+
+fn parse_roi_arg(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let v = parse_json_arg(trimmed)?;
+        if !v.is_array() {
+            bail!("--roi must be [x,y,w,h] or x,y,w,h");
+        }
+        return Ok(v);
+    }
+    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        bail!("--roi must have four integers x,y,w,h (got `{raw}`)");
+    }
+    let mut out = Vec::with_capacity(4);
+    for p in parts {
+        let n: i64 = p
+            .parse()
+            .with_context(|| format!("invalid ROI coordinate `{p}`"))?;
+        out.push(json!(n));
+    }
+    Ok(Value::Array(out))
+}
+
+fn events_params(
+    since_seq: Option<u64>,
+    kinds: &[String],
+    logs: bool,
+    log_level: Option<&str>,
+) -> Value {
+    let mut p = json!({});
+    if let Some(s) = since_seq {
+        p["since_seq"] = json!(s);
+    }
+    if !kinds.is_empty() {
+        p["kinds"] = json!(kinds);
+    }
+    match (logs, log_level) {
+        (_, Some(level)) => {
+            p["logs"] = json!({"level": level});
+        }
+        (true, None) => {
+            p["logs"] = json!(true);
+        }
+        (false, None) => {}
+    }
+    p
+}
+
+enum RequestSpec {
+    Call {
+        method: String,
+        params: Value,
+    },
+    Follow {
+        params: Value,
+        json: bool,
+        max_events: Option<usize>,
+        timeout: Option<Duration>,
+    },
+}
+
+fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
+    let call = |method: &str, params: Value| RequestSpec::Call {
+        method: method.to_string(),
+        params,
+    };
+    Ok(match cmd {
+        Cmd::Status { .. } => call("core.status", json!({})),
+        Cmd::Ping => call("system.ping", json!({})),
+        Cmd::Discover => call("rpc.discover", json!({})),
+        Cmd::Shutdown => call("daemon.shutdown", json!({})),
+        Cmd::Rpc { method, params } => RequestSpec::Call {
+            method: method.clone(),
+            params: parse_json_arg(params)?,
+        },
+        Cmd::Connect {
+            adb_path,
+            serial,
+            address,
+            touch_mode,
+            minitouch_root,
+        } => {
+            let mut p = json!({});
+            if let Some(v) = adb_path {
+                p["adb_path"] = json!(v);
+            }
+            if let Some(v) = serial {
+                p["serial"] = json!(v);
+            }
+            if let Some(v) = address {
+                p["address"] = json!(v);
+            }
+            if let Some(v) = touch_mode {
+                p["touch_mode"] = json!(v);
+            }
+            if let Some(v) = minitouch_root {
+                p["minitouch_root"] = json!(v);
+            }
+            call("core.connect", p)
+        }
+        Cmd::Disconnect => call("core.disconnect", json!({})),
+        Cmd::Screenshot => call("core.screenshot", json!({})),
+        Cmd::Resource { cmd } => match cmd {
+            ResourceCmd::Info => call("resource.info", json!({})),
+            ResourceCmd::Validate { root } => {
+                let mut p = json!({});
+                if let Some(r) = root {
+                    p["root"] = json!(r);
+                }
+                call("resource.validate", p)
+            }
+            ResourceCmd::Resolve { name } => call("resource.resolve_task", json!({"name": name})),
+        },
+        Cmd::Task { cmd } => match cmd {
+            TaskCmd::Catalog => call("task.catalog", json!({})),
+            TaskCmd::Append { task_type, params } => call(
+                "task.append",
+                json!({"type": task_type, "params": parse_json_arg(params)?}),
+            ),
+            TaskCmd::List => call("task.list", json!({})),
+            TaskCmd::Update { task_id, params } => call(
+                "task.update",
+                json!({"task_id": task_id, "params": parse_json_arg(params)?}),
+            ),
+            TaskCmd::Remove { task_id } => call("task.remove", json!({"task_id": task_id})),
+            TaskCmd::Start => call("task.start", json!({})),
+            TaskCmd::Pause => call("task.pause", json!({})),
+            TaskCmd::Resume => call("task.resume", json!({})),
+            TaskCmd::Stop => call("task.stop", json!({})),
+        },
+        Cmd::Frame { cmd } => match cmd {
+            FrameCmd::Get {
+                frame_id,
+                roi,
+                delivery,
+            } => {
+                let mut p = json!({"frame_id": frame_id});
+                if let Some(r) = roi {
+                    p["roi"] = parse_roi_arg(r)?;
+                }
+                if let Some(d) = delivery {
+                    p["delivery"] = json!(d);
+                }
+                call("frame.get", p)
+            }
+        },
+        Cmd::Log { cmd } => match cmd {
+            LogCmd::Query {
+                since_seq,
+                level,
+                limit,
+            } => {
+                let mut p = json!({});
+                if let Some(s) = since_seq {
+                    p["since_seq"] = json!(s);
+                }
+                if let Some(l) = level {
+                    p["level"] = json!(l);
+                }
+                if let Some(l) = limit {
+                    p["limit"] = json!(l);
+                }
+                call("log.query", p)
+            }
+        },
+        Cmd::Trace { cmd } => match cmd {
+            TraceCmd::Last { limit } => {
+                let mut p = json!({});
+                if let Some(l) = limit {
+                    p["limit"] = json!(l);
+                }
+                call("trace.last", p)
+            }
+            TraceCmd::Query {
+                run_id,
+                task_id,
+                node,
+                since_seq,
+                limit,
+            } => {
+                let mut p = json!({});
+                if let Some(v) = run_id {
+                    p["run_id"] = json!(v);
+                }
+                if let Some(v) = task_id {
+                    p["task_id"] = json!(v);
+                }
+                if let Some(v) = node {
+                    p["node"] = json!(v);
+                }
+                if let Some(v) = since_seq {
+                    p["since_seq"] = json!(v);
+                }
+                if let Some(v) = limit {
+                    p["limit"] = json!(v);
+                }
+                call("trace.query", p)
+            }
+        },
+        Cmd::Events {
+            follow,
+            json: json_out,
+            since_seq,
+            kinds,
+            logs,
+            log_level,
+            max_events,
+            timeout_secs,
+        } => {
+            let params = events_params(*since_seq, kinds, *logs, log_level.as_deref());
+            if *follow {
+                return Ok(RequestSpec::Follow {
+                    params,
+                    json: *json_out,
+                    max_events: max_events.filter(|n| *n > 0),
+                    timeout: timeout_secs.filter(|s| *s > 0).map(Duration::from_secs),
+                });
+            }
+            call("events.subscribe", params)
+        }
+        Cmd::Config { cmd } => match cmd {
+            ConfigCmd::Get => call("config.get", json!({})),
+            ConfigCmd::Patch { patch } => {
+                call("config.patch", json!({"patch": parse_json_arg(patch)?}))
+            }
+        },
+    })
+}
+
+fn endpoint(cli: &Cli) -> Result<(String, String, PathBuf)> {
+    let path = cli
+        .daemon_file
+        .clone()
+        .unwrap_or_else(discovery::discovery_path);
+    if let (Some(url), Some(token)) = (&cli.url, &cli.token) {
+        return Ok((url.clone(), token.clone(), path));
+    }
+    if !path.exists() {
+        bail!(
+            "daemon not running: discovery file {} not found (start `maad` or pass --url/--token)",
+            path.display()
+        );
+    }
+    let f = DiscoveryFile::read(&path).map_err(|e| anyhow!(e))?;
+    Ok((f.ws_url, f.token, path))
+}
+
+fn print_rpc_error(e: &maa_ipc::client::ClientError) -> ! {
+    eprintln!("error: {e}");
+    if let Some(rpc) = e.rpc_error() {
+        if let Some(data) = &rpc.data {
+            eprintln!(
+                "data: {}",
+                serde_json::to_string_pretty(data).unwrap_or_default()
+            );
+        }
+    }
+    std::process::exit(1);
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let (url, token, _path) = endpoint(&cli)?;
+
+    match request_spec(&cli.cmd)? {
+        RequestSpec::Call { method, params } => {
+            let result = match call_once(&url, &token, &method, params).await {
+                Ok(v) => v,
+                Err(e) => print_rpc_error(&e),
+            };
+            if let Cmd::Status { json: false } = &cli.cmd {
+                let state = result["state"].as_str().unwrap_or("?");
+                let version = result["version"].as_str().unwrap_or("?");
+                let seq = result["seq"].as_u64().unwrap_or(0);
+                let queue = result["queue"].as_array().map(|a| a.len()).unwrap_or(0);
+                println!("state={state} version={version} seq={seq} queue={queue}");
+                if let Some(err) = result.get("last_error").filter(|v| !v.is_null()) {
+                    println!(
+                        "last_error={}",
+                        serde_json::to_string(err).unwrap_or_default()
+                    );
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+        }
+        RequestSpec::Follow {
+            params,
+            json: json_out,
+            max_events,
+            timeout,
+        } => {
+            if let Err(e) = follow_events(&url, &token, params, timeout, max_events, |msg| {
+                if json_out {
+                    println!("{}", serde_json::to_string(&msg).unwrap_or_default());
+                } else if let Ok(pretty) = serde_json::to_string_pretty(&msg) {
+                    println!("{pretty}");
+                }
+            })
+            .await
+            {
+                print_rpc_error(&e);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(args: &[&str]) -> RequestSpec {
+        let cli = Cli::try_parse_from(args).expect("parse cli");
+        request_spec(&cli.cmd).expect("request spec")
+    }
+
+    fn call_parts(args: &[&str]) -> (String, Value) {
+        match spec(args) {
+            RequestSpec::Call { method, params } => (method, params),
+            RequestSpec::Follow { .. } => panic!("expected Call spec"),
+        }
+    }
+
+    #[test]
+    fn cli_covers_device_and_surface_subcommands() {
+        assert_eq!(call_parts(&["maa", "ping"]).0, "system.ping");
+        assert_eq!(call_parts(&["maa", "discover"]).0, "rpc.discover");
+        assert_eq!(call_parts(&["maa", "shutdown"]).0, "daemon.shutdown");
+        assert_eq!(call_parts(&["maa", "disconnect"]).0, "core.disconnect");
+        assert_eq!(call_parts(&["maa", "screenshot"]).0, "core.screenshot");
+        let (m, p) = call_parts(&[
+            "maa",
+            "connect",
+            "--adb-path",
+            "D:\\MuMuPlayer\\nx_main\\adb.exe",
+            "--serial",
+            "127.0.0.1:16384",
+            "--touch-mode",
+            "auto",
+        ]);
+        assert_eq!(m, "core.connect");
+        assert_eq!(p["adb_path"], "D:\\MuMuPlayer\\nx_main\\adb.exe");
+        assert_eq!(p["serial"], "127.0.0.1:16384");
+        assert_eq!(p["touch_mode"], "auto");
+    }
+
+    #[test]
+    fn cli_covers_task_frame_trace_config_log_subcommands() {
+        assert_eq!(call_parts(&["maa", "task", "catalog"]).0, "task.catalog");
+        assert_eq!(call_parts(&["maa", "task", "list"]).0, "task.list");
+        assert_eq!(call_parts(&["maa", "task", "start"]).0, "task.start");
+        assert_eq!(call_parts(&["maa", "task", "pause"]).0, "task.pause");
+        assert_eq!(call_parts(&["maa", "task", "resume"]).0, "task.resume");
+        assert_eq!(call_parts(&["maa", "task", "stop"]).0, "task.stop");
+        let (m, p) = call_parts(&[
+            "maa",
+            "task",
+            "append",
+            "--type",
+            "StartUp",
+            "--params",
+            r#"{"start_game_enabled":false}"#,
+        ]);
+        assert_eq!(m, "task.append");
+        assert_eq!(p["type"], "StartUp");
+        assert_eq!(p["params"]["start_game_enabled"], false);
+        assert_eq!(
+            call_parts(&["maa", "task", "add", "--type", "StartUp"]).0,
+            "task.append"
+        );
+        let (m, p) = call_parts(&[
+            "maa",
+            "task",
+            "update",
+            "--task-id",
+            "3",
+            "--params",
+            "{\"a\":1}",
+        ]);
+        assert_eq!(m, "task.update");
+        assert_eq!(p["task_id"], 3);
+        assert_eq!(p["params"]["a"], 1);
+        let (m, p) = call_parts(&["maa", "task", "remove", "--task-id", "4"]);
+        assert_eq!(m, "task.remove");
+        assert_eq!(p["task_id"], 4);
+
+        let (m, p) = call_parts(&[
+            "maa",
+            "frame",
+            "get",
+            "--frame-id",
+            "adb-1",
+            "--roi",
+            "600,300,80,60",
+            "--delivery",
+            "base64",
+        ]);
+        assert_eq!(m, "frame.get");
+        assert_eq!(p["frame_id"], "adb-1");
+        assert_eq!(p["roi"], json!([600, 300, 80, 60]));
+        assert_eq!(p["delivery"], "base64");
+
+        let (m, p) = call_parts(&[
+            "maa",
+            "trace",
+            "query",
+            "--run-id",
+            "run-1",
+            "--node",
+            "StartUp",
+            "--since-seq",
+            "2",
+            "--limit",
+            "10",
+        ]);
+        assert_eq!(m, "trace.query");
+        assert_eq!(p["run_id"], "run-1");
+        assert_eq!(p["node"], "StartUp");
+        assert_eq!(p["since_seq"], 2);
+        assert_eq!(p["limit"], 10);
+        let (m, p) = call_parts(&["maa", "trace", "last", "--limit", "5"]);
+        assert_eq!(m, "trace.last");
+        assert_eq!(p["limit"], 5);
+
+        let (m, p) = call_parts(&[
+            "maa",
+            "log",
+            "query",
+            "--since-seq",
+            "1",
+            "--level",
+            "warn",
+            "--limit",
+            "20",
+        ]);
+        assert_eq!(m, "log.query");
+        assert_eq!(p["level"], "warn");
+        let (m, _p) = call_parts(&["maa", "config", "get"]);
+        assert_eq!(m, "config.get");
+        let (m, p) = call_parts(&[
+            "maa",
+            "config",
+            "patch",
+            "--patch",
+            "{\"log_level\":\"debug\"}",
+        ]);
+        assert_eq!(m, "config.patch");
+        assert_eq!(p["patch"]["log_level"], "debug");
+    }
+
+    #[test]
+    fn events_follow_parses_filters_and_stream_options() {
+        match spec(&[
+            "maa",
+            "events",
+            "--follow",
+            "--json",
+            "--since-seq",
+            "2",
+            "--kinds",
+            "state.changed,run.finished",
+            "--logs",
+            "--log-level",
+            "warn",
+            "--max-events",
+            "3",
+            "--timeout-secs",
+            "5",
+        ]) {
+            RequestSpec::Follow {
+                params,
+                json,
+                max_events,
+                timeout,
+            } => {
+                assert!(json);
+                assert_eq!(params["since_seq"], 2);
+                assert_eq!(params["kinds"], json!(["state.changed", "run.finished"]));
+                assert_eq!(params["logs"], json!({"level": "warn"}));
+                assert_eq!(max_events, Some(3));
+                assert_eq!(timeout, Some(Duration::from_secs(5)));
+            }
+            _ => panic!("expected Follow spec"),
+        }
+        let (m, p) = call_parts(&["maa", "events", "--since-seq", "1"]);
+        assert_eq!(m, "events.subscribe");
+        assert_eq!(p["since_seq"], 1);
+        let (_, p) = call_parts(&["maa", "events", "--logs"]);
+        assert_eq!(p["logs"], true);
+    }
+}

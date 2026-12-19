@@ -1,0 +1,388 @@
+//! Tauri-independent daemon client used by the desktop shell (`apps/desktop`).
+//!
+//! Keeping this logic outside the Tauri crate has two benefits:
+//! * it is covered by `cargo test --workspace` on Linux and Windows CI without GTK/WebKit;
+//! * the Tauri backend stays a thin command adapter (`daemon_status`, `rpc_call_proxy`).
+//!
+//! Reconnect model (plan §0.1-B): every probe re-reads the discovery file from disk. When the
+//! daemon restarts it writes a new `daemon.json` (new port, new token, new pid); the next probe
+//! therefore attaches to the new instance automatically, and an old token is rejected with 401.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::Message;
+
+/// Wire protocol version implemented by `maad` (maa-ipc `PROTOCOL_VERSION`).
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Per-request timeout for status probes and proxy calls.
+pub const RPC_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveryFile {
+    pub schema_version: u32,
+    pub pid: u32,
+    pub version: String,
+    pub protocol_version: u32,
+    pub ws_url: String,
+    pub token: String,
+    pub started_at: String,
+}
+
+impl DiscoveryFile {
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("未找到 daemon 发现文件 {} ({e})", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("解析发现文件 {} 失败: {e}", path.display()))
+    }
+
+    /// Atomic write (tmp + rename), `0600` on Unix — mirrors `maa-ipc::discovery::DiscoveryFile`.
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+            f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().ok();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    }
+}
+
+/// Default per-user runtime directory (same rules as `maa-ipc::discovery::default_runtime_dir`).
+pub fn default_runtime_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("maa-rs");
+        }
+        std::env::temp_dir().join("maa-rs")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("maa-rs");
+            }
+        }
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+        std::env::temp_dir().join(format!("maa-rs-{user}"))
+    }
+}
+
+/// Discovery file path: `MAA_RS_DAEMON` if set, else `<runtime>/maa-rs/daemon.json`.
+pub fn discovery_path() -> PathBuf {
+    if let Ok(p) = std::env::var("MAA_RS_DAEMON") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    default_runtime_dir().join("daemon.json")
+}
+
+pub fn read_discovery_at(path: &Path) -> Result<DiscoveryFile, String> {
+    DiscoveryFile::read(path)
+}
+
+pub fn read_current_discovery() -> Result<DiscoveryFile, String> {
+    DiscoveryFile::read(&discovery_path())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RpcErrorKind {
+    /// WS handshake rejected with HTTP 401 (missing/wrong/stale bearer token).
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("handshake failed: {0}")]
+    Handshake(String),
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("rpc error {code}: {message}")]
+    Rpc { code: i64, message: String },
+    #[error("request timed out")]
+    Timeout,
+    #[error("invalid response: {0}")]
+    InvalidResponse(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{message}")]
+pub struct RpcCallError {
+    pub kind: RpcErrorKind,
+    pub message: String,
+}
+
+impl RpcCallError {
+    fn new(kind: RpcErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+async fn rpc_call_inner(
+    url: &str,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcCallError> {
+    let mut req = url.into_client_request().map_err(|e| {
+        RpcCallError::new(
+            RpcErrorKind::Handshake("bad url".to_string()),
+            format!("bad url {url}: {e}"),
+        )
+    })?;
+    if !token.is_empty() {
+        let header = format!("Bearer {token}").parse().map_err(|e| {
+            RpcCallError::new(
+                RpcErrorKind::Handshake("bad token header".into()),
+                format!("bad token header: {e}"),
+            )
+        })?;
+        req.headers_mut().insert("Authorization", header);
+    }
+    let (mut ws, _) = match tokio_tungstenite::connect_async(req).await {
+        Ok(pair) => pair,
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED {
+                return Err(RpcCallError::new(
+                    RpcErrorKind::Unauthorized,
+                    "unauthorized (HTTP 401): daemon token 不匹配或已失效（daemon 可能已重启，请重新读取发现文件）",
+                ));
+            }
+            return Err(RpcCallError::new(
+                RpcErrorKind::Handshake(format!("HTTP {status}")),
+                format!("handshake failed: HTTP {status}"),
+            ));
+        }
+        Err(e) => {
+            return Err(RpcCallError::new(
+                RpcErrorKind::Handshake(e.to_string()),
+                format!("connect {url}: {e}"),
+            ))
+        }
+    };
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    ws.send(Message::Text(request.to_string()))
+        .await
+        .map_err(|e| {
+            RpcCallError::new(RpcErrorKind::Transport(e.to_string()), format!("send: {e}"))
+        })?;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let v: Value = serde_json::from_str(text.as_str()).map_err(|e| {
+                    RpcCallError::new(
+                        RpcErrorKind::InvalidResponse(e.to_string()),
+                        format!("invalid response json: {e}"),
+                    )
+                })?;
+                if v.get("id") != Some(&json!(1)) {
+                    continue; // notification / unrelated frame
+                }
+                if let Some(err) = v.get("error") {
+                    let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
+                    let message = err
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("unknown error")
+                        .to_string();
+                    return Err(RpcCallError::new(
+                        RpcErrorKind::Rpc {
+                            code,
+                            message: message.clone(),
+                        },
+                        format!("rpc error {code}: {message}"),
+                    ));
+                }
+                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+            Some(Ok(Message::Ping(p))) => {
+                let _ = ws.send(Message::Pong(p)).await;
+            }
+            Some(Ok(Message::Close(_))) | None => {
+                return Err(RpcCallError::new(
+                    RpcErrorKind::Transport("connection closed before response".into()),
+                    "connection closed before response",
+                ));
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                return Err(RpcCallError::new(
+                    RpcErrorKind::Transport(e.to_string()),
+                    format!("ws error: {e}"),
+                ));
+            }
+        }
+    }
+}
+
+/// One-shot JSON-RPC call over loopback WebSocket with a 3 s timeout.
+pub async fn rpc_call(
+    url: &str,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcCallError> {
+    match tokio::time::timeout(RPC_TIMEOUT, rpc_call_inner(url, token, method, params)).await {
+        Ok(r) => r,
+        Err(_) => Err(RpcCallError::new(
+            RpcErrorKind::Timeout,
+            format!("request timed out after {}s", RPC_TIMEOUT.as_secs()),
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DaemonStatus {
+    /// `connected` | `no_discovery` | `unreachable`
+    pub phase: String,
+    pub connected: bool,
+    pub daemon_version: Option<String>,
+    pub protocol_version: Option<u32>,
+    pub started_at: Option<String>,
+    pub pid: Option<u32>,
+    pub ws_url: Option<String>,
+    /// Sanitized subset of `resource.info` (root, variant, counts, OCR versions).
+    pub resource: Option<Value>,
+    pub last_error: Option<String>,
+    pub checked_at: String,
+}
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn sanitize_resource(info: &Value) -> Value {
+    json!({
+        "root": info.get("root").cloned().unwrap_or(Value::Null),
+        "client_variant": info.get("client_variant").cloned().unwrap_or(Value::Null),
+        "node_count": info.get("node_count").cloned().unwrap_or(Value::Null),
+        "template_count": info.get("template_count").cloned().unwrap_or(Value::Null),
+        "warnings": info.get("warnings").cloned().unwrap_or(Value::Null),
+        "errors": info.get("errors").cloned().unwrap_or(Value::Null),
+        "ocr": info.get("ocr").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// Probes the daemon referenced by `path`: re-reads the discovery file, calls `system.ping`
+/// then `resource.info`. Never fails: errors become `phase = no_discovery | unreachable`.
+pub async fn daemon_status_at(path: &Path) -> DaemonStatus {
+    let checked_at = now_iso();
+    let disc = match DiscoveryFile::read(path) {
+        Ok(d) => d,
+        Err(e) => {
+            return DaemonStatus {
+                phase: "no_discovery".into(),
+                connected: false,
+                daemon_version: None,
+                protocol_version: None,
+                started_at: None,
+                pid: None,
+                ws_url: None,
+                resource: None,
+                last_error: Some(e),
+                checked_at,
+            };
+        }
+    };
+    match rpc_call(&disc.ws_url, &disc.token, "system.ping", json!({})).await {
+        Ok(ping) => {
+            let daemon_version = ping
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let protocol_version = ping
+                .get("protocol_version")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let started_at = ping
+                .get("started_at")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| Some(disc.started_at.clone()));
+            match rpc_call(&disc.ws_url, &disc.token, "resource.info", json!({})).await {
+                Ok(info) => DaemonStatus {
+                    phase: "connected".into(),
+                    connected: true,
+                    daemon_version,
+                    protocol_version,
+                    started_at,
+                    pid: Some(disc.pid),
+                    ws_url: Some(disc.ws_url.clone()),
+                    resource: Some(sanitize_resource(&info)),
+                    last_error: None,
+                    checked_at,
+                },
+                Err(e) => DaemonStatus {
+                    phase: "unreachable".into(),
+                    connected: false,
+                    daemon_version,
+                    protocol_version,
+                    started_at,
+                    pid: Some(disc.pid),
+                    ws_url: Some(disc.ws_url.clone()),
+                    resource: None,
+                    last_error: Some(format!("resource.info failed: {e}")),
+                    checked_at,
+                },
+            }
+        }
+        Err(e) => DaemonStatus {
+            phase: "unreachable".into(),
+            connected: false,
+            daemon_version: None,
+            protocol_version: None,
+            started_at: Some(disc.started_at.clone()),
+            pid: Some(disc.pid),
+            ws_url: Some(disc.ws_url.clone()),
+            resource: None,
+            last_error: Some(e.message),
+            checked_at,
+        },
+    }
+}
+
+/// Probes the daemon referenced by the current discovery file (`MAA_RS_DAEMON` / default path).
+pub async fn daemon_status() -> DaemonStatus {
+    daemon_status_at(&discovery_path()).await
+}
+
+/// Generic RPC passthrough against the daemon referenced by `path` (reads discovery each call).
+pub async fn rpc_call_proxy_at(path: &Path, method: &str, params: Value) -> Result<Value, String> {
+    let disc = DiscoveryFile::read(path)?;
+    rpc_call(&disc.ws_url, &disc.token, method, params)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// Generic RPC passthrough against the current discovery file. Never exposes the token.
+pub async fn rpc_call_proxy(method: &str, params: Value) -> Result<Value, String> {
+    rpc_call_proxy_at(&discovery_path(), method, params).await
+}

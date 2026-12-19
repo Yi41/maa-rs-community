@@ -1,0 +1,612 @@
+//! JSON-RPC dispatcher, WebSocket server with bearer-token auth, and stdio helpers.
+
+use std::sync::Arc;
+
+use maa_core::{level_rank, CoreService};
+use maa_types::event::{EventEnvelope, EventKind, LogRecord};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+
+use crate::discovery::PROTOCOL_VERSION;
+use crate::jsonrpc::{
+    maa_error_to_rpc, notification, RpcError, RpcRequest, RpcResponse, INVALID_PARAMS,
+    INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+};
+
+#[derive(Debug, Default)]
+pub struct ConnSession {
+    pub events_subscribed: bool,
+    pub logs_subscribed: bool,
+    pub log_min_rank: u8,
+    pub kinds: Option<Vec<String>>,
+    pub shutdown_requested: bool,
+}
+
+fn parse_params_obj(params: &Value) -> Result<serde_json::Map<String, Value>, RpcError> {
+    match params {
+        Value::Null => Ok(serde_json::Map::new()),
+        Value::Object(m) => Ok(m.clone()),
+        _ => Err(RpcError::new(INVALID_PARAMS, "params must be an object")),
+    }
+}
+
+fn opt_u64(m: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64>, RpcError> {
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            RpcError::new(
+                INVALID_PARAMS,
+                format!("`{key}` must be an unsigned integer"),
+            )
+        }),
+    }
+}
+
+fn opt_i32(m: &serde_json::Map<String, Value>, key: &str) -> Result<Option<i32>, RpcError> {
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                RpcError::new(INVALID_PARAMS, format!("`{key}` must be a 32-bit integer"))
+            }),
+    }
+}
+
+fn req_i32(m: &serde_json::Map<String, Value>, key: &str) -> Result<i32, RpcError> {
+    opt_i32(m, key)?.ok_or_else(|| RpcError::new(INVALID_PARAMS, format!("missing `{key}`")))
+}
+
+fn parse_roi(m: &serde_json::Map<String, Value>, key: &str) -> Result<Option<[i32; 4]>, RpcError> {
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) if a.len() == 4 => {
+            let mut out = [0i32; 4];
+            for (i, v) in a.iter().enumerate() {
+                out[i] = v
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        RpcError::new(INVALID_PARAMS, format!("`{key}[{i}]` must be an integer"))
+                    })?;
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(RpcError::new(
+            INVALID_PARAMS,
+            format!("`{key}` must be [x, y, w, h] (actual frame pixels)"),
+        )),
+    }
+}
+
+fn opt_str<'a>(
+    m: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, RpcError> {
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| RpcError::new(INVALID_PARAMS, format!("`{key}` must be a string"))),
+    }
+}
+
+pub fn kind_name(kind: EventKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+pub fn kind_allowed(kinds: &Option<Vec<String>>, kind: EventKind) -> bool {
+    match kinds {
+        None => true,
+        Some(k) if k.is_empty() => true,
+        Some(k) => k.iter().any(|x| x == &kind_name(kind)),
+    }
+}
+
+fn catalog() -> Value {
+    let schemas = maa_schema::generate_all();
+    let params_schema = schemas
+        .get("task-params.schema.json")
+        .cloned()
+        .unwrap_or(Value::Null);
+    json!([{
+        "type": "StartUp",
+        "display_name": "开始唤醒 / StartUp",
+        "implemented": true,
+        "params_schema": params_schema,
+    }])
+}
+
+fn discover_doc(core: &CoreService) -> Value {
+    let schemas = maa_schema::generate_all();
+    let methods = json!([
+        {"name": "system.ping", "introduced": "M0", "description": "daemon 存活与版本"},
+        {"name": "rpc.discover", "introduced": "M0", "description": "协议自描述：方法列表与 JSON Schema"},
+        {"name": "daemon.shutdown", "introduced": "M0", "description": "请求 daemon 优雅退出（回环 + token）"},
+        {"name": "core.status", "introduced": "M0", "description": "状态快照（state/connection/queue/current_run/seq/last_error）"},
+        {"name": "resource.info", "introduced": "M0", "description": "已加载 resource 概要"},
+        {"name": "resource.validate", "introduced": "M0", "description": "校验 resource 目录（可传 root 覆盖默认）"},
+        {"name": "resource.resolve_task", "introduced": "M0", "description": "解析任务节点的合并视图（algorithm/action/templates）"},
+        {"name": "task.catalog", "introduced": "M0", "description": "任务类型目录与参数 schema"},
+        {"name": "log.query", "introduced": "M0", "description": "查询日志环形缓冲（已脱敏）"},
+        {"name": "trace.last", "introduced": "M0", "description": "最近 NodeTrace（全局递增 seq）"},
+        {"name": "events.subscribe", "introduced": "M0", "description": "订阅 event/log 推送并可按 since_seq 补发；logs 可传 {level}"},
+        {"name": "events.unsubscribe", "introduced": "M0", "description": "取消订阅"},
+        {"name": "config.get", "introduced": "M0", "description": "当前生效配置"},
+        {"name": "core.connect", "introduced": "M1-A2", "description": "连接设备（ADB 或测试注入 Mock）；参数 {adb_path?, address?|serial?, touch_mode?, minitouch_root?}"},
+        {"name": "core.disconnect", "introduced": "M1-A2", "description": "断开设备（运行中先 stop 再断开），回到 idle"},
+        {"name": "core.screenshot", "introduced": "M1-A2", "description": "抓取一帧并落盘，返回 FrameInfo（frame_id/width/height/path/metadata_path）"},
+        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（仅 StartUp；拒绝 start_game_enabled=true/账号切换）"},
+        {"name": "task.update", "introduced": "M1-A2", "description": "更新 pending 任务参数 {task_id, params}"},
+        {"name": "task.remove", "introduced": "M1-A2", "description": "移除 pending 任务 {task_id}"},
+        {"name": "task.list", "introduced": "M1-A2", "description": "查看任务队列"},
+        {"name": "task.start", "introduced": "M1-A2", "description": "启动队列中第一个 pending 任务，返回 run_id 与 trace.jsonl 路径"},
+        {"name": "task.pause", "introduced": "M1-A2", "description": "请求暂停，在下一个决策边界生效（paused 事件）"},
+        {"name": "task.resume", "introduced": "M1-A2", "description": "从暂停边界继续运行"},
+        {"name": "task.stop", "introduced": "M1-A2", "description": "停止当前运行并等待回到 connected（≤2s）"},
+        {"name": "trace.query", "introduced": "M1-A2", "description": "按 run_id/task_id/node/since_seq/limit 查询 NodeTrace，返回含 run_summary 的自足 JSON"},
+        {"name": "frame.get", "introduced": "M1-A2", "description": "按 frame_id 取帧或按实际像素 roi 裁剪，返回 FrameInfo（path/crop_path/roi/可 base64）"},
+        {"name": "config.patch", "introduced": "M1-A2", "description": "运行时校验并应用配置补丁 {patch}，返回完整 CoreConfig"}
+    ]);
+    let not_implemented: Vec<Value> = Vec::new();
+    json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "daemon": {"name": "maad", "version": core.version()},
+        "methods": methods,
+        "not_implemented": not_implemented,
+        "schemas": schemas,
+    })
+}
+
+/// Dispatches one request; returns `(result, extra notifications)`.
+pub fn dispatch(
+    core: &Arc<CoreService>,
+    session: &mut ConnSession,
+    method: &str,
+    params: Value,
+) -> (Result<Value, RpcError>, Vec<String>) {
+    let mut replay = Vec::new();
+    let res: Result<Value, RpcError> = (|| match method {
+        "system.ping" => Ok(json!({
+            "version": core.version(),
+            "uptime_ms": core.uptime_ms(),
+            "protocol_version": PROTOCOL_VERSION,
+            "started_at": core.started_at(),
+            "state_dir": core.state_dir().display().to_string(),
+        })),
+        "rpc.discover" => Ok(discover_doc(core)),
+        "daemon.shutdown" => {
+            session.shutdown_requested = true;
+            Ok(json!({"ok": true}))
+        }
+        "core.status" => Ok(serde_json::to_value(core.status()).unwrap_or(Value::Null)),
+        "resource.info" => Ok(core.resource_info()),
+        "resource.validate" => {
+            let m = parse_params_obj(&params)?;
+            let root = opt_str(&m, "root")?;
+            let report = core.validate_resource(root.map(std::path::Path::new));
+            Ok(serde_json::to_value(report).unwrap_or(Value::Null))
+        }
+        "resource.resolve_task" => {
+            let m = parse_params_obj(&params)?;
+            let name = opt_str(&m, "name")?
+                .ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing `name`"))?;
+            core.resolve_task(name).map_err(|e| maa_error_to_rpc(&e))
+        }
+        "task.catalog" => Ok(catalog()),
+        "log.query" => {
+            let m = parse_params_obj(&params)?;
+            let since = opt_u64(&m, "since_seq")?;
+            let level = opt_str(&m, "level")?;
+            let limit = opt_u64(&m, "limit")?.map(|v| v as usize);
+            Ok(serde_json::to_value(core.log_query(since, level, limit)).unwrap_or(Value::Null))
+        }
+        "trace.last" => {
+            let m = parse_params_obj(&params)?;
+            let limit = opt_u64(&m, "limit")?.map(|v| v as usize);
+            Ok(serde_json::to_value(core.trace_last(limit)).unwrap_or(Value::Null))
+        }
+        "config.get" => Ok(serde_json::to_value(core.config()).unwrap_or(Value::Null)),
+        "config.patch" => {
+            let m = parse_params_obj(&params)?;
+            let patch = m
+                .get("patch")
+                .cloned()
+                .ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing `patch`"))?;
+            let cfg = core
+                .config_patch(&patch)
+                .map_err(|e| maa_error_to_rpc(&e))?;
+            Ok(serde_json::to_value(cfg).unwrap_or(Value::Null))
+        }
+        "core.connect" => {
+            let m = parse_params_obj(&params)?;
+            core.connect(&Value::Object(m))
+                .map_err(|e| maa_error_to_rpc(&e))
+        }
+        "core.disconnect" => core.disconnect().map_err(|e| maa_error_to_rpc(&e)),
+        "core.screenshot" => {
+            let info = core.screenshot().map_err(|e| maa_error_to_rpc(&e))?;
+            Ok(serde_json::to_value(info).unwrap_or(Value::Null))
+        }
+        "task.append" => {
+            let m = parse_params_obj(&params)?;
+            let task_type = opt_str(&m, "type")?
+                .ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing `type`"))?;
+            let task_params = m.get("params").cloned().unwrap_or_else(|| json!({}));
+            let entry = core
+                .task_append(task_type, task_params)
+                .map_err(|e| maa_error_to_rpc(&e))?;
+            Ok(serde_json::to_value(entry).unwrap_or(Value::Null))
+        }
+        "task.update" => {
+            let m = parse_params_obj(&params)?;
+            let task_id = req_i32(&m, "task_id")?;
+            let task_params = m
+                .get("params")
+                .cloned()
+                .ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing `params`"))?;
+            let entry = core
+                .task_update(task_id, task_params)
+                .map_err(|e| maa_error_to_rpc(&e))?;
+            Ok(serde_json::to_value(entry).unwrap_or(Value::Null))
+        }
+        "task.remove" => {
+            let m = parse_params_obj(&params)?;
+            let task_id = req_i32(&m, "task_id")?;
+            let entry = core
+                .task_remove(task_id)
+                .map_err(|e| maa_error_to_rpc(&e))?;
+            Ok(serde_json::to_value(entry).unwrap_or(Value::Null))
+        }
+        "task.list" => Ok(serde_json::to_value(core.task_list()).unwrap_or(Value::Null)),
+        "task.start" => core.task_start().map_err(|e| maa_error_to_rpc(&e)),
+        "task.pause" => core.task_pause().map_err(|e| maa_error_to_rpc(&e)),
+        "task.resume" => core.task_resume().map_err(|e| maa_error_to_rpc(&e)),
+        "task.stop" => core.task_stop().map_err(|e| maa_error_to_rpc(&e)),
+        "trace.query" => {
+            let m = parse_params_obj(&params)?;
+            let run_id = opt_str(&m, "run_id")?;
+            let task_id = opt_i32(&m, "task_id")?;
+            let node = opt_str(&m, "node")?;
+            let since = opt_u64(&m, "since_seq")?;
+            let limit = opt_u64(&m, "limit")?.map(|v| v as usize);
+            let result = core
+                .trace_query(run_id, task_id, node, since, limit)
+                .map_err(|e| maa_error_to_rpc(&e))?;
+            Ok(serde_json::to_value(result).unwrap_or(Value::Null))
+        }
+        "frame.get" => {
+            let m = parse_params_obj(&params)?;
+            let frame_id = opt_str(&m, "frame_id")?
+                .ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing `frame_id`"))?;
+            let roi = parse_roi(&m, "roi")?;
+            let delivery = opt_str(&m, "delivery")?.unwrap_or("file");
+            let info = core
+                .frame_get(frame_id, roi, delivery)
+                .map_err(|e| maa_error_to_rpc(&e))?;
+            Ok(serde_json::to_value(info).unwrap_or(Value::Null))
+        }
+        "events.subscribe" => {
+            let m = parse_params_obj(&params)?;
+            let since = opt_u64(&m, "since_seq")?;
+            let kinds: Option<Vec<String>> = match m.get("kinds") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(a)) => Some(
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<_>>(),
+                ),
+                Some(_) => {
+                    return Err(RpcError::new(
+                        INVALID_PARAMS,
+                        "`kinds` must be an array of strings",
+                    ))
+                }
+            };
+            let (logs, min_rank) = match m.get("logs") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => (false, 0u8),
+                Some(Value::Bool(true)) => (true, 0u8),
+                Some(Value::Object(obj)) => {
+                    let min = match obj.get("level").and_then(|v| v.as_str()) {
+                        None => 0u8,
+                        Some(lvl) => {
+                            if !matches!(
+                                lvl,
+                                "trace" | "debug" | "info" | "warn" | "warning" | "error"
+                            ) {
+                                return Err(RpcError::new(
+                                    INVALID_PARAMS,
+                                    format!("invalid logs.level `{lvl}`"),
+                                ));
+                            }
+                            level_rank(lvl)
+                        }
+                    };
+                    (true, min)
+                }
+                Some(_) => {
+                    return Err(RpcError::new(
+                        INVALID_PARAMS,
+                        "`logs` must be a boolean or an object {level?}",
+                    ))
+                }
+            };
+            session.events_subscribed = true;
+            session.logs_subscribed = logs;
+            session.log_min_rank = min_rank;
+            session.kinds = kinds.clone();
+            let events = core.events_since(since, kinds.as_deref());
+            for ev in &events {
+                replay.push(notification(
+                    "event",
+                    serde_json::to_value(ev).unwrap_or(Value::Null),
+                ));
+            }
+            Ok(json!({
+                "subscribed": true,
+                "replay_from": since,
+                "replay_count": events.len(),
+                "logs": logs,
+                "log_min_level_rank": min_rank,
+            }))
+        }
+        "events.unsubscribe" => {
+            session.events_subscribed = false;
+            session.logs_subscribed = false;
+            session.log_min_rank = 0;
+            session.kinds = None;
+            Ok(json!({"subscribed": false}))
+        }
+        other => Err(
+            RpcError::new(METHOD_NOT_FOUND, format!("method not found: {other}")).with_data(
+                json!({
+                    "maa_code": "NotFound",
+                    "category": "lookup",
+                    "retriable": false,
+                    "context": {"hint": "call rpc.discover for the implemented method list"},
+                }),
+            ),
+        ),
+    })();
+    (res, replay)
+}
+
+/// Handles one raw JSON-RPC text frame; returns zero or more serialized frames to send
+/// (response + replay notifications).
+pub fn handle_json(core: &Arc<CoreService>, session: &mut ConnSession, raw: &str) -> Vec<String> {
+    let value: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return vec![serde_json::to_string(&RpcResponse::err(
+                Value::Null,
+                RpcError::new(PARSE_ERROR, format!("parse error: {e}")),
+            ))
+            .unwrap_or_default()];
+        }
+    };
+    if value.is_array() {
+        return vec![serde_json::to_string(&RpcResponse::err(
+            Value::Null,
+            RpcError::new(INVALID_REQUEST, "batch requests are not supported"),
+        ))
+        .unwrap_or_default()];
+    }
+    let req: RpcRequest = match serde_json::from_value(value) {
+        Ok(r) => r,
+        Err(e) => {
+            return vec![serde_json::to_string(&RpcResponse::err(
+                Value::Null,
+                RpcError::new(INVALID_REQUEST, format!("invalid request: {e}")),
+            ))
+            .unwrap_or_default()];
+        }
+    };
+    if req.jsonrpc != "2.0" || req.method.is_empty() {
+        return vec![serde_json::to_string(&RpcResponse::err(
+            req.id.unwrap_or(Value::Null),
+            RpcError::new(
+                INVALID_REQUEST,
+                "jsonrpc must be \"2.0\" and method must be non-empty",
+            ),
+        ))
+        .unwrap_or_default()];
+    }
+    let id = req.id.clone();
+    let (result, replay) = dispatch(core, session, &req.method, req.params);
+    let mut out = Vec::new();
+    // JSON-RPC notifications (no id) get no response, but replay is still delivered.
+    if let Some(id) = id {
+        let resp = match result {
+            Ok(v) => RpcResponse::ok(id, v),
+            Err(e) => RpcResponse::err(id, e),
+        };
+        out.push(serde_json::to_string(&resp).unwrap_or_default());
+    }
+    out.extend(replay);
+    if session.shutdown_requested {
+        core.request_shutdown();
+    }
+    out
+}
+
+/// Serialized log notification helper.
+pub fn log_notification(rec: &LogRecord) -> String {
+    notification("log", serde_json::to_value(rec).unwrap_or(Value::Null))
+}
+
+/// Serialized event notification helper.
+pub fn event_notification(ev: &EventEnvelope) -> String {
+    notification("event", serde_json::to_value(ev).unwrap_or(Value::Null))
+}
+
+type WsSink = futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    tokio_tungstenite::tungstenite::Message,
+>;
+
+async fn send_text(sink: &mut WsSink, text: String) -> Result<(), ()> {
+    use futures_util::SinkExt;
+    sink.send(tokio_tungstenite::tungstenite::Message::Text(text))
+        .await
+        .map_err(|_| ())
+}
+
+async fn ws_connection(
+    core: Arc<CoreService>,
+    stream: tokio::net::TcpStream,
+    token: String,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::http::StatusCode;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let expected = format!("Bearer {token}");
+    let callback = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        let ok = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v == expected)
+            .unwrap_or(false);
+        if ok {
+            Ok(resp)
+        } else {
+            Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .body(Some(
+                    "unauthorized: missing or invalid bearer token".to_string(),
+                ))
+                .unwrap())
+        }
+    };
+    let ws = match tokio_tungstenite::accept_hdr_async(stream, callback).await {
+        Ok(ws) => ws,
+        Err(e) => {
+            core.push_log(
+                "warn",
+                "maa-ipc",
+                format!("ws handshake rejected: {e}"),
+                json!({}),
+            );
+            return;
+        }
+    };
+    let (mut sink, mut rx) = ws.split();
+    let mut session = ConnSession::default();
+    let mut ev_rx = core.subscribe_events();
+    let mut log_rx = core.subscribe_logs();
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { break; }
+            }
+            msg = rx.next() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let outs = handle_json(&core, &mut session, text.as_str());
+                        for o in outs {
+                            if send_text(&mut sink, o).await.is_err() { return; }
+                        }
+                        if session.shutdown_requested { break; }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if sink.send(Message::Pong(p)).await.is_err() { return; }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+            ev = ev_rx.recv(), if session.events_subscribed => {
+                match ev {
+                    Ok(ev) => {
+                        if kind_allowed(&session.kinds, ev.kind)
+                            && send_text(&mut sink, event_notification(&ev)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        let _ = send_text(&mut sink, notification("event", json!({"kind": "lagged", "missed": n}))).await;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            lg = log_rx.recv(), if session.logs_subscribed => {
+                if let Ok(rec) = lg {
+                    if level_rank(&rec.level) >= session.log_min_rank
+                        && send_text(&mut sink, log_notification(&rec)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Serves WS connections on an already-bound loopback listener until `shutdown` flips to true.
+pub async fn serve_ws(
+    core: Arc<CoreService>,
+    listener: TcpListener,
+    token: String,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { break; }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let core = core.clone();
+                        let token = token.clone();
+                        let sd = core.shutdown_rx();
+                        tokio::spawn(async move {
+                            ws_connection(core, stream, token, sd).await;
+                        });
+                    }
+                    Err(e) => {
+                        core.push_log("warn", "maa-ipc", format!("accept failed: {e}"), json!({}));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the stdio (NDJSON) loop until EOF or `daemon.shutdown`.
+pub async fn serve_stdio(core: Arc<CoreService>) -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut reader = BufReader::new(stdin).lines();
+    let mut session = ConnSession::default();
+    while let Some(line) = reader.next_line().await? {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let outs = handle_json(&core, &mut session, line);
+        for o in outs {
+            stdout.write_all(o.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+        }
+        stdout.flush().await?;
+        if session.shutdown_requested || core.is_shutdown_requested() {
+            break;
+        }
+    }
+    Ok(())
+}

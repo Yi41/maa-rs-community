@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MAA · Rust 控制台 (M0 外壳)</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">MAA <span class="tag">Rust · M0 外壳</span></div>
+      <div class="statusbar" id="statusbar">
+        <span class="dot" id="dot"></span>
+        <span id="phase">连接中…</span>
+        <span class="sep">·</span>
+        <span id="daemon-version">daemon —</span>
+        <span class="sep">·</span>
+        <span id="resource-info">resource —</span>
+      </div>
+      <button id="refresh" title="立即重新探测 daemon">刷新</button>
+    </header>
+
+    <main class="placeholder">
+      <h1>M0：GUI 外壳</h1>
+      <p>本页只验证 <b>真实 JSON-RPC</b> 附加外部 <code>maad</code> daemon 与状态栏展示。</p>
+      <ul>
+        <li>字段来源：<code>system.ping</code>（daemon 版本 / 协议版本）+ <code>resource.info</code>（resource 根目录 / variant / 节点数 / 模板数 / OCR 版本）。</li>
+        <li>每 2 秒重新读取发现文件并探测；daemon 重启（新端口 / 新 token / 新 pid）后自动重连。</li>
+        <li>M1 将在此加入：任务选择、开始 / 停止、实时日志、结构化事件与 NodeTrace 面板。</li>
+      </ul>
+      <details id="error-box" class="error-box" hidden>
+        <summary>诊断信息</summary>
+        <pre id="error-text"></pre>
+      </details>
+      <details class="raw-box">
+        <summary>最近一次 RPC 结果（原始 JSON）</summary>
+        <pre id="raw-json">{}</pre>
+      </details>
+    </main>
+
+    <script src="main.js"></script>
+  </body>
+</html>

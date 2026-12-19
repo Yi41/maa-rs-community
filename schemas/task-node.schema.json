@@ -1,0 +1,373 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": true,
+  "definitions": {
+    "NumberOrList": {
+      "anyOf": [
+        {
+          "format": "double",
+          "type": "number"
+        },
+        {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A JSON field that MAA allows to be either a single number or a list of numbers."
+    },
+    "StringOrList": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A JSON field that MAA allows to be either a single string or a list of strings."
+    }
+  },
+  "description": "One node of a MAA task chain (`resource/tasks/**/*.json`).\n\nThe struct follows `docs/zh-cn/protocol/task-schema.md` with camelCase field names. Unknown fields (`Doc`, `*_Doc`, future additions) are kept in `extra` so validation stays tolerant to upstream resource evolution.",
+  "properties": {
+    "action": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "algorithm": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "baseTask": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "binThreshold": {
+      "default": null,
+      "items": {
+        "format": "int32",
+        "type": "integer"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "cache": {
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "colorScales": {
+      "default": null
+    },
+    "colorWithClose": {
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "count": {
+      "default": null,
+      "format": "int64",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "detector": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "exceededNext": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "fullMatch": {
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "highResolutionSwipeFix": {
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "inputText": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "isAscii": {
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "maskRange": {
+      "default": null,
+      "items": {
+        "format": "int32",
+        "type": "integer"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "maxTimes": {
+      "default": null,
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "method": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/StringOrList"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "next": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "nmsDistance": {
+      "default": null,
+      "format": "int64",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "ocrReplace": {
+      "default": null,
+      "items": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "onErrorNext": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "orderBy": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "postDelay": {
+      "default": null,
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "preDelay": {
+      "default": null,
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "pureColor": {
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "ratio": {
+      "default": null,
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "rectMove": {
+      "default": null,
+      "items": {
+        "format": "int32",
+        "type": "integer"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "reduceOtherTimes": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "replaceFull": {
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "roi": {
+      "default": null,
+      "items": {
+        "format": "int32",
+        "type": "integer"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "specialParams": {
+      "default": [],
+      "items": true,
+      "type": "array"
+    },
+    "specificRect": {
+      "default": null,
+      "items": {
+        "format": "int32",
+        "type": "integer"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "sub": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "subErrorIgnored": {
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "templThreshold": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/NumberOrList"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "template": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/StringOrList"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "text": {
+      "default": null,
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "timeout": {
+      "default": null,
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "useRaw": {
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "withoutDet": {
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "title": "TaskNode",
+  "type": "object"
+}

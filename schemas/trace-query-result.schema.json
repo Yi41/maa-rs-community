@@ -1,0 +1,565 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ActionRecord": {
+      "properties": {
+        "elapsed_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "params": true,
+        "point": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elapsed_ms",
+        "kind",
+        "ok",
+        "params"
+      ],
+      "type": "object"
+    },
+    "Alternative": {
+      "properties": {
+        "matched": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "score": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "matched",
+        "name",
+        "score"
+      ],
+      "type": "object"
+    },
+    "Candidate": {
+      "properties": {
+        "index": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "matched": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "score": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "matched",
+        "target"
+      ],
+      "type": "object"
+    },
+    "Decision": {
+      "properties": {
+        "candidates": {
+          "items": {
+            "$ref": "#/definitions/Candidate"
+          },
+          "type": "array"
+        },
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "description": "One of: `matched`, `unmatched`, `error`.",
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "Stable enum, e.g. `matched`, `score_below_threshold`, `ocr_mismatch`, `no_candidate_matched`, `recognition_error`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "candidates",
+        "outcome",
+        "reason",
+        "reason_code"
+      ],
+      "type": "object"
+    },
+    "MaaCode": {
+      "description": "Stable error codes shared by core, IPC, and trace records.",
+      "enum": [
+        "InvalidState",
+        "NotConnected",
+        "Busy",
+        "NotFound",
+        "ValidationFailed",
+        "InvalidParams",
+        "Timeout",
+        "DeviceError",
+        "ModelLoadFailed",
+        "ModelDigestMismatch",
+        "ResourceError",
+        "VisionError",
+        "OcrError",
+        "Io",
+        "Internal"
+      ],
+      "type": "string"
+    },
+    "MaaErrorData": {
+      "description": "Serialisable error payload used by IPC errors and `StatusSnapshot.last_error`.",
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "context": true,
+        "maa_code": {
+          "$ref": "#/definitions/MaaCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retriable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "category",
+        "context",
+        "maa_code",
+        "message",
+        "retriable"
+      ],
+      "type": "object"
+    },
+    "NodeTrace": {
+      "description": "One attempt of one ProcessTask node: observation -> decision -> action.",
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ActionRecord"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "attempt": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "chain": {
+          "type": "string"
+        },
+        "decision": {
+          "$ref": "#/definitions/Decision"
+        },
+        "frame_id": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "observation": {
+          "$ref": "#/definitions/Observation"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "task_id": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "task_type": {
+          "type": "string"
+        },
+        "ts": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt",
+        "chain",
+        "decision",
+        "frame_id",
+        "node",
+        "observation",
+        "run_id",
+        "seq",
+        "task_id",
+        "task_type",
+        "ts"
+      ],
+      "type": "object"
+    },
+    "Observation": {
+      "properties": {
+        "algorithm": {
+          "type": "string"
+        },
+        "elapsed_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "params": true,
+        "result": {
+          "$ref": "#/definitions/ObserveResult"
+        },
+        "roi": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Rect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "algorithm",
+        "elapsed_ms",
+        "params",
+        "result"
+      ],
+      "type": "object"
+    },
+    "ObserveResult": {
+      "properties": {
+        "alternatives": {
+          "items": {
+            "$ref": "#/definitions/Alternative"
+          },
+          "type": "array"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "matched": {
+          "type": "boolean"
+        },
+        "ocr": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/OcrObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rect": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Rect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "score": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "threshold": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "alternatives",
+        "matched"
+      ],
+      "type": "object"
+    },
+    "OcrObservation": {
+      "properties": {
+        "confidence": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "regions": {
+          "items": {
+            "$ref": "#/definitions/OcrRegion"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "regions",
+        "text"
+      ],
+      "type": "object"
+    },
+    "OcrRegion": {
+      "properties": {
+        "rect": {
+          "$ref": "#/definitions/Rect"
+        },
+        "score": {
+          "format": "double",
+          "type": "number"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rect",
+        "score",
+        "text"
+      ],
+      "type": "object"
+    },
+    "Rect": {
+      "description": "Axis-aligned rectangle in pixels (`[x, y, w, h]` on the wire).",
+      "properties": {
+        "h": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "w": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "x": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "y": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "h",
+        "w",
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "RunSummary": {
+      "description": "Self-contained summary of one run, included in every `trace.query` response.",
+      "properties": {
+        "chain": {
+          "type": "string"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MaaErrorData"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "failed_attempt": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "failed_node": {
+          "description": "Node of the terminal failing trace (null when not failed).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed_reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "finished_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_action": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ActionRecord"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Action recorded on the last trace that had one."
+        },
+        "last_trace_seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "status": {
+          "description": "`running` | `completed` | `failed` | `stopped`",
+          "type": "string"
+        },
+        "steps": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "summary_file": {
+          "description": "Absolute path of `runs/<run_id>/run.json` when available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "task_type": {
+          "type": "string"
+        },
+        "trace_count": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "trace_file": {
+          "description": "Absolute path of `runs/<run_id>/trace.jsonl` when available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "chain",
+        "run_id",
+        "started_at",
+        "status",
+        "steps",
+        "task_id",
+        "task_type",
+        "trace_count"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Response of `trace.query`: one JSON document sufficient to answer \"which step failed / why did it branch / what did the action do\".",
+  "properties": {
+    "query": true,
+    "run_summary": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RunSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "traces": {
+      "items": {
+        "$ref": "#/definitions/NodeTrace"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "query",
+    "schema_version",
+    "traces"
+  ],
+  "title": "TraceQueryResult",
+  "type": "object"
+}

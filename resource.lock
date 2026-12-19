@@ -1,0 +1,21 @@
+# Pinned upstream inputs for M0. Update only together with a full validation + vision golden rerun.
+
+[upstream]
+repo = "https://github.com/MaaAssistantArknights/MaaAssistantArknights"
+branch = "dev-v2"
+commit = "bf524a20b2c1028940f9fa00aeb46e11de65bde9"
+resource_path = "vendor/MaaAssistantArknights/resource"
+clients = ["CN", "YoStarEN", "YoStarJP", "YoStarKR", "txwy"]
+
+[testset]
+repo = "https://github.com/MaaAssistantArknights/MaaTestSet"
+commit = "dfb2238c3882a396026d9963e0b5c6fcc6c858c4"
+path = "vendor/MaaTestSet"
+
+[ocr]
+det_version = "PP-OCRv6_small_det_infer"
+det_onnx_sha256 = "decf4b48bc8c456ef33545f5aef53e9329ab2d137b7a1f2c81a38fc30ec2f317"
+rec_version = "PP-OCRv6_small_rec_infer"
+rec_onnx_sha256 = "f9439bc49866e39c5403dd73f6807cf1d19800a0c25ef014b4786d39c6bc34e2"
+rec_keys_sha256 = "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d"
+onnxruntime = "1.31.0"

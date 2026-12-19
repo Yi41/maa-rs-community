@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/maa-types",
+    "crates/maa-schema",
+    "crates/maa-resource",
+    "crates/maa-vision",
+    "crates/maa-controller",
+    "crates/maa-task",
+    "crates/maa-core",
+    "crates/maa-ipc",
+    "crates/maa-daemon",
+    "crates/maa-cli",
+    "crates/maa-desktop-core",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+maa-types = { path = "crates/maa-types" }
+maa-schema = { path = "crates/maa-schema" }
+maa-resource = { path = "crates/maa-resource" }
+maa-vision = { path = "crates/maa-vision" }
+maa-controller = { path = "crates/maa-controller" }
+maa-task = { path = "crates/maa-task" }
+maa-core = { path = "crates/maa-core" }
+maa-ipc = { path = "crates/maa-ipc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+schemars = "0.8"
+thiserror = "2"
+sha2 = "0.10"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+opencv = { version = "=0.102.0", default-features = false, features = ["imgproc"] }
+ort = "=2.0.0-rc.15"
+ndarray = "0.17"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std", "signal", "process", "fs"] }
+tokio-tungstenite = "0.24"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+rand = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+toml = "0.8"
+anyhow = "1"
+tempfile = "3"
+unicode-normalization = "0.1"

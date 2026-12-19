@@ -1,0 +1,205 @@
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// A JSON field that MAA allows to be either a single string or a list of strings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum StringOrList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrList {
+    pub fn as_vec(&self) -> Vec<String> {
+        match self {
+            StringOrList::One(s) => vec![s.clone()],
+            StringOrList::Many(v) => v.clone(),
+        }
+    }
+}
+
+/// A JSON field that MAA allows to be either a single number or a list of numbers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum NumberOrList {
+    One(f64),
+    Many(Vec<f64>),
+}
+
+/// One node of a MAA task chain (`resource/tasks/**/*.json`).
+///
+/// The struct follows `docs/zh-cn/protocol/task-schema.md` with camelCase field
+/// names. Unknown fields (`Doc`, `*_Doc`, future additions) are kept in `extra`
+/// so validation stays tolerant to upstream resource evolution.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskNode {
+    pub algorithm: Option<String>,
+    pub action: Option<String>,
+    pub next: Vec<String>,
+    pub sub: Vec<String>,
+    pub sub_error_ignored: Option<bool>,
+    pub base_task: Option<String>,
+    pub max_times: Option<u32>,
+    pub exceeded_next: Vec<String>,
+    pub on_error_next: Vec<String>,
+    pub pre_delay: Option<u64>,
+    pub post_delay: Option<u64>,
+    pub timeout: Option<u64>,
+    pub roi: Option<[i32; 4]>,
+    pub rect_move: Option<[i32; 4]>,
+    pub reduce_other_times: Vec<String>,
+    pub specific_rect: Option<[i32; 4]>,
+    pub special_params: Vec<Value>,
+    pub high_resolution_swipe_fix: Option<bool>,
+    pub cache: Option<bool>,
+    pub template: Option<StringOrList>,
+    pub templ_threshold: Option<NumberOrList>,
+    pub mask_range: Option<Vec<i32>>,
+    pub color_scales: Option<Value>,
+    pub color_with_close: Option<bool>,
+    pub pure_color: Option<bool>,
+    pub nms_distance: Option<i64>,
+    pub method: Option<StringOrList>,
+    pub text: Option<Vec<String>>,
+    pub ocr_replace: Option<Vec<Vec<String>>>,
+    pub full_match: Option<bool>,
+    pub replace_full: Option<bool>,
+    pub is_ascii: Option<bool>,
+    pub order_by: Option<String>,
+    pub without_det: Option<bool>,
+    pub use_raw: Option<bool>,
+    pub bin_threshold: Option<Vec<i32>>,
+    pub input_text: Option<String>,
+    pub count: Option<i64>,
+    pub ratio: Option<f64>,
+    pub detector: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl TaskNode {
+    /// Resolved recognition algorithm, applying MAA defaults:
+    /// missing `algorithm` means `MatchTemplate`.
+    ///
+    /// Inheritance handled (M0 subset): own node -> `baseTask` -> implicit/explicit
+    /// `@` base (text after the last `@`).
+    pub fn resolve_algorithm(&self, name: &str, nodes: &BTreeMap<String, TaskNode>) -> String {
+        let mut seen: Vec<String> = Vec::new();
+        let mut cur = name.to_string();
+        let mut steps = 0usize;
+        while !cur.is_empty() && !seen.contains(&cur) && steps < 32 {
+            steps += 1;
+            seen.push(cur.clone());
+            if let Some(node) = nodes.get(&cur) {
+                if let Some(a) = &node.algorithm {
+                    return a.clone();
+                }
+                if let Some(bt) = node.base_task.as_deref() {
+                    cur = bt.to_string();
+                    continue;
+                }
+            }
+            if let Some((_, base)) = cur.rsplit_once('@') {
+                cur = base.to_string();
+                continue;
+            }
+            break;
+        }
+        "MatchTemplate".to_string()
+    }
+
+    /// Resolved `template` list for a MatchTemplate node.
+    ///
+    /// Returns `(templates, from_explicit_template_field)`.
+    pub fn resolve_templates(
+        &self,
+        name: &str,
+        nodes: &BTreeMap<String, TaskNode>,
+    ) -> (Vec<String>, bool) {
+        let mut seen: Vec<String> = Vec::new();
+        let mut cur = name.to_string();
+        let mut steps = 0usize;
+        while !cur.is_empty() && !seen.contains(&cur) && steps < 32 {
+            steps += 1;
+            seen.push(cur.clone());
+            if let Some(node) = nodes.get(&cur) {
+                if let Some(t) = &node.template {
+                    return (t.as_vec(), true);
+                }
+                if let Some(bt) = node.base_task.as_deref() {
+                    cur = bt.to_string();
+                    continue;
+                }
+                // The first node without an explicit template decides the default.
+                return (vec![format!("{cur}.png")], false);
+            }
+            if let Some((_, base)) = cur.rsplit_once('@') {
+                cur = base.to_string();
+                continue;
+            }
+            break;
+        }
+        (vec![format!("{name}.png")], false)
+    }
+
+    /// Resolved `action`, applying MAA default: missing means `DoNothing`.
+    pub fn resolve_action(&self, name: &str, nodes: &BTreeMap<String, TaskNode>) -> String {
+        let mut seen: Vec<String> = Vec::new();
+        let mut cur = name.to_string();
+        let mut steps = 0usize;
+        while !cur.is_empty() && !seen.contains(&cur) && steps < 32 {
+            steps += 1;
+            seen.push(cur.clone());
+            if let Some(node) = nodes.get(&cur) {
+                if let Some(a) = &node.action {
+                    return a.clone();
+                }
+                if let Some(bt) = node.base_task.as_deref() {
+                    cur = bt.to_string();
+                    continue;
+                }
+            }
+            if let Some((_, base)) = cur.rsplit_once('@') {
+                cur = base.to_string();
+                continue;
+            }
+            break;
+        }
+        "DoNothing".to_string()
+    }
+}
+
+/// Parameters for the `StartUp` task (M1 minimal closed loop).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StartUpParams {
+    /// Client variant: `Official`, `Bilibili`, `YoStarEN`, `YoStarJP`, `YoStarKR`, `txwy`.
+    pub client_type: String,
+    pub start_game_enabled: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for StartUpParams {
+    fn default() -> Self {
+        Self {
+            client_type: "Official".to_string(),
+            start_game_enabled: true,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// One entry of the capability catalogue (`task.catalog`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TaskCatalogEntry {
+    #[serde(rename = "type")]
+    pub task_type: String,
+    pub display_name: String,
+    pub implemented: bool,
+    pub params_schema: Value,
+}

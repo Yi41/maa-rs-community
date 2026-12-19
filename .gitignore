@@ -1,0 +1,13 @@
+target/
+vendor/
+artifacts/
+runtime/
+.cargo/
+testdata/ocr_golden_local/
+*.log
+.DS_Store
+daemon*.json
+discovery*.json
+*discovery*.json
+*token*
+last_error.json

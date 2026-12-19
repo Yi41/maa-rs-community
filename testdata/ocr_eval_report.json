@@ -1,0 +1,1291 @@
+{
+  "det_version": null,
+  "details": [
+    {
+      "expected": "CE-6",
+      "got": "CE-6",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-11-26_22-08-09.930_raw.png",
+      "rect": [
+        141,
+        67,
+        112,
+        43
+      ],
+      "score": 0.9998090416193008
+    },
+    {
+      "expected": "OPERATION",
+      "got": "OPERATION",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-11-26_22-08-09.930_raw.png",
+      "rect": [
+        56,
+        77,
+        92,
+        26
+      ],
+      "score": 0.99959972831938
+    },
+    {
+      "expected": "实验原件押运",
+      "got": "实验原件押运",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-11-26_22-08-09.930_raw.png",
+      "rect": [
+        57,
+        111,
+        172,
+        38
+      ],
+      "score": 0.9999522070089976
+    },
+    {
+      "expected": "ISLAND",
+      "got": "ISLAND",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-11-26_22-08-09.930_raw.png",
+      "rect": [
+        0,
+        315,
+        69,
+        33
+      ],
+      "score": 0.9997722605864207
+    },
+    {
+      "expected": "全员信赖提升",
+      "got": "全员信赖提升",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-11-26_22-08-09.930_raw.png",
+      "rect": [
+        118,
+        414,
+        123,
+        29
+      ],
+      "score": 0.9999060034751892
+    },
+    {
+      "expected": "大家就可以不用吃我做的饭了。",
+      "got": "大家就可以不用吃我做的饭了。",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-11-26_22-08-09.930_raw.png",
+      "rect": [
+        899,
+        416,
+        223,
+        24
+      ],
+      "score": 0.9998940484864371
+    },
+    {
+      "expected": "120",
+      "got": "120",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-11-26_22-08-09.930_raw.png",
+      "rect": [
+        52,
+        456,
+        72,
+        44
+      ],
+      "score": 0.9957205057144165
+    },
+    {
+      "expected": "OPERATION 10-3",
+      "got": "OPERATION 10-3",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.459_raw.png",
+      "rect": [
+        54,
+        66,
+        188,
+        45
+      ],
+      "score": 0.9736528268882206
+    },
+    {
+      "expected": "低下头",
+      "got": "低下头",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.459_raw.png",
+      "rect": [
+        57,
+        110,
+        93,
+        39
+      ],
+      "score": 0.9999231497446696
+    },
+    {
+      "expected": "ISLAND",
+      "got": "ISLAND",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.459_raw.png",
+      "rect": [
+        0,
+        315,
+        70,
+        33
+      ],
+      "score": 0.9998690187931061
+    },
+    {
+      "expected": "全员信赖提升",
+      "got": "全员信赖提升",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.459_raw.png",
+      "rect": [
+        118,
+        414,
+        121,
+        29
+      ],
+      "score": 0.9998363157113394
+    },
+    {
+      "expected": "120",
+      "got": "120",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.459_raw.png",
+      "rect": [
+        51,
+        452,
+        75,
+        49
+      ],
+      "score": 0.9993987878163656
+    },
+    {
+      "expected": "252",
+      "got": "252",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.459_raw.png",
+      "rect": [
+        121,
+        593,
+        46,
+        25
+      ],
+      "score": 0.9999772707621256
+    },
+    {
+      "expected": "常规掉落",
+      "got": "常规掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.459_raw.png",
+      "rect": [
+        243,
+        636,
+        72,
+        25
+      ],
+      "score": 0.9999819397926331
+    },
+    {
+      "expected": "额外物资",
+      "got": "额外物资",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.459_raw.png",
+      "rect": [
+        395,
+        636,
+        72,
+        25
+      ],
+      "score": 0.9906590580940247
+    },
+    {
+      "expected": "OPERATION DH-9",
+      "got": "OPERATION DH-9",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-28_19-12-32.024_raw.png",
+      "rect": [
+        53,
+        68,
+        201,
+        42
+      ],
+      "score": 0.9984588580472129
+    },
+    {
+      "expected": "鼠胆龙威",
+      "got": "鼠胆龙威",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-28_19-12-32.024_raw.png",
+      "rect": [
+        58,
+        109,
+        117,
+        40
+      ],
+      "score": 0.9994390606880188
+    },
+    {
+      "expected": "MISSION RESULTS",
+      "got": "MISSION RESULTS",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-28_19-12-32.024_raw.png",
+      "rect": [
+        64,
+        258,
+        175,
+        27
+      ],
+      "score": 0.9992622375488281
+    },
+    {
+      "expected": "ISLAND",
+      "got": "ISLAND",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-28_19-12-32.024_raw.png",
+      "rect": [
+        0,
+        315,
+        69,
+        33
+      ],
+      "score": 0.9997791349887848
+    },
+    {
+      "expected": "全员信赖提升",
+      "got": "全员信赖提升",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-28_19-12-32.024_raw.png",
+      "rect": [
+        118,
+        414,
+        123,
+        29
+      ],
+      "score": 0.9998834133148193
+    },
+    {
+      "expected": "120",
+      "got": "120",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-28_19-12-32.024_raw.png",
+      "rect": [
+        53,
+        454,
+        71,
+        46
+      ],
+      "score": 0.9997319579124451
+    },
+    {
+      "expected": "常规掉落",
+      "got": "常规掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-28_19-12-32.024_raw.png",
+      "rect": [
+        312,
+        635,
+        73,
+        28
+      ],
+      "score": 0.999981552362442
+    },
+    {
+      "expected": "低下头",
+      "got": "低下头",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.746_raw.png",
+      "rect": [
+        56,
+        110,
+        91,
+        38
+      ],
+      "score": 0.999923586845398
+    },
+    {
+      "expected": "ISLAND",
+      "got": "ISLAND",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.746_raw.png",
+      "rect": [
+        0,
+        315,
+        69,
+        33
+      ],
+      "score": 0.9997614423433939
+    },
+    {
+      "expected": "全员信赖提升",
+      "got": "全员信赖提升",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.746_raw.png",
+      "rect": [
+        118,
+        414,
+        123,
+        29
+      ],
+      "score": 0.9998804926872253
+    },
+    {
+      "expected": "可不希望我的乐章变得冗长乏味。",
+      "got": "可不希望我的乐章变得冗长乏味。",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.746_raw.png",
+      "rect": [
+        899,
+        416,
+        238,
+        24
+      ],
+      "score": 0.9999146779378255
+    },
+    {
+      "expected": "120",
+      "got": "120",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.746_raw.png",
+      "rect": [
+        52,
+        456,
+        72,
+        44
+      ],
+      "score": 0.997501273949941
+    },
+    {
+      "expected": "252",
+      "got": "252",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.746_raw.png",
+      "rect": [
+        121,
+        594,
+        47,
+        24
+      ],
+      "score": 0.9999899864196777
+    },
+    {
+      "expected": "常规掉落",
+      "got": "常规掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.746_raw.png",
+      "rect": [
+        243,
+        636,
+        72,
+        25
+      ],
+      "score": 0.9999741613864899
+    },
+    {
+      "expected": "额外物资",
+      "got": "额外物资",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.746_raw.png",
+      "rect": [
+        395,
+        636,
+        74,
+        25
+      ],
+      "score": 0.9996944665908813
+    },
+    {
+      "expected": "养成材料",
+      "got": "养成材料",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-48-17.373_raw.png",
+      "rect": [
+        1096,
+        21,
+        134,
+        38
+      ],
+      "score": 0.9999982416629791
+    },
+    {
+      "expected": "消耗物品",
+      "got": "消耗物品",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-48-17.373_raw.png",
+      "rect": [
+        723,
+        24,
+        120,
+        32
+      ],
+      "score": 0.9999165683984756
+    },
+    {
+      "expected": "基础物品",
+      "got": "基础物品",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-48-17.373_raw.png",
+      "rect": [
+        939,
+        24,
+        94,
+        31
+      ],
+      "score": 0.9999671876430511
+    },
+    {
+      "expected": "28",
+      "got": "28",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-48-17.373_raw.png",
+      "rect": [
+        260,
+        216,
+        34,
+        24
+      ],
+      "score": 0.9999938011169434
+    },
+    {
+      "expected": "29",
+      "got": "29",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-48-17.373_raw.png",
+      "rect": [
+        415,
+        594,
+        36,
+        27
+      ],
+      "score": 0.9999882578849792
+    },
+    {
+      "expected": "14",
+      "got": "14",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-48-17.373_raw.png",
+      "rect": [
+        99,
+        595,
+        40,
+        29
+      ],
+      "score": 0.9999632239341736
+    },
+    {
+      "expected": "1-7",
+      "got": "1-7",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png",
+      "rect": [
+        140,
+        68,
+        74,
+        44
+      ],
+      "score": 0.9963781436284384
+    },
+    {
+      "expected": "OPERATION",
+      "got": "OPERATION",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png",
+      "rect": [
+        57,
+        77,
+        84,
+        26
+      ],
+      "score": 0.999803450372484
+    },
+    {
+      "expected": "暴君",
+      "got": "暴君",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png",
+      "rect": [
+        56,
+        110,
+        64,
+        39
+      ],
+      "score": 0.9999955296516418
+    },
+    {
+      "expected": "ISLAND",
+      "got": "ISLAND",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png",
+      "rect": [
+        0,
+        315,
+        69,
+        33
+      ],
+      "score": 0.9997954368591309
+    },
+    {
+      "expected": "全员信赖提升",
+      "got": "全员信赖提升",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png",
+      "rect": [
+        119,
+        416,
+        121,
+        26
+      ],
+      "score": 0.9998728732268015
+    },
+    {
+      "expected": "89",
+      "got": "89",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png",
+      "rect": [
+        61,
+        455,
+        57,
+        46
+      ],
+      "score": 0.9999067187309265
+    },
+    {
+      "expected": "常规掉落",
+      "got": "常规掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png",
+      "rect": [
+        381,
+        636,
+        73,
+        25
+      ],
+      "score": 0.9999775588512421
+    },
+    {
+      "expected": "特殊掉落",
+      "got": "特殊掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png",
+      "rect": [
+        534,
+        636,
+        72,
+        25
+      ],
+      "score": 0.9999873638153076
+    },
+    {
+      "expected": "额外物资",
+      "got": "额外物资",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png",
+      "rect": [
+        687,
+        636,
+        72,
+        25
+      ],
+      "score": 0.9993925988674164
+    },
+    {
+      "expected": "1-7",
+      "got": "1-7",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-22-22.542_raw.png",
+      "rect": [
+        140,
+        68,
+        74,
+        44
+      ],
+      "score": 0.9963076313336691
+    },
+    {
+      "expected": "暴君",
+      "got": "暴君",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-22-22.542_raw.png",
+      "rect": [
+        56,
+        110,
+        64,
+        39
+      ],
+      "score": 0.9999955296516418
+    },
+    {
+      "expected": "ISLAND",
+      "got": "ISLAND",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-22-22.542_raw.png",
+      "rect": [
+        0,
+        315,
+        69,
+        33
+      ],
+      "score": 0.9997982581456503
+    },
+    {
+      "expected": "全员信赖提升",
+      "got": "全员信赖提升",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-22-22.542_raw.png",
+      "rect": [
+        119,
+        416,
+        121,
+        26
+      ],
+      "score": 0.9998742242654165
+    },
+    {
+      "expected": "89",
+      "got": "89",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-22-22.542_raw.png",
+      "rect": [
+        61,
+        457,
+        55,
+        43
+      ],
+      "score": 0.9999316334724426
+    },
+    {
+      "expected": "常规掉落",
+      "got": "常规掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-22-22.542_raw.png",
+      "rect": [
+        381,
+        636,
+        73,
+        25
+      ],
+      "score": 0.9999775588512421
+    },
+    {
+      "expected": "特殊掉落",
+      "got": "特殊掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-22-22.542_raw.png",
+      "rect": [
+        534,
+        636,
+        72,
+        25
+      ],
+      "score": 0.9999874234199524
+    },
+    {
+      "expected": "额外物资",
+      "got": "额外物资",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-24_23-22-22.542_raw.png",
+      "rect": [
+        687,
+        636,
+        72,
+        25
+      ],
+      "score": 0.9993939697742462
+    },
+    {
+      "expected": "1-7",
+      "got": "1-7",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "rect": [
+        143,
+        70,
+        70,
+        40
+      ],
+      "score": 0.9998217821121216
+    },
+    {
+      "expected": "OPERATION",
+      "got": "OPERATION",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "rect": [
+        57,
+        77,
+        88,
+        26
+      ],
+      "score": 0.9997055729230245
+    },
+    {
+      "expected": "暴君",
+      "got": "暴君",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "rect": [
+        56,
+        110,
+        64,
+        41
+      ],
+      "score": 0.9999940395355225
+    },
+    {
+      "expected": "ISLAND",
+      "got": "ISLAND",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "rect": [
+        0,
+        317,
+        68,
+        30
+      ],
+      "score": 0.9998695154984792
+    },
+    {
+      "expected": "全员信赖提升",
+      "got": "全员信赖提升",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "rect": [
+        119,
+        414,
+        122,
+        29
+      ],
+      "score": 0.9999146262804667
+    },
+    {
+      "expected": "么，你问刚刚我在哪儿？我嘛，当然是",
+      "got": "么，你问刚刚我在哪儿？我嘛，当然是",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "rect": [
+        899,
+        416,
+        279,
+        24
+      ],
+      "score": 0.9980712568058687
+    },
+    {
+      "expected": "相信各位，一直在给各位鼓劲啦。",
+      "got": "相信各位，一直在给各位鼓劲啦。",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "rect": [
+        899,
+        444,
+        239,
+        24
+      ],
+      "score": 0.9997859875361125
+    },
+    {
+      "expected": "120",
+      "got": "120",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "rect": [
+        54,
+        458,
+        69,
+        41
+      ],
+      "score": 0.999623715877533
+    },
+    {
+      "expected": "常规掉落",
+      "got": "常规掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "rect": [
+        243,
+        636,
+        72,
+        25
+      ],
+      "score": 0.999974936246872
+    },
+    {
+      "expected": "特殊掉落",
+      "got": "特殊掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-09-11_04-51-25.286_raw.png",
+      "rect": [
+        397,
+        636,
+        70,
+        25
+      ],
+      "score": 0.9999924004077911
+    },
+    {
+      "expected": "消耗物品",
+      "got": "消耗物品",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        744,
+        23,
+        99,
+        34
+      ],
+      "score": 0.9998650103807449
+    },
+    {
+      "expected": "基础物品",
+      "got": "基础物品",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        941,
+        23,
+        93,
+        34
+      ],
+      "score": 0.9999698102474213
+    },
+    {
+      "expected": "养成材料",
+      "got": "养成材料",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        1133,
+        23,
+        94,
+        34
+      ],
+      "score": 0.9999761283397675
+    },
+    {
+      "expected": "14",
+      "got": "14",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        291,
+        216,
+        35,
+        25
+      ],
+      "score": 0.9998857080936432
+    },
+    {
+      "expected": "50",
+      "got": "50",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        450,
+        217,
+        32,
+        26
+      ],
+      "score": 0.9999935626983643
+    },
+    {
+      "expected": "26",
+      "got": "26",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        142,
+        219,
+        29,
+        24
+      ],
+      "score": 0.9999968409538269
+    },
+    {
+      "expected": "158",
+      "got": "158",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        1056,
+        403,
+        51,
+        31
+      ],
+      "score": 0.9999406735102335
+    },
+    {
+      "expected": "745",
+      "got": "745",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        123,
+        404,
+        49,
+        30
+      ],
+      "score": 0.9999944368998209
+    },
+    {
+      "expected": "2153",
+      "got": "2153",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        107,
+        591,
+        66,
+        35
+      ],
+      "score": 0.9998706579208374
+    },
+    {
+      "expected": "14",
+      "got": "14",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        1223,
+        593,
+        39,
+        31
+      ],
+      "score": 0.9999822974205017
+    },
+    {
+      "expected": "248",
+      "got": "248",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        434,
+        594,
+        52,
+        31
+      ],
+      "score": 0.9999929269154867
+    },
+    {
+      "expected": "67",
+      "got": "67",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-43.118_raw.png",
+      "rect": [
+        916,
+        595,
+        35,
+        29
+      ],
+      "score": 0.9999938011169434
+    },
+    {
+      "expected": "暴君",
+      "got": "暴君",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-26-01.651_raw.png",
+      "rect": [
+        56,
+        110,
+        64,
+        39
+      ],
+      "score": 0.9999955296516418
+    },
+    {
+      "expected": "MISSION RESULTS",
+      "got": "MISSION RESULTS",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-26-01.651_raw.png",
+      "rect": [
+        64,
+        257,
+        175,
+        26
+      ],
+      "score": 0.9916076938311259
+    },
+    {
+      "expected": "ISLAND",
+      "got": "ISLAND",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-26-01.651_raw.png",
+      "rect": [
+        0,
+        315,
+        69,
+        33
+      ],
+      "score": 0.9997979601224264
+    },
+    {
+      "expected": "全员信赖提升",
+      "got": "全员信赖提升",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-26-01.651_raw.png",
+      "rect": [
+        119,
+        416,
+        121,
+        26
+      ],
+      "score": 0.9998676975568136
+    },
+    {
+      "expected": "89",
+      "got": "89",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-26-01.651_raw.png",
+      "rect": [
+        61,
+        457,
+        55,
+        43
+      ],
+      "score": 0.99993497133255
+    },
+    {
+      "expected": "常规掉落",
+      "got": "常规掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-26-01.651_raw.png",
+      "rect": [
+        380,
+        635,
+        73,
+        28
+      ],
+      "score": 0.999988853931427
+    },
+    {
+      "expected": "特殊掉落",
+      "got": "特殊掉落",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-26-01.651_raw.png",
+      "rect": [
+        534,
+        636,
+        72,
+        25
+      ],
+      "score": 0.9999909996986389
+    },
+    {
+      "expected": "额外物资",
+      "got": "额外物资",
+      "matched": true,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-26-01.651_raw.png",
+      "rect": [
+        755,
+        636,
+        72,
+        25
+      ],
+      "score": 0.9998237043619156
+    },
+    {
+      "expected": "养成材料",
+      "got": "养成材料",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-51.758_raw.png",
+      "rect": [
+        1096,
+        21,
+        134,
+        38
+      ],
+      "score": 0.9999982416629791
+    },
+    {
+      "expected": "消耗物品",
+      "got": "消耗物品",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-51.758_raw.png",
+      "rect": [
+        722,
+        23,
+        121,
+        35
+      ],
+      "score": 0.9998846799135208
+    },
+    {
+      "expected": "基础物品",
+      "got": "基础物品",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-09-09_23-43-51.758_raw.png",
+      "rect": [
+        938,
+        23,
+        96,
+        34
+      ],
+      "score": 0.9999849796295166
+    },
+    {
+      "expected": "养成材料",
+      "got": "养成材料",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-41.935_raw.png",
+      "rect": [
+        1096,
+        21,
+        132,
+        38
+      ],
+      "score": 0.9999991059303284
+    },
+    {
+      "expected": "基础物品",
+      "got": "基础物品",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-41.935_raw.png",
+      "rect": [
+        941,
+        23,
+        93,
+        34
+      ],
+      "score": 0.999970555305481
+    },
+    {
+      "expected": "消耗物品",
+      "got": "消耗物品",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-41.935_raw.png",
+      "rect": [
+        724,
+        24,
+        119,
+        32
+      ],
+      "score": 0.9998251646757126
+    },
+    {
+      "expected": "445",
+      "got": "445",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-41.935_raw.png",
+      "rect": [
+        1200,
+        213,
+        47,
+        32
+      ],
+      "score": 0.9999907811482748
+    },
+    {
+      "expected": "345",
+      "got": "345",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-41.935_raw.png",
+      "rect": [
+        736,
+        216,
+        41,
+        25
+      ],
+      "score": 0.9999976555506388
+    },
+    {
+      "expected": "234",
+      "got": "234",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-41.935_raw.png",
+      "rect": [
+        732,
+        404,
+        48,
+        30
+      ],
+      "score": 0.9999953905741373
+    },
+    {
+      "expected": "369",
+      "got": "369",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-41.935_raw.png",
+      "rect": [
+        888,
+        404,
+        48,
+        28
+      ],
+      "score": 0.9999911387761434
+    },
+    {
+      "expected": "100",
+      "got": "100",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-41.935_raw.png",
+      "rect": [
+        1055,
+        405,
+        34,
+        25
+      ],
+      "score": 0.9998936653137207
+    },
+    {
+      "expected": "581",
+      "got": "581",
+      "matched": true,
+      "path": "depot/screenshots/zh_cn/2022-10-19_11-57-41.935_raw.png",
+      "rect": [
+        1043,
+        592,
+        46,
+        30
+      ],
+      "score": 0.9999706347783407
+    }
+  ],
+  "golden": "D:\\maa-rs-m1\\maa-rs\\testdata/ocr_golden.json",
+  "matched": 95,
+  "passed": true,
+  "rate": 1.0,
+  "rec_version": null,
+  "resource": "D:\\maa-rs-m1\\maa-rs\\vendor/MaaAssistantArknights/resource",
+  "schema_version": 1,
+  "sha_errors": 0,
+  "smoke": [
+    {
+      "boxes": 14,
+      "elapsed_ms": 260,
+      "path": "drops/screenshots/zh_cn/2022-11-26_22-08-09.930_raw.png",
+      "sample": [
+        "CE-6 (1.00)",
+        "OPERATION (1.00)",
+        "实验原件押运 (1.00)",
+        "行动结束 (1.00)",
+        "MISSION RESULTS (1.00)",
+        "斑斑斑 (0.79)"
+      ]
+    },
+    {
+      "boxes": 16,
+      "elapsed_ms": 227,
+      "path": "drops/screenshots/zh_cn/2022-07-25_00-25-56.459_raw.png",
+      "sample": [
+        "OPERATION 10-3 (0.97)",
+        "低下头 (1.00)",
+        "行动结束 (1.00)",
+        "MISSION RESULTS (1.00)",
+        "斑斑斑 (0.82)",
+        "ISLAND (1.00)"
+      ]
+    },
+    {
+      "boxes": 15,
+      "elapsed_ms": 228,
+      "path": "drops/screenshots/zh_cn/2022-07-28_19-12-32.024_raw.png",
+      "sample": [
+        "OPERATION DH-9 (1.00)",
+        "鼠胆龙威 (1.00)",
+        "行动结束 (1.00)",
+        "MISSION RESULTS (1.00)",
+        "墩 (0.34)",
+        "斑 (0.91)"
+      ]
+    }
+  ],
+  "threshold": 0.98,
+  "total": 95
+}

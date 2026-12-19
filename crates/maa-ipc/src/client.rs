@@ -1,0 +1,208 @@
+//! Minimal WebSocket JSON-RPC client (one connection per call; typical CLI/AI usage).
+
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use thiserror::Error;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::jsonrpc::RpcError;
+
+#[derive(Debug, Error, Clone)]
+pub enum ClientError {
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("rpc error {0}: {1}")]
+    Rpc(i64, String),
+}
+
+impl ClientError {
+    pub fn rpc_error(&self) -> Option<RpcError> {
+        match self {
+            ClientError::Rpc(code, msg) => Some(RpcError::new(*code, msg.clone())),
+            _ => None,
+        }
+    }
+}
+
+async fn call_inner(
+    url: &str,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, ClientError> {
+    let mut req = url
+        .into_client_request()
+        .map_err(|e| ClientError::Transport(format!("bad url {url}: {e}")))?;
+    if !token.is_empty() {
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|e| ClientError::Transport(format!("bad token header: {e}")))?,
+        );
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .map_err(|e| ClientError::Transport(format!("connect {url}: {e}")))?;
+    let id = json!(1);
+    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    ws.send(Message::Text(request.to_string()))
+        .await
+        .map_err(|e| ClientError::Transport(format!("send: {e}")))?;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let v: Value = match serde_json::from_str(text.as_str()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Err(ClientError::Transport(format!(
+                            "invalid response json: {e}"
+                        )))
+                    }
+                };
+                if v.get("id") != Some(&id) {
+                    continue; // notification or unrelated frame
+                }
+                if let Some(err) = v.get("error") {
+                    let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
+                    let msg = err
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("unknown error")
+                        .to_string();
+                    return Err(ClientError::Rpc(code, msg));
+                }
+                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+            Some(Ok(Message::Ping(p))) => {
+                let _ = ws.send(Message::Pong(p)).await;
+            }
+            Some(Ok(Message::Close(_))) | None => {
+                return Err(ClientError::Transport(
+                    "connection closed before response".to_string(),
+                ));
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(ClientError::Transport(format!("ws error: {e}"))),
+        }
+    }
+}
+
+/// Performs a single JSON-RPC call with a 5 second timeout.
+pub async fn call_once(
+    url: &str,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, ClientError> {
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        call_inner(url, token, method, params),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err(ClientError::Transport(
+            "request timed out after 5s".to_string(),
+        )),
+    }
+}
+
+/// Opens a WebSocket, sends `events.subscribe` with `params`, then forwards every pushed
+/// `event` / `log` JSON frame to `on_message` until `max_messages` is reached, `timeout`
+/// elapses, or the server closes the connection. Returns the subscribe acknowledgement.
+pub async fn follow_events<F>(
+    url: &str,
+    token: &str,
+    params: Value,
+    timeout: Option<Duration>,
+    max_messages: Option<usize>,
+    mut on_message: F,
+) -> Result<Value, ClientError>
+where
+    F: FnMut(Value),
+{
+    let mut req = url
+        .into_client_request()
+        .map_err(|e| ClientError::Transport(format!("bad url {url}: {e}")))?;
+    if !token.is_empty() {
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|e| ClientError::Transport(format!("bad token header: {e}")))?,
+        );
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .map_err(|e| ClientError::Transport(format!("connect {url}: {e}")))?;
+    let id = json!(1);
+    let request =
+        json!({"jsonrpc": "2.0", "id": id, "method": "events.subscribe", "params": params});
+    ws.send(Message::Text(request.to_string()))
+        .await
+        .map_err(|e| ClientError::Transport(format!("send subscribe: {e}")))?;
+
+    let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+    let mut ack: Option<Value> = None;
+    let mut delivered = 0usize;
+    loop {
+        if let Some(limit) = max_messages {
+            if delivered >= limit && ack.is_some() {
+                break;
+            }
+        }
+        let next = if let Some(dl) = deadline {
+            match tokio::time::timeout_at(dl, ws.next()).await {
+                Ok(v) => v,
+                Err(_) => break,
+            }
+        } else {
+            ws.next().await
+        };
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                let v: Value = serde_json::from_str(text.as_str())
+                    .map_err(|e| ClientError::Transport(format!("invalid stream json: {e}")))?;
+                if v.get("id") == Some(&id) {
+                    if let Some(err) = v.get("error") {
+                        let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
+                        let msg = err
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("subscription error")
+                            .to_string();
+                        return Err(ClientError::Rpc(code, msg));
+                    }
+                    ack = Some(v.get("result").cloned().unwrap_or(Value::Null));
+                    if max_messages == Some(0) {
+                        break;
+                    }
+                    continue;
+                }
+                let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                if method == "event" || method == "log" {
+                    if let Some(limit) = max_messages {
+                        if delivered >= limit {
+                            break;
+                        }
+                    }
+                    on_message(v);
+                    delivered += 1;
+                }
+            }
+            Some(Ok(Message::Ping(p))) => {
+                let _ = ws.send(Message::Pong(p)).await;
+            }
+            Some(Ok(Message::Close(_))) | None => break,
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(ClientError::Transport(format!("ws stream error: {e}"))),
+        }
+    }
+    ack.ok_or_else(|| {
+        ClientError::Transport("connection closed before events.subscribe acknowledgement".into())
+    })
+}

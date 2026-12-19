@@ -1,0 +1,177 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ConnectionConfig": {
+      "properties": {
+        "adb_path": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "address": {
+          "default": "",
+          "type": "string"
+        },
+        "config": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "DaemonConfig": {
+      "properties": {
+        "keep_alive_on_gui_exit": {
+          "default": true,
+          "type": "boolean"
+        },
+        "ws_port": {
+          "default": 0,
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "OcrConfig": {
+      "properties": {
+        "intra_threads": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_concurrency": {
+          "default": 1,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "preload": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "TraceConfig": {
+      "properties": {
+        "keep_frames": {
+          "default": 32,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "save_all_frames": {
+          "default": false,
+          "type": "boolean"
+        },
+        "trace_dir": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "VisionConfig": {
+      "properties": {
+        "max_concurrency": {
+          "default": 2,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "description": "Daemon/core configuration (`schemas/config.schema.json`).",
+  "properties": {
+    "client_variant": {
+      "default": "CN",
+      "type": "string"
+    },
+    "connection": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ConnectionConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "daemon": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/DaemonConfig"
+        }
+      ],
+      "default": {
+        "keep_alive_on_gui_exit": true,
+        "ws_port": 0
+      }
+    },
+    "keep_artifacts": {
+      "default": true,
+      "type": "boolean"
+    },
+    "log_level": {
+      "default": "info",
+      "type": "string"
+    },
+    "ocr": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/OcrConfig"
+        }
+      ],
+      "default": {
+        "intra_threads": null,
+        "max_concurrency": 1,
+        "preload": false
+      }
+    },
+    "resource_root": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trace": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/TraceConfig"
+        }
+      ],
+      "default": {
+        "keep_frames": 32,
+        "save_all_frames": false,
+        "trace_dir": null
+      }
+    },
+    "vision": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/VisionConfig"
+        }
+      ],
+      "default": {
+        "max_concurrency": 2
+      }
+    }
+  },
+  "title": "CoreConfig",
+  "type": "object"
+}

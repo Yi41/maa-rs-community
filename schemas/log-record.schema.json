@@ -1,0 +1,35 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Log record kept in the daemon ring buffer and pushed via `log` notifications.",
+  "properties": {
+    "fields": {
+      "default": null
+    },
+    "level": {
+      "type": "string"
+    },
+    "message": {
+      "type": "string"
+    },
+    "seq": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "target": {
+      "type": "string"
+    },
+    "ts": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "level",
+    "message",
+    "seq",
+    "target",
+    "ts"
+  ],
+  "title": "LogRecord",
+  "type": "object"
+}

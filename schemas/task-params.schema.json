@@ -1,0 +1,18 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": true,
+  "description": "Parameters for the `StartUp` task (M1 minimal closed loop).",
+  "properties": {
+    "client_type": {
+      "default": "Official",
+      "description": "Client variant: `Official`, `Bilibili`, `YoStarEN`, `YoStarJP`, `YoStarKR`, `txwy`.",
+      "type": "string"
+    },
+    "start_game_enabled": {
+      "default": true,
+      "type": "boolean"
+    }
+  },
+  "title": "StartUpParams",
+  "type": "object"
+}

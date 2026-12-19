@@ -1,0 +1,155 @@
+# 控制接口协议（`maad`，M1-A5 实现）
+
+传输：**回环 WebSocket**（`ws://127.0.0.1:<port>/rpc`，Bearer token）与 **stdio NDJSON**（`maad --stdio`，每行一个 JSON 帧）。协议版本 `protocol_version = 1`（`maa-core::PROTOCOL_VERSION`）。机器可读的方法表与 12 个 schema 以 `rpc.discover` 返回为准；`not_implemented` 在 M1-A2 已清空。
+
+## 1. 发现文件与运行时目录
+
+| 项 | 规则 |
+| --- | --- |
+| 发现文件路径 | `MAA_RS_DAEMON`（若设置）否则 `<runtime>/maa-rs/daemon.json` |
+| Linux `<runtime>` | `$XDG_RUNTIME_DIR`；未设置则 `std::env::temp_dir()/maa-rs-<USER>` |
+| Windows `<runtime>` | `%LOCALAPPDATA%\maa-rs` |
+| 权限 | Unix 下 `0600`，写入采用 `tmp.<pid>` + `rename` 原子替换 |
+| 错误记录 | `<runtime>/maa-rs/last_error.json`（成功启动时删除旧文件） |
+
+`daemon.json` 字段：`schema_version`、`pid`、`version`、`protocol_version`、`ws_url`、`token`（64 位 hex）、`started_at`。`last_error.json` 字段：`ts`、`exit_code`、`error`、`message`、`detail?`。
+
+### 1.1 运行产物目录（`state_dir`）
+
+解析优先级（启动时确定，运行期不可改）：
+
+1. `config.trace.trace_dir`（`maad --state-dir <dir>` 会写入此字段）；
+2. 环境变量 `MAA_RS_STATE_DIR`；
+3. `<cwd>/artifacts/maa-state`。
+
+目录布局：
+
+```
+<state_dir>/
+  frames/<run_id>/<frame_id>.png              # 1280x720 RGBA 落盘 PNG（run_id 可为 standalone）
+  frames/<run_id>/<frame_id>.json             # FrameInfo 元数据（pretty JSON）
+  frames/<run_id>/<frame_id>.roi-<x>-<y>-<w>-<h>.png  # frame.get 按实际像素 ROI 裁剪
+  runs/<run_id>/trace.jsonl                   # 每行一条 NodeTrace（与 trace.query 一致，已脱敏）
+  runs/<run_id>/run.json                      # RunSummary（status/failed_node/failed_reason_code/last_action...）
+```
+
+`<frame_id>` 每次抓帧唯一（重复 id 自动追加 `-2`、`-3`…）；`NodeTrace.frame_id` 指向该次识别实际使用的帧。
+
+## 2. 鉴权、脱敏与安全
+
+- 监听地址**硬编码 `127.0.0.1`**；WebSocket 握手必须带 `Authorization: Bearer <token>`，否则 HTTP 401。
+- `--stdio` 无鉴权，不写发现文件。
+- token 不进入日志、trace、事件、`rpc.discover`、错误 data，也不暴露给 GUI 前端。
+- Core 在 `push_log` / `emit_event` / `ingest_trace` / RPC 错误消息与 data 出口统一脱敏：key 含 `token`/`authorization`/`password`/`secret` 的值替换为 `***`，字符串中的 `Bearer <...>`、`"token": "..."` 等模式替换为 `***`。发现文件 `daemon-*.json` 仍不得对外回传。
+
+## 3. JSON-RPC 2.0 约定
+
+- 请求 `{"jsonrpc":"2.0","id":<any>,"method":"<name>","params":{...}}`；省略 `id` 为通知（执行但不回包）；数组批量请求返回 `-32600`；`params` 非对象返回 `-32602`。
+- 响应 `result` 或 `error{code,message,data}`；推送帧无 `id`：`{"jsonrpc":"2.0","method":"event","params":<EventEnvelope>}`、`{"jsonrpc":"2.0","method":"log","params":<LogRecord>}`。
+
+| code | 含义 |
+| --- | --- |
+| `-32700` | Parse error |
+| `-32600` | Invalid Request（非 `jsonrpc:"2.0"`、空 method、批量请求） |
+| `-32601` | Method not found（`data.maa_code="NotFound"` + `hint`） |
+| `-32602` | Invalid params（缺必填参数、类型错、非法 `logs.level`） |
+| `-32603` | Internal error |
+| `-32000` | 应用错误：`data={maa_code,category,retriable,context,detail}`，来自 `MaaError`（含 `InvalidParams`/`NotFound`/`InvalidState`/`DeviceError`/`Timeout`/`VisionError`…） |
+
+## 4. 方法表（27 个）
+
+### 4.1 M0 基础方法
+
+| 方法 | 参数 | 结果 |
+| --- | --- | --- |
+| `system.ping` | `{}` | `{version, uptime_ms, protocol_version, started_at, state_dir}` |
+| `rpc.discover` | `{}` | `{protocol_version, daemon:{name,version}, methods[27], not_implemented:[], schemas{12}}` |
+| `daemon.shutdown` | `{}` | `{ok:true}`；回包后优雅退出并清理自己的发现文件 |
+| `core.status` | `{}` | `StatusSnapshot`（`schemas/status.schema.json`） |
+| `resource.info` | `{}` | `{root, client_variant, node_count, template_count, task_files, match_template_nodes, warnings, errors, validated, state_dir, ocr:{...}}` |
+| `resource.validate` | `{root?}` | `ValidationReport` |
+| `resource.resolve_task` | `{name}` | `{name, client_variant, node, resolved:{...}, source}`；未知节点 `-32000 NotFound` |
+| `task.catalog` | `{}` | `[{type:"StartUp", display_name, implemented:true, params_schema}]`（A3 已实现完整 StartUp 闭包；A5 起 `implemented=true`） |
+| `log.query` | `{since_seq?, level?, limit?}` | `[LogRecord]` 升序（环形 512 条，已脱敏） |
+| `trace.last` | `{limit?}` | `[NodeTrace]` 最近 N 条（默认 50，clamp 1..500，全局递增 `seq`，环形 4096 条） |
+| `config.get` | `{}` | `CoreConfig` |
+| `events.subscribe` | `{since_seq?, kinds?: [string], logs?: bool\|{level?: string}}` | `{subscribed:true, replay_from, replay_count, logs, log_min_level_rank}`；随后推送补发 `event`（`seq > since_seq`，按 `kinds`） |
+| `events.unsubscribe` | `{}` | `{subscribed:false}` |
+
+`logs`：`false`/省略不订阅日志；`true` 订阅全部；`{level:"warn"}` 只推 level_rank ≥ 指定等级（trace=0, debug=1, info=2, warn=3, error=4；`warning` 归一为 warn）。非法 level 返回 `-32602`。
+
+### 4.2 M1-A2 新增方法
+
+| 方法 | 参数 | 结果与语义 |
+| --- | --- | --- |
+| `core.connect` | `{adb_path?, serial?\|address?, config?, touch_mode?: "auto"\|"minitouch"\|"maatouch"\|"adbinput", minitouch_root?}` | 仅 `idle/error` 可调用。`adb_path` 回退 `config.connection` → `MAA_ADB_PATH` → `"adb"`；`serial/address` 回退 `config.connection.address`；`minitouch_root` 回退 `MAA_MINITOUCH_ROOT` → `<resource>/minitouch`。ADB 模式校验 `adb get-state=device`；失败置 `last_error`、`connection.state="error"`、`state=error` 并返回 `MaaError`。成功返回 `{ok:true, backend:"adb"\|"mock", state:"connected", device:{width:1280,height:720}, connection}`。`backend="mock"` 仅测试注入控制器时出现。 |
+| `core.disconnect` | `{}` | 若 `running/paused` 先请求停止并等待（≤2 s，取消 in-flight ADB 子进程），再断开控制器，清空 `connection/last_error`，发 `connection.changed(disconnected)` + `state.changed(idle)`，返回 `{ok:true, state:"idle"}`；**队列保留**（已停止/失败任务保留条目，pending 任务保持 pending）。显式空闲 `core.disconnect` 保持 idle 语义；意外设备离线走 error（见 §5）。 |
+| `core.screenshot` | `{}` | 要求存在已连接控制器（`connection.state=="connected"`）；同步抓帧、计时并落盘，返回 `FrameInfo`（含 `frame_id/width/height/capture_ms/path/metadata_path`），同时记日志。失败映射 `MaaError` 并置 `state=error`、`connection.state="error"`。 |
+| `task.append` | `{type:"StartUp", params}` | 仅 `idle/connected/error` 可调用。`params.start_game_enabled` **必须严格为 `false`**，缺失或 `true` 返回 `InvalidParams` + `context:{reason_code:"unsupported_capability", capability:"start_game_enabled", hint}`；非空 `account_name` 或 `account_switch==true` 以 `capability:"account_switch"` 拒绝；其它 task type 拒绝 `unsupported_capability`。成功入队返回 `TaskEntry{task_id, task_type, params, state:"pending"}`。 |
+| `task.update` | `{task_id, params}` | 仅 `pending` 且非运行/暂停/连接中可改；同样执行上述参数校验；找不到返回 `NotFound`。 |
+| `task.remove` | `{task_id}` | 仅 `pending` 可移除；返回被移除的 `TaskEntry`；找不到 `NotFound`。 |
+| `task.list` | `{}` | `[TaskEntry]`（state: `pending\|running\|done\|failed\|stopped`）。 |
+| `task.start` | `{}` | 要求 `state=connected`、设备已连接且有 pending。取第一个 pending 标 `running`，生成 `run_id`（`run-<UTC毫秒>-<序号>`），创建 `runs/<run_id>/trace.jsonl` 与 `run.json`，发 `state.changed(running)`、`run.started`、`task.started`，在后台线程执行；返回 `{run_id, task_id, task_type, state:"running", trace_file, summary_file}`。A2 引擎执行 `StartUp` 链（fixture/Mock 可完整验证；真实 resource 的完整闭包字段由 A3 补齐）。 |
+| `task.pause` | `{}` | 仅 `running/paused`；立即返回 `{ok:true, requested:true, state}`，在**下一个决策边界**生效（当前节点 trace/动作不丢，不打断进行中的单次步骤）：置 `state=paused`，发 `task.paused{run_id,task_id,node}` + `state.changed{state:"paused",previous:"running"}`；等待用 Condvar，无 sleep 轮询。 |
+| `task.resume` | `{}` | 要求 `state=paused`；唤醒边界，边界处先发 `task.resumed{run_id,task_id,node}` + `state.changed{running,previous:"paused"}` 再继续；立即返回 `{ok:true, state:"paused"}`（实际状态切换在边界完成）。 |
+| `task.stop` | `{}` | 仅 `running/paused`；请求停止，**A4 起硬保证 2 s 内**事件驱动等待至 `state=connected` 且 `run.finished(stopped)` 已发出（等待上限 2 s），完成 trace 注明 `status="stopped"`，返回 `{ok:true, stopped, state}`。取消令牌（`RunControl.cancel`）置位并调用 `Controller::cancel_inflight()`，ADB 控制器 kill 活跃子进程（`touch_timeout_ms=4000`、capture timeout=4000；`command_timeout_ms=10000` 仅用于 `get-state`）；任务引擎在 capture/observe/动作前后检查取消，被取消的操作返回 `Cancelled("stopped")`，不产生 `action_failed`/`capture_failed` 假错误 trace；结束后 `clear_cancel()`，可继续下一次运行。 |
+| `trace.query` | `{run_id?, task_id?, node?, since_seq?, limit?}` | `limit` 默认 200，clamp 1..2000；run 选择：显式 `run_id`（不存在 `NotFound`）→ 最新含该 `task_id` 的 run → 最新 run（无任何 run 时 `run_summary:null, traces:[]`）。返回 `TraceQueryResult{schema_version:1, query, run_summary?, traces[]}`；按 `run_id/task_id/node` 过滤并应用 `seq > since_seq` 后，按 `seq` 升序取前 `limit` 条（环形缓冲 4096 条内）。`query` 记录过滤条件；未传 `run_id` 而推断时写 `run_id` + `run_id_inferred:true`。 |
+| `frame.get` | `{frame_id, roi?: [x,y,w,h], delivery?: "file"\|"base64"}` | `roi` 为**原帧实际像素**（1280×720 基线即帧像素）整数坐标；宽高必须 >0，越界自动 clamp，裁后为空返回 `InvalidParams`；`delivery` 默认 `"file"`（`base64` 时附 `bytes_base64`）。返回 `FrameInfo`：无 ROI 时 `path=original_path`；有 ROI 时写 `frames/<run>/<id>.roi-<x>-<y>-<w>-<h>.png`，`path=crop_path`、`roi=[实际x,y,w,h]`、`source_frame_id=<原 frame_id>`。未知 `frame_id` 返回 `NotFound`。 |
+| `config.patch` | `{patch:{...}}` | 校验并深度合并后写回内存配置（不落盘），返回完整 `CoreConfig`。允许顶层 `log_level`、`ocr`、`vision`、`trace`、`daemon`、`connection`、`keep_artifacts`；嵌套仅允许 `ocr.{max_concurrency,intra_threads,preload}`、`vision.max_concurrency`、`trace.{keep_frames,save_all_frames}`、`daemon.keep_alive_on_gui_exit`、`connection`（对象或 null）。`log_level ∈ trace|debug|info|warn|error`；`ocr/vision.max_concurrency ∈ 1..=8`；`trace.keep_frames ∈ 1..=512`。`trace.trace_dir` 运行期不可改（改则 `InvalidParams`）；`resource_root/client_variant` 及未知 key 拒绝。 |
+
+### 4.3 `TraceQueryResult` / `RunSummary` 字段（AI 自足契约）
+
+- `RunSummary`：`run_id, task_id, task_type, chain, status("running"|"completed"|"failed"|"stopped"), started_at, finished_at?, steps, trace_count, error?: MaaErrorData, reason?, failed_node?, failed_attempt?, failed_reason_code?, last_action?, last_trace_seq?, trace_file?, summary_file?`。
+- `NodeTrace`：`seq, ts, run_id, task_id, task_type, chain, node, attempt, frame_id?, observation{algorithm,roi?,params,result{matched,score?,threshold?,rect?,ocr?,alternatives[],error?},elapsed_ms}, decision{outcome,reason_code,reason,next?,candidates[]}, action?{kind,params,point?,ok,error?,elapsed_ms}`。
+- 失败时 `failed_node/failed_attempt/failed_reason_code/last_action` 取自该 run 最后一条 trace；`run_summary.error` 为 `MaaErrorData`。`run.finished` 事件携带同一组摘要字段（含 `status/reason/error/steps/trace_count/failed_*/last_action`）。
+- **范围说明（A2）**：`trace.query` 从内存环形缓冲（4096 条）与 `runs` 摘要查询；daemon 重启后不自动从历史 `trace.jsonl` 回载。`trace.jsonl` 与 `run.json` 已持久化供外部工具读取。`keep_frames/save_all_frames` 当前只做校验/保存，尚未做磁盘淘汰策略。
+
+## 5. 状态机、事件与降级（M1-A2）
+
+`CoreState = idle | connecting | connected | running | paused | error`。
+
+| 迁移 | 触发 | 事件顺序（关键项） |
+| --- | --- | --- |
+| `idle→connecting→connected` | `core.connect` 成功 | `connection.changed(connecting)` → `state.changed(connecting)` → `connection.changed(connected)` → `state.changed(connected)` |
+| `idle/error→connecting→error` | `core.connect` 失败 | `connection.changed(connecting)` → `state.changed(connecting)` → `connection.changed(error)` → `state.changed(error)`；`last_error` 记录 `MaaErrorData` |
+| `connected→running` | `task.start` | `state.changed(running,prev=connected)` → `run.started` → `task.started` |
+| `running/paused→paused` | `task.pause` 在下一决策边界 | `task.paused{run_id,task_id,node}` → `state.changed(paused,prev=running)` |
+| `paused→running` | `task.resume` 在边界 | `task.resumed{run_id,task_id,node}` → `state.changed(running,prev=paused)` |
+| 运行结束（成功/停止） | 链完成 / `task.stop` | `state.changed(connected,prev=...)` → `run.finished{status:"completed"\|"stopped",...}` → `task.finished` → `run.json` 写入；`task.stop` 取消 in-flight adb 子进程，2 s 内完成且不产生假错误 trace |
+| 运行失败（设备/超时等） | 节点/动作失败（含运行中 ADB 断开） | `run.finished{status:"failed",error,steps,trace_count,failed_node,failed_attempt,failed_reason_code,last_action}` → `task.finished` → `connection.changed(error,connected=false)` → `state.changed(error)`；trace 保留失败节点/动作结果/`reason_code`（如 `capture_failed`/`action_failed`）；队列中失败项保留、待执行项保持 pending；A4 起运行中 ADB 断开实测/测试路径 ≤5 s（capture/touch 单次超时 4 s） |
+| 任意→idle（显式断开） | `core.disconnect` | 运行中先走停止 → `connection.changed(disconnected)` → `state.changed(idle)`；清空 `last_error`；队列保留 |
+| 空闲设备意外离线 | 非运行状态 capture 失败 / 设备不可用 | `connection.changed(error,connected=false)` → `state.changed(error)`；`last_error=DeviceError(retriable=true)`；队列保留；之后显式 `core.disconnect` 回 idle 且队列仍保留（M1 不做自动重连） |
+
+- 每条 trace 产生时立即追加 `runs/<run_id>/trace.jsonl`（flush）、发 `node.trace` 事件（data 即完整 `NodeTrace`）并入日志/内存；`trace.jsonl` 与 `trace.query` 返回的 trace 内容一致。
+- 运行中 ADB capture/action 返回 `DeviceError`：A4 起 ADB 触控 `touch_timeout_ms=4000`、capture 超时 4000 ms（`command_timeout_ms=10000` 仅用于 `get-state`）；`cancel_inflight()` kill 活跃 adb 子进程并在取消/超时路径不 join 管道读线程，错误立即进 trace（`reason_code:"capture_failed"`/`action_failed`）并触发 `run.finished(failed, DeviceError, retriable=true)`、`connection.changed(error,connected=false)`、`state=error`；A4 以阻塞/失败注入测试验证 2 s stop 与 5 s 断线预算，真实拔线耗时由 Win11 `verify-m1-a4.ps1` / A6 记录。
+- 空闲断开语义（A4 固定）：显式 `core.disconnect` → idle + `connection.changed(disconnected)`，队列保留；空闲设备意外离线（screenshot capture 失败）→ state/connection=error + `last_error=DeviceError(retriable)` + `connection.changed(error,false)`，队列保留，随后显式 disconnect 回 idle。M1 不做自动重连。
+- 事件环形 512、日志 512、trace 4096；事件/日志独立 `seq` 从 1 递增。慢消费者 lag 发 `{"method":"event","params":{"kind":"lagged","missed":N}}`。
+
+## 6. `maad` CLI 参数
+
+`maad [--stdio] [--resource <dir>] [--variant CN|YoStarEN|YoStarJP|YoStarKR|txwy] [--ws-port <u16>] [--replace] [--config <json>] [--state-dir <dir>]`
+
+- resource 根优先级：`--resource` > `$MAA_RS_RESOURCE` > config `resource_root` > `./vendor/MaaAssistantArknights/resource`。
+- `--state-dir` 覆盖 `config.trace.trace_dir`（见 §1.1）。
+- 退出码、发现文件生命周期与 `--replace` 语义保持 M0：`0` 正常；`2 ValidationFailed`；`3 AlreadyRunning`；`4 Internal`；失败 stderr 单行 JSON 并写 `last_error.json`。
+- M0 已验证：发现文件缺失/存活/过期/不可解析、`--replace`、`daemon.shutdown` 清理、token 401、GUI 自动重连。M1-B 仍需验证 GUI 侧 discovery 等待/错误页与 `keep_alive_on_gui_exit`。
+
+## 7. `maa` CLI（M1-A5 全子命令）
+
+全局参数：`--url <ws>` + `--token <token>`，否则读取 `--daemon-file` 或 `MAA_RS_DAEMON` / 默认 discovery；输出不打印 token。除 `status` 人类可读模式外均输出 JSON；错误打印 RPC message + data 并以非 0 退出。
+
+| 子命令 | 对应 RPC / 说明 |
+| --- | --- |
+| `maa status [--json]` | `core.status`（默认单行 `state=... version=... seq=... queue=...`） |
+| `maa ping` / `maa discover` / `maa shutdown` | `system.ping` / `rpc.discover` / `daemon.shutdown` |
+| `maa rpc <method> [params-json]` | 任意 JSON-RPC 调用（Windows 原生传参时 JSON 内 `"` 需转义为 `\"`） |
+| `maa connect --adb-path ... --serial ... --touch-mode ...` / `maa disconnect` / `maa screenshot` | `core.connect` / `core.disconnect` / `core.screenshot` |
+| `maa resource info` / `validate [--root ...]` / `resolve <name>` | `resource.info` / `resource.validate` / `resource.resolve_task` |
+| `maa task catalog` / `append`（别名 `add`）/ `list` / `update` / `remove` / `start` / `pause` / `resume` / `stop` | `task.*`（`append/update --params` 为 JSON；Windows 同样转义 `"`） |
+| `maa frame get --frame-id <id> [--roi x,y,w,h\|[x,y,w,h]] [--delivery file\|base64]` | `frame.get` |
+| `maa log query [--since-seq] [--level] [--limit]` | `log.query` |
+| `maa trace last [--limit]` / `trace query [--run-id] [--task-id] [--node] [--since-seq] [--limit]` | `trace.last` / `trace.query` |
+| `maa events [--follow] [--json] [--since-seq] [--kinds a,b] [--logs] [--log-level] [--max-events] [--timeout-secs]` | `events.subscribe`；`--follow` 通过 WebSocket 订阅并输出 NDJSON（`event`/`log` 推送帧），`--max-events` / `--timeout-secs` 到限退出，ack 校验 `subscribed=true` |
+| `maa config get` / `config patch --patch <json>` | `config.get` / `config.patch` |
+
+`maa-ipc::client::follow_events(url, token, params, timeout, max_messages, on_message)` 是 `events --follow --json` 的库实现，A5 测试覆盖 ack、kinds 过滤、max_messages 与错误关闭。

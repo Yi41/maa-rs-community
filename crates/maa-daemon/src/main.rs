@@ -1,0 +1,348 @@
+//! `maad` — MAA Rust core daemon (M0 skeleton).
+//!
+//! Exit codes (stable, see plan §0.1-B):
+//!   2 = ValidationFailed (bad config / resource),
+//!   3 = AlreadyRunning (live daemon / port in use),
+//!   4 = Internal error.
+//! Failures print one structured JSON line on stderr and write `<runtime>/maa-rs/last_error.json`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use maa_core::CoreService;
+use maa_ipc::client::call_once;
+use maa_ipc::discovery::{self, DiscoveryFile, PROTOCOL_VERSION};
+use maa_resource::{ClientVariant, ResourceLock, ResourceSet};
+use maa_types::config::CoreConfig;
+use serde_json::{json, Value};
+
+const EXIT_VALIDATION: i32 = 2;
+const EXIT_ALREADY_RUNNING: i32 = 3;
+const EXIT_INTERNAL: i32 = 4;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "maad",
+    version,
+    about = "maa-rs core daemon (JSON-RPC 2.0 over loopback WebSocket or stdio)"
+)]
+struct Args {
+    /// Serve NDJSON JSON-RPC on stdin/stdout instead of WebSocket (no discovery file, no lock).
+    #[arg(long)]
+    stdio: bool,
+    /// Resource directory (defaults to $MAA_RS_RESOURCE or ./vendor/MaaAssistantArknights/resource).
+    #[arg(long)]
+    resource: Option<PathBuf>,
+    /// Client variant: CN | YoStarEN | YoStarJP | YoStarKr | txwy.
+    #[arg(long, default_value = "CN")]
+    variant: String,
+    /// 127.0.0.1 port for the WebSocket endpoint (0 = ephemeral).
+    #[arg(long, default_value_t = 0)]
+    ws_port: u16,
+    /// Replace an already running daemon (sends daemon.shutdown, waits up to 1 s).
+    #[arg(long)]
+    replace: bool,
+    /// Optional core config JSON file.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Artifacts/state directory (runs/, frames/, trace.jsonl, run.json). Overrides config.trace.trace_dir.
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+}
+
+fn fail(code: i32, error: &str, message: &str, detail: Option<Value>) -> ! {
+    discovery::write_last_error(code, error, message, detail.clone());
+    let line = json!({
+        "error": error,
+        "message": message,
+        "exit_code": code,
+        "detail": detail,
+    });
+    eprintln!(
+        "{}",
+        serde_json::to_string(&line).unwrap_or_else(|_| "{}".to_string())
+    );
+    std::process::exit(code);
+}
+
+fn find_lock(resource_root: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![resource_root.join("resource.lock")];
+    // workspace layout: <ws>/vendor/MaaAssistantArknights/resource → <ws>/resource.lock
+    if let Some(p) = resource_root.ancestors().nth(3) {
+        candidates.push(p.join("resource.lock"));
+    }
+    if let Some(p) = resource_root.parent() {
+        candidates.push(p.join("resource.lock"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+async fn probe_alive(url: &str, token: &str) -> bool {
+    let fut = call_once(url, token, "system.ping", json!({}));
+    matches!(
+        tokio::time::timeout(Duration::from_secs(1), fut).await,
+        Ok(Ok(_))
+    )
+}
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+
+    // ---------- config ----------
+    let mut config = match &args.config {
+        Some(path) => match std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<CoreConfig>(&t).ok())
+        {
+            Some(c) => c,
+            None => fail(
+                EXIT_VALIDATION,
+                "ValidationFailed",
+                &format!("cannot read/parse config {}", path.display()),
+                None,
+            ),
+        },
+        None => CoreConfig::default(),
+    };
+    config.daemon.ws_port = args.ws_port;
+    if let Some(dir) = &args.state_dir {
+        config.trace.trace_dir = Some(dir.display().to_string());
+    }
+
+    let variant = match ClientVariant::parse(&args.variant) {
+        Some(v) => v,
+        None => fail(
+            EXIT_VALIDATION,
+            "ValidationFailed",
+            &format!("unknown client variant: {}", args.variant),
+            None,
+        ),
+    };
+    config.client_variant = variant.as_str().to_string();
+
+    let resource_root = args
+        .resource
+        .clone()
+        .or_else(|| std::env::var("MAA_RS_RESOURCE").ok().map(PathBuf::from))
+        .or_else(|| config.resource_root.clone().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("vendor/MaaAssistantArknights/resource"));
+    config.resource_root = Some(resource_root.display().to_string());
+
+    if !resource_root.is_dir() {
+        fail(
+            EXIT_VALIDATION,
+            "ValidationFailed",
+            &format!("resource root not found: {}", resource_root.display()),
+            Some(json!({"root": resource_root.display().to_string()})),
+        );
+    }
+
+    // ---------- resource validation ----------
+    let lock = match find_lock(&resource_root) {
+        Some(p) => match ResourceLock::from_path(&p) {
+            Ok(l) => Some(l),
+            Err(e) => fail(
+                EXIT_VALIDATION,
+                "ValidationFailed",
+                &format!("invalid resource.lock: {e}"),
+                None,
+            ),
+        },
+        None => None,
+    };
+    let report = maa_resource::validate(&resource_root, variant, lock.as_ref());
+    if !report.errors.is_empty() {
+        let first = report.errors[0].message.clone();
+        fail(
+            EXIT_VALIDATION,
+            "ValidationFailed",
+            &format!(
+                "resource validation failed with {} error(s): {first}",
+                report.errors.len()
+            ),
+            Some(json!({
+                "errors": report.errors.len(),
+                "warnings": report.warnings.len(),
+                "first_errors": report.errors.iter().take(10).map(|d| json!({"code": d.code, "message": d.message, "file": d.file, "node": d.node})).collect::<Vec<_>>(),
+            })),
+        );
+    }
+    let resources = match ResourceSet::load(&resource_root, variant, lock.as_ref()) {
+        Ok(r) => r,
+        Err(e) => fail(
+            EXIT_INTERNAL,
+            "Internal",
+            &format!("resource load failed: {}", e.message),
+            None,
+        ),
+    };
+    let validation = report;
+    let core: Arc<CoreService> = CoreService::new(config, resources, validation, lock);
+
+    // ---------- stdio mode ----------
+    if args.stdio {
+        if let Err(e) = maa_ipc::serve_stdio(core.clone()).await {
+            fail(
+                EXIT_INTERNAL,
+                "Internal",
+                &format!("stdio server failed: {e}"),
+                None,
+            );
+        }
+        return;
+    }
+
+    // ---------- ws mode: stale / live discovery check ----------
+    let disc_path = discovery::discovery_path();
+    if disc_path.exists() {
+        match DiscoveryFile::read(&disc_path) {
+            Ok(old) => {
+                if probe_alive(&old.ws_url, &old.token).await {
+                    if !args.replace {
+                        fail(
+                            EXIT_ALREADY_RUNNING,
+                            "AlreadyRunning",
+                            &format!("daemon already running (pid {}, {})", old.pid, old.ws_url),
+                            Some(
+                                json!({"pid": old.pid, "ws_url": old.ws_url, "hint": "use --replace to take over"}),
+                            ),
+                        );
+                    }
+                    let _ = call_once(&old.ws_url, &old.token, "daemon.shutdown", json!({})).await;
+                    let mut stopped = false;
+                    for _ in 0..20 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if !probe_alive(&old.ws_url, &old.token).await {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if !stopped {
+                        fail(
+                            EXIT_ALREADY_RUNNING,
+                            "AlreadyRunning",
+                            &format!("existing daemon (pid {}) did not shut down", old.pid),
+                            Some(json!({"pid": old.pid})),
+                        );
+                    }
+                    DiscoveryFile::remove(&disc_path);
+                    core.push_log(
+                        "info",
+                        "maad",
+                        format!("replaced daemon pid {}", old.pid),
+                        json!({}),
+                    );
+                } else {
+                    // stale discovery file
+                    DiscoveryFile::remove(&disc_path);
+                    core.push_log(
+                        "warn",
+                        "maad",
+                        format!("removed stale discovery file (pid {})", old.pid),
+                        json!({}),
+                    );
+                }
+            }
+            Err(e) => {
+                DiscoveryFile::remove(&disc_path);
+                core.push_log(
+                    "warn",
+                    "maad",
+                    format!("removed unreadable discovery file: {e}"),
+                    json!({}),
+                );
+            }
+        }
+    }
+
+    // ---------- bind loopback only ----------
+    let port = args.ws_port;
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            let code = if e.kind() == std::io::ErrorKind::AddrInUse {
+                EXIT_ALREADY_RUNNING
+            } else {
+                EXIT_INTERNAL
+            };
+            let name = if code == EXIT_ALREADY_RUNNING {
+                "AlreadyRunning"
+            } else {
+                "Internal"
+            };
+            fail(
+                code,
+                name,
+                &format!("cannot bind 127.0.0.1:{port}: {e}"),
+                Some(json!({"port": port})),
+            );
+        }
+    };
+    let local_port = match listener.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => fail(
+            EXIT_INTERNAL,
+            "Internal",
+            &format!("local_addr failed: {e}"),
+            None,
+        ),
+    };
+
+    // random 32-byte token
+    use rand::RngCore;
+    let mut token_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut token_bytes);
+    let token = hex::encode(token_bytes);
+
+    let ws_url = format!("ws://127.0.0.1:{local_port}/rpc");
+    let file = DiscoveryFile {
+        schema_version: 1,
+        pid: std::process::id(),
+        version: core.version().to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        ws_url: ws_url.clone(),
+        token: token.clone(),
+        started_at: core.started_at().to_string(),
+    };
+    if let Err(e) = file.write(&disc_path) {
+        fail(
+            EXIT_INTERNAL,
+            "Internal",
+            &format!("cannot write discovery file: {e}"),
+            Some(json!({"path": disc_path.display().to_string()})),
+        );
+    }
+    // successful start clears any previous error
+    let _ = std::fs::remove_file(discovery::last_error_path());
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
+    core.push_log(
+        "info",
+        "maad",
+        format!("listening on {ws_url} pid={}", std::process::id()),
+        json!({"ws_url": ws_url, "pid": std::process::id(), "variant": variant.as_str()}),
+    );
+
+    let shutdown_rx = core.shutdown_rx();
+    tokio::select! {
+        res = maa_ipc::serve_ws(core.clone(), listener, token, shutdown_rx) => {
+            if let Err(e) = res {
+                eprintln!("{}", json!({"error": "Internal", "message": format!("ws server failed: {e}")}));
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {
+            core.request_shutdown();
+        }
+    }
+    // cleanup own discovery file
+    if let Ok(cur) = DiscoveryFile::read(&disc_path) {
+        if cur.pid == std::process::id() {
+            DiscoveryFile::remove(&disc_path);
+        }
+    }
+}

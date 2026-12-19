@@ -1,0 +1,24 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "One entry of the capability catalogue (`task.catalog`).",
+  "properties": {
+    "display_name": {
+      "type": "string"
+    },
+    "implemented": {
+      "type": "boolean"
+    },
+    "params_schema": true,
+    "type": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "display_name",
+    "implemented",
+    "params_schema",
+    "type"
+  ],
+  "title": "TaskCatalogEntry",
+  "type": "object"
+}

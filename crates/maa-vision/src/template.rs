@@ -1,0 +1,708 @@
+//! OpenCV-backed template matching (normalized cross-correlation, `TM_CCOEFF_NORMED`).
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use maa_types::error::{MaaCode, MaaError};
+use maa_types::frame::Frame;
+use maa_types::geometry::Rect;
+use opencv::core::{self, Mat, Scalar, CV_8UC3};
+use opencv::imgproc;
+use opencv::prelude::*;
+
+#[derive(Debug, Clone)]
+pub struct TemplateData {
+    pub name: String,
+    pub width: i32,
+    pub height: i32,
+    /// Interleaved BGR bytes (3 channels, row-major).
+    pub bgr: Vec<u8>,
+}
+
+impl TemplateData {
+    pub fn from_png(path: &Path) -> Result<Self, MaaError> {
+        let img = image::open(path)
+            .map_err(|e| {
+                MaaError::new(
+                    MaaCode::VisionError,
+                    format!("cannot decode template {}: {e}", path.display()),
+                )
+            })?
+            .to_rgb8();
+        let (w, h) = img.dimensions();
+        Ok(Self {
+            name: path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string()),
+            width: w as i32,
+            height: h as i32,
+            bgr: rgb_to_bgr(img.as_raw()),
+        })
+    }
+
+    pub fn from_rgb(name: impl Into<String>, width: u32, height: u32, rgb: &[u8]) -> Self {
+        Self {
+            name: name.into(),
+            width: width as i32,
+            height: height as i32,
+            bgr: rgb_to_bgr(rgb),
+        }
+    }
+}
+
+fn vision_err(e: impl std::fmt::Display) -> MaaError {
+    MaaError::new(MaaCode::VisionError, format!("opencv error: {e}"))
+}
+
+fn rgb_to_bgr(rgb: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgb.len());
+    let (pixels, _) = rgb.as_chunks::<3>();
+    for px in pixels {
+        out.push(px[2]);
+        out.push(px[1]);
+        out.push(px[0]);
+    }
+    out
+}
+
+fn rgba_to_bgr(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len() / 4 * 3);
+    let (pixels, _) = rgba.as_chunks::<4>();
+    for px in pixels {
+        out.push(px[2]);
+        out.push(px[1]);
+        out.push(px[0]);
+    }
+    out
+}
+
+fn mat_from_bgr(width: i32, height: i32, bgr: &[u8]) -> Result<Mat, MaaError> {
+    let mut m = Mat::new_rows_cols_with_default(height, width, CV_8UC3, Scalar::all(0.0))
+        .map_err(vision_err)?;
+    let dst = m.data_bytes_mut().map_err(vision_err)?;
+    if dst.len() != bgr.len() {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!(
+                "bgr buffer size mismatch: {} vs expected {}",
+                bgr.len(),
+                dst.len()
+            ),
+        ));
+    }
+    dst.copy_from_slice(bgr);
+    Ok(m)
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplateMatch {
+    pub template: String,
+    pub method: String,
+    pub score: f64,
+    pub threshold: f64,
+    pub matched: bool,
+    /// Matched rectangle in frame pixel coordinates.
+    pub rect: Option<Rect>,
+    pub note: Option<String>,
+}
+
+/// Template library caching decoded templates by key (relative path or basename).
+#[derive(Default)]
+pub struct TemplateLibrary {
+    templates: RwLock<HashMap<String, Arc<TemplateData>>>,
+}
+
+impl TemplateLibrary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_load(&self, key: &str, path: &Path) -> Result<Arc<TemplateData>, MaaError> {
+        if let Some(t) = self.templates.read().unwrap().get(key) {
+            return Ok(t.clone());
+        }
+        let loaded = Arc::new(TemplateData::from_png(path)?);
+        let mut w = self.templates.write().unwrap();
+        let entry = w.entry(key.to_string()).or_insert_with(|| loaded.clone());
+        Ok(entry.clone())
+    }
+
+    pub fn insert(&self, key: impl Into<String>, data: TemplateData) {
+        self.templates
+            .write()
+            .unwrap()
+            .insert(key.into(), Arc::new(data));
+    }
+
+    pub fn len(&self) -> usize {
+        self.templates.read().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Runs `match_template` on `frame` restricted to `roi` (frame pixel coordinates).
+pub fn match_template(
+    frame: &Frame,
+    roi: Option<Rect>,
+    templ: &TemplateData,
+    threshold: f64,
+) -> Result<TemplateMatch, MaaError> {
+    if !frame.is_valid() {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!(
+                "invalid frame {}: {}x{} but {} bytes",
+                frame.id,
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            ),
+        ));
+    }
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let full = Rect::full(fw, fh);
+    let region = match roi {
+        Some(r) => r.clamp_to(fw, fh).ok_or_else(|| {
+            MaaError::new(
+                MaaCode::InvalidParams,
+                format!("roi {:?} does not intersect frame {}x{}", r, fw, fh),
+            )
+        })?,
+        None => full,
+    };
+
+    let base = TemplateMatch {
+        template: templ.name.clone(),
+        method: "MatchTemplate".to_string(),
+        score: 0.0,
+        threshold,
+        matched: false,
+        rect: None,
+        note: None,
+    };
+
+    if templ.width <= 0
+        || templ.height <= 0
+        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
+    {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!("invalid template data: {}", templ.name),
+        ));
+    }
+    if region.w < templ.width || region.h < templ.height {
+        return Ok(TemplateMatch {
+            note: Some(format!(
+                "roi {}x{} is smaller than template {}x{}",
+                region.w, region.h, templ.width, templ.height
+            )),
+            ..base
+        });
+    }
+
+    let bgr = rgba_to_bgr(&frame.rgba);
+    let frame_mat = mat_from_bgr(fw, fh, &bgr)?;
+    let tpl_mat = mat_from_bgr(templ.width, templ.height, &templ.bgr)?;
+
+    let roi_mat: Option<Mat> = if region == full {
+        None
+    } else {
+        Some(
+            frame_mat
+                .roi(core::Rect::new(region.x, region.y, region.w, region.h))
+                .map_err(vision_err)?
+                .clone_pointee(),
+        )
+    };
+    let view: &Mat = roi_mat.as_ref().unwrap_or(&frame_mat);
+
+    let mut result = Mat::default();
+    let mask = Mat::default();
+    imgproc::match_template(
+        view,
+        &tpl_mat,
+        &mut result,
+        imgproc::TM_CCOEFF_NORMED,
+        &mask,
+    )
+    .map_err(vision_err)?;
+
+    let mut min_val = 0f64;
+    let mut max_val = 0f64;
+    let mut min_loc = core::Point::default();
+    let mut max_loc = core::Point::default();
+    core::min_max_loc(
+        &result,
+        Some(&mut min_val),
+        Some(&mut max_val),
+        Some(&mut min_loc),
+        Some(&mut max_loc),
+        &mask,
+    )
+    .map_err(vision_err)?;
+
+    let score = if max_val.is_finite() { max_val } else { 0.0 };
+    let matched = score >= threshold;
+    let rect = Some(Rect::new(
+        region.x + max_loc.x,
+        region.y + max_loc.y,
+        templ.width,
+        templ.height,
+    ));
+    Ok(TemplateMatch {
+        template: templ.name.clone(),
+        method: "MatchTemplate".to_string(),
+        score,
+        threshold,
+        matched,
+        rect,
+        note: None,
+    })
+}
+
+/// Template matching method for one template entry in a task's `method` list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchMethod {
+    Ccoeff,
+    RgbCount,
+    HsvCount,
+}
+
+impl MatchMethod {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "Ccoeff" => Some(Self::Ccoeff),
+            "RGBCount" => Some(Self::RgbCount),
+            "HSVCount" => Some(Self::HsvCount),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ccoeff => "Ccoeff",
+            Self::RgbCount => "RGBCount",
+            Self::HsvCount => "HSVCount",
+        }
+    }
+}
+
+/// Range used by `colorScales` and `maskRange` (gray ranges are applied to grayscale,
+/// color ranges are applied to RGB or HSV pixels depending on the match method).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorRange {
+    Gray { lower: i32, upper: i32 },
+    Color { lower: [i32; 3], upper: [i32; 3] },
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplateMatchOptions {
+    pub method: MatchMethod,
+    pub mask_range: Option<(i32, i32)>,
+    pub color_scales: Vec<ColorRange>,
+    pub color_with_close: bool,
+    pub pure_color: bool,
+}
+
+impl Default for TemplateMatchOptions {
+    fn default() -> Self {
+        Self {
+            method: MatchMethod::Ccoeff,
+            mask_range: None,
+            color_scales: Vec::new(),
+            color_with_close: true,
+            pure_color: false,
+        }
+    }
+}
+
+fn clamp_color_rect(frame: &Frame, roi: Option<Rect>) -> Result<Rect, MaaError> {
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    match roi {
+        Some(r) => r.clamp_to(fw, fh).ok_or_else(|| {
+            MaaError::new(
+                MaaCode::InvalidParams,
+                format!("roi {:?} does not intersect frame {}x{}", r, fw, fh),
+            )
+        }),
+        None => Ok(Rect::full(fw, fh)),
+    }
+}
+
+fn validate_template(templ: &TemplateData) -> Result<(), MaaError> {
+    if templ.width <= 0
+        || templ.height <= 0
+        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
+    {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!("invalid template data: {}", templ.name),
+        ));
+    }
+    Ok(())
+}
+
+fn as_f32_vec(mat: &Mat) -> Result<Vec<f32>, MaaError> {
+    let mut conv = Mat::default();
+    mat.convert_to(&mut conv, core::CV_32F, 1.0, 0.0)
+        .map_err(vision_err)?;
+    Ok(conv.data_typed::<f32>().map_err(vision_err)?.to_vec())
+}
+
+fn calc_mask(
+    ranges: &[ColorRange],
+    color_src: &Mat,
+    gray_src: &Mat,
+    with_close: bool,
+) -> Result<Mat, MaaError> {
+    let mut mask: Option<Mat> = None;
+    for range in ranges {
+        let mut cur = Mat::default();
+        match range {
+            ColorRange::Gray { lower, upper } => {
+                let lo = Scalar::new(*lower as f64, *lower as f64, *lower as f64, 0.0);
+                let hi = Scalar::new(*upper as f64, *upper as f64, *upper as f64, 0.0);
+                core::in_range(gray_src, &lo, &hi, &mut cur).map_err(vision_err)?;
+            }
+            ColorRange::Color { lower, upper } => {
+                let lo = Scalar::new(lower[0] as f64, lower[1] as f64, lower[2] as f64, 0.0);
+                let hi = Scalar::new(upper[0] as f64, upper[1] as f64, upper[2] as f64, 0.0);
+                core::in_range(color_src, &lo, &hi, &mut cur).map_err(vision_err)?;
+            }
+        }
+        mask = match mask {
+            None => Some(cur),
+            Some(prev) => {
+                let mut out = Mat::default();
+                let empty = Mat::default();
+                core::bitwise_or(&prev, &cur, &mut out, &empty).map_err(vision_err)?;
+                Some(out)
+            }
+        };
+    }
+    let mut mask = mask.unwrap_or_else(|| {
+        Mat::new_rows_cols_with_default(
+            gray_src.rows(),
+            gray_src.cols(),
+            core::CV_8UC1,
+            Scalar::all(0.0),
+        )
+        .unwrap_or_default()
+    });
+    if with_close {
+        let kernel = imgproc::get_structuring_element(
+            imgproc::MORPH_RECT,
+            core::Size::new(3, 3),
+            core::Point::new(-1, -1),
+        )
+        .map_err(vision_err)?;
+        let mut closed = Mat::default();
+        imgproc::morphology_ex(
+            &mask,
+            &mut closed,
+            imgproc::MORPH_CLOSE,
+            &kernel,
+            core::Point::new(-1, -1),
+            1,
+            // Upstream `cv::morphologyEx` uses its default magic constant border (which
+            // preserves binary regions touching the image border). BORDER_REPLICATE is
+            // equivalent for the 0/1 masks produced by `in_range` and avoids the border
+            // erosion caused by a zero constant border.
+            core::BORDER_REPLICATE,
+            Scalar::all(0.0),
+        )
+        .map_err(vision_err)?;
+        mask = closed;
+    }
+    Ok(mask)
+}
+
+fn valid_max_f32(vals: &[f32], cols: usize) -> (f64, i32, i32) {
+    let mut max_val = f64::NEG_INFINITY;
+    let mut best_x = 0i32;
+    let mut best_y = 0i32;
+    if cols == 0 {
+        return (0.0, 0, 0);
+    }
+    for (i, &raw) in vals.iter().enumerate() {
+        let v = raw as f64;
+        if v.is_finite() && (0.0..=1.0 + 1e-5).contains(&v) && v > max_val {
+            max_val = v;
+            best_x = (i % cols) as i32;
+            best_y = (i / cols) as i32;
+        }
+    }
+    if max_val.is_finite() {
+        (max_val, best_x, best_y)
+    } else {
+        (0.0, 0, 0)
+    }
+}
+
+/// Template matching with MAA task semantics (`maskRange`, `method=HSVCount/RGBCount`,
+/// `colorScales`, `colorWithClose`).
+pub fn match_template_ex(
+    frame: &Frame,
+    roi: Option<Rect>,
+    templ: &TemplateData,
+    threshold: f64,
+    opts: &TemplateMatchOptions,
+) -> Result<TemplateMatch, MaaError> {
+    if opts.method == MatchMethod::Ccoeff
+        && opts.mask_range.is_none()
+        && opts.color_scales.is_empty()
+    {
+        return match_template(frame, roi, templ, threshold);
+    }
+    if !frame.is_valid() {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!(
+                "invalid frame {}: {}x{} but {} bytes",
+                frame.id,
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            ),
+        ));
+    }
+    validate_template(templ)?;
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let region = clamp_color_rect(frame, roi)?;
+    let base = TemplateMatch {
+        template: templ.name.clone(),
+        method: "MatchTemplate".to_string(),
+        score: 0.0,
+        threshold,
+        matched: false,
+        rect: None,
+        note: None,
+    };
+    if region.w < templ.width || region.h < templ.height {
+        return Ok(TemplateMatch {
+            note: Some(format!(
+                "roi {}x{} is smaller than template {}x{}",
+                region.w, region.h, templ.width, templ.height
+            )),
+            ..base
+        });
+    }
+
+    let bgr = rgba_to_bgr(&frame.rgba);
+    let frame_mat = mat_from_bgr(fw, fh, &bgr)?;
+    let tpl_mat = mat_from_bgr(templ.width, templ.height, &templ.bgr)?;
+    let roi_mat: Option<Mat> = if region == Rect::full(fw, fh) {
+        None
+    } else {
+        Some(
+            frame_mat
+                .roi(core::Rect::new(region.x, region.y, region.w, region.h))
+                .map_err(vision_err)?
+                .clone_pointee(),
+        )
+    };
+    let view_bgr: &Mat = roi_mat.as_ref().unwrap_or(&frame_mat);
+
+    let mut image_match = Mat::default();
+    imgproc::cvt_color_def(view_bgr, &mut image_match, imgproc::COLOR_BGR2RGB)
+        .map_err(vision_err)?;
+    let mut tpl_match = Mat::default();
+    imgproc::cvt_color_def(&tpl_mat, &mut tpl_match, imgproc::COLOR_BGR2RGB).map_err(vision_err)?;
+
+    let need_gray = opts.mask_range.is_some()
+        || !opts.color_scales.is_empty()
+        || opts.method != MatchMethod::Ccoeff;
+    let mut image_gray = Mat::default();
+    let mut tpl_gray = Mat::default();
+    if need_gray {
+        imgproc::cvt_color_def(view_bgr, &mut image_gray, imgproc::COLOR_BGR2GRAY)
+            .map_err(vision_err)?;
+        imgproc::cvt_color_def(&tpl_mat, &mut tpl_gray, imgproc::COLOR_BGR2GRAY)
+            .map_err(vision_err)?;
+    }
+
+    let empty = Mat::default();
+    let mut matched = Mat::default();
+
+    if let Some((lo, hi)) = opts.mask_range {
+        let mask = calc_mask(
+            &[ColorRange::Gray {
+                lower: lo,
+                upper: hi,
+            }],
+            &tpl_match,
+            &tpl_gray,
+            false,
+        )?;
+        let mask_pixels = core::count_non_zero(&mask).map_err(vision_err)?;
+        if mask_pixels == 0 {
+            return Ok(TemplateMatch {
+                score: 0.0,
+                matched: false,
+                rect: Some(Rect::new(region.x, region.y, templ.width, templ.height)),
+                ..base
+            });
+        }
+        if mask_pixels == mask.rows() * mask.cols() {
+            imgproc::match_template(
+                &image_match,
+                &tpl_match,
+                &mut matched,
+                imgproc::TM_CCOEFF_NORMED,
+                &empty,
+            )
+            .map_err(vision_err)?;
+        } else {
+            imgproc::match_template(
+                &image_match,
+                &tpl_match,
+                &mut matched,
+                imgproc::TM_CCOEFF_NORMED,
+                &mask,
+            )
+            .map_err(vision_err)?;
+        }
+    } else {
+        imgproc::match_template(
+            &image_match,
+            &tpl_match,
+            &mut matched,
+            imgproc::TM_CCOEFF_NORMED,
+            &empty,
+        )
+        .map_err(vision_err)?;
+    }
+
+    if opts.method == MatchMethod::Ccoeff {
+        let cols = matched.cols();
+        let vals = as_f32_vec(&matched)?;
+        let (score, x, y) = valid_max_f32(&vals, cols.max(0) as usize);
+        return Ok(TemplateMatch {
+            score,
+            matched: score >= threshold,
+            rect: Some(Rect::new(
+                region.x + x,
+                region.y + y,
+                templ.width,
+                templ.height,
+            )),
+            ..base
+        });
+    }
+
+    let mut image_count = Mat::default();
+    let mut tpl_count = Mat::default();
+    match opts.method {
+        MatchMethod::HsvCount => {
+            imgproc::cvt_color_def(view_bgr, &mut image_count, imgproc::COLOR_BGR2HSV)
+                .map_err(vision_err)?;
+            imgproc::cvt_color_def(&tpl_mat, &mut tpl_count, imgproc::COLOR_BGR2HSV)
+                .map_err(vision_err)?;
+        }
+        MatchMethod::RgbCount => {
+            image_count = image_match.clone();
+            tpl_count = tpl_match.clone();
+        }
+        MatchMethod::Ccoeff => unreachable!(),
+    }
+
+    let templ_active = calc_mask(
+        &opts.color_scales,
+        &tpl_count,
+        &tpl_gray,
+        opts.color_with_close,
+    )?;
+    let image_active = calc_mask(
+        &opts.color_scales,
+        &image_count,
+        &image_gray,
+        opts.color_with_close,
+    )?;
+    let mut templ_active_bin = Mat::default();
+    let mut image_active_bin = Mat::default();
+    imgproc::threshold(
+        &templ_active,
+        &mut templ_active_bin,
+        1.0,
+        1.0,
+        imgproc::THRESH_BINARY,
+    )
+    .map_err(vision_err)?;
+    imgproc::threshold(
+        &image_active,
+        &mut image_active_bin,
+        1.0,
+        1.0,
+        imgproc::THRESH_BINARY,
+    )
+    .map_err(vision_err)?;
+
+    let tp_fn = core::count_non_zero(&templ_active_bin).map_err(vision_err)? as f32;
+    let mut tp = Mat::default();
+    imgproc::match_template(
+        &image_active_bin,
+        &templ_active_bin,
+        &mut tp,
+        imgproc::TM_CCORR,
+        &empty,
+    )
+    .map_err(vision_err)?;
+    let ones =
+        Mat::new_rows_cols_with_default(templ.height, templ.width, core::CV_8UC1, Scalar::all(1.0))
+            .map_err(vision_err)?;
+    let mut sum_active = Mat::default();
+    imgproc::match_template(
+        &image_active_bin,
+        &ones,
+        &mut sum_active,
+        imgproc::TM_CCORR,
+        &empty,
+    )
+    .map_err(vision_err)?;
+
+    let cols = tp.cols().max(0) as usize;
+    let tp_vals = as_f32_vec(&tp)?;
+    let sum_vals = as_f32_vec(&sum_active)?;
+    let matched_vals = as_f32_vec(&matched)?;
+    if tp_vals.len() != sum_vals.len() || tp_vals.len() != matched_vals.len() {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            "count method result size mismatch",
+        ));
+    }
+    let mut combined = Vec::with_capacity(tp_vals.len());
+    for i in 0..tp_vals.len() {
+        let denom = sum_vals[i] + tp_fn;
+        let f1 = if denom > 0.0 {
+            2.0 * tp_vals[i] / denom
+        } else {
+            0.0
+        };
+        let base_val = if opts.pure_color {
+            1.0
+        } else {
+            matched_vals[i]
+        };
+        combined.push(base_val * f1);
+    }
+    let (score, x, y) = valid_max_f32(&combined, cols);
+    Ok(TemplateMatch {
+        score,
+        matched: score >= threshold,
+        rect: Some(Rect::new(
+            region.x + x,
+            region.y + y,
+            templ.width,
+            templ.height,
+        )),
+        ..base
+    })
+}

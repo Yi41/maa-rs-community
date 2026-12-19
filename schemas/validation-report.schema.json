@@ -1,0 +1,181 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "OcrValidationInfo": {
+      "properties": {
+        "det_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "det_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "digests_checked": {
+          "type": "boolean"
+        },
+        "keys_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rec_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rec_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "digests_checked"
+      ],
+      "type": "object"
+    },
+    "ValidationDiagnostic": {
+      "properties": {
+        "code": {
+          "description": "Stable diagnostic code, e.g. `ParseError`, `MissingTemplate`, `UnresolvedRef`.",
+          "type": "string"
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "json_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "severity"
+      ],
+      "type": "object"
+    },
+    "ValidationStats": {
+      "properties": {
+        "default_template_refs": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "dynamic_refs": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "explicit_template_refs": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "match_template_nodes": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "missing_default_templates": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "nodes": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "task_files": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "templates": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unresolved_refs": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "default_template_refs",
+        "dynamic_refs",
+        "explicit_template_refs",
+        "match_template_nodes",
+        "missing_default_templates",
+        "nodes",
+        "task_files",
+        "templates",
+        "unresolved_refs"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "client_variant": {
+      "type": "string"
+    },
+    "errors": {
+      "items": {
+        "$ref": "#/definitions/ValidationDiagnostic"
+      },
+      "type": "array"
+    },
+    "ocr": {
+      "$ref": "#/definitions/OcrValidationInfo"
+    },
+    "resource_root": {
+      "type": "string"
+    },
+    "stats": {
+      "$ref": "#/definitions/ValidationStats"
+    },
+    "warnings": {
+      "items": {
+        "$ref": "#/definitions/ValidationDiagnostic"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "client_variant",
+    "errors",
+    "ocr",
+    "resource_root",
+    "stats",
+    "warnings"
+  ],
+  "title": "ValidationReport",
+  "type": "object"
+}

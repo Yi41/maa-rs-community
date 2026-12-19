@@ -1,0 +1,1036 @@
+{
+  "schema_version": 1,
+  "generator": "tools/gen_template_fixtures.py",
+  "cv2_version": "4.11.0",
+  "numpy_version": "1.26.4",
+  "method": "TM_CCOEFF_NORMED",
+  "seed": 20261217,
+  "tolerance": 0.001,
+  "baseline": [
+    1280,
+    720
+  ],
+  "templates": [
+    "Roguelike/Sami/Sami@Roguelike@StageVerticalEncounter.png",
+    "items/emoticon_originium_slug.png",
+    "infrast/Bskill_train_caster&supporter1.png",
+    "items/main17_spitem_1.png",
+    "Roguelike/Sami/Sami@Roguelike@FoldartalUseOnWindAndRain.png",
+    "infrast/Bskill_man_spd_double2.png",
+    "items/act53side_token_photo.png",
+    "Roguelike/Sami/Sami@Roguelike@OnStage_2.png",
+    "Roguelike/Sarkaz/Sarkaz@Roguelike@StageCanReconstructConfirmTrader.png",
+    "infrast/Bskill_tra_spd&limit5.png",
+    "items/act2enemyduel_milestone_point.png",
+    "items/act13side_token_card.png",
+    "infrast/Bskill_ws_asc2.png",
+    "StageNavigation/Episode/05@EnterEpisodeNew.png",
+    "RA/Reclamation3/RelaunchAnchor@RA@PlotLog.png",
+    "items/ap_supply_lt_60.png"
+  ],
+  "fixture_count": 54,
+  "fixtures": [
+    {
+      "id": "full_f00_Sami@Roguelike@StageVert",
+      "kind": "full",
+      "frame": "frames/frame_00.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@StageVerticalEncounter.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          170,
+          64,
+          114,
+          35
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f00_emoticon_originium_slug",
+      "kind": "full",
+      "frame": "frames/frame_00.png",
+      "template": "items/emoticon_originium_slug.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 0.9999998211860657,
+        "rect": [
+          406,
+          113,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f00_Bskill_train_caster&supp",
+      "kind": "full",
+      "frame": "frames/frame_00.png",
+      "template": "infrast/Bskill_train_caster&supporter1.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999998807907104,
+        "rect": [
+          819,
+          262,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f00_main17_spitem_1",
+      "kind": "full",
+      "frame": "frames/frame_00.png",
+      "template": "items/main17_spitem_1.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 0.9999998211860657,
+        "rect": [
+          1127,
+          64,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f00_Sami@Roguelike@Foldartal",
+      "kind": "full",
+      "frame": "frames/frame_00.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@FoldartalUseOnWindAndRain.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 0.9999997615814209,
+        "rect": [
+          155,
+          508,
+          119,
+          41
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f00_Bskill_man_spd_double2",
+      "kind": "full",
+      "frame": "frames/frame_00.png",
+      "template": "infrast/Bskill_man_spd_double2.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999999403953552,
+        "rect": [
+          567,
+          410,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f00_act53side_token_photo",
+      "kind": "full",
+      "frame": "frames/frame_00.png",
+      "template": "items/act53side_token_photo.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999999403953552,
+        "rect": [
+          762,
+          445,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f01_Sami@Roguelike@OnStage_2",
+      "kind": "full",
+      "frame": "frames/frame_01.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@OnStage_2.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 0.9999960064888,
+        "rect": [
+          147,
+          138,
+          36,
+          24
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f01_Sarkaz@Roguelike@StageCa",
+      "kind": "full",
+      "frame": "frames/frame_01.png",
+      "template": "Roguelike/Sarkaz/Sarkaz@Roguelike@StageCanReconstructConfirmTrader.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          404,
+          233,
+          43,
+          39
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f01_Bskill_tra_spd&limit5",
+      "kind": "full",
+      "frame": "frames/frame_01.png",
+      "template": "infrast/Bskill_tra_spd&limit5.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          882,
+          157,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f01_act2enemyduel_milestone_",
+      "kind": "full",
+      "frame": "frames/frame_01.png",
+      "template": "items/act2enemyduel_milestone_point.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          1116,
+          140,
+          105,
+          110
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f01_act13side_token_card",
+      "kind": "full",
+      "frame": "frames/frame_01.png",
+      "template": "items/act13side_token_card.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999998211860657,
+        "rect": [
+          59,
+          521,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f01_Bskill_ws_asc2",
+      "kind": "full",
+      "frame": "frames/frame_01.png",
+      "template": "infrast/Bskill_ws_asc2.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999999403953552,
+        "rect": [
+          499,
+          583,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f01_05@EnterEpisodeNew",
+      "kind": "full",
+      "frame": "frames/frame_01.png",
+      "template": "StageNavigation/Episode/05@EnterEpisodeNew.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          690,
+          542,
+          103,
+          85
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f02_RelaunchAnchor@RA@PlotLo",
+      "kind": "full",
+      "frame": "frames/frame_02.png",
+      "template": "RA/Reclamation3/RelaunchAnchor@RA@PlotLog.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 0.9999992251396179,
+        "rect": [
+          234,
+          282,
+          42,
+          29
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f02_ap_supply_lt_60",
+      "kind": "full",
+      "frame": "frames/frame_02.png",
+      "template": "items/ap_supply_lt_60.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999999403953552,
+        "rect": [
+          422,
+          176,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f02_Sami@Roguelike@StageVert",
+      "kind": "full",
+      "frame": "frames/frame_02.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@StageVerticalEncounter.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          811,
+          48,
+          114,
+          35
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f02_emoticon_originium_slug",
+      "kind": "full",
+      "frame": "frames/frame_02.png",
+      "template": "items/emoticon_originium_slug.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          1069,
+          83,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f02_Bskill_train_caster&supp",
+      "kind": "full",
+      "frame": "frames/frame_02.png",
+      "template": "infrast/Bskill_train_caster&supporter1.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999998807907104,
+        "rect": [
+          206,
+          489,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f02_main17_spitem_1",
+      "kind": "full",
+      "frame": "frames/frame_02.png",
+      "template": "items/main17_spitem_1.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          469,
+          501,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f02_Sami@Roguelike@Foldartal",
+      "kind": "full",
+      "frame": "frames/frame_02.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@FoldartalUseOnWindAndRain.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 0.9999992847442627,
+        "rect": [
+          806,
+          607,
+          119,
+          41
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f03_Bskill_man_spd_double2",
+      "kind": "full",
+      "frame": "frames/frame_03.png",
+      "template": "infrast/Bskill_man_spd_double2.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 0.9999999403953552,
+        "rect": [
+          101,
+          187,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f03_act53side_token_photo",
+      "kind": "full",
+      "frame": "frames/frame_03.png",
+      "template": "items/act53side_token_photo.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999997019767761,
+        "rect": [
+          509,
+          92,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f03_Sami@Roguelike@OnStage_2",
+      "kind": "full",
+      "frame": "frames/frame_03.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@OnStage_2.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999960064888,
+        "rect": [
+          757,
+          280,
+          36,
+          24
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f03_Sarkaz@Roguelike@StageCa",
+      "kind": "full",
+      "frame": "frames/frame_03.png",
+      "template": "Roguelike/Sarkaz/Sarkaz@Roguelike@StageCanReconstructConfirmTrader.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          1092,
+          127,
+          43,
+          39
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f03_Bskill_tra_spd&limit5",
+      "kind": "full",
+      "frame": "frames/frame_03.png",
+      "template": "infrast/Bskill_tra_spd&limit5.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          58,
+          481,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f03_act2enemyduel_milestone_",
+      "kind": "full",
+      "frame": "frames/frame_03.png",
+      "template": "items/act2enemyduel_milestone_point.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          390,
+          560,
+          105,
+          110
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f03_act13side_token_card",
+      "kind": "full",
+      "frame": "frames/frame_03.png",
+      "template": "items/act13side_token_card.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          783,
+          458,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f04_Bskill_ws_asc2",
+      "kind": "full",
+      "frame": "frames/frame_04.png",
+      "template": "infrast/Bskill_ws_asc2.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999999403953552,
+        "rect": [
+          60,
+          74,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f04_05@EnterEpisodeNew",
+      "kind": "full",
+      "frame": "frames/frame_04.png",
+      "template": "StageNavigation/Episode/05@EnterEpisodeNew.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          447,
+          123,
+          103,
+          85
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f04_RelaunchAnchor@RA@PlotLo",
+      "kind": "full",
+      "frame": "frames/frame_04.png",
+      "template": "RA/Reclamation3/RelaunchAnchor@RA@PlotLog.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          697,
+          179,
+          42,
+          29
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f04_ap_supply_lt_60",
+      "kind": "full",
+      "frame": "frames/frame_04.png",
+      "template": "items/ap_supply_lt_60.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 0.9999999403953552,
+        "rect": [
+          1070,
+          115,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f04_Sami@Roguelike@StageVert",
+      "kind": "full",
+      "frame": "frames/frame_04.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@StageVerticalEncounter.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          82,
+          615,
+          114,
+          35
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f04_emoticon_originium_slug",
+      "kind": "full",
+      "frame": "frames/frame_04.png",
+      "template": "items/emoticon_originium_slug.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          393,
+          425,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f04_Bskill_train_caster&supp",
+      "kind": "full",
+      "frame": "frames/frame_04.png",
+      "template": "infrast/Bskill_train_caster&supporter1.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 0.9999998807907104,
+        "rect": [
+          698,
+          481,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f05_main17_spitem_1",
+      "kind": "full",
+      "frame": "frames/frame_05.png",
+      "template": "items/main17_spitem_1.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 0.9999998211860657,
+        "rect": [
+          78,
+          96,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f05_Sami@Roguelike@Foldartal",
+      "kind": "full",
+      "frame": "frames/frame_05.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@FoldartalUseOnWindAndRain.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999997615814209,
+        "rect": [
+          369,
+          103,
+          119,
+          41
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f05_Bskill_man_spd_double2",
+      "kind": "full",
+      "frame": "frames/frame_05.png",
+      "template": "infrast/Bskill_man_spd_double2.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999999403953552,
+        "rect": [
+          895,
+          202,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f05_act53side_token_photo",
+      "kind": "full",
+      "frame": "frames/frame_05.png",
+      "template": "items/act53side_token_photo.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999997019767761,
+        "rect": [
+          1038,
+          85,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f05_Sami@Roguelike@OnStage_2",
+      "kind": "full",
+      "frame": "frames/frame_05.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@OnStage_2.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999960064888,
+        "rect": [
+          120,
+          538,
+          36,
+          24
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f05_Sarkaz@Roguelike@StageCa",
+      "kind": "full",
+      "frame": "frames/frame_05.png",
+      "template": "Roguelike/Sarkaz/Sarkaz@Roguelike@StageCanReconstructConfirmTrader.png",
+      "roi": null,
+      "threshold": 0.95,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          463,
+          557,
+          43,
+          39
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "full_f05_Bskill_tra_spd&limit5",
+      "kind": "full",
+      "frame": "frames/frame_05.png",
+      "template": "infrast/Bskill_tra_spd&limit5.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          707,
+          486,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "neg_f00_05@EnterEpisodeNew",
+      "kind": "negative_threshold",
+      "frame": "frames/frame_00.png",
+      "template": "StageNavigation/Episode/05@EnterEpisodeNew.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.2743133306503296,
+        "rect": [
+          710,
+          445,
+          103,
+          85
+        ],
+        "matched": false
+      }
+    },
+    {
+      "id": "neg_f01_RelaunchAnchor@RA@PlotLo",
+      "kind": "negative_threshold",
+      "frame": "frames/frame_01.png",
+      "template": "RA/Reclamation3/RelaunchAnchor@RA@PlotLog.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.30642879009246826,
+        "rect": [
+          1187,
+          237,
+          42,
+          29
+        ],
+        "matched": false
+      }
+    },
+    {
+      "id": "neg_f02_05@EnterEpisodeNew",
+      "kind": "negative_threshold",
+      "frame": "frames/frame_02.png",
+      "template": "StageNavigation/Episode/05@EnterEpisodeNew.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.23518800735473633,
+        "rect": [
+          1095,
+          76,
+          103,
+          85
+        ],
+        "matched": false
+      }
+    },
+    {
+      "id": "neg_f03_05@EnterEpisodeNew",
+      "kind": "negative_threshold",
+      "frame": "frames/frame_03.png",
+      "template": "StageNavigation/Episode/05@EnterEpisodeNew.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.29698657989501953,
+        "rect": [
+          732,
+          389,
+          103,
+          85
+        ],
+        "matched": false
+      }
+    },
+    {
+      "id": "neg_f04_Sami@Roguelike@Foldartal",
+      "kind": "negative_threshold",
+      "frame": "frames/frame_04.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@FoldartalUseOnWindAndRain.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.3112211227416992,
+        "rect": [
+          100,
+          261,
+          119,
+          41
+        ],
+        "matched": false
+      }
+    },
+    {
+      "id": "neg_f05_05@EnterEpisodeNew",
+      "kind": "negative_threshold",
+      "frame": "frames/frame_05.png",
+      "template": "StageNavigation/Episode/05@EnterEpisodeNew.png",
+      "roi": null,
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.2631094753742218,
+        "rect": [
+          1176,
+          272,
+          103,
+          85
+        ],
+        "matched": false
+      }
+    },
+    {
+      "id": "roi_f00_main17_spitem_1",
+      "kind": "roi_scaled",
+      "frame": "frames/frame_small_00.png",
+      "template": "items/main17_spitem_1.png",
+      "roi": [
+        428,
+        176,
+        404,
+        372
+      ],
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999998211860657,
+        "rect": [
+          263,
+          129,
+          105,
+          105
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "roi_f01_Sarkaz@Roguelike@StageCa",
+      "kind": "roi_scaled",
+      "frame": "frames/frame_small_01.png",
+      "template": "Roguelike/Sarkaz/Sarkaz@Roguelike@StageCanReconstructConfirmTrader.png",
+      "roi": [
+        144,
+        228,
+        280,
+        240
+      ],
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          120,
+          155,
+          43,
+          39
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "roi_f02_05@EnterEpisodeNew",
+      "kind": "roi_scaled",
+      "frame": "frames/frame_small_02.png",
+      "template": "StageNavigation/Episode/05@EnterEpisodeNew.png",
+      "roi": [
+        188,
+        96,
+        400,
+        332
+      ],
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999995827674866,
+        "rect": [
+          143,
+          89,
+          103,
+          85
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "roi_f03_Bskill_train_caster&supp",
+      "kind": "roi_scaled",
+      "frame": "frames/frame_small_03.png",
+      "template": "infrast/Bskill_train_caster&supporter1.png",
+      "roi": [
+        616,
+        460,
+        268,
+        236
+      ],
+      "threshold": 0.8,
+      "expected": {
+        "score": 1.0,
+        "rect": [
+          357,
+          271,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "roi_f04_Sami@Roguelike@OnStage_2",
+      "kind": "roi_scaled",
+      "frame": "frames/frame_small_04.png",
+      "template": "Roguelike/Sami/Sami@Roguelike@OnStage_2.png",
+      "roi": [
+        892,
+        196,
+        264,
+        212
+      ],
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999960064888,
+        "rect": [
+          494,
+          139,
+          36,
+          24
+        ],
+        "matched": true
+      }
+    },
+    {
+      "id": "roi_f05_Bskill_ws_asc2",
+      "kind": "roi_scaled",
+      "frame": "frames/frame_small_05.png",
+      "template": "infrast/Bskill_ws_asc2.png",
+      "roi": [
+        788,
+        128,
+        268,
+        236
+      ],
+      "threshold": 0.8,
+      "expected": {
+        "score": 0.9999999403953552,
+        "rect": [
+          443,
+          105,
+          36,
+          36
+        ],
+        "matched": true
+      }
+    }
+  ]
+}

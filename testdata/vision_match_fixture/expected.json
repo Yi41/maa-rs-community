@@ -1,0 +1,18 @@
+{
+  "method": "TM_CCOEFF_NORMED",
+  "frame": [
+    320,
+    180
+  ],
+  "rect": [
+    203,
+    117,
+    36,
+    24
+  ],
+  "cv2_score": 1.0,
+  "tolerance": 0.001,
+  "generator": "python cv2 4.11.0",
+  "seed": 20261217,
+  "roi_left150_score": 0.08495993167161942
+}

@@ -1,0 +1,213 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ActionRecord": {
+      "properties": {
+        "elapsed_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "params": true,
+        "point": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elapsed_ms",
+        "kind",
+        "ok",
+        "params"
+      ],
+      "type": "object"
+    },
+    "MaaCode": {
+      "description": "Stable error codes shared by core, IPC, and trace records.",
+      "enum": [
+        "InvalidState",
+        "NotConnected",
+        "Busy",
+        "NotFound",
+        "ValidationFailed",
+        "InvalidParams",
+        "Timeout",
+        "DeviceError",
+        "ModelLoadFailed",
+        "ModelDigestMismatch",
+        "ResourceError",
+        "VisionError",
+        "OcrError",
+        "Io",
+        "Internal"
+      ],
+      "type": "string"
+    },
+    "MaaErrorData": {
+      "description": "Serialisable error payload used by IPC errors and `StatusSnapshot.last_error`.",
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "context": true,
+        "maa_code": {
+          "$ref": "#/definitions/MaaCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retriable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "category",
+        "context",
+        "maa_code",
+        "message",
+        "retriable"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Self-contained summary of one run, included in every `trace.query` response.",
+  "properties": {
+    "chain": {
+      "type": "string"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MaaErrorData"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "failed_attempt": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "failed_node": {
+      "description": "Node of the terminal failing trace (null when not failed).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "failed_reason_code": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "finished_at": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "last_action": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ActionRecord"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Action recorded on the last trace that had one."
+    },
+    "last_trace_seq": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "started_at": {
+      "type": "string"
+    },
+    "status": {
+      "description": "`running` | `completed` | `failed` | `stopped`",
+      "type": "string"
+    },
+    "steps": {
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "summary_file": {
+      "description": "Absolute path of `runs/<run_id>/run.json` when available.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "task_id": {
+      "format": "int32",
+      "type": "integer"
+    },
+    "task_type": {
+      "type": "string"
+    },
+    "trace_count": {
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "trace_file": {
+      "description": "Absolute path of `runs/<run_id>/trace.jsonl` when available.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "chain",
+    "run_id",
+    "started_at",
+    "status",
+    "steps",
+    "task_id",
+    "task_type",
+    "trace_count"
+  ],
+  "title": "RunSummary",
+  "type": "object"
+}

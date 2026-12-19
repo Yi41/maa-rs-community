@@ -1,0 +1,14 @@
+//! Vision layer for maa-rs: template matching (OpenCV) and PP-OCRv6 detection/recognition (ONNX Runtime).
+//!
+//! Native dependencies are intentional (see plan §0.1-E): `opencv` is pinned to `=0.102.0`
+//! (system OpenCV 4.x), `ort` to `=2.0.0-rc.15` (bundled ONNX Runtime 1.31.0 binaries).
+
+pub mod ocr;
+pub mod ocr_eval;
+pub mod template;
+
+pub use ocr::{normalize_ocr_text, OcrEngine, OcrFullResult, OcrLine};
+pub use template::{
+    match_template, match_template_ex, ColorRange, MatchMethod, TemplateData, TemplateLibrary,
+    TemplateMatch, TemplateMatchOptions,
+};

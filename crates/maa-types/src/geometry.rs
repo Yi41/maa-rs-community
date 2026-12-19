@@ -1,0 +1,74 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Axis-aligned rectangle in pixels (`[x, y, w, h]` on the wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    /// MAA task files describe `roi` / `specificRect` on a 1280x720 baseline.
+    pub const BASELINE_W: i32 = 1280;
+    pub const BASELINE_H: i32 = 720;
+
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub const fn from_array(a: [i32; 4]) -> Self {
+        Self {
+            x: a[0],
+            y: a[1],
+            w: a[2],
+            h: a[3],
+        }
+    }
+
+    pub const fn to_array(&self) -> [i32; 4] {
+        [self.x, self.y, self.w, self.h]
+    }
+
+    pub fn full(width: i32, height: i32) -> Self {
+        Self::new(0, 0, width, height)
+    }
+
+    /// Scale a rect authored against the 1280x720 baseline to a real frame.
+    pub fn scale_from_baseline(&self, frame_w: i32, frame_h: i32) -> Self {
+        let sx = frame_w as f64 / Self::BASELINE_W as f64;
+        let sy = frame_h as f64 / Self::BASELINE_H as f64;
+        Self {
+            x: (self.x as f64 * sx).round() as i32,
+            y: (self.y as f64 * sy).round() as i32,
+            w: (self.w as f64 * sx).round() as i32,
+            h: (self.h as f64 * sy).round() as i32,
+        }
+    }
+
+    /// Clamp to the frame bounds; returns `None` when the result is empty.
+    pub fn clamp_to(&self, frame_w: i32, frame_h: i32) -> Option<Self> {
+        let x1 = self.x.clamp(0, frame_w);
+        let y1 = self.y.clamp(0, frame_h);
+        let x2 = (self.x + self.w).clamp(0, frame_w);
+        let y2 = (self.y + self.h).clamp(0, frame_h);
+        if x2 <= x1 || y2 <= y1 {
+            None
+        } else {
+            Some(Self::new(x1, y1, x2 - x1, y2 - y1))
+        }
+    }
+
+    pub fn center(&self) -> (f64, f64) {
+        (
+            self.x as f64 + self.w as f64 / 2.0,
+            self.y as f64 + self.h as f64 / 2.0,
+        )
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}

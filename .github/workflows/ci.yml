@@ -1,0 +1,195 @@
+# CI definition for maa-rs (M0).
+#
+# STATUS: definition only — written by the assistant but NOT executed on GitHub Actions in this
+# environment. Treat every job below as "expected to pass, pending first run".
+# NOTE (2026-12-18): Windows was verified on the user's local Win11 machine instead (verify-m0.ps1
+# PASS twice + Tauri 2 GUI acceptance passed); GitHub Actions itself still has no run records.
+#
+# Notes on ONNX Runtime (`ort = =2.0.0-rc.15`, default features incl. `download-binaries`):
+#   * The default `ort-sys` build downloads prebuilt ONNX Runtime 1.31.0 archives from
+#     cdn.pyke.io and links them statically (Windows: `onnxruntime.lib` via MSVC; Linux:
+#     `libonnxruntime.a`). `ort` also copies the runtime dylib next to test binaries.
+#   * Static archives from ort-sys 2.0.0-rc.15 require glibc >= 2.38 / GCC 13 on Linux, so the
+#     Linux job uses `ubuntu-24.04` (glibc 2.39) instead of 22.04. No ORT_LIB_LOCATION override.
+#   * Do NOT copy `config/ort-linux-glibc235.toml` into `.cargo/config.toml` in CI: that file is
+#     only for local Ubuntu 22.04 development machines.
+#   * Windows (`windows-latest`, MSVC) is expected to link the downloaded static lib out of the
+#     box; `cargo run -p xtask -- ocr-eval` then verifies ONNX Runtime actually executes.
+#   * Windows `ort-sys` copies `DirectML.dll` / `onnxruntime*.dll` next to build/test binaries.
+#     Concurrent readers can cause copy `os error 32` (file in use). On Win11 the fix is enabling
+#     Windows Developer Mode (`AllowDevelopmentWithoutDevLicense=1`), which makes `ort-sys`
+#     v2.0.0-rc.15 use `symlink_file` for the copied DLLs; however on Win11 subsequent builds can
+#     then hit `remove_file(&out_path).unwrap()` `OS error 5` on those symlinks. The stable
+#     workaround (Win11 verified) is to remove the two symlinks `target/debug/DirectML.dll` and
+#     `target/debug/examples/DirectML.dll` and pre-place real DirectML.dll copies (18,527,776
+#     bytes from `%LOCALAPPDATA%\ort.pyke.io\dfbin\...`); `scripts/windows/ort-directml-guard.ps1`
+#     does this before every verify script build. If a runner cannot do that, set
+#     `CARGO_BUILD_JOBS=1` for the Windows job or delete only `target/debug/build/ort-sys` and
+#     retry once. Keep `CARGO_BUILD_JOBS=4` for normal builds, and never delete the whole target.
+#     See docs/acceptance/windows-m0-checklist.md §1.1/§4.
+#   * Expected download hosts: crates.io/static.crates.io and cdn.pyke.io must be reachable.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  linux:
+    name: linux (ubuntu-24.04, ort default static)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies (OpenCV, libclang)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopencv-dev libclang-dev clang
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Prepare environment and pinned upstream snapshots
+        run: |
+          git config --global core.autocrlf false
+          echo "ORT_LIB_LOCATION=${ORT_LIB_LOCATION:-<unset>} ORT_PREFER_DYNAMIC_LINK=${ORT_PREFER_DYNAMIC_LINK:-<unset>}"
+          mkdir -p vendor
+          git clone --filter=blob:none --no-checkout https://github.com/MaaAssistantArknights/MaaAssistantArknights vendor/MaaAssistantArknights
+          git -C vendor/MaaAssistantArknights checkout bf524a20b2c1028940f9fa00aeb46e11de65bde9 -- resource
+          git clone https://github.com/MaaAssistantArknights/MaaTestSet vendor/MaaTestSet
+          git -C vendor/MaaTestSet checkout dfb2238c3882a396026d9963e0b5c6fcc6c858c4
+          test -f vendor/MaaAssistantArknights/resource/PaddleOCR/rec/inference.onnx
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Schemas in sync
+        run: cargo run -p xtask -- schemas --check
+
+      - name: Resource validation
+        run: cargo run -p xtask -- validate-resource --json > validation-report.json
+
+      - name: OCR evaluation (PP-OCRv6, >= 98%)
+        run: cargo run -p xtask -- ocr-eval
+
+  windows:
+    name: windows (windows-latest, ort default static)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # Full-parallel cargo builds can crash rustc with 0xc0000005 on Windows (read-after-link);
+      # verified locally on Win11 with -j 4. See docs/acceptance/windows-m0-checklist.md.
+      # If ort-sys hits DirectML copy os error 32 or symlink remove OS error 5, pre-place real
+      # DirectML.dll copies (ort-directml-guard.ps1) or enable Developer Mode; fallback lower this
+      # to "1" for the Windows job; never delete the whole target directory.
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install LLVM and OpenCV (bindgen needs libclang; maa-vision links opencv_world)
+        run: |
+          choco install -y llvm opencv
+          $opencv = "C:\tools\opencv\build"
+          if (-not (Test-Path $opencv)) { throw "opencv not found at $opencv after choco install" }
+          $lib = Get-ChildItem (Join-Path $opencv "x64\vc16\lib") -Filter "opencv_world*.lib" | Select-Object -First 1
+          if (-not $lib) { throw "opencv_world*.lib not found under $opencv\x64\vc16\lib" }
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "OPENCV_INCLUDE_PATHS=$opencv\include" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "OPENCV_LINK_PATHS=$opencv\x64\vc16\lib" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "OPENCV_LINK_LIBS=$($lib.BaseName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$opencv\x64\vc16\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          Write-Host "using $($lib.BaseName) from $opencv"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Prepare environment and pinned upstream snapshots
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          if ($env:ORT_LIB_LOCATION) { Write-Host "unexpected ORT_LIB_LOCATION=$env:ORT_LIB_LOCATION" }
+          if (Test-Path .cargo/config.toml) { throw ".cargo/config.toml must not be committed (Linux 22.04 local workaround only)" }
+          New-Item -ItemType Directory -Force -Path vendor | Out-Null
+          git clone --filter=blob:none --no-checkout https://github.com/MaaAssistantArknights/MaaAssistantArknights vendor/MaaAssistantArknights
+          git -C vendor/MaaAssistantArknights checkout bf524a20b2c1028940f9fa00aeb46e11de65bde9 -- resource
+          git clone https://github.com/MaaAssistantArknights/MaaTestSet vendor/MaaTestSet
+          git -C vendor/MaaTestSet checkout dfb2238c3882a396026d9963e0b5c6fcc6c858c4
+          if (-not (Test-Path vendor/MaaAssistantArknights/resource/PaddleOCR/rec/inference.onnx)) { throw "resource snapshot missing" }
+          $keysHash = (Get-FileHash vendor/MaaAssistantArknights/resource/PaddleOCR/rec/keys.txt -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($keysHash -ne "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d") { throw "keys.txt SHA-256 mismatch ($keysHash): CRLF pollution or wrong snapshot" }
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build (downloads + statically links ONNX Runtime 1.31.0 via ort-sys)
+        run: cargo build --workspace
+
+      - name: Test (includes maa-desktop-core discovery/token/ping/reconnect tests)
+        run: cargo test --workspace
+
+      - name: Schemas in sync
+        run: cargo run -p xtask -- schemas --check
+
+      - name: Resource validation
+        run: |
+          cargo run -p xtask -- validate-resource --json > validation-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: OCR evaluation (proves ONNX Runtime executes on Windows)
+        run: cargo run -p xtask -- ocr-eval
+
+  desktop-windows:
+    name: desktop shell (windows-latest, Tauri 2 + WebView2 compile)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            apps/desktop/src-tauri -> target
+
+      - name: Desktop core tests (no GUI / no WebView2 needed)
+        run: cargo test -p maa-desktop-core
+
+      - name: Build Tauri 2 desktop shell (debug; WebView2 via windows-latest runtime/SDK)
+        working-directory: apps/desktop/src-tauri
+        run: cargo build
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: maa-desktop-windows-debug
+          path: |
+            apps/desktop/src-tauri/target/debug/maa-desktop.exe
+          if-no-files-found: warn

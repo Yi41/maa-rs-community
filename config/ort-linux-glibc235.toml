@@ -1,0 +1,8 @@
+# Local Linux build configuration (see docs/development.md):
+# ONNX Runtime is linked dynamically against a runtime >= 1.31.0. The prebuilt *static*
+# libraries bundled by ort-sys 2.0.0-rc.15 require a newer glibc/libstdc++ than Ubuntu 22.04
+# provides, so we link against an ONNX Runtime 1.31.x shared library instead.
+[env]
+ORT_LIB_LOCATION = { value = "vendor/onnxruntime/lib", relative = true }
+ORT_PREFER_DYNAMIC_LINK = "1"
+LD_LIBRARY_PATH = { value = "vendor/onnxruntime/lib", relative = true }

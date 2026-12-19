@@ -1,0 +1,220 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ConnectionStatus": {
+      "properties": {
+        "address": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "config": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "device": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DeviceInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "description": "`disconnected` | `connecting` | `connected` | `error`",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "CoreState": {
+      "enum": [
+        "idle",
+        "connecting",
+        "connected",
+        "running",
+        "paused",
+        "error"
+      ],
+      "type": "string"
+    },
+    "CurrentRun": {
+      "properties": {
+        "node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "task_type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "paused",
+        "run_id",
+        "task_id",
+        "task_type"
+      ],
+      "type": "object"
+    },
+    "DeviceInfo": {
+      "properties": {
+        "height": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "height",
+        "width"
+      ],
+      "type": "object"
+    },
+    "MaaCode": {
+      "description": "Stable error codes shared by core, IPC, and trace records.",
+      "enum": [
+        "InvalidState",
+        "NotConnected",
+        "Busy",
+        "NotFound",
+        "ValidationFailed",
+        "InvalidParams",
+        "Timeout",
+        "DeviceError",
+        "ModelLoadFailed",
+        "ModelDigestMismatch",
+        "ResourceError",
+        "VisionError",
+        "OcrError",
+        "Io",
+        "Internal"
+      ],
+      "type": "string"
+    },
+    "MaaErrorData": {
+      "description": "Serialisable error payload used by IPC errors and `StatusSnapshot.last_error`.",
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "context": true,
+        "maa_code": {
+          "$ref": "#/definitions/MaaCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retriable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "category",
+        "context",
+        "maa_code",
+        "message",
+        "retriable"
+      ],
+      "type": "object"
+    },
+    "TaskEntry": {
+      "properties": {
+        "params": true,
+        "state": {
+          "description": "`pending` | `running` | `done` | `failed` | `stopped`",
+          "type": "string"
+        },
+        "task_id": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "task_type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "params",
+        "state",
+        "task_id",
+        "task_type"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "connection": {
+      "$ref": "#/definitions/ConnectionStatus"
+    },
+    "current_run": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/CurrentRun"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "last_error": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MaaErrorData"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "queue": {
+      "items": {
+        "$ref": "#/definitions/TaskEntry"
+      },
+      "type": "array"
+    },
+    "seq": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "state": {
+      "$ref": "#/definitions/CoreState"
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "connection",
+    "queue",
+    "seq",
+    "state",
+    "version"
+  ],
+  "title": "StatusSnapshot",
+  "type": "object"
+}

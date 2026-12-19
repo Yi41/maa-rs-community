@@ -1,0 +1,57 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "EventKind": {
+      "enum": [
+        "state.changed",
+        "connection.changed",
+        "run.started",
+        "run.finished",
+        "task.started",
+        "task.finished",
+        "task.paused",
+        "task.resumed",
+        "node.entered",
+        "node.trace",
+        "log"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Envelope of every structured event pushed over IPC (`event` notification).",
+  "properties": {
+    "data": true,
+    "kind": {
+      "$ref": "#/definitions/EventKind"
+    },
+    "run_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "seq": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "task_id": {
+      "format": "int32",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "ts": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "data",
+    "kind",
+    "seq",
+    "ts"
+  ],
+  "title": "EventEnvelope",
+  "type": "object"
+}

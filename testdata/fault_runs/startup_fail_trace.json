@@ -1,0 +1,546 @@
+{
+  "query": {
+    "limit": 200,
+    "run_id": "run-1797616431228-01"
+  },
+  "run_summary": {
+    "chain": "StartUp",
+    "error": {
+      "category": "device",
+      "context": null,
+      "maa_code": "DeviceError",
+      "message": "action `ClickSelf` failed: mock click failure",
+      "retriable": true
+    },
+    "failed_attempt": 1,
+    "failed_node": "NextNode",
+    "failed_reason_code": "action_failed",
+    "finished_at": "2026-12-18T17:53:53.626Z",
+    "last_action": {
+      "elapsed_ms": 0.035033999999999996,
+      "error": "mock click failure",
+      "kind": "ClickSelf",
+      "ok": false,
+      "params": {
+        "frame": [
+          1280,
+          720
+        ],
+        "rect": [
+          600,
+          300,
+          36,
+          24
+        ],
+        "target": "self"
+      },
+      "point": [
+        618.0,
+        312.0
+      ]
+    },
+    "last_trace_seq": 6,
+    "reason": "action_failed",
+    "run_id": "run-1797616431228-01",
+    "started_at": "2026-12-18T17:53:51.228Z",
+    "status": "failed",
+    "steps": 6,
+    "summary_file": "/tmp/.tmpvoWofA/runs/run-1797616431228-01/run.json",
+    "task_id": 1,
+    "task_type": "StartUp",
+    "trace_count": 6,
+    "trace_file": "/tmp/.tmpvoWofA/runs/run-1797616431228-01/trace.jsonl"
+  },
+  "schema_version": 1,
+  "traces": [
+    {
+      "action": null,
+      "attempt": 1,
+      "chain": "StartUp",
+      "decision": {
+        "candidates": [
+          {
+            "index": 0,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "StartAtHome"
+          }
+        ],
+        "next": null,
+        "outcome": "unmatched",
+        "reason": "template `b.png` best score 0.0595 < threshold 0.9900",
+        "reason_code": "score_below_threshold"
+      },
+      "frame_id": "f1",
+      "node": "StartAtHome",
+      "observation": {
+        "algorithm": "MatchTemplate",
+        "elapsed_ms": 93.941778,
+        "params": {
+          "bestTemplate": "b.png",
+          "explicitTemplateField": true,
+          "method": "Ccoeff",
+          "methods": [
+            "Ccoeff"
+          ],
+          "templates": [
+            "b.png"
+          ],
+          "thresholds": [
+            0.99
+          ]
+        },
+        "result": {
+          "alternatives": [
+            {
+              "matched": false,
+              "name": "b.png",
+              "score": 0.059468433260917664
+            }
+          ],
+          "error": null,
+          "matched": false,
+          "ocr": null,
+          "rect": {
+            "h": 24,
+            "w": 36,
+            "x": 593,
+            "y": 410
+          },
+          "score": 0.059468433260917664,
+          "threshold": 0.99
+        },
+        "roi": null
+      },
+      "run_id": "run-1797616431228-01",
+      "seq": 1,
+      "task_id": 1,
+      "task_type": "StartUp",
+      "ts": "2026-12-18T17:53:51.750Z"
+    },
+    {
+      "action": null,
+      "attempt": 1,
+      "chain": "StartUp",
+      "decision": {
+        "candidates": [
+          {
+            "index": 0,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "StartAtHome"
+          },
+          {
+            "index": 1,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "StartWithSanity"
+          }
+        ],
+        "next": null,
+        "outcome": "unmatched",
+        "reason": "template `b.png` best score 0.0595 < threshold 0.9900",
+        "reason_code": "score_below_threshold"
+      },
+      "frame_id": "f1",
+      "node": "StartWithSanity",
+      "observation": {
+        "algorithm": "MatchTemplate",
+        "elapsed_ms": 91.26885,
+        "params": {
+          "bestTemplate": "b.png",
+          "explicitTemplateField": true,
+          "method": "Ccoeff",
+          "methods": [
+            "Ccoeff"
+          ],
+          "templates": [
+            "b.png"
+          ],
+          "thresholds": [
+            0.99
+          ]
+        },
+        "result": {
+          "alternatives": [
+            {
+              "matched": false,
+              "name": "b.png",
+              "score": 0.059468433260917664
+            }
+          ],
+          "error": null,
+          "matched": false,
+          "ocr": null,
+          "rect": {
+            "h": 24,
+            "w": 36,
+            "x": 593,
+            "y": 410
+          },
+          "score": 0.059468433260917664,
+          "threshold": 0.99
+        },
+        "roi": null
+      },
+      "run_id": "run-1797616431228-01",
+      "seq": 2,
+      "task_id": 1,
+      "task_type": "StartUp",
+      "ts": "2026-12-18T17:53:51.842Z"
+    },
+    {
+      "action": null,
+      "attempt": 1,
+      "chain": "StartUp",
+      "decision": {
+        "candidates": [
+          {
+            "index": 0,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "StartAtHome"
+          },
+          {
+            "index": 1,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "StartWithSanity"
+          },
+          {
+            "index": 2,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "SwitchTheme@ToggleSettingsMenu"
+          }
+        ],
+        "next": null,
+        "outcome": "unmatched",
+        "reason": "template `b.png` best score 0.0595 < threshold 0.9900",
+        "reason_code": "score_below_threshold"
+      },
+      "frame_id": "f1",
+      "node": "SwitchTheme@ToggleSettingsMenu",
+      "observation": {
+        "algorithm": "MatchTemplate",
+        "elapsed_ms": 91.89126999999999,
+        "params": {
+          "bestTemplate": "b.png",
+          "explicitTemplateField": true,
+          "method": "Ccoeff",
+          "methods": [
+            "Ccoeff"
+          ],
+          "templates": [
+            "b.png"
+          ],
+          "thresholds": [
+            0.99
+          ]
+        },
+        "result": {
+          "alternatives": [
+            {
+              "matched": false,
+              "name": "b.png",
+              "score": 0.059468433260917664
+            }
+          ],
+          "error": null,
+          "matched": false,
+          "ocr": null,
+          "rect": {
+            "h": 24,
+            "w": 36,
+            "x": 593,
+            "y": 410
+          },
+          "score": 0.059468433260917664,
+          "threshold": 0.99
+        },
+        "roi": null
+      },
+      "run_id": "run-1797616431228-01",
+      "seq": 3,
+      "task_id": 1,
+      "task_type": "StartUp",
+      "ts": "2026-12-18T17:53:51.935Z"
+    },
+    {
+      "action": {
+        "elapsed_ms": 0.034864,
+        "error": null,
+        "kind": "ClickSelf",
+        "ok": true,
+        "params": {
+          "frame": [
+            1280,
+            720
+          ],
+          "rect": [
+            600,
+            300,
+            36,
+            24
+          ],
+          "target": "self"
+        },
+        "point": [
+          618.0,
+          312.0
+        ]
+      },
+      "attempt": 1,
+      "chain": "StartUp",
+      "decision": {
+        "candidates": [
+          {
+            "index": 0,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "StartAtHome"
+          },
+          {
+            "index": 1,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "StartWithSanity"
+          },
+          {
+            "index": 2,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "SwitchTheme@ToggleSettingsMenu"
+          },
+          {
+            "index": 3,
+            "matched": true,
+            "reason": "matched",
+            "score": 0.9999995827674866,
+            "target": "StartUpBegin"
+          }
+        ],
+        "next": "MissingCheck",
+        "outcome": "matched",
+        "reason": "node `StartUpBegin` matched (template `a.png` score 1.0000 threshold 0.9000) on attempt 1; action `ClickSelf` ok; next candidates [\"MissingCheck\", \"NextNode\"]",
+        "reason_code": "matched"
+      },
+      "frame_id": "f1",
+      "node": "StartUpBegin",
+      "observation": {
+        "algorithm": "MatchTemplate",
+        "elapsed_ms": 97.47040799999999,
+        "params": {
+          "bestTemplate": "a.png",
+          "explicitTemplateField": true,
+          "method": "Ccoeff",
+          "methods": [
+            "Ccoeff"
+          ],
+          "templates": [
+            "a.png"
+          ],
+          "thresholds": [
+            0.9
+          ]
+        },
+        "result": {
+          "alternatives": [
+            {
+              "matched": true,
+              "name": "a.png",
+              "score": 0.9999995827674866
+            }
+          ],
+          "error": null,
+          "matched": true,
+          "ocr": null,
+          "rect": {
+            "h": 24,
+            "w": 36,
+            "x": 600,
+            "y": 300
+          },
+          "score": 0.9999995827674866,
+          "threshold": 0.9
+        },
+        "roi": null
+      },
+      "run_id": "run-1797616431228-01",
+      "seq": 4,
+      "task_id": 1,
+      "task_type": "StartUp",
+      "ts": "2026-12-18T17:53:52.033Z"
+    },
+    {
+      "action": null,
+      "attempt": 1,
+      "chain": "StartUp",
+      "decision": {
+        "candidates": [
+          {
+            "index": 0,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "MissingCheck"
+          }
+        ],
+        "next": null,
+        "outcome": "unmatched",
+        "reason": "template `b.png` best score 0.0595 < threshold 0.9900",
+        "reason_code": "score_below_threshold"
+      },
+      "frame_id": "f2",
+      "node": "MissingCheck",
+      "observation": {
+        "algorithm": "MatchTemplate",
+        "elapsed_ms": 95.685254,
+        "params": {
+          "bestTemplate": "b.png",
+          "explicitTemplateField": true,
+          "method": "Ccoeff",
+          "methods": [
+            "Ccoeff"
+          ],
+          "templates": [
+            "b.png"
+          ],
+          "thresholds": [
+            0.99
+          ]
+        },
+        "result": {
+          "alternatives": [
+            {
+              "matched": false,
+              "name": "b.png",
+              "score": 0.059468433260917664
+            }
+          ],
+          "error": null,
+          "matched": false,
+          "ocr": null,
+          "rect": {
+            "h": 24,
+            "w": 36,
+            "x": 593,
+            "y": 410
+          },
+          "score": 0.059468433260917664,
+          "threshold": 0.99
+        },
+        "roi": null
+      },
+      "run_id": "run-1797616431228-01",
+      "seq": 5,
+      "task_id": 1,
+      "task_type": "StartUp",
+      "ts": "2026-12-18T17:53:53.532Z"
+    },
+    {
+      "action": {
+        "elapsed_ms": 0.035033999999999996,
+        "error": "mock click failure",
+        "kind": "ClickSelf",
+        "ok": false,
+        "params": {
+          "frame": [
+            1280,
+            720
+          ],
+          "rect": [
+            600,
+            300,
+            36,
+            24
+          ],
+          "target": "self"
+        },
+        "point": [
+          618.0,
+          312.0
+        ]
+      },
+      "attempt": 1,
+      "chain": "StartUp",
+      "decision": {
+        "candidates": [
+          {
+            "index": 0,
+            "matched": false,
+            "reason": "score_below_threshold",
+            "score": 0.059468433260917664,
+            "target": "MissingCheck"
+          },
+          {
+            "index": 1,
+            "matched": true,
+            "reason": "matched",
+            "score": 0.9999995827674866,
+            "target": "NextNode"
+          }
+        ],
+        "next": null,
+        "outcome": "error",
+        "reason": "action `ClickSelf` failed: mock click failure",
+        "reason_code": "action_failed"
+      },
+      "frame_id": "f2",
+      "node": "NextNode",
+      "observation": {
+        "algorithm": "MatchTemplate",
+        "elapsed_ms": 91.82842099999999,
+        "params": {
+          "bestTemplate": "a.png",
+          "explicitTemplateField": true,
+          "method": "Ccoeff",
+          "methods": [
+            "Ccoeff"
+          ],
+          "templates": [
+            "a.png"
+          ],
+          "thresholds": [
+            0.9
+          ]
+        },
+        "result": {
+          "alternatives": [
+            {
+              "matched": true,
+              "name": "a.png",
+              "score": 0.9999995827674866
+            }
+          ],
+          "error": null,
+          "matched": true,
+          "ocr": null,
+          "rect": {
+            "h": 24,
+            "w": 36,
+            "x": 600,
+            "y": 300
+          },
+          "score": 0.9999995827674866,
+          "threshold": 0.9
+        },
+        "roi": null
+      },
+      "run_id": "run-1797616431228-01",
+      "seq": 6,
+      "task_id": 1,
+      "task_type": "StartUp",
+      "ts": "2026-12-18T17:53:53.625Z"
+    }
+  ]
+}

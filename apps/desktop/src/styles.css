@@ -1,0 +1,93 @@
+:root {
+  color-scheme: dark;
+  --bg: #14161a;
+  --panel: #1c1f26;
+  --line: #2c313c;
+  --text: #e6e9ef;
+  --muted: #8b93a3;
+  --ok: #3ecf8e;
+  --warn: #f5a524;
+  --err: #f31260;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.brand { font-weight: 700; font-size: 16px; white-space: nowrap; }
+.brand .tag { font-weight: 400; font-size: 12px; color: var(--muted); margin-left: 6px; }
+
+.statusbar {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.statusbar #phase { color: var(--text); }
+.statusbar .sep { color: #4a5160; }
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(62, 207, 142, 0.7); }
+.dot.warn { background: var(--warn); }
+.dot.err { background: var(--err); }
+
+button {
+  background: #262b36;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+button:hover { background: #303646; }
+
+.placeholder { padding: 28px 28px; max-width: 880px; }
+.placeholder h1 { font-size: 20px; margin: 0 0 12px; }
+.placeholder p, .placeholder li { color: var(--muted); line-height: 1.7; }
+.placeholder code { color: #a5d6ff; }
+
+.error-box, .raw-box {
+  margin-top: 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.error-box summary { color: var(--err); cursor: pointer; }
+.raw-box summary { color: var(--muted); cursor: pointer; }
+pre {
+  margin: 10px 0 0;
+  padding: 10px;
+  background: #0f1115;
+  border-radius: 6px;
+  overflow: auto;
+  max-height: 320px;
+  font-size: 12px;
+  color: #c9d1d9;
+}

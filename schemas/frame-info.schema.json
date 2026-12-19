@@ -1,0 +1,88 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Public reference returned by `core.screenshot`, `frame.get` and stored in frame metadata.",
+  "properties": {
+    "bytes_base64": {
+      "description": "Optional base64 PNG bytes, only when `frame.get` is called with `delivery: \"base64\"`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "capture_ms": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "captured_at": {
+      "type": "string"
+    },
+    "crop_path": {
+      "description": "Cropped PNG absolute path when `roi` was requested.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "frame_id": {
+      "type": "string"
+    },
+    "height": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "metadata_path": {
+      "description": "Sidecar metadata JSON absolute path (`<frame_id>.json`).",
+      "type": "string"
+    },
+    "original_path": {
+      "description": "Original full-frame PNG absolute path.",
+      "type": "string"
+    },
+    "path": {
+      "description": "Absolute path of the image to inspect: the crop PNG when `roi` was requested, otherwise the original frame PNG.",
+      "type": "string"
+    },
+    "roi": {
+      "description": "Crop rectangle in **actual frame pixels** (`[x, y, w, h]`), when cropped.",
+      "items": {
+        "format": "int32",
+        "type": "integer"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "source_frame_id": {
+      "description": "Original frame id this image was derived from (equals `frame_id` for originals).",
+      "type": "string"
+    },
+    "width": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "captured_at",
+    "frame_id",
+    "height",
+    "metadata_path",
+    "original_path",
+    "path",
+    "run_id",
+    "source_frame_id",
+    "width"
+  ],
+  "title": "FrameInfo",
+  "type": "object"
+}

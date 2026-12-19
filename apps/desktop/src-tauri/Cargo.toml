@@ -18,3 +18,4 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 maa-desktop-core = { path = "../../../crates/maa-desktop-core" }
 serde_json = "1"
+tokio = { version = "1", features = ["time"] }

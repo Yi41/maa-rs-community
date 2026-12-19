@@ -1,7 +1,7 @@
 # M1-A4 验收报告：控制语义与降级（无 GUI）
 
 - 日期：2026-12-19
-- 状态：**云端实现与自动化验证完成；Win11 真机验证待用户执行 `scripts\\windows\\verify-m1-a4.ps1`**（不声称真机通过；脚本已同步云端，等待 Win11 回传）
+- 状态：**Win11 真机验证 PASS（2026-12-19 本地 `artifacts\\windows-m1-a4\\summary.json`，20 checks；见 `docs/acceptance/m1-a-report.md` §4）**
 - 工具链：rustc 1.100.1 / cargo 1.100.1（云端 Linux，系统 OpenCV 4.5.4，ONNX Runtime 1.31.0 动态链接）
 - 关联：`docs/m1-kickoff.md` §5.2、`docs/protocol.md` §4.2/§5、`docs/acceptance/windows-m0-checklist.md`、`scripts/windows/verify-m1-a4.ps1`
 

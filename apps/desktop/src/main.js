@@ -1,80 +1,684 @@
-// M0 shell frontend: polls `daemon_status` (backend performs real JSON-RPC) every 2 s.
+// M1 minimal GUI controller: attaches to maad through Tauri commands only.
+// Token stays in the Rust backend; this script only sees JSON-RPC results and stream frames.
 const invoke = window.__TAURI__?.core?.invoke;
 
 const $ = (id) => document.getElementById(id);
-let timer = null;
-let inFlight = false;
+const esc = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
 
-function setDot(cls) {
-  $("dot").className = "dot " + cls;
+const MAX_TRACES = 300;
+const MAX_LOGS = 500;
+const MAX_EVENTS = 300;
+
+const state = {
+  daemon: null,
+  status: null,
+  tasks: [],
+  catalog: [],
+  traces: [],
+  logs: [],
+  events: [],
+  maxLogSeq: 0,
+  seenLogs: new Set(),
+  seenTraces: new Set(),
+  seenEvents: new Set(),
+  selectedTraceSeq: null,
+  lastEvent: null,
+  lastPid: null,
+  busy: false,
+  pageError: "",
+  stream: { connected: false, last_error: null },
+  pollingDaemon: false,
+  pollingCore: false,
+  pollingStream: false,
+  corePollScheduled: false,
+  timers: [],
+  tab: "events",
+};
+
+function fmtTime(ts) {
+  if (!ts) return "--:--:--";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return String(ts).slice(11, 19) || String(ts);
+  return d.toLocaleTimeString("zh-CN", { hour12: false });
 }
 
-function render(s) {
-  $("raw-json").textContent = JSON.stringify(s, null, 2);
-  if (s.connected) {
-    setDot("ok");
+function fmtNum(n, digits = 1) {
+  return typeof n === "number" && Number.isFinite(n) ? n.toFixed(digits) : "";
+}
+
+function renderError() {
+  const errs = [];
+  if (state.pageError) errs.push(state.pageError);
+  const le = state.status?.last_error;
+  if (le) {
+    errs.push(`[${le.maa_code || "Error"}${le.retriable ? " · 可重试" : ""}] ${le.message || ""}`);
+  }
+  if (!state.daemon?.connected && state.daemon?.last_error) {
+    errs.push(`daemon: ${state.daemon.last_error}`);
+  }
+  const box = $("error-banner");
+  if (!errs.length) {
+    box.hidden = true;
+    $("error-text").textContent = "";
+  } else {
+    box.hidden = false;
+    $("error-text").textContent = errs.join("  |  ");
+  }
+}
+
+function renderStreamPill() {
+  const pill = $("stream-pill");
+  let cls = "warn";
+  let text = "事件流 重连中";
+  if (!state.daemon?.connected) {
+    cls = "warn";
+    text = "事件流 等待 daemon";
+  } else if (state.stream.connected) {
+    cls = "ok";
+    text = "事件流 已连接";
+  }
+  pill.className = `pill ${cls}`;
+  pill.textContent = text;
+  pill.title = state.stream.last_error ? `events.subscribe: ${state.stream.last_error}` : "events.subscribe 推送流已连接";
+}
+
+function renderTop() {
+  const d = state.daemon;
+  if (!d) {
+    $("dot").className = "dot warn";
+    $("phase").textContent = "探测中…";
+    $("daemon-version").textContent = "daemon —";
+    $("resource-info").textContent = "resource —";
+    $("resource-info").title = "";
+    renderStreamPill();
+    return;
+  }
+  if (d.connected) {
+    $("dot").className = "dot ok";
     $("phase").textContent = "已连接";
-    const ver = s.daemon_version || "?";
-    const proto = s.protocol_version != null ? ` (协议 v${s.protocol_version})` : "";
-    $("daemon-version").textContent = `daemon ${ver}${proto} · pid ${s.pid ?? "?"}`;
-    const r = s.resource || {};
+    const proto = d.protocol_version != null ? ` (协议 v${d.protocol_version})` : "";
+    $("daemon-version").textContent = `daemon ${d.daemon_version || "?"}${proto} · pid ${d.pid ?? "?"}`;
+    const r = d.resource || {};
     const ocr = r.ocr || {};
     const ocrText = ocr.rec_version ? ` · OCR ${ocr.rec_version}` : "";
-    $("resource-info").textContent =
+    const text =
       `resource ${r.client_variant ?? "?"} · ${r.node_count ?? "?"} 节点 / ${r.template_count ?? "?"} 模板` +
       (r.warnings != null ? ` · ${r.warnings} 警告` : "") +
       ocrText;
-    $("error-box").hidden = true;
-  } else if (s.phase === "no_discovery") {
-    setDot("warn");
+    $("resource-info").textContent = text;
+    $("resource-info").title = text;
+  } else if (d.phase === "no_discovery") {
+    $("dot").className = "dot warn";
     $("phase").textContent = "daemon 未运行";
     $("daemon-version").textContent = "等待启动 maad…";
     $("resource-info").textContent = "每 2 秒自动探测发现文件";
-    showError(s.last_error);
+    $("resource-info").title = "";
   } else {
-    setDot("err");
+    $("dot").className = "dot err";
     $("phase").textContent = "daemon 不可达";
-    $("daemon-version").textContent = `pid ${s.pid ?? "?"} · ${s.ws_url ?? ""}`;
+    $("daemon-version").textContent = `pid ${d.pid ?? "?"} · ${d.ws_url ?? ""}`;
     $("resource-info").textContent = "等待 daemon 重启并自动重连…";
-    showError(s.last_error);
+    $("resource-info").title = "";
+  }
+  renderStreamPill();
+}
+
+const STATE_LABELS = {
+  idle: "空闲",
+  connecting: "连接中",
+  connected: "已连接",
+  running: "运行中",
+  paused: "已暂停",
+  error: "错误",
+};
+
+function renderCore() {
+  const st = state.status?.state || "unknown";
+  const badge = $("core-state");
+  badge.textContent = st === "unknown" ? "—" : `${STATE_LABELS[st] || st} · ${st}`;
+  badge.className = `state-badge ${st}`;
+
+  const conn = state.status?.connection;
+  if (conn) {
+    const dev = conn.device ? ` · ${conn.device.width}×${conn.device.height}` : "";
+    const addr = conn.address ? ` · ${conn.address}` : "";
+    $("conn-info").textContent = `${conn.state}${dev}${addr}`;
+    $("conn-info").title = `${conn.state}${addr}`;
+  } else {
+    $("conn-info").textContent = "—";
+  }
+
+  const run = state.status?.current_run;
+  $("current-run").textContent = run ? `#${run.task_id} ${run.task_type} · ${run.run_id}` : "—";
+  $("current-run").title = run ? run.run_id : "";
+  $("current-node").textContent = run ? `${run.paused ? "⏸ " : ""}${run.node || "…"}` : "—";
+  $("current-node").title = $("current-node").textContent;
+  $("last-event").textContent = state.lastEvent ? `#${state.lastEvent.seq} ${state.lastEvent.kind}` : "—";
+
+  renderError();
+  updateButtons();
+}
+
+function updateButtons() {
+  const daemonOk = !!state.daemon?.connected;
+  const st = state.status?.state || "unknown";
+  const busy = state.busy;
+  const hasPending = state.tasks.some((t) => t.state === "pending");
+
+  $("btn-connect").disabled = !daemonOk || busy || ["connected", "connecting", "running", "paused"].includes(st);
+  $("btn-disconnect").disabled = !daemonOk || busy || st === "idle" || st === "unknown";
+  $("btn-add-startup").disabled = !daemonOk || busy || ["connecting", "running", "paused"].includes(st);
+  $("btn-refresh-queue").disabled = !daemonOk || busy;
+  $("btn-start").disabled = !daemonOk || busy || st !== "connected" || !hasPending;
+  $("btn-pause").disabled = !daemonOk || busy || st !== "running";
+  $("btn-resume").disabled = !daemonOk || busy || st !== "paused";
+  $("btn-stop").disabled = !daemonOk || busy || !["running", "paused"].includes(st);
+}
+
+function renderCatalog() {
+  const el = $("catalog-list");
+  if (!state.daemon?.connected) {
+    el.className = "catalog-list muted";
+    el.textContent = "等待 daemon…";
+    return;
+  }
+  if (!state.catalog.length) {
+    el.className = "catalog-list muted";
+    el.textContent = "catalog 为空";
+    return;
+  }
+  el.className = "catalog-list";
+  el.innerHTML = state.catalog
+    .map((entry) => {
+      const impl = entry.implemented
+        ? `<span class="impl">已实现</span>`
+        : `<span class="unimpl">未实现（不可启动）</span>`;
+      return `<div class="catalog-item"><span><b>${esc(entry.type)}</b> <span class="muted small">${esc(entry.display_name || "")}</span></span>${impl}</div>`;
+    })
+    .join("");
+}
+
+function renderQueue() {
+  const list = $("task-queue");
+  $("queue-count").textContent = state.tasks.length ? `${state.tasks.length} 项` : "";
+  if (!state.tasks.length) {
+    list.innerHTML = `<li class="queue-empty">队列为空（点击“添加 StartUp 到队列”）</li>`;
+    updateButtons();
+    return;
+  }
+  const canEdit = !["connecting", "running", "paused"].includes(state.status?.state || "unknown") && !state.busy;
+  list.innerHTML = state.tasks
+    .map((t) => {
+      const params = t.params ? JSON.stringify(t.params) : "{}";
+      const remove =
+        t.state === "pending"
+          ? `<button data-remove="${t.task_id}" ${canEdit ? "" : "disabled"}>移除</button>`
+          : "";
+      return `<li class="queue-item">
+        <div class="main">
+          <div><b>#${t.task_id} ${esc(t.task_type)}</b> <span class="muted small">${esc(t.state)}</span></div>
+          <div class="meta">${esc(params)}</div>
+        </div>${remove}
+      </li>`;
+    })
+    .join("");
+  updateButtons();
+}
+
+function renderTraceDetail() {
+  const el = $("trace-detail");
+  const trace = state.traces.find((t) => t.seq === state.selectedTraceSeq);
+  if (!trace) {
+    el.textContent = "点击上方任意一行查看完整 trace";
+    return;
+  }
+  el.textContent = JSON.stringify(trace, null, 2);
+}
+
+function renderTraces() {
+  const wrap = $("trace-wrap");
+  const tbody = $("trace-body");
+  const nearBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 48;
+  const prevScroll = wrap.scrollTop;
+  $("trace-count").textContent = `${state.traces.length} 条`;
+  if (!state.traces.length) {
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="7">暂无 NodeTrace（运行 StartUp 后显示）</td></tr>`;
+  } else {
+    tbody.innerHTML = state.traces
+      .map((t) => {
+        const d = t.decision || {};
+        const a = t.action;
+        const obs = t.observation || {};
+        const outcome = d.outcome || "—";
+        const actionText = a ? `${a.kind}${a.ok ? " ✓" : " ✗"}` : "—";
+        const cls = [];
+        if (t.seq === state.selectedTraceSeq) cls.push("selected");
+        if (outcome === "error" || (a && a.ok === false)) cls.push("error");
+        else if (outcome === "matched") cls.push("matched");
+        else if (outcome === "unmatched") cls.push("unmatched");
+        const elapsed = fmtNum(obs.elapsed_ms);
+        return `<tr data-seq="${t.seq}" class="${cls.join(" ")}">
+          <td>${t.seq}</td>
+          <td title="${esc(t.node)}">${esc(t.node)}</td>
+          <td>${t.attempt ?? ""}</td>
+          <td>${esc(outcome)}</td>
+          <td title="${esc(d.reason_code)}">${esc(d.reason_code || "")}</td>
+          <td title="${esc(actionText)}">${esc(actionText)}</td>
+          <td>${elapsed ? `${elapsed} ms` : ""}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+  if (nearBottom) wrap.scrollTop = wrap.scrollHeight;
+  else wrap.scrollTop = prevScroll;
+  renderTraceDetail();
+}
+
+function summarizeEvent(ev) {
+  const d = ev.data || {};
+  switch (ev.kind) {
+    case "state.changed":
+      return `state=${d.state ?? "?"}${d.previous ? ` (previous=${d.previous})` : ""}`;
+    case "connection.changed":
+      return `state=${d.state ?? "?"} connected=${d.connected ?? "?"}${d.address ? ` addr=${d.address}` : ""}`;
+    case "run.started":
+      return `run_id=${d.run_id ?? ev.run_id ?? "?"} task_type=${d.task_type ?? ""}`;
+    case "run.finished": {
+      let s = `status=${d.status ?? "?"} steps=${d.steps ?? "?"} trace_count=${d.trace_count ?? "?"}`;
+      if (d.failed_node) s += ` failed_node=${d.failed_node}`;
+      if (d.failed_reason_code) s += ` failed_reason_code=${d.failed_reason_code}`;
+      if (d.error?.message) s += ` error=${d.error.message}`;
+      return s;
+    }
+    case "node.trace":
+      return `node=${d.node ?? "?"} attempt=${d.attempt ?? "?"} ${d.decision?.outcome ?? "?"}/${d.decision?.reason_code ?? "?"}` +
+        (d.action ? ` action=${d.action.kind} ok=${d.action.ok}` : "");
+    case "task.started":
+      return `task_id=${d.task_id ?? ev.task_id ?? "?"} run_id=${d.run_id ?? ev.run_id ?? "?"}`;
+    case "task.paused":
+    case "task.resumed":
+      return `run_id=${d.run_id ?? "?"} node=${d.node ?? "?"}`;
+    case "task.finished":
+      return `task_id=${d.task_id ?? ev.task_id ?? "?"} run_id=${d.run_id ?? ev.run_id ?? "?"} status=${d.status ?? "?"}`;
+    default:
+      return JSON.stringify(d).slice(0, 180);
   }
 }
 
-function showError(msg) {
-  if (!msg) {
-    $("error-box").hidden = true;
-    return;
+function renderEvents() {
+  const el = $("events-view");
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+  const prevScroll = el.scrollTop;
+  $("event-count").textContent = state.events.length ? `(${state.events.length})` : "";
+  if (!state.events.length) {
+    el.innerHTML = `<div class="stream-empty">等待结构化事件（state.changed / run.finished / node.trace …）</div>`;
+  } else {
+    el.innerHTML = state.events
+      .map((ev) => {
+        return `<div class="stream-line"><span class="ts">${fmtTime(ev.ts)}</span> <span class="kind">#${ev.seq} ${esc(ev.kind)}</span> ${esc(summarizeEvent(ev))}</div>`;
+      })
+      .join("");
   }
-  $("error-box").hidden = false;
-  $("error-text").textContent = msg;
+  if (nearBottom) el.scrollTop = el.scrollHeight;
+  else el.scrollTop = prevScroll;
 }
 
-async function poll() {
-  if (inFlight) return;
-  if (!invoke) {
-    setDot("err");
-    $("phase").textContent = "不在 Tauri 运行时中";
-    return;
+function renderLogs() {
+  const el = $("logs-view");
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+  const prevScroll = el.scrollTop;
+  $("log-count").textContent = state.logs.length ? `(${state.logs.length})` : "";
+  if (!state.logs.length) {
+    el.innerHTML = `<div class="stream-empty">暂无可显示日志</div>`;
+  } else {
+    el.innerHTML = state.logs
+      .map((rec) => {
+        const lvl = String(rec.level || "info").toLowerCase();
+        return `<div class="stream-line level-${esc(lvl)}"><span class="ts">${fmtTime(rec.ts)}</span> #${rec.seq} [${esc(lvl)}] ${esc(rec.target)} ${esc(rec.message)}</div>`;
+      })
+      .join("");
   }
-  inFlight = true;
+  if (nearBottom) el.scrollTop = el.scrollHeight;
+  else el.scrollTop = prevScroll;
+}
+
+async function rpc(method, params = {}) {
+  if (!invoke) throw new Error("不在 Tauri 运行时中");
+  return await invoke("rpc_call_proxy", { method, params });
+}
+
+async function safeRpc(method, params = {}) {
+  if (!invoke) return null;
   try {
-    const s = await invoke("daemon_status");
-    render(s);
+    return await rpc(method, params);
   } catch (e) {
-    setDot("err");
-    $("phase").textContent = "调用后端失败";
-    showError(String(e));
-  } finally {
-    inFlight = false;
+    console.warn(`rpc ${method} failed`, e);
+    return null;
   }
+}
+
+function setBusy(busy) {
+  state.busy = busy;
+  renderCore();
+  renderQueue();
+}
+
+async function action(method, params = {}, after) {
+  if (state.busy) return;
+  state.busy = true;
+  state.pageError = "";
+  renderCore();
+  renderQueue();
+  try {
+    const result = await rpc(method, params);
+    if (after) await after(result);
+  } catch (e) {
+    state.pageError = `${method} 失败: ${String(e)}`;
+  } finally {
+    state.busy = false;
+    await pollCoreNow();
+    renderCore();
+    renderQueue();
+  }
+}
+
+function addTrace(trace) {
+  if (!trace || trace.seq == null) return;
+  if (state.seenTraces.has(trace.seq)) return;
+  state.seenTraces.add(trace.seq);
+  state.traces.push(trace);
+  state.traces.sort((a, b) => a.seq - b.seq);
+  if (state.traces.length > MAX_TRACES) state.traces.splice(0, state.traces.length - MAX_TRACES);
+  renderTraces();
+}
+
+function mergeTraces(list) {
+  let changed = false;
+  for (const t of list) {
+    if (!t || t.seq == null || state.seenTraces.has(t.seq)) continue;
+    state.seenTraces.add(t.seq);
+    state.traces.push(t);
+    changed = true;
+  }
+  if (!changed) return;
+  state.traces.sort((a, b) => a.seq - b.seq);
+  if (state.traces.length > MAX_TRACES) state.traces.splice(0, state.traces.length - MAX_TRACES);
+  renderTraces();
+}
+
+function addLog(rec) {
+  if (!rec || rec.seq == null) return false;
+  if (state.seenLogs.has(rec.seq)) return false;
+  state.seenLogs.add(rec.seq);
+  state.maxLogSeq = Math.max(state.maxLogSeq, rec.seq);
+  state.logs.push(rec);
+  return true;
+}
+
+function mergeLogs(list) {
+  let changed = false;
+  for (const rec of list) changed = addLog(rec) || changed;
+  if (!changed) return;
+  state.logs.sort((a, b) => a.seq - b.seq);
+  if (state.logs.length > MAX_LOGS) state.logs.splice(0, state.logs.length - MAX_LOGS);
+  renderLogs();
+}
+
+function handleEvent(ev) {
+  if (!ev || ev.seq == null) return;
+  const key = `${ev.kind}:${ev.seq}`;
+  if (state.seenEvents.has(key)) return;
+  state.seenEvents.add(key);
+  state.events.push(ev);
+  if (state.events.length > MAX_EVENTS) state.events.splice(0, state.events.length - MAX_EVENTS);
+  state.lastEvent = ev;
+  renderEvents();
+  renderCore();
+  if (ev.kind === "node.trace" && ev.data && ev.data.seq != null) addTrace(ev.data);
+  if (["state.changed", "connection.changed", "run.finished", "task.started", "task.finished", "task.paused", "task.resumed"].includes(ev.kind)) {
+    scheduleCorePoll();
+  }
+  if (ev.kind === "run.finished") {
+    setTimeout(async () => {
+      const traces = await safeRpc("trace.last", { limit: 150 });
+      if (Array.isArray(traces)) mergeTraces(traces);
+    }, 350);
+  }
+}
+
+function scheduleCorePoll() {
+  if (state.corePollScheduled) return;
+  state.corePollScheduled = true;
+  setTimeout(async () => {
+    state.corePollScheduled = false;
+    await pollCoreNow();
+  }, 120);
+}
+
+function resetCoreData() {
+  state.status = null;
+  state.tasks = [];
+  state.traces = [];
+  state.logs = [];
+  state.events = [];
+  state.maxLogSeq = 0;
+  state.seenLogs = new Set();
+  state.seenTraces = new Set();
+  state.seenEvents = new Set();
+  state.selectedTraceSeq = null;
+  state.lastEvent = null;
+  renderTraces();
+  renderLogs();
+  renderEvents();
+  renderQueue();
+  renderCore();
+}
+
+async function loadCoreAll() {
+  const [st, tasks, catalog, logs, traces] = await Promise.all([
+    safeRpc("core.status", {}),
+    safeRpc("task.list", {}),
+    safeRpc("task.catalog", {}),
+    safeRpc("log.query", { limit: 1000 }),
+    safeRpc("trace.last", { limit: 150 }),
+  ]);
+  if (st) state.status = st;
+  if (Array.isArray(tasks)) state.tasks = tasks;
+  if (Array.isArray(catalog)) state.catalog = catalog;
+  if (Array.isArray(logs)) mergeLogs(logs);
+  if (Array.isArray(traces)) mergeTraces(traces);
+  renderCatalog();
+  renderQueue();
+  renderCore();
+  renderTraces();
+  renderLogs();
+  renderEvents();
+}
+
+async function pollDaemon(force = false) {
+  if (!invoke || state.pollingDaemon) return;
+  state.pollingDaemon = true;
+  try {
+    const d = await invoke("daemon_status");
+    state.daemon = d;
+    renderTop();
+    if (d.connected) {
+      const pid = d.pid ?? null;
+      if (state.lastPid != null && pid !== state.lastPid) resetCoreData();
+      const firstAttach = state.lastPid === null;
+      state.lastPid = pid;
+      if (force || firstAttach) await loadCoreAll();
+      renderStreamPill();
+    } else {
+      state.status = null;
+      renderCatalog();
+      renderCore();
+    }
+  } catch (e) {
+    state.daemon = { phase: "unreachable", connected: false, last_error: String(e) };
+    state.status = null;
+    renderTop();
+    renderCore();
+  } finally {
+    state.pollingDaemon = false;
+  }
+}
+
+async function pollCoreNow() {
+  if (!invoke || state.pollingCore) return;
+  if (!state.daemon?.connected) {
+    renderCore();
+    return;
+  }
+  state.pollingCore = true;
+  try {
+    const prevRun = state.status?.current_run?.run_id || null;
+    const st = await safeRpc("core.status", {});
+    if (st) state.status = st;
+    const tasks = await safeRpc("task.list", {});
+    if (Array.isArray(tasks)) state.tasks = tasks;
+    const logs = await safeRpc("log.query", { since_seq: state.maxLogSeq, limit: 200 });
+    if (Array.isArray(logs) && logs.length) mergeLogs(logs);
+    const runNow = st?.current_run?.run_id || null;
+    if (prevRun !== runNow) {
+      const traces = await safeRpc("trace.last", { limit: 150 });
+      if (Array.isArray(traces)) mergeTraces(traces);
+    }
+    renderCore();
+    renderQueue();
+  } finally {
+    state.pollingCore = false;
+  }
+}
+
+async function pollStream() {
+  if (!invoke || state.pollingStream) return;
+  state.pollingStream = true;
+  try {
+    const d = await invoke("stream_drain");
+    if (d) {
+      const changed = d.connected !== state.stream.connected || (d.last_error || null) !== (state.stream.last_error || null);
+      state.stream = { connected: !!d.connected, last_error: d.last_error || null };
+      if (Array.isArray(d.items)) {
+        for (const frame of d.items) {
+          if (frame.method === "event") handleEvent(frame.params);
+          else if (frame.method === "log") {
+            if (addLog(frame.params)) {
+              state.logs.sort((a, b) => a.seq - b.seq);
+              if (state.logs.length > MAX_LOGS) state.logs.splice(0, state.logs.length - MAX_LOGS);
+              renderLogs();
+            }
+          }
+        }
+      }
+      if (changed) renderStreamPill();
+    }
+  } catch (e) {
+    state.stream = { connected: false, last_error: String(e) };
+    renderStreamPill();
+  } finally {
+    state.pollingStream = false;
+  }
+}
+
+function saveInputs() {
+  try {
+    localStorage.setItem("maa.adbPath", $("adb-path").value.trim());
+    localStorage.setItem("maa.serial", $("serial").value.trim());
+    localStorage.setItem("maa.touchMode", $("touch-mode").value);
+  } catch (_) {
+    // ignore storage failure
+  }
+}
+
+function initInputs() {
+  try {
+    $("adb-path").value = localStorage.getItem("maa.adbPath") || "D:\\MuMuPlayer\\nx_main\\adb.exe";
+    $("serial").value = localStorage.getItem("maa.serial") || "127.0.0.1:16384";
+    $("touch-mode").value = localStorage.getItem("maa.touchMode") || "auto";
+  } catch (_) {
+    $("adb-path").value = "D:\\MuMuPlayer\\nx_main\\adb.exe";
+    $("serial").value = "127.0.0.1:16384";
+    $("touch-mode").value = "auto";
+  }
+}
+
+function bindEvents() {
+  $("refresh").addEventListener("click", async () => {
+    state.pageError = "";
+    await pollDaemon(true);
+    await pollCoreNow();
+    $("refresh").title = `最近刷新 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+  });
+  $("btn-connect").addEventListener("click", () => {
+    saveInputs();
+    const params = {
+      adb_path: $("adb-path").value.trim(),
+      serial: $("serial").value.trim(),
+      touch_mode: $("touch-mode").value,
+    };
+    action("core.connect", params, async () => {
+      await pollDaemon(false);
+      await loadCoreAll();
+    });
+  });
+  $("btn-disconnect").addEventListener("click", () => action("core.disconnect", {}));
+  $("btn-add-startup").addEventListener("click", () =>
+    action("task.append", { type: "StartUp", params: { start_game_enabled: false } })
+  );
+  $("btn-refresh-queue").addEventListener("click", () => pollCoreNow());
+  $("btn-start").addEventListener("click", () => action("task.start", {}));
+  $("btn-pause").addEventListener("click", () => action("task.pause", {}));
+  $("btn-resume").addEventListener("click", () => action("task.resume", {}));
+  $("btn-stop").addEventListener("click", () => action("task.stop", {}));
+
+  $("task-queue").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-remove]");
+    if (!btn || btn.disabled) return;
+    const taskId = Number(btn.dataset.remove);
+    action("task.remove", { task_id: taskId });
+  });
+
+  $("trace-body").addEventListener("click", (e) => {
+    const tr = e.target.closest("tr[data-seq]");
+    if (!tr) return;
+    state.selectedTraceSeq = Number(tr.dataset.seq);
+    renderTraces();
+  });
+
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.tab = btn.dataset.tab;
+      document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
+      $("events-view").hidden = state.tab !== "events";
+      $("logs-view").hidden = state.tab !== "logs";
+    });
+  });
 }
 
 window.addEventListener("DOMContentLoaded", () => {
-  $("refresh").addEventListener("click", () => poll());
-  poll();
-  timer = setInterval(poll, 2000);
+  initInputs();
+  bindEvents();
+  renderTraces();
+  renderLogs();
+  renderEvents();
+  renderCatalog();
+  renderQueue();
+  renderCore();
+  renderTop();
+
+  if (!invoke) {
+    state.pageError = "不在 Tauri 运行时中（请使用 cargo tauri dev 或 maa-desktop.exe）";
+    renderCore();
+    return;
+  }
+  pollDaemon(true);
+  state.timers.push(setInterval(() => pollDaemon(false), 2000));
+  state.timers.push(setInterval(() => pollCoreNow(), 1000));
+  state.timers.push(setInterval(() => pollStream(), 300));
 });
 
 window.addEventListener("beforeunload", () => {
-  if (timer) clearInterval(timer);
+  for (const timer of state.timers) clearInterval(timer);
 });

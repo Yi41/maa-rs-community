@@ -386,3 +386,98 @@ pub async fn rpc_call_proxy_at(path: &Path, method: &str, params: Value) -> Resu
 pub async fn rpc_call_proxy(method: &str, params: Value) -> Result<Value, String> {
     rpc_call_proxy_at(&discovery_path(), method, params).await
 }
+
+/// Opens a dedicated WebSocket, sends `events.subscribe` with `since_seq` replay, and forwards
+/// every pushed `event` / `log` notification frame to `on_notification` until the daemon closes
+/// the stream or an error occurs. Returns the subscribe acknowledgement when the stream ends.
+///
+/// The bearer token is only read from the discovery file inside this function and is never
+/// exported to callers or forwarded frames.
+pub async fn follow_events_at<F>(
+    path: &Path,
+    since_seq: u64,
+    logs: bool,
+    mut on_notification: F,
+) -> Result<Value, String>
+where
+    F: FnMut(Value),
+{
+    let disc = DiscoveryFile::read(path)?;
+    let mut req = disc
+        .ws_url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| format!("bad url {}: {e}", disc.ws_url))?;
+    if !disc.token.is_empty() {
+        let header = format!("Bearer {}", disc.token)
+            .parse()
+            .map_err(|e| format!("bad token header: {e}"))?;
+        req.headers_mut().insert("Authorization", header);
+    }
+    let (mut ws, _) =
+        match tokio::time::timeout(RPC_TIMEOUT, tokio_tungstenite::connect_async(req)).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+                let status = resp.status();
+                if status == StatusCode::UNAUTHORIZED {
+                    return Err(
+                        "unauthorized (HTTP 401): daemon token 不匹配或已失效（daemon 可能已重启）"
+                            .to_string(),
+                    );
+                }
+                return Err(format!("events stream handshake failed: HTTP {status}"));
+            }
+            Ok(Err(e)) => return Err(format!("connect events stream {}: {e}", disc.ws_url)),
+            Err(_) => return Err("events stream connect timed out".to_string()),
+        };
+    let params = json!({"since_seq": since_seq, "logs": logs});
+    let request =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "events.subscribe", "params": params});
+    ws.send(Message::Text(request.to_string()))
+        .await
+        .map_err(|e| format!("send events.subscribe: {e}"))?;
+
+    let mut ack: Option<Value> = None;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let v: Value = serde_json::from_str(text.as_str())
+                    .map_err(|e| format!("invalid stream json: {e}"))?;
+                if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
+                    if method == "event" || method == "log" {
+                        on_notification(v);
+                    }
+                    continue;
+                }
+                if v.get("id") == Some(&json!(1)) {
+                    if let Some(err) = v.get("error") {
+                        let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
+                        let message = err
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("subscription error");
+                        return Err(format!("events.subscribe error {code}: {message}"));
+                    }
+                    let result = v.get("result").cloned().unwrap_or(Value::Null);
+                    let subscribed = result
+                        .get("subscribed")
+                        .and_then(|s| s.as_bool())
+                        .unwrap_or(false);
+                    if !subscribed {
+                        return Err(format!(
+                            "events.subscribe acknowledgement missing subscribed=true: {result}"
+                        ));
+                    }
+                    ack = Some(result);
+                }
+            }
+            Some(Ok(Message::Ping(p))) => {
+                let _ = ws.send(Message::Pong(p)).await;
+            }
+            Some(Ok(Message::Close(_))) | None => break,
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(format!("events stream error: {e}")),
+        }
+    }
+    ack.ok_or_else(|| "connection closed before events.subscribe acknowledgement".to_string())
+}

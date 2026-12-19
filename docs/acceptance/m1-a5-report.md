@@ -1,7 +1,7 @@
 # M1-A5 验收报告：`maa` CLI 全子命令 + AI 可读性预演
 
 - 日期：2026-12-19
-- 状态：**云端实现与自动化验证完成；Win11 真机验证待用户执行 `scripts\\windows\\verify-m1-a5.ps1`**（不声称真机通过）
+- 状态：**Win11 真机验证 PASS（2026-12-19 本地 `artifacts\\windows-m1-a5\\summary.json`，27 checks，method_count=27；见 `docs/acceptance/m1-a-report.md` §4）**
 - 工具链：rustc 1.100.1 / cargo 1.100.1（云端 Linux，系统 OpenCV 4.5.4，ONNX Runtime 1.31.0 动态链接）
 - 关联：`docs/protocol.md` §7、`docs/acceptance/m1-ai-trace-qa.md`、`docs/acceptance/m1-a-report-template.md` §0、`testdata/fault_runs/startup_fail_trace.json`、`scripts/windows/verify-m1-a5.ps1`
 

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "M0 shell capability: window + custom invoke commands only",
+  "description": "M1 minimal shell capability: window + custom invoke commands only",
   "windows": ["main"],
   "permissions": ["core:default"]
 }

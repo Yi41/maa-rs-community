@@ -8,10 +8,12 @@
 
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
 use maa_desktop_core::{
-    daemon_status_at, discovery_path, rpc_call, rpc_call_proxy_at, DiscoveryFile, RpcErrorKind,
+    daemon_status_at, discovery_path, follow_events_at, rpc_call, rpc_call_proxy_at, DiscoveryFile,
+    RpcErrorKind,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -118,9 +120,11 @@ async fn handle_connection(stream: tokio::net::TcpStream, expected_token: String
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         // Emit an unrelated notification first to verify the client ignores non-matching ids.
-        let note =
-            json!({"jsonrpc": "2.0", "method": "event", "params": {"kind": "state.changed"}});
-        let _ = sink.send(Message::Text(note.to_string())).await;
+        if method != "events.subscribe" {
+            let note =
+                json!({"jsonrpc": "2.0", "method": "event", "params": {"kind": "state.changed"}});
+            let _ = sink.send(Message::Text(note.to_string())).await;
+        }
         let resp = match method {
             "system.ping" => json!({
                 "jsonrpc": "2.0", "id": id,
@@ -152,6 +156,43 @@ async fn handle_connection(stream: tokio::net::TcpStream, expected_token: String
                 json!({"jsonrpc": "2.0", "id": id, "result": {"state": "idle", "version": version}})
             }
             "daemon.shutdown" => json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}),
+            "events.subscribe" => {
+                let since = req
+                    .pointer("/params/since_seq")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let logs = req
+                    .pointer("/params/logs/level")
+                    .and_then(|v| v.as_str())
+                    .map(|_| true)
+                    .or_else(|| req.pointer("/params/logs").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
+                let ack = json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {
+                        "subscribed": true,
+                        "replay_from": since,
+                        "replay_count": 2,
+                        "logs": logs,
+                        "log_min_level_rank": 2
+                    }
+                });
+                if sink.send(Message::Text(ack.to_string())).await.is_err() {
+                    break;
+                }
+                let ev = json!({
+                    "jsonrpc": "2.0", "method": "event",
+                    "params": {"seq": since + 1, "kind": "state.changed", "data": {"state": "connected"}}
+                });
+                let lg = json!({
+                    "jsonrpc": "2.0", "method": "log",
+                    "params": {"seq": 9, "level": "info", "target": "mock", "message": "hello"}
+                });
+                let _ = sink.send(Message::Text(ev.to_string())).await;
+                let _ = sink.send(Message::Text(lg.to_string())).await;
+                let _ = sink.send(Message::Close(None)).await;
+                break;
+            }
             other => json!({
                 "jsonrpc": "2.0", "id": id,
                 "error": {"code": -32601, "message": format!("method not found: {other}")}
@@ -373,4 +414,40 @@ async fn daemon_restart_reconnects_through_new_discovery_file() {
     assert_eq!(status["version"], "0.1.1-second");
 
     second.stop().await;
+}
+
+#[tokio::test]
+async fn event_stream_forwards_ack_events_and_logs_with_since_seq_replay() {
+    let daemon = MockDaemon::start(5303, "0.1.0-mock", "token-stream").await;
+    let tmp = TempDiscovery::new("stream");
+    tmp.write(&daemon.discovery());
+
+    let frames = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = frames.clone();
+    let ack = follow_events_at(tmp.path(), 7, true, move |frame| {
+        sink.lock().unwrap().push(frame);
+    })
+    .await
+    .expect("event stream should subscribe and drain");
+
+    assert_eq!(ack["subscribed"], true);
+    assert_eq!(ack["replay_from"], 7);
+    assert_eq!(ack["logs"], true);
+
+    {
+        let frames = frames.lock().unwrap();
+        assert_eq!(frames.len(), 2, "one event + one log notification");
+        assert_eq!(frames[0]["method"], "event");
+        assert_eq!(frames[0]["params"]["kind"], "state.changed");
+        assert_eq!(frames[0]["params"]["seq"], 8);
+        assert_eq!(frames[1]["method"], "log");
+        assert_eq!(frames[1]["params"]["message"], "hello");
+        assert!(
+            !serde_json::to_string(&*frames)
+                .unwrap()
+                .contains("token-stream"),
+            "stream payload must never expose the discovery token"
+        );
+    }
+    daemon.stop().await;
 }

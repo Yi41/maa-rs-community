@@ -3,12 +3,12 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>MAA · Rust 控制台 (M0 外壳)</title>
+    <title>MAA · Rust 控制台 (M1 最小闭环)</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <header class="topbar">
-      <div class="brand">MAA <span class="tag">Rust · M0 外壳</span></div>
+      <div class="brand">MAA <span class="tag">Rust · M1 最小闭环</span></div>
       <div class="statusbar" id="statusbar">
         <span class="dot" id="dot"></span>
         <span id="phase">连接中…</span>
@@ -17,25 +17,106 @@
         <span class="sep">·</span>
         <span id="resource-info">resource —</span>
       </div>
-      <button id="refresh" title="立即重新探测 daemon">刷新</button>
+      <span id="stream-pill" class="pill warn" title="events.subscribe 推送流状态">事件流 连接中</span>
+      <button id="refresh" title="重新探测 daemon 并刷新队列/日志/trace">刷新</button>
     </header>
 
-    <main class="placeholder">
-      <h1>M0：GUI 外壳</h1>
-      <p>本页只验证 <b>真实 JSON-RPC</b> 附加外部 <code>maad</code> daemon 与状态栏展示。</p>
-      <ul>
-        <li>字段来源：<code>system.ping</code>（daemon 版本 / 协议版本）+ <code>resource.info</code>（resource 根目录 / variant / 节点数 / 模板数 / OCR 版本）。</li>
-        <li>每 2 秒重新读取发现文件并探测；daemon 重启（新端口 / 新 token / 新 pid）后自动重连。</li>
-        <li>M1 将在此加入：任务选择、开始 / 停止、实时日志、结构化事件与 NodeTrace 面板。</li>
-      </ul>
-      <details id="error-box" class="error-box" hidden>
-        <summary>诊断信息</summary>
-        <pre id="error-text"></pre>
-      </details>
-      <details class="raw-box">
-        <summary>最近一次 RPC 结果（原始 JSON）</summary>
-        <pre id="raw-json">{}</pre>
-      </details>
+    <div id="error-banner" class="error-banner" hidden>
+      <b>错误</b>
+      <span id="error-text"></span>
+    </div>
+
+    <main class="workspace">
+      <aside class="sidebar">
+        <section class="card">
+          <h2>设备连接</h2>
+          <label class="field">
+            <span>ADB 路径</span>
+            <input id="adb-path" type="text" spellcheck="false" placeholder="adb 或 D:\MuMuPlayer\nx_main\adb.exe" />
+          </label>
+          <label class="field">
+            <span>序列号 / 地址</span>
+            <input id="serial" type="text" spellcheck="false" placeholder="127.0.0.1:16384" />
+          </label>
+          <label class="field">
+            <span>触控模式</span>
+            <select id="touch-mode">
+              <option value="auto">auto（minitouch/maatouch 优先，回退 adb input）</option>
+              <option value="minitouch">minitouch</option>
+              <option value="maatouch">maatouch</option>
+              <option value="adbinput">adbinput</option>
+            </select>
+          </label>
+          <div class="row">
+            <button id="btn-connect" class="primary">连接</button>
+            <button id="btn-disconnect">断开</button>
+          </div>
+          <div class="kv"><span>Core 状态</span><span id="core-state" class="state-badge">—</span></div>
+          <div class="kv"><span>设备连接</span><span id="conn-info">—</span></div>
+        </section>
+
+        <section class="card">
+          <h2>任务选择</h2>
+          <div id="catalog-list" class="catalog-list muted">等待 daemon…</div>
+          <div class="row">
+            <button id="btn-add-startup" class="primary">添加 StartUp 到队列</button>
+            <button id="btn-refresh-queue">刷新队列</button>
+          </div>
+          <h3>任务队列 <span id="queue-count" class="muted"></span></h3>
+          <ul id="task-queue" class="queue"></ul>
+        </section>
+
+        <section class="card">
+          <h2>运行控制</h2>
+          <div class="row controls">
+            <button id="btn-start" class="primary">开始</button>
+            <button id="btn-pause">暂停</button>
+            <button id="btn-resume">恢复</button>
+            <button id="btn-stop" class="danger">停止</button>
+          </div>
+          <div class="kv"><span>当前运行</span><span id="current-run">—</span></div>
+          <div class="kv"><span>当前节点</span><span id="current-node">—</span></div>
+          <div class="kv"><span>最近事件</span><span id="last-event">—</span></div>
+        </section>
+      </aside>
+
+      <section class="content">
+        <section class="panel trace-panel">
+          <div class="panel-head">
+            <h2>NodeTrace 简要面板</h2>
+            <span id="trace-count" class="muted">0 条</span>
+          </div>
+          <div class="table-wrap" id="trace-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>seq</th>
+                  <th>node</th>
+                  <th>attempt</th>
+                  <th>结果</th>
+                  <th>reason_code</th>
+                  <th>动作</th>
+                  <th>识别耗时</th>
+                </tr>
+              </thead>
+              <tbody id="trace-body"></tbody>
+            </table>
+          </div>
+          <details class="trace-detail">
+            <summary>选中 trace 详情（完整 NodeTrace JSON，供 AI 可读性检查）</summary>
+            <pre id="trace-detail">点击上方任意一行查看完整 trace</pre>
+          </details>
+        </section>
+
+        <section class="panel stream-panel">
+          <div class="tabs">
+            <button class="tab active" data-tab="events">结构化事件 <span id="event-count" class="muted"></span></button>
+            <button class="tab" data-tab="logs">实时日志 <span id="log-count" class="muted"></span></button>
+          </div>
+          <div id="events-view" class="stream-list"></div>
+          <div id="logs-view" class="stream-list" hidden></div>
+        </section>
+      </section>
     </main>
 
     <script src="main.js"></script>

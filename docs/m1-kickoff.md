@@ -1,6 +1,6 @@
 # M1 开工门禁与首批任务拆分（M1-A / M1-B）
 
-- 日期：2026-12-18（2026-12-19 更新）；状态：M0 已关闭；**M1-A 已通过 Win11 真机门禁（A0–A6：A2/A3/A4/A5 脚本 PASS，A6 连续 3 次 StartUp 3/3 completed、trace unsupported/error=0，见 `docs/acceptance/m1-a-report.md`）；M1-B 最小 GUI 闭环已本地实现并方式 B（`maa-desktop.exe`）真机验证 PASS（连接、StartUp 队列/运行、暂停/恢复/停止、NodeTrace/事件/日志），方式 A `cargo tauri dev` 启动验证 PASS（见 `docs/acceptance/m1-b-report.md`）；待补完整 Suite A/B。**
+- 日期：2026-12-18（2026-12-19 更新）；状态：M0 已关闭；**M1-A 已通过 Win11 真机门禁（A0–A6：A2/A3/A4/A5 脚本 PASS，A6 连续 3 次 StartUp 3/3 completed、trace unsupported/error=0，见 `docs/acceptance/m1-a-report.md`）；M1-B 已关闭（最小 GUI 方式 B/方式 A 真机 PASS、基础设置 config.get/patch 真机 PASS、Suite A `m1-b-suite-a.md` 与 Suite B `m1-b-suite-b.md` PASS，见 `docs/acceptance/m1-b-report.md`）；M2 已开始：日常任务覆盖扫描完成（`docs/acceptance/m2-coverage.md`），Award 最小垂直切片 CLI 完整运行 + GUI 勾选/运行/停止真机 PASS（`docs/acceptance/m2-award-slice.md`）。**
 - 关联文档：`docs/acceptance/m0-report.md`（M0 关闭证据）、`docs/acceptance/startup-coverage.md`（A0 机器生成报告）、`docs/acceptance/m1-a-report-template.md`（A6 报告模板）、`docs/architecture.md`（计划 v0.3，§0.1-B/C、§4.3、§6 M1）、`docs/acceptance/windows-m0-checklist.md`（Win11 环境与工具链）。
 
 ## 1. 进入 M1 的门禁
@@ -10,7 +10,7 @@
 | M0 → M1 | 计划 §6 M0 六条验收全部关闭（含 Windows 本机实机自动验证 + Tauri 2 外壳 Win11 实机 A/B/C/D 验收） | **已满足**（2026-12-18，见 `m0-report.md`） |
 | M1-A 开工（不依赖 GUI） | 无需再等任何事项：在云端直接开工 ADB controller、截图/识别链路、StartUp 任务链；每个补丁交付后在 Win11 用 `scripts\windows\verify-m0.ps1` 复核不回归 | **已完成**（A0–A6 全部在 Win11 真机通过） |
 | M1-A → M1-B（接 GUI） | 1280×720 模拟器/设备 + 国服客户端（停在“开始唤醒”界面）上，**不启动 GUI**、仅用 `maa` CLI/daemon 跑通 StartUp 完整链路：① 连续 3 次到达主界面成功；② 每条 `NodeTrace` 通过 schema 且字段齐全；③ `frame.get` 可取帧与 ROI；④ `trace.query`/`trace.jsonl`/`log.query` 一致；⑤ 暂停/恢复/停止与运行中断开 ADB 等控制语义符合 §0.1-B；⑥ 外部 AI 仅凭一次 `trace.query` JSON 回答三问 3/3；结果写入 `docs/acceptance/m1-a-report.md`（先复制 `m1-a-report-template.md`） | **已满足**（2026-12-19，`docs/acceptance/m1-a-report.md`：3/3 StartUp、A4 20 checks、A5 27 checks、AI 3/3） |
-| M1-B 验收 | Suite A（识别链路，预启动且不重启的 daemon、GUI 不关）与 Suite B（进程与降级，§0.1-B 场景表）分别出报告；GUI 最小闭环见 §3 | **进行中**：最小 GUI 方式 B 真机 PASS + 方式 A `cargo tauri dev` 启动 PASS（`docs/acceptance/m1-b-report.md`）；待补 Suite A/B |
+| M1-B 验收 | Suite A（识别链路，预启动且不重启的 daemon、GUI 不关）与 Suite B（进程与降级，§0.1-B 场景表）分别出报告；GUI 最小闭环见 §3 | **已满足（2026-12-19）**：`docs/acceptance/m1-b-report.md`、`m1-b-suite-a.md`、`m1-b-suite-b.md`；基础设置面板（`config.get/patch` 保存回读与错误可见）已实测，`artifacts\windows-m1-b` 目录名已更正 |
 
 **硬约束**：M1-B 门禁通过前不接 GUI 联调；每次任务链改动不得静默忽略未支持字段（必须 `unsupported_*` 或实现并补测试）；Windows 侧结论一律由用户实机回传日志/截图，CI（`.github/workflows/ci.yml`）仍为 definition only；助手无法访问 Win11 本机，按“用户跑并回传日志/截图 → 助手云端改代码出 zip/补丁”协作。
 
@@ -38,7 +38,7 @@
 | M1-A4 | 控制语义与降级（无 GUI 部分） | 按 §5.2 逐项实现/验证：暂停在决策边界生效、停止 2s 内回 connected、运行中 ADB 断开 5s 内 error + run.finished(failed, DeviceError, retriable=true)；用取消令牌/事件通道，禁止 sleep 硬等；空闲断开事件与队列保留；M1 不做自动重连 | `maa-controller` 取消钩子/ADB touch_timeout 4s + `maa-task`/`maa-core` 取消链路 + `crates/maa-core/tests/a4.rs` 6 测试 + `scripts/windows/verify-m1-a4.ps1` + `docs/acceptance/m1-a4-report.md` | **Win11 真机 PASS（2026-12-19 本地 `artifacts\windows-m1-a4\summary.json`，20 checks）**：暂停/恢复、停止 36 ms 回 connected、运行中断开 ADB 1184 ms 内 error + `run.finished(failed, DeviceError, retriable=true)`、空闲断开保留队列均通过；离线 `core_flow` 6、`a4` 6、`maa-controller --lib` 14/15 tests PASS |
 | M1-A5 | `maa` CLI 子命令 + AI 可读性硬标准（预演） | CLI：`connect/disconnect/screenshot`、`task add/list/start/pause/resume/stop`、`events --follow --json`、`trace last/query`、`frame get`、`log query`、`config get/patch`；冻结故障用例 `testdata/fault_runs/startup_fail_trace.json`；按 §5.1 做 AI 三问预演并写 `docs/acceptance/m1-ai-trace-qa.md`；完成后冻结 A6 命令/环境变量/回传清单并更新 `m1-a-report-template.md` | CLI 实现 + 冻结 trace + AI QA 报告 + A6 冻结包 | **Win11 真机 PASS（2026-12-19 本地 `artifacts\windows-m1-a5\summary.json`，27 checks，method_count=27）**：`maa` CLI 全子命令、`events --follow --json`、冻结故障 trace 三问 3/3、隔离 discovery/token 不落盘均通过；离线 `maa-cli` 3 tests、`maa-ipc --test a5` 2 tests PASS |
 | M1-A6 | M1-A 真机联调门禁（Win11 + 模拟器） | A5 云端/Mock 验证通过后才进入；用户在 Win11 用 1280×720 模拟器 + 国服客户端（停在“开始唤醒”界面）执行 A5 冻结的 CLI 路径；采集 `trace.jsonl`、帧、日志、耗时、失败场景（拔 ADB/暂停/停止）；助手据日志修问题直到通过，结果写 `docs/acceptance/m1-a-report.md` | `docs/acceptance/m1-a-report.md`（由模板填写） | **Win11 真机 PASS（2026-12-19，`docs/acceptance/m1-a-report.md`）**：连续 3 次 StartUp 3/3 completed（trace=139/122/122，unique_nodes=21，unsupported=0，error=0，均到主界面大厅）；A4/A5 summary PASS；AI 三问 3/3；门禁结论允许进入 M1-B |
-| M1-B | 最小 Tauri 2 GUI 闭环 | 设备连接、StartUp 队列、开始/暂停/恢复/停止、NodeTrace 简要面板、结构化事件/实时日志 | `apps/desktop/src-tauri/src/main.rs` + 前端 + `docs/acceptance/m1-b-report.md` | **本地真机 PASS（方式 B，2026-12-19）**：`maa-desktop.exe` 完成连接、队列、StartUp completed（122 trace）、暂停/恢复/停止；截图 `artifacts\windows-m2-b\gui-*.png`；主 workspace fmt/clippy/test 全 PASS；方式 A `cargo tauri dev` 启动 PASS；待补完整 Suite A/B |
+| M1-B | 最小 Tauri 2 GUI 闭环 | 设备连接、StartUp 队列、开始/暂停/恢复/停止、NodeTrace 简要面板、结构化事件/实时日志、基础设置 config.get/patch | `apps/desktop/src-tauri/src/main.rs` + 前端 + `docs/acceptance/m1-b-report.md`、`m1-b-suite-a.md`、`m1-b-suite-b.md` | **本地真机 PASS（方式 B + 方式 A，2026-12-19）**：`maa-desktop.exe` 完成连接、队列、StartUp completed（122 trace）、暂停/恢复/停止；设置面板保存/回读/错误可见；关闭 GUI 不中断任务；纯 CLI 等价路径 StartUp completed；截图 `artifacts\windows-m1-b\gui-*.png`；主 workspace fmt/clippy/test 全 PASS |
 
 ### 3.1 A0 扫描已识别并单列的决策（须确认，详见 `docs/acceptance/startup-coverage.md`）
 
@@ -153,3 +153,4 @@ A5 已在云端/Mock 跑通全部测试与冻结故障 trace，A6 所需的最�
 4. **设备尺寸/ABI 差异**：非 1280×720 一律拒绝（不隐式缩放）；ABI 不支持/推送失败自动回退 `adb shell input`；MuMu/雷电/AVD 的端口只写文档不写死。
 5. **Windows 协作**：助手无法访问 Win11；所有真机步骤由用户执行并回传日志/截图，云端只做离线验证与补丁/zip 交付，不声称未跑过的真机/CI 结果。
 6. **不做的事（M1-A 范围外）**：自动重连/守护进程重启策略、多设备并发、冷启动游戏 App（D1）、账号切换（D2）、`FeatureMatch` 等长尾算法、`maa-cabi`、公告语义处理/更新器/多语言/安装包。
+

@@ -1147,16 +1147,44 @@ impl CoreService {
     // ------------------------------------------------------------------ tasks
 
     fn validate_task_params(task_type: &str, params: &Value) -> Result<(), MaaError> {
-        if task_type != "StartUp" {
-            return Err(MaaError::new(
-                MaaCode::InvalidParams,
-                format!("unsupported_capability: task type `{task_type}` is not supported in M1-A (only StartUp)"),
-            )
-            .context(json!({"reason_code": "unsupported_capability", "task_type": task_type})));
-        }
         let obj = params.as_object().ok_or_else(|| {
             MaaError::new(MaaCode::InvalidParams, "task params must be an object")
         })?;
+        match task_type {
+            "Award" => {
+                if !obj.is_empty() {
+                    return Err(MaaError::new(
+                        MaaCode::InvalidParams,
+                        "unsupported_capability: Award M2 slice accepts only an empty params object {}",
+                    )
+                    .context(json!({
+                        "reason_code": "unsupported_capability",
+                        "task_type": "Award",
+                        "supported_params": {},
+                    })));
+                }
+                return Ok(());
+            }
+            "StartUp" => {}
+            "Mission" => {
+                return Err(MaaError::new(
+                    MaaCode::InvalidParams,
+                    "unsupported_capability: task type `Mission` does not exist in tasks.json; use `Award` (AwardBegin/Award) in the M2 slice",
+                )
+                .context(json!({
+                    "reason_code": "unsupported_capability",
+                    "task_type": "Mission",
+                    "alias_of": "Award",
+                })));
+            }
+            _ => {
+                return Err(MaaError::new(
+                    MaaCode::InvalidParams,
+                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award)"),
+                )
+                .context(json!({"reason_code": "unsupported_capability", "task_type": task_type})));
+            }
+        }
         if obj.get("start_game_enabled") != Some(&Value::Bool(false)) {
             return Err(MaaError::new(
                 MaaCode::InvalidParams,
@@ -1340,11 +1368,12 @@ impl CoreService {
             let summary_file = self.artifacts.summary_file_path(&run_id);
             let _ = std::fs::create_dir_all(trace_file.parent().unwrap());
             let _ = std::fs::File::create(&trace_file);
+            let chain = entry.task_type.clone();
             let summary = RunSummary {
                 run_id: run_id.clone(),
                 task_id: entry.task_id,
                 task_type: entry.task_type.clone(),
-                chain: "StartUp".to_string(),
+                chain: chain.clone(),
                 status: "running".to_string(),
                 started_at: now_ts(),
                 finished_at: None,
@@ -1388,7 +1417,7 @@ impl CoreService {
                 "run_id": run_id,
                 "task_id": entry.task_id,
                 "task_type": entry.task_type,
-                "chain": "StartUp",
+                "chain": entry.task_type,
             }),
         );
         self.emit_event(
@@ -1430,7 +1459,7 @@ impl CoreService {
                 error: Some(err.data()),
                 reason: Some("spawn_failed".to_string()),
             };
-            self.finish_run(&run_id, 0, "StartUp", control, outcome);
+            self.finish_run(&run_id, 0, &entry.task_type, control, outcome);
             return Err(err);
         }
         Ok(json!({
@@ -1622,7 +1651,10 @@ impl CoreService {
             max_wall_ms: 0,
             boundary: Some(&boundary),
         };
-        let outcome = maa_task::run_startup(&ctx, &mut on_trace);
+        let outcome = match entry.task_type.as_str() {
+            "Award" => maa_task::run_award(&ctx, &mut on_trace),
+            _ => maa_task::run_startup(&ctx, &mut on_trace),
+        };
         controller.clear_cancel();
         self.finish_run(&run_id, entry.task_id, &entry.task_type, control, outcome);
     }
@@ -1837,7 +1869,7 @@ impl CoreService {
                     run_id: run_id.to_string(),
                     task_id,
                     task_type: task_type.to_string(),
-                    chain: "StartUp".to_string(),
+                    chain: task_type.to_string(),
                     status: "running".to_string(),
                     started_at: finished_at.clone(),
                     finished_at: None,

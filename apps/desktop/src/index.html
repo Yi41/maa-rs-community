@@ -59,7 +59,7 @@
           <h2>任务选择</h2>
           <div id="catalog-list" class="catalog-list muted">等待 daemon…</div>
           <div class="row">
-            <button id="btn-add-startup" class="primary">添加 StartUp 到队列</button>
+            <button id="btn-add-selected" class="primary">添加所选任务到队列</button>
             <button id="btn-refresh-queue">刷新队列</button>
           </div>
           <h3>任务队列 <span id="queue-count" class="muted"></span></h3>
@@ -77,6 +77,42 @@
           <div class="kv"><span>当前运行</span><span id="current-run">—</span></div>
           <div class="kv"><span>当前节点</span><span id="current-node">—</span></div>
           <div class="kv"><span>最近事件</span><span id="last-event">—</span></div>
+        </section>
+
+        <section class="card" id="settings-card">
+          <h2>基础设置 <span class="muted small">config.get / patch</span></h2>
+          <label class="field">
+            <span>ADB 路径（connection.adb_path）</span>
+            <input id="cfg-adb-path" type="text" spellcheck="false" placeholder="D:\MuMuPlayer\nx_main\adb.exe" />
+          </label>
+          <label class="field">
+            <span>序列号 / 地址（connection.address）</span>
+            <input id="cfg-address" type="text" spellcheck="false" placeholder="127.0.0.1:16384" />
+          </label>
+          <label class="field">
+            <span>日志级别（log_level）</span>
+            <select id="cfg-log-level">
+              <option value="trace">trace</option>
+              <option value="debug">debug</option>
+              <option value="info">info</option>
+              <option value="warn">warn</option>
+              <option value="error">error</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>保留帧数（trace.keep_frames，1..512）</span>
+            <input id="cfg-keep-frames" type="number" min="1" max="512" step="1" />
+          </label>
+          <div class="kv"><span>resource variant</span><span id="cfg-variant">—</span></div>
+          <div class="kv"><span>resource root</span><span id="cfg-resource-root">—</span></div>
+          <div class="kv"><span>节点 / 模板</span><span id="cfg-resource-counts">—</span></div>
+          <div class="kv"><span>OCR</span><span id="cfg-ocr">—</span></div>
+          <div class="kv"><span>trace_dir（只读）</span><span id="cfg-trace-dir">—</span></div>
+          <div class="row">
+            <button id="btn-config-refresh">读取配置</button>
+            <button id="btn-config-save" class="primary">保存设置</button>
+          </div>
+          <div id="config-msg" class="settings-msg" hidden></div>
         </section>
       </aside>
 

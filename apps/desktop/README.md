@@ -49,8 +49,8 @@ cargo build
 
 ## 当前状态（如实说明）
 
-- **Win11 本地 M1-B 最小闭环已验证（方式 B：`maa-desktop.exe`）**：真实 daemon + MuMu 12（`127.0.0.1:16384`，1280×720）完成连接、StartUp 队列、开始运行（122 条 NodeTrace 完成）、暂停/恢复/停止、结构化事件与实时日志面板；截图归档在 `artifacts\windows-m2-b\gui-*.png`。详见 `docs/acceptance/m1-b-report.md`。
-- **方式 A 启动已验证**：`cargo tauri dev` 在 Win11 上编译并启动窗口成功（无 daemon 时显示未运行/等待提示，截图 `artifacts\windows-m2-b\gui-00-tauri-dev.png`），但完整 StartUp 链路验证使用的是方式 B。
+- **Win11 本地 M1-B 最小闭环已验证（方式 B：`maa-desktop.exe`）**：真实 daemon + MuMu 12（`127.0.0.1:16384`，1280×720）完成连接、StartUp 队列、开始运行（122 条 NodeTrace 完成）、暂停/恢复/停止、结构化事件与实时日志面板；截图归档在 `artifacts\windows-m1-b\gui-*.png`。详见 `docs/acceptance/m1-b-report.md`。
+- **方式 A 启动已验证**：`cargo tauri dev` 在 Win11 上编译并启动窗口成功（无 daemon 时显示未运行/等待提示，截图 `artifacts\windows-m1-b\gui-00-tauri-dev.png`），但完整 StartUp 链路验证使用的是方式 B。
 - **未完成项**：M1-B 完整 Suite A / Suite B 报告待补齐；基础设置区域（`config.get/patch` 表单）尚未做进 GUI（可用 CLI/RPC 调用）。
 - Windows 构建若遇 `ort-sys` DirectML 符号链接 error 5/32，按 `docs/acceptance/windows-m0-checklist.md` 的 `ort-directml-guard.ps1` 预置真实 `DirectML.dll` 副本，不要删整个 `target`。
 - `icons/icon.ico` / `icons/icon.png` 是为 Windows 可执行文件资源生成的最小占位图标。

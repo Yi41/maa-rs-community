@@ -1445,6 +1445,19 @@ pub fn run_startup(ctx: &EngineContext<'_>, on_trace: &mut dyn FnMut(NodeTrace))
     }
 }
 
+/// M2 vertical slice: runs the `Award` daily task (`AwardBegin` entry).
+/// Starting from the main lobby, `AwardBegin` navigates to the mission page via
+/// `Task-Entry`, claims available rewards and returns. It does not consume sanity.
+pub fn run_award(ctx: &EngineContext<'_>, on_trace: &mut dyn FnMut(NodeTrace)) -> RunOutcome {
+    let opts = ProcessTaskOptions {
+        initial_tasks: vec!["AwardBegin".to_string()],
+        retry_times: 20,
+        task_delay_ms: 500,
+        times_limits: BTreeMap::new(),
+    };
+    run_task_list(ctx, "Award", &opts, on_trace)
+}
+
 /// Runs an upstream-style candidate-list ProcessTask with the supplied initial list/options.
 pub fn run_task_list(
     ctx: &EngineContext<'_>,

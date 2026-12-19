@@ -150,12 +150,22 @@ pub fn scan_startup(
     variant: ClientVariant,
     resource_commit: Option<String>,
 ) -> Result<StartupCoverageReport> {
-    let mut scanner = Scanner::new(nodes);
     let entry_tasks: Vec<String> = if start == "StartUp" {
         STARTUP_ENTRY_TASKS.iter().map(|s| s.to_string()).collect()
     } else {
         vec![start.to_string()]
     };
+    scan_with_entries(nodes, start, entry_tasks, variant, resource_commit)
+}
+
+pub fn scan_with_entries(
+    nodes: &BTreeMap<String, TaskNode>,
+    start: &str,
+    entry_tasks: Vec<String>,
+    variant: ClientVariant,
+    resource_commit: Option<String>,
+) -> Result<StartupCoverageReport> {
+    let mut scanner = Scanner::new(nodes);
     scanner.run(&entry_tasks);
 
     // Resolve dependency raw nodes (inheritance bases) and compute rows.
@@ -329,6 +339,8 @@ struct Scanner<'a> {
     executable: BTreeSet<String>,
     inherited: BTreeSet<String>,
     aliases: BTreeMap<String, BTreeSet<String>>,
+    expanded_memo: HashMap<(String, String), Vec<String>>,
+    expanding_fields: HashSet<(String, String)>,
 }
 
 impl<'a> Scanner<'a> {
@@ -344,6 +356,8 @@ impl<'a> Scanner<'a> {
             executable: BTreeSet::new(),
             inherited: BTreeSet::new(),
             aliases: BTreeMap::new(),
+            expanded_memo: HashMap::new(),
+            expanding_fields: HashSet::new(),
         }
     }
 
@@ -520,7 +534,17 @@ impl<'a> Scanner<'a> {
     }
 
     fn expand_field(&mut self, task: &str, field: &str) -> Vec<String> {
+        let key = (task.to_string(), field.to_string());
+        if let Some(hit) = self.expanded_memo.get(&key) {
+            return hit.clone();
+        }
+        // A `Foo#next` entry inside Foo's own next list (or a cycle across nodes)
+        // would otherwise recurse without bound. Break the cycle conservatively.
+        if !self.expanding_fields.insert(key.clone()) {
+            return Vec::new();
+        }
         let Some(lists) = self.effective_lists(task) else {
+            self.expanding_fields.remove(&key);
             return Vec::new();
         };
         let entries = lists.field(field).clone();
@@ -528,6 +552,8 @@ impl<'a> Scanner<'a> {
         for entry in &entries {
             out.extend(self.expand_expr(entry.trim(), task));
         }
+        self.expanding_fields.remove(&key);
+        self.expanded_memo.insert(key, out.clone());
         out
     }
 
@@ -683,7 +709,27 @@ fn has_explicit_list(node: &TaskNode, field: &str) -> bool {
 }
 
 fn prefix_entry(prefix: &str, entry: &str) -> String {
-    if entry.starts_with('#') {
+    let prefix = prefix.strip_suffix('@').unwrap_or(prefix);
+    if prefix.is_empty() {
+        return entry.to_string();
+    }
+    // Mirror upstream `append_prefix`: if any `@`-separated prefix segment already
+    // equals this prefix, keep the entry unchanged. Without this, a template such
+    // as `Recruit@RecruitBegin` re-prefixes entries already qualified with
+    // `Recruit@...` and the closure grows without bound.
+    let mut has_same_prefix = false;
+    let mut l = 0usize;
+    while let Some(rel) = entry[l..].find('@') {
+        let r = l + rel;
+        if &entry[l..r] == prefix {
+            has_same_prefix = true;
+            break;
+        }
+        l = r + 1;
+    }
+    if has_same_prefix {
+        entry.to_string()
+    } else if entry.starts_with('#') {
         format!("{prefix}{entry}")
     } else {
         format!("{prefix}@{entry}")
@@ -786,11 +832,19 @@ fn present_field_keys(node: &TaskNode) -> Vec<String> {
 
 pub fn is_doc_field(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    if lower == "doc" || lower.contains("_doc") || key.ends_with("Doc") {
+    if lower == "doc"
+        || lower == "docs"
+        || lower.contains("_doc")
+        || key.ends_with("Doc")
+        || key.ends_with("Docs")
+    {
         return true;
     }
     if let Some(rest) = lower.strip_prefix("doc") {
-        return rest.chars().all(|c| c.is_ascii_digit());
+        if rest == "s" {
+            return true;
+        }
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
     }
     false
 }

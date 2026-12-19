@@ -116,12 +116,25 @@ fn catalog() -> Value {
         .get("task-params.schema.json")
         .cloned()
         .unwrap_or(Value::Null);
-    json!([{
-        "type": "StartUp",
-        "display_name": "开始唤醒 / StartUp",
-        "implemented": true,
-        "params_schema": params_schema,
-    }])
+    json!([
+        {
+            "type": "StartUp",
+            "display_name": "开始唤醒 / StartUp",
+            "implemented": true,
+            "params_schema": params_schema,
+        },
+        {
+            "type": "Award",
+            "display_name": "任务奖励 / Award（M2 垂直切片，不消耗理智）",
+            "implemented": true,
+            "params_schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+                "description": "M2 Award slice accepts an empty params object"
+            },
+        }
+    ])
 }
 
 fn discover_doc(core: &CoreService) -> Value {
@@ -143,7 +156,7 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name": "core.connect", "introduced": "M1-A2", "description": "连接设备（ADB 或测试注入 Mock）；参数 {adb_path?, address?|serial?, touch_mode?, minitouch_root?}"},
         {"name": "core.disconnect", "introduced": "M1-A2", "description": "断开设备（运行中先 stop 再断开），回到 idle"},
         {"name": "core.screenshot", "introduced": "M1-A2", "description": "抓取一帧并落盘，返回 FrameInfo（frame_id/width/height/path/metadata_path）"},
-        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（仅 StartUp；拒绝 start_game_enabled=true/账号切换）"},
+        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（M2 切片：StartUp / Award；拒绝 start_game_enabled=true、账号切换、Mission→请用 Award）"},
         {"name": "task.update", "introduced": "M1-A2", "description": "更新 pending 任务参数 {task_id, params}"},
         {"name": "task.remove", "introduced": "M1-A2", "description": "移除 pending 任务 {task_id}"},
         {"name": "task.list", "introduced": "M1-A2", "description": "查看任务队列"},

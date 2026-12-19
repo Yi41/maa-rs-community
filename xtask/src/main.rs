@@ -1,3 +1,4 @@
+mod m2_coverage;
 mod startup_coverage;
 
 use std::path::{Path, PathBuf};
@@ -69,6 +70,24 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// Scan the daily task resources (Fight/Recruit/Infrast/Mall/Mission/Award) and classify gaps (M2)
+    M2Coverage {
+        #[arg(long)]
+        resource: Option<PathBuf>,
+        #[arg(long, default_value = "CN")]
+        variant: String,
+        #[arg(long)]
+        lock: Option<PathBuf>,
+        /// Print JSON report to stdout instead of a human summary
+        #[arg(long)]
+        json: bool,
+        /// Write the Markdown report to this path
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Verify that the Markdown file at --out (or the default docs path) equals a fresh render
+        #[arg(long)]
+        check: bool,
+    },
     /// Run full OCR (det+rec) on subset images and dump candidate lines (golden authoring aid)
     OcrProbe {
         #[arg(long)]
@@ -119,6 +138,14 @@ fn main() -> Result<()> {
             out,
             check,
         } => cmd_startup_coverage(resource, &variant, lock, json, out, check),
+        Cmd::M2Coverage {
+            resource,
+            variant,
+            lock,
+            json,
+            out,
+            check,
+        } => cmd_m2_coverage(resource, &variant, lock, json, out, check),
     }
 }
 
@@ -348,6 +375,72 @@ fn cmd_ocr_eval(testset: Option<PathBuf>, golden: Option<PathBuf>) -> Result<()>
     let golden = golden.unwrap_or_else(|| root.join("testdata/ocr_golden.json"));
     let resource = root.join("vendor/MaaAssistantArknights/resource");
     maa_vision::ocr_eval::run_cli(&resource, &testset, &golden).map_err(|e| anyhow::anyhow!(e))
+}
+
+fn cmd_m2_coverage(
+    resource: Option<PathBuf>,
+    variant: &str,
+    lock: Option<PathBuf>,
+    json: bool,
+    out: Option<PathBuf>,
+    check: bool,
+) -> Result<()> {
+    let root = workspace_root();
+    let resource = resource.unwrap_or_else(|| root.join("vendor/MaaAssistantArknights/resource"));
+    let lock_path = lock.unwrap_or_else(|| root.join("resource.lock"));
+    let lock = if lock_path.exists() {
+        Some(ResourceLock::from_path(&lock_path).map_err(anyhow::Error::msg)?)
+    } else {
+        None
+    };
+    let variant = ClientVariant::parse(variant)
+        .with_context(|| format!("unknown client variant: {variant}"))?;
+    let report = m2_coverage::run_for_workspace(&resource, variant, lock.as_ref())?;
+    let markdown = m2_coverage::render_markdown(&report);
+    let write_requested = out.is_some();
+    let target = out.unwrap_or_else(|| root.join("docs/acceptance/m2-coverage.md"));
+    if check {
+        let actual = std::fs::read_to_string(&target)
+            .with_context(|| format!("read {}", target.display()))?;
+        if actual != markdown {
+            bail!(
+                "m2 coverage report is stale: {} (run `cargo run -p xtask -- m2-coverage --out docs/acceptance/m2-coverage.md`)",
+                target.display()
+            );
+        }
+    } else if write_requested {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, &markdown)
+            .with_context(|| format!("write {}", target.display()))?;
+    }
+    m2_coverage::ensure_clean(&report)?;
+    if json {
+        print!("{}", m2_coverage::report_to_json(&report)?);
+    } else {
+        println!(
+            "m2 coverage: tasks={} unresolved={} unclassified={}",
+            report.tasks.len(),
+            report.unresolved.len(),
+            report.unclassified.len()
+        );
+        for t in &report.tasks {
+            println!(
+                "  {}: scanned_nodes={} edges={} gaps={}",
+                t.task,
+                t.scanned_nodes,
+                t.edge_count,
+                t.gaps.len()
+            );
+        }
+        if !check && write_requested {
+            println!("wrote {}", target.display());
+        } else if check {
+            println!("m2 coverage report OK: {}", target.display());
+        }
+    }
+    Ok(())
 }
 
 fn cmd_startup_coverage(

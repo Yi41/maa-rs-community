@@ -755,3 +755,56 @@ fn ocr_detect_path_produces_ocr_observation_when_vendor_present() {
     );
     assert!(q.run_summary.as_ref().unwrap().status == "failed");
 }
+
+#[test]
+fn m2_award_vertical_slice_runs_with_chain_award_and_full_trace() {
+    let pat = pattern_rgb(30, 20, 7);
+    let fx = load_fixture(
+        r#"{
+          "AwardBegin": {"algorithm": "JustReturn", "action": "DoNothing", "next": ["AwardClick"]},
+          "AwardClick": {"algorithm": "MatchTemplate", "template": "award.png", "templThreshold": 0.9, "action": "ClickSelf", "next": ["AwardFinish"]},
+          "AwardFinish": {"algorithm": "JustReturn", "action": "Stop"}
+        }"#,
+        &[("award.png", 30, 20, &pat)],
+    );
+    let rect = Rect::new(300, 200, 30, 20);
+    let ctrl = Arc::new(MockController::new(vec![
+        make_frame("aw1", 1280, 720, &[(rect, &pat)]),
+        make_frame("aw2", 1280, 720, &[(rect, &pat)]),
+        make_frame("aw3", 1280, 720, &[(rect, &pat)]),
+        make_frame("aw4", 1280, 720, &[(rect, &pat)]),
+    ]));
+    let core = fx.core(Some(ctrl));
+    core.connect(&json!({})).unwrap();
+
+    // Mission is explicitly rejected with a pointer to Award; Award only accepts {}.
+    assert!(core.task_append("Mission", json!({})).is_err());
+    assert!(core
+        .task_append("Award", json!({"unexpected": true}))
+        .is_err());
+
+    core.task_append("Award", json!({})).unwrap();
+    let run_id = core.task_start().unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(5)));
+    let q = core
+        .trace_query(Some(&run_id), None, None, None, None)
+        .unwrap();
+    let summary = q.run_summary.as_ref().unwrap();
+    assert_eq!(summary.status, "completed");
+    assert_eq!(summary.task_type, "Award");
+    assert_eq!(summary.chain, "Award");
+    let nodes: Vec<&str> = q.traces.iter().map(|t| t.node.as_str()).collect();
+    assert!(nodes.contains(&"AwardBegin"), "{nodes:?}");
+    assert!(nodes.contains(&"AwardClick"), "{nodes:?}");
+    assert!(nodes.contains(&"AwardFinish"), "{nodes:?}");
+    assert!(q
+        .traces
+        .iter()
+        .all(|t| t.decision.reason_code != "unsupported_feature" && t.decision.outcome != "error"));
+    let ctrl = core.status();
+    assert_eq!(ctrl.state, CoreState::Connected);
+    assert_eq!(ctrl.queue[0].state, "done");
+}

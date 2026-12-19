@@ -15,6 +15,7 @@ const state = {
   status: null,
   tasks: [],
   catalog: [],
+  selectedTaskTypes: new Set(["StartUp"]),
   traces: [],
   logs: [],
   events: [],
@@ -31,9 +32,12 @@ const state = {
   pollingDaemon: false,
   pollingCore: false,
   pollingStream: false,
+  pollingConfig: false,
   corePollScheduled: false,
   timers: [],
   tab: "events",
+  config: null,
+  settingsMsg: { kind: "", text: "" },
 };
 
 function fmtTime(ts) {
@@ -168,12 +172,132 @@ function updateButtons() {
 
   $("btn-connect").disabled = !daemonOk || busy || ["connected", "connecting", "running", "paused"].includes(st);
   $("btn-disconnect").disabled = !daemonOk || busy || st === "idle" || st === "unknown";
-  $("btn-add-startup").disabled = !daemonOk || busy || ["connecting", "running", "paused"].includes(st);
+  $("btn-add-selected").disabled = !daemonOk || busy || ["connecting", "running", "paused"].includes(st);
   $("btn-refresh-queue").disabled = !daemonOk || busy;
   $("btn-start").disabled = !daemonOk || busy || st !== "connected" || !hasPending;
   $("btn-pause").disabled = !daemonOk || busy || st !== "running";
   $("btn-resume").disabled = !daemonOk || busy || st !== "paused";
   $("btn-stop").disabled = !daemonOk || busy || !["running", "paused"].includes(st);
+  renderSettings();
+}
+
+function renderSettings() {
+  const cfg = state.config;
+  const r = state.daemon?.resource || {};
+  const ocr = r.ocr || {};
+  const variant = cfg?.client_variant || r.client_variant || "—";
+  const root = cfg?.resource_root || r.root || "—";
+  const counts =
+    r.node_count != null || r.template_count != null
+      ? `${r.node_count ?? "?"} 节点 / ${r.template_count ?? "?"} 模板${r.warnings != null ? ` · ${r.warnings} 警告` : ""}`
+      : "—";
+  const ocrText = [ocr.rec_version, ocr.det_version].filter(Boolean).join(" / ") || "—";
+  $("cfg-variant").textContent = variant;
+  $("cfg-variant").title = variant;
+  $("cfg-resource-root").textContent = root;
+  $("cfg-resource-root").title = root;
+  $("cfg-resource-counts").textContent = counts;
+  $("cfg-resource-counts").title = counts;
+  $("cfg-ocr").textContent = ocrText;
+  $("cfg-ocr").title = ocrText;
+  const traceDir = cfg?.trace?.trace_dir || "—";
+  $("cfg-trace-dir").textContent = traceDir;
+  $("cfg-trace-dir").title = traceDir;
+  const msg = $("config-msg");
+  if (state.settingsMsg.text) {
+    msg.hidden = false;
+    msg.textContent = state.settingsMsg.text;
+    msg.className = `settings-msg ${state.settingsMsg.kind || ""}`.trim();
+  } else {
+    msg.hidden = true;
+    msg.textContent = "";
+    msg.className = "settings-msg";
+  }
+  const daemonOk = !!state.daemon?.connected;
+  $("btn-config-refresh").disabled = !daemonOk || state.busy;
+  $("btn-config-save").disabled = !daemonOk || state.busy;
+}
+
+function populateConfigForm(cfg) {
+  $("cfg-adb-path").value = cfg?.connection?.adb_path || $("adb-path").value.trim() || "";
+  $("cfg-address").value = cfg?.connection?.address || $("serial").value.trim() || "";
+  $("cfg-log-level").value = cfg?.log_level || "info";
+  $("cfg-keep-frames").value = cfg?.trace?.keep_frames ?? 32;
+}
+
+async function loadConfig(populate = true) {
+  if (!invoke || state.pollingConfig) return;
+  state.pollingConfig = true;
+  try {
+    const cfg = await rpc("config.get", {});
+    state.config = cfg;
+    if (populate) populateConfigForm(cfg);
+    renderSettings();
+  } catch (e) {
+    state.pageError = `config.get 失败: ${String(e)}`;
+    state.settingsMsg = { kind: "err", text: `读取配置失败：${String(e)}` };
+    renderCore();
+    renderSettings();
+  } finally {
+    state.pollingConfig = false;
+  }
+}
+
+async function saveConfig() {
+  if (state.busy) return;
+  const adbPath = $("cfg-adb-path").value.trim();
+  const address = $("cfg-address").value.trim();
+  const logLevel = $("cfg-log-level").value;
+  const rawFrames = $("cfg-keep-frames").value.trim();
+  const frames = Number(rawFrames);
+  if (!rawFrames || !Number.isFinite(frames)) {
+    state.pageError = "config.patch 失败: trace.keep_frames 必须是数字";
+    state.settingsMsg = { kind: "err", text: "保存失败：trace.keep_frames 必须是数字" };
+    renderCore();
+    renderSettings();
+    return;
+  }
+  const patch = {
+    connection: {
+      adb_path: adbPath || null,
+      address,
+      config: state.config?.connection?.config || "",
+    },
+    log_level: logLevel,
+    trace: { keep_frames: frames },
+  };
+  state.busy = true;
+  state.pageError = "";
+  state.settingsMsg = { kind: "", text: "保存中…" };
+  renderCore();
+  renderQueue();
+  renderSettings();
+  try {
+    const updated = await rpc("config.patch", { patch });
+    state.config = updated;
+    await loadConfig(false);
+    const readback = state.config || updated;
+    populateConfigForm(readback);
+    if (adbPath) $("adb-path").value = adbPath;
+    if (address) $("serial").value = address;
+    saveInputs();
+    const conn = readback.connection;
+    state.settingsMsg = {
+      kind: "ok",
+      text:
+        `已保存并回读：log_level=${readback.log_level} · keep_frames=${readback.trace?.keep_frames}` +
+        ` · connection=${conn ? `${conn.adb_path || "adb"} @ ${conn.address || "—"}` : "null"}`,
+    };
+  } catch (e) {
+    state.pageError = `config.patch 失败: ${String(e)}`;
+    state.settingsMsg = { kind: "err", text: `保存失败：${String(e)}` };
+  } finally {
+    state.busy = false;
+    await pollCoreNow();
+    renderCore();
+    renderQueue();
+    renderSettings();
+  }
 }
 
 function renderCatalog() {
@@ -194,16 +318,32 @@ function renderCatalog() {
       const impl = entry.implemented
         ? `<span class="impl">已实现</span>`
         : `<span class="unimpl">未实现（不可启动）</span>`;
-      return `<div class="catalog-item"><span><b>${esc(entry.type)}</b> <span class="muted small">${esc(entry.display_name || "")}</span></span>${impl}</div>`;
+      const checked = state.selectedTaskTypes.has(entry.type) ? "checked" : "";
+      const disabled = entry.implemented ? "" : "disabled";
+      return `<label class="catalog-item"><span><input id="task-check-${esc(entry.type)}" type="checkbox" class="catalog-check" data-task-type="${esc(entry.type)}" ${checked} ${disabled} /> <b>${esc(entry.type)}</b> <span class="muted small">${esc(entry.display_name || "")}</span></span>${impl}</label>`;
     })
     .join("");
+}
+
+async function addSelectedTasks() {
+  const selected = state.catalog.filter((entry) => entry.implemented && state.selectedTaskTypes.has(entry.type)).map((entry) => entry.type);
+  if (!selected.length) {
+    state.pageError = "请先勾选至少一个已实现的任务";
+    renderCore();
+    return;
+  }
+  for (const type of selected) {
+    const params = type === "StartUp" ? { start_game_enabled: false } : {};
+    const ok = await action("task.append", { type, params });
+    if (!ok) break;
+  }
 }
 
 function renderQueue() {
   const list = $("task-queue");
   $("queue-count").textContent = state.tasks.length ? `${state.tasks.length} 项` : "";
   if (!state.tasks.length) {
-    list.innerHTML = `<li class="queue-empty">队列为空（点击“添加 StartUp 到队列”）</li>`;
+    list.innerHTML = `<li class="queue-empty">队列为空（勾选任务后点击“添加所选任务到队列”）</li>`;
     updateButtons();
     return;
   }
@@ -243,7 +383,7 @@ function renderTraces() {
   const prevScroll = wrap.scrollTop;
   $("trace-count").textContent = `${state.traces.length} 条`;
   if (!state.traces.length) {
-    tbody.innerHTML = `<tr class="empty-row"><td colspan="7">暂无 NodeTrace（运行 StartUp 后显示）</td></tr>`;
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="7">暂无 NodeTrace（运行任务后显示）</td></tr>`;
   } else {
     tbody.innerHTML = state.traces
       .map((t) => {
@@ -365,15 +505,17 @@ function setBusy(busy) {
 }
 
 async function action(method, params = {}, after) {
-  if (state.busy) return;
+  if (state.busy) return false;
   state.busy = true;
   state.pageError = "";
   renderCore();
   renderQueue();
+  let ok = true;
   try {
     const result = await rpc(method, params);
     if (after) await after(result);
   } catch (e) {
+    ok = false;
     state.pageError = `${method} 失败: ${String(e)}`;
   } finally {
     state.busy = false;
@@ -381,6 +523,7 @@ async function action(method, params = {}, after) {
     renderCore();
     renderQueue();
   }
+  return ok;
 }
 
 function addTrace(trace) {
@@ -468,11 +611,14 @@ function resetCoreData() {
   state.seenEvents = new Set();
   state.selectedTraceSeq = null;
   state.lastEvent = null;
+  state.config = null;
+  state.settingsMsg = { kind: "", text: "" };
   renderTraces();
   renderLogs();
   renderEvents();
   renderQueue();
   renderCore();
+  renderSettings();
 }
 
 async function loadCoreAll() {
@@ -508,7 +654,12 @@ async function pollDaemon(force = false) {
       if (state.lastPid != null && pid !== state.lastPid) resetCoreData();
       const firstAttach = state.lastPid === null;
       state.lastPid = pid;
-      if (force || firstAttach) await loadCoreAll();
+      if (force || firstAttach) {
+        await loadCoreAll();
+        await loadConfig(true);
+      } else if (!state.config) {
+        await loadConfig(true);
+      }
       renderStreamPill();
     } else {
       state.status = null;
@@ -621,17 +772,38 @@ function bindEvents() {
     action("core.connect", params, async () => {
       await pollDaemon(false);
       await loadCoreAll();
+      await loadConfig(true);
     });
   });
   $("btn-disconnect").addEventListener("click", () => action("core.disconnect", {}));
-  $("btn-add-startup").addEventListener("click", () =>
-    action("task.append", { type: "StartUp", params: { start_game_enabled: false } })
-  );
+  $("btn-add-selected").addEventListener("click", () => addSelectedTasks());
+  $("catalog-list").addEventListener("change", (e) => {
+    const box = e.target.closest("input.catalog-check");
+    if (!box) return;
+    if (box.checked) state.selectedTaskTypes.add(box.dataset.taskType);
+    else state.selectedTaskTypes.delete(box.dataset.taskType);
+  });
   $("btn-refresh-queue").addEventListener("click", () => pollCoreNow());
   $("btn-start").addEventListener("click", () => action("task.start", {}));
   $("btn-pause").addEventListener("click", () => action("task.pause", {}));
   $("btn-resume").addEventListener("click", () => action("task.resume", {}));
   $("btn-stop").addEventListener("click", () => action("task.stop", {}));
+  $("btn-config-refresh").addEventListener("click", async () => {
+    state.pageError = "";
+    state.settingsMsg = { kind: "", text: "读取中…" };
+    renderCore();
+    renderSettings();
+    await loadConfig(true);
+    if (state.settingsMsg.kind !== "err") {
+      const cfg = state.config;
+      state.settingsMsg = {
+        kind: "ok",
+        text: `已读取配置：log_level=${cfg?.log_level ?? "?"} · keep_frames=${cfg?.trace?.keep_frames ?? "?"}`,
+      };
+      renderSettings();
+    }
+  });
+  $("btn-config-save").addEventListener("click", () => saveConfig());
 
   $("task-queue").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-remove]");

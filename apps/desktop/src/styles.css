@@ -312,3 +312,17 @@ tbody tr.matched td:nth-child(4) { color: var(--ok); }
 .stream-line.level-error { color: #ff9db8; }
 .stream-line.level-debug, .stream-line.level-trace { color: #8b93a3; }
 .stream-empty { color: var(--muted); padding: 10px 4px; }
+
+.settings-msg {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.45;
+  word-break: break-word;
+  border: 1px solid var(--line);
+  background: var(--panel-alt);
+  color: var(--muted);
+}
+.settings-msg.ok { color: var(--ok); border-color: rgba(62, 207, 142, 0.45); background: rgba(62, 207, 142, 0.08); }
+.settings-msg.err { color: #ffb3c8; border-color: rgba(243, 18, 96, 0.5); background: rgba(243, 18, 96, 0.1); }

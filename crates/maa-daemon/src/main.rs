@@ -183,7 +183,12 @@ async fn main() {
     let core: Arc<CoreService> = CoreService::new(config, resources, validation, lock);
 
     // ---------- stdio mode ----------
+    let ai = std::env::var("MAA_RS_AI_WRITE_KEY").ok();
     if args.stdio {
+        let key = std::env::var("MAA_RS_WRITE_KEY")
+            .unwrap_or_else(|_| hex::encode(rand::random::<[u8; 32]>()));
+        core.enable_control(&key, ai.as_deref())
+            .expect("invalid control configuration");
         if let Err(e) = maa_ipc::serve_stdio(core.clone()).await {
             fail(
                 EXIT_INTERNAL,
@@ -211,7 +216,16 @@ async fn main() {
                             ),
                         );
                     }
-                    let _ = call_once(&old.ws_url, &old.token, "daemon.shutdown", json!({})).await;
+                    let _ = maa_ipc::client::local_write(
+                        &disc_path,
+                        &old.ws_url,
+                        &old.token,
+                        "daemon.shutdown",
+                        json!({}),
+                        true,
+                        None,
+                    )
+                    .await;
                     let mut stopped = false;
                     for _ in 0..20 {
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -307,6 +321,13 @@ async fn main() {
         token: token.clone(),
         started_at: core.started_at().to_string(),
     };
+    let mut writer = file.clone();
+    writer.token = hex::encode(rand::random::<[u8; 32]>());
+    core.enable_control(&writer.token, ai.as_deref())
+        .expect("invalid control configuration");
+    if let Err(e) = writer.write(&disc_path.with_extension("write.json")) {
+        fail(EXIT_INTERNAL, "Internal", &e, None);
+    }
     if let Err(e) = file.write(&disc_path) {
         fail(
             EXIT_INTERNAL,
@@ -342,6 +363,7 @@ async fn main() {
     // cleanup own discovery file
     if let Ok(cur) = DiscoveryFile::read(&disc_path) {
         if cur.pid == std::process::id() {
+            DiscoveryFile::remove(&disc_path.with_extension("write.json"));
             DiscoveryFile::remove(&disc_path);
         }
     }

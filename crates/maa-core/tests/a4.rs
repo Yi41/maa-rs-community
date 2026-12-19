@@ -609,3 +609,42 @@ fn idle_device_offline_screenshot_failure_sets_error_and_keeps_queue() {
     assert_eq!(core.status().state, CoreState::Idle);
     assert_eq!(core.status().queue[0].state, "pending");
 }
+
+#[test]
+fn stop_barrier_100_inflight_clicks() {
+    let fx = load_fixture(
+        r#"{"StartUp":{"algorithm":"JustReturn","action":"ClickRect","specificRect":[10,20,40,40],"next":["StartUp"]}}"#,
+        &[],
+    );
+    let ctrl = Arc::new(BlockingController::new(
+        vec![Frame::new("mock", 128, 72, vec![0; 128 * 72 * 4])],
+        false,
+        true,
+    ));
+    let core = fx.core(Some(ctrl.clone()));
+    core.connect(&json!({})).unwrap();
+    for i in 0..100 {
+        ctrl.block_click.store(true, Ordering::SeqCst);
+        core.task_append("StartUp", json!({"start_game_enabled":false}))
+            .unwrap();
+        core.task_append("Award", json!({})).unwrap();
+        core.task_start().unwrap();
+        assert!(wait_until(Duration::from_secs(2), || ctrl.entered() > i));
+        assert!(core.screenshot().is_err());
+        let res = core.task_stop().unwrap();
+        assert_eq!(res["stopped"], true);
+        assert_eq!(res["action_result"], "unknown");
+        let q = core.trace_query(None, None, None, None, Some(1)).unwrap();
+        let d = q.diagnostic.unwrap();
+        assert!(d.evidence_missing && d.recovery.contains("recapture"));
+        if i == 99 {
+            assert!(core.screenshot().is_ok());
+        }
+        assert!(!core.task_list().iter().any(|e| e.state == "pending"));
+        let n = ctrl.entered();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(ctrl.entered(), n);
+        assert!(ctrl.inner.clicks().is_empty());
+        assert!(core.status().current_run.is_none());
+    }
+}

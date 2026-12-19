@@ -848,3 +848,42 @@ fn unsupported_p2_fields_are_explicit_not_silently_ignored() {
         .unwrap()
         .contains("withoutDet"));
 }
+
+#[test]
+fn normalized_award_order_click_and_missing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    write_resource(
+        dir.path(),
+        r#"{
+      "Root":{"algorithm":"JustReturn","action":"ClickRect","specificRect":[20,30,40,60],"next":["End","End"]},
+      "AwardBegin":{"baseTask":"Root"},
+      "End":{"algorithm":"JustReturn","action":"Stop"}
+    }"#,
+        &[],
+    );
+    let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+    let resolver = TaskResolver::new(&res);
+    let names = vec!["AwardBegin".into(), "End".into(), "AwardBegin".into()];
+    let ir = maa_task::NormalizedTaskIr::compile(&resolver, &names).unwrap();
+    assert_eq!(ir.candidates().len(), 2);
+    assert_eq!(ir.candidates()[0].1.next, ["End"]);
+    let ctrl = MockController::new(vec![Frame::new("ir", 640, 360, vec![0; 640 * 360 * 4])]);
+    let opts = ProcessTaskOptions {
+        initial_tasks: vec!["AwardBegin".into()],
+        retry_times: 0,
+        task_delay_ms: 0,
+        times_limits: Default::default(),
+    };
+    let (out, traces) = run_list(&res, &ctrl, &opts, 8);
+    assert!(out.is_completed(), "{out:?}");
+    assert_eq!(ctrl.clicks(), vec![(20., 30.)]);
+    assert_eq!(traces.last().unwrap().node, "End");
+    let invalid = ProcessTaskOptions {
+        initial_tasks: vec!["AwardBegin".into(), "Missing".into()],
+        ..opts
+    };
+    let (out, traces) = run_list(&res, &ctrl, &invalid, 8);
+    assert_eq!(out.status, RunStatus::Failed);
+    assert_eq!(traces[0].node, "Missing");
+    assert_eq!(ctrl.clicks().len(), 1);
+}

@@ -17,6 +17,9 @@ pub struct NodeTrace {
     pub node: String,
     pub attempt: u32,
     pub frame_id: String,
+    /// Added in trace revision 2. Absent on historical records.
+    #[serde(default)]
+    pub stages: Option<Stages>,
     pub observation: Observation,
     pub decision: Decision,
     #[serde(default)]
@@ -131,4 +134,70 @@ pub struct TraceQueryResult {
     pub query: Value,
     pub run_summary: Option<RunSummary>,
     pub traces: Vec<NodeTrace>,
+    #[serde(default)]
+    pub diagnostic: Option<Diagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Stages {
+    pub revision: u32,
+    pub pre_frame_id: Option<String>,
+    pub post_frame_id: Option<String>,
+    pub dispatch_status: String,
+    /// "verified" means a named visual successor matched, never proof of a server transaction.
+    pub verification: String,
+    pub verifies_seq: Option<u64>,
+    /// Back-reference to a previously dispatched action. Does not mutate earlier records.
+    #[serde(default)]
+    pub follows_dispatch: Option<u64>,
+    pub decision_ms: f64,
+    pub dispatch_ms: f64,
+    pub failure_reason: Option<String>,
+}
+impl Stages {
+    pub fn record(frame: &str, obs: &Observation, d: &Decision, a: Option<&ActionRecord>) -> Self {
+        let sent = a.filter(|a| {
+            matches!(a.kind.as_str(), "ClickSelf" | "ClickRect" | "Swipe") && a.point.is_some()
+        });
+        Self {
+            revision: 2,
+            pre_frame_id: (!frame.is_empty()).then(|| frame.to_string()),
+            post_frame_id: None,
+            dispatch_status: match sent {
+                Some(a) if a.ok => "accepted",
+                Some(_) => "failed",
+                None => "not_sent",
+            }
+            .into(),
+            verification: if sent.is_some() {
+                "unknown"
+            } else {
+                "not_applicable"
+            }
+            .into(),
+            verifies_seq: None,
+            follows_dispatch: None,
+            decision_ms: obs.elapsed_ms,
+            dispatch_ms: a.map_or(0., |a| a.elapsed_ms),
+            failure_reason: a
+                .and_then(|a| a.error.clone())
+                .or_else(|| (d.outcome != "matched").then(|| d.reason.clone())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Diagnostic {
+    pub last_successful_node: Option<String>,
+    pub first_failed_node: Option<String>,
+    pub failure_seq: Option<u64>,
+    pub reason_code: Option<String>,
+    pub evidence: Option<String>,
+    pub candidates: Vec<Candidate>,
+    pub branch_reason: Option<String>,
+    pub last_device_action: Option<Stages>,
+    pub last_device_node: Option<String>,
+    pub recovery: String,
+    pub evidence_missing: bool,
+    pub history_truncated: bool,
 }

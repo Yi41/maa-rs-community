@@ -13,6 +13,8 @@ pub fn is_sensitive_key(key: &str) -> bool {
     k.contains("token")
         || k.contains("authorization")
         || k.contains("password")
+        || k == "write_key"
+        || k == "lease_id"
         || k.contains("secret")
 }
 

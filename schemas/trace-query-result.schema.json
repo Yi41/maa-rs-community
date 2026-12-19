@@ -129,6 +129,86 @@
       ],
       "type": "object"
     },
+    "Diagnostic": {
+      "properties": {
+        "branch_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "candidates": {
+          "items": {
+            "$ref": "#/definitions/Candidate"
+          },
+          "type": "array"
+        },
+        "evidence": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence_missing": {
+          "type": "boolean"
+        },
+        "failure_seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first_failed_node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "history_truncated": {
+          "type": "boolean"
+        },
+        "last_device_action": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Stages"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_device_node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_successful_node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recovery": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "candidates",
+        "evidence_missing",
+        "history_truncated",
+        "recovery"
+      ],
+      "type": "object"
+    },
     "MaaCode": {
       "description": "Stable error codes shared by core, IPC, and trace records.",
       "enum": [
@@ -217,6 +297,18 @@
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
+        },
+        "stages": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Stages"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Added in trace revision 2. Absent on historical records."
         },
         "task_id": {
           "format": "int32",
@@ -528,10 +620,89 @@
         "trace_count"
       ],
       "type": "object"
+    },
+    "Stages": {
+      "properties": {
+        "decision_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "dispatch_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "dispatch_status": {
+          "type": "string"
+        },
+        "failure_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "follows_dispatch": {
+          "default": null,
+          "description": "Back-reference to a previously dispatched action. Does not mutate earlier records.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "post_frame_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pre_frame_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "verification": {
+          "description": "\"verified\" means a named visual successor matched, never proof of a server transaction.",
+          "type": "string"
+        },
+        "verifies_seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "decision_ms",
+        "dispatch_ms",
+        "dispatch_status",
+        "revision",
+        "verification"
+      ],
+      "type": "object"
     }
   },
   "description": "Response of `trace.query`: one JSON document sufficient to answer \"which step failed / why did it branch / what did the action do\".",
   "properties": {
+    "diagnostic": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Diagnostic"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "query": true,
     "run_summary": {
       "anyOf": [

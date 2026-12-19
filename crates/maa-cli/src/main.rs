@@ -20,6 +20,12 @@ use serde_json::{json, Value};
     about = "maa-rs control CLI (JSON-RPC client for maad)"
 )]
 struct Cli {
+    /// Explicitly stop a previous owner's run and rotate the lease.
+    #[arg(long, global = true)]
+    take_control: bool,
+    /// Reuse this id only when retrying the exact same operation within a lease.
+    #[arg(long, global = true)]
+    command_id: Option<String>,
     #[arg(long, global = true)]
     url: Option<String>,
     #[arg(long, global = true)]
@@ -490,7 +496,21 @@ async fn main() -> Result<()> {
 
     match request_spec(&cli.cmd)? {
         RequestSpec::Call { method, params } => {
-            let result = match call_once(&url, &token, &method, params).await {
+            let response = if maa_ipc::server::WRITES.contains(&method.as_str()) {
+                maa_ipc::client::local_write(
+                    &_path,
+                    &url,
+                    &token,
+                    &method,
+                    params,
+                    cli.take_control,
+                    cli.command_id.as_deref(),
+                )
+                .await
+            } else {
+                call_once(&url, &token, &method, params).await
+            };
+            let result = match response {
                 Ok(v) => v,
                 Err(e) => print_rpc_error(&e),
             };

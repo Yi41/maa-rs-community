@@ -28,7 +28,9 @@ use maa_vision::{
 };
 use serde_json::{json, Value};
 
-pub use resolve::{raw_node_names, resolve_task, resolved_fields_map, ResolvedTask, TaskResolver};
+pub use resolve::{
+    raw_node_names, resolve_task, resolved_fields_map, NormalizedTaskIr, ResolvedTask, TaskResolver,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
@@ -701,7 +703,10 @@ impl<'a> TraceSink<'a> {
         self.steps += 1;
         self.traces += 1;
         self.last_node = Some(node.to_string());
+        let stages =
+            maa_types::trace::Stages::record(frame_id, &observation, &decision, action.as_ref());
         let trace = NodeTrace {
+            stages: Some(stages),
             seq: self.seq,
             ts: now_ts(),
             run_id: ctx.run_id.to_string(),
@@ -1551,65 +1556,56 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                 };
             }
 
-            // Resolve all current candidates up front (upstream validates the task list first).
-            let mut candidates: Vec<(String, ResolvedTask)> =
-                Vec::with_capacity(to_recognize.len());
-            for cname in &to_recognize {
-                match self.resolver.resolve(cname) {
-                    Ok(t) => candidates.push((cname.clone(), t)),
-                    Err(e) => {
-                        let (attempt, fname) = if let Some((n, _)) = candidates.first() {
-                            let entry = attempts.entry(n.clone()).or_insert(0);
-                            *entry += 1;
-                            (*entry, n.clone())
-                        } else {
-                            let entry = attempts.entry(cname.clone()).or_insert(0);
-                            *entry += 1;
-                            (*entry, cname.clone())
-                        };
-                        let obs = Observation {
-                            algorithm: "Unknown".to_string(),
-                            roi: None,
-                            params: Value::Null,
-                            result: ObserveResult {
-                                matched: false,
-                                score: None,
-                                threshold: None,
-                                rect: None,
-                                ocr: None,
-                                alternatives: vec![],
-                                error: Some(e.clone()),
-                            },
-                            elapsed_ms: 0.0,
-                        };
-                        let decision = Decision {
-                            outcome: "error".to_string(),
-                            reason_code: "node_not_found".to_string(),
-                            reason: format!("failed to resolve task `{cname}`: {e}"),
-                            next: None,
-                            candidates: vec![],
-                        };
-                        self.sink.emit(
-                            self.ctx, self.chain, &fname, attempt, "", obs, decision, None,
-                        );
-                        return RunOutcome {
-                            status: RunStatus::Failed,
-                            last_node: self.sink.last_node.clone(),
-                            steps: self.sink.steps,
-                            traces: self.sink.traces,
-                            error: Some(
-                                MaaError::new(
-                                    MaaCode::ResourceError,
-                                    format!("failed to resolve task `{cname}`: {e}"),
-                                )
-                                .data(),
-                            ),
-                            reason: Some("node_not_found".to_string()),
-                        };
-                    }
+            // Compile the complete frontier before capture or dispatch, preserving first-hit order.
+            let ir = match NormalizedTaskIr::compile(self.resolver, &to_recognize) {
+                Ok(ir) => ir,
+                Err((cname, e)) => {
+                    let fname = cname.clone();
+                    let entry = attempts.entry(cname.clone()).or_insert(0);
+                    *entry += 1;
+                    let attempt = *entry;
+                    let obs = Observation {
+                        algorithm: "Unknown".to_string(),
+                        roi: None,
+                        params: Value::Null,
+                        result: ObserveResult {
+                            matched: false,
+                            score: None,
+                            threshold: None,
+                            rect: None,
+                            ocr: None,
+                            alternatives: vec![],
+                            error: Some(e.clone()),
+                        },
+                        elapsed_ms: 0.0,
+                    };
+                    let decision = Decision {
+                        outcome: "error".to_string(),
+                        reason_code: "node_not_found".to_string(),
+                        reason: format!("failed to resolve task `{cname}`: {e}"),
+                        next: None,
+                        candidates: vec![],
+                    };
+                    self.sink.emit(
+                        self.ctx, self.chain, &fname, attempt, "", obs, decision, None,
+                    );
+                    return RunOutcome {
+                        status: RunStatus::Failed,
+                        last_node: self.sink.last_node.clone(),
+                        steps: self.sink.steps,
+                        traces: self.sink.traces,
+                        error: Some(
+                            MaaError::new(
+                                MaaCode::ResourceError,
+                                format!("failed to resolve task `{cname}`: {e}"),
+                            )
+                            .data(),
+                        ),
+                        reason: Some("node_not_found".to_string()),
+                    };
                 }
-            }
-
+            };
+            let candidates = ir.candidates();
             let mut retry_round: u32 = 0;
             loop {
                 if retry_round > 0 {
@@ -1920,6 +1916,7 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
 
                     // Unmatched candidate.
                     let (mut reason_code, mut reason) = unmatched_reason(&obs);
+                    let rejected = reason_code.clone();
                     let mut next = None;
                     let is_last_candidate = idx + 1 == candidates.len();
                     if is_last_candidate && is_final_cycle {
@@ -1939,7 +1936,7 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                         target: cname.clone(),
                         matched: false,
                         score: obs.result.score,
-                        reason: Some(reason_code.clone()),
+                        reason: Some(rejected),
                     });
                     let decision = Decision {
                         outcome: "unmatched".to_string(),

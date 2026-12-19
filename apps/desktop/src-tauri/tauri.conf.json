@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "MAA · Rust 控制台 (M1 最小闭环)",
+        "title": "maa-rs · 非官方控制台",
         "width": 1280,
         "height": 840,
         "minWidth": 1040,

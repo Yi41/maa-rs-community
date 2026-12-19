@@ -206,3 +206,33 @@ where
         ClientError::Transport("connection closed before events.subscribe acknowledgement".into())
     })
 }
+
+/// CLI and --replace only. Never forward the local writer secret to a custom endpoint.
+pub async fn local_write(
+    path: &std::path::Path,
+    url: &str,
+    token: &str,
+    method: &str,
+    mut params: Value,
+    take: bool,
+    command: Option<&str>,
+) -> Result<Value, ClientError> {
+    let writer = crate::DiscoveryFile::read(&path.with_extension("write.json"))
+        .map_err(ClientError::Transport)?;
+    if url != writer.ws_url || !url.starts_with("ws://127.0.0.1:") {
+        return Err(ClientError::Transport("writer endpoint mismatch".into()));
+    }
+    let mut p = json!({"owner":"cli","write_key":writer.token});
+    if take {
+        let status = call_once(url, token, "control.status", json!({})).await?;
+        if status["owner"] != "cli" {
+            p["expected_epoch"] = status["epoch"].clone();
+        }
+    }
+    let mut lease = call_once(url, token, "control.acquire", p).await?;
+    lease["command_id"] = json!(command
+        .map(str::to_owned)
+        .unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>())));
+    params["_control"] = lease;
+    call_once(url, token, method, params).await
+}

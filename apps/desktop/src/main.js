@@ -11,6 +11,7 @@ const MAX_LOGS = 500;
 const MAX_EVENTS = 300;
 
 const state = {
+  epoch: null, authority: null, diagnosisRequest: 0,
   daemon: null,
   status: null,
   tasks: [],
@@ -164,16 +165,49 @@ function renderCore() {
   updateButtons();
 }
 
+function canWrite() {
+  return !!state.daemon?.connected && state.authority?.owner === "gui" && state.epoch === state.authority.epoch;
+}
+function renderAuthority() {
+  const a = state.authority;
+  $("authority").textContent = canWrite() ? "已控制 · " + state.epoch : "只读 · " + (a?.owner || "未分配");
+  $("release-control").disabled = state.busy;
+  $("recapture").disabled = !canWrite() || state.busy || state.status?.state !== "connected";
+  $("release-control").hidden = !canWrite();
+  $("take-control").disabled = !state.daemon?.connected || !a || state.busy;
+  $("take-control").textContent = a?.owner && a.owner !== "gui" ? "接管并停止原任务" : canWrite() ? "重置租约并停止任务" : "获取控制权";
+}
+async function diagnose(runId) {
+  const ticket = ++state.diagnosisRequest;
+  const result = await safeRpc("trace.query", { ...(runId ? { run_id: runId } : {}), limit: 1 });
+  if (ticket !== state.diagnosisRequest) return;
+  const d = result?.diagnostic;
+  const el = $("diagnosis");
+  if (!d) {
+    el.textContent = result ? "暂无运行诊断" : "诊断读取失败，检查 daemon 连接";
+    return;
+  }
+  const a = d.last_device_action;
+  const rejected = (d.candidates || []).filter(c => !c.matched).map(c => c.target + " · " + (c.reason || "未知")).join("，");
+  el.textContent = [
+    [result.run_summary?.task_type, result.run_summary?.status, "最后命中 " + (d.last_successful_node || "—"), "首个失败 " + (d.first_failed_node || "—")].join("  /  "),
+    d.evidence || d.branch_reason,
+    rejected && "淘汰 " + rejected,
+    a && [d.last_device_node, a.dispatch_status, a.verification, (a.pre_frame_id || "?") + " → " + (a.post_frame_id || "?"), fmtNum(a.dispatch_ms) + " ms"].join("  ·  "),
+    (d.evidence_missing ? "证据不完整 · " : "") + d.recovery
+  ].filter(Boolean).join("\n");
+}
 function updateButtons() {
+  renderAuthority();
   const daemonOk = !!state.daemon?.connected;
   const st = state.status?.state || "unknown";
-  const busy = state.busy;
+  const busy = state.busy || !canWrite();
   const hasPending = state.tasks.some((t) => t.state === "pending");
 
   $("btn-connect").disabled = !daemonOk || busy || ["connected", "connecting", "running", "paused"].includes(st);
   $("btn-disconnect").disabled = !daemonOk || busy || st === "idle" || st === "unknown";
   $("btn-add-selected").disabled = !daemonOk || busy || ["connecting", "running", "paused"].includes(st);
-  $("btn-refresh-queue").disabled = !daemonOk || busy;
+  $("btn-refresh-queue").disabled = !daemonOk || state.busy;
   $("btn-start").disabled = !daemonOk || busy || st !== "connected" || !hasPending;
   $("btn-pause").disabled = !daemonOk || busy || st !== "running";
   $("btn-resume").disabled = !daemonOk || busy || st !== "paused";
@@ -215,7 +249,7 @@ function renderSettings() {
   }
   const daemonOk = !!state.daemon?.connected;
   $("btn-config-refresh").disabled = !daemonOk || state.busy;
-  $("btn-config-save").disabled = !daemonOk || state.busy;
+  $("btn-config-save").disabled = !daemonOk || state.busy || !canWrite();
 }
 
 function populateConfigForm(cfg) {
@@ -347,7 +381,7 @@ function renderQueue() {
     updateButtons();
     return;
   }
-  const canEdit = !["connecting", "running", "paused"].includes(state.status?.state || "unknown") && !state.busy;
+  const canEdit = canWrite() && !["connecting", "running", "paused"].includes(state.status?.state || "unknown") && !state.busy;
   list.innerHTML = state.tasks
     .map((t) => {
       const params = t.params ? JSON.stringify(t.params) : "{}";
@@ -485,7 +519,7 @@ function renderLogs() {
 
 async function rpc(method, params = {}) {
   if (!invoke) throw new Error("不在 Tauri 运行时中");
-  return await invoke("rpc_call_proxy", { method, params });
+  return await invoke("rpc_call_proxy", { method, params, commandId: Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("") });
 }
 
 async function safeRpc(method, params = {}) {
@@ -583,6 +617,7 @@ function handleEvent(ev) {
     scheduleCorePoll();
   }
   if (ev.kind === "run.finished") {
+    void diagnose(ev.run_id || ev.data?.run_id);
     setTimeout(async () => {
       const traces = await safeRpc("trace.last", { limit: 150 });
       if (Array.isArray(traces)) mergeTraces(traces);
@@ -647,14 +682,23 @@ async function pollDaemon(force = false) {
   state.pollingDaemon = true;
   try {
     const d = await invoke("daemon_status");
+    const changed = d.started_at !== state.daemon?.started_at || d.pid !== state.daemon?.pid;
     state.daemon = d;
+    if (changed || !d.connected) {
+      state.authority = null;
+      state.epoch = null;
+      state.diagnosisRequest++;
+      $("diagnosis").textContent = d.connected ? "正在读取诊断…" : "等待 daemon 重连";
+    }
     renderTop();
     if (d.connected) {
       const pid = d.pid ?? null;
-      if (state.lastPid != null && pid !== state.lastPid) resetCoreData();
+      if (changed) resetCoreData();
       const firstAttach = state.lastPid === null;
       state.lastPid = pid;
-      if (force || firstAttach) {
+      if (force || firstAttach || changed) {
+        state.authority = await safeRpc("control.status");
+        void diagnose();
         await loadCoreAll();
         await loadConfig(true);
       } else if (!state.config) {
@@ -684,6 +728,7 @@ async function pollCoreNow() {
   }
   state.pollingCore = true;
   try {
+    state.authority = await safeRpc("control.status");
     const prevRun = state.status?.current_run?.run_id || null;
     const st = await safeRpc("core.status", {});
     if (st) state.status = st;
@@ -693,6 +738,7 @@ async function pollCoreNow() {
     if (Array.isArray(logs) && logs.length) mergeLogs(logs);
     const runNow = st?.current_run?.run_id || null;
     if (prevRun !== runNow) {
+      void diagnose(runNow || prevRun);
       const traces = await safeRpc("trace.last", { limit: 150 });
       if (Array.isArray(traces)) mergeTraces(traces);
     }
@@ -756,6 +802,19 @@ function initInputs() {
 }
 
 function bindEvents() {
+  $("release-control").addEventListener("click", () => action("control.release", {}, () => { state.epoch = null; }));
+  $("take-control").addEventListener("click", async () => {
+    const a = state.authority;
+    if (!a || state.busy) return;
+    const rotate = !!a.owner && (a.owner !== "gui" || canWrite());
+    state.busy = true;
+    updateButtons();
+    try {
+      state.epoch = await invoke("take_control", { expectedEpoch: rotate ? a.epoch : null });
+      state.pageError = "";
+    } catch (e) { state.pageError = String(e); }
+    finally { state.busy = false; await pollCoreNow(); updateButtons(); }
+  });
   $("refresh").addEventListener("click", async () => {
     state.pageError = "";
     await pollDaemon(true);
@@ -787,7 +846,13 @@ function bindEvents() {
   $("btn-start").addEventListener("click", () => action("task.start", {}));
   $("btn-pause").addEventListener("click", () => action("task.pause", {}));
   $("btn-resume").addEventListener("click", () => action("task.resume", {}));
-  $("btn-stop").addEventListener("click", () => action("task.stop", {}));
+  $("btn-stop").addEventListener("click", () => action("task.stop", {}, () => {
+    $("capture-result").textContent = "执行已停止，已发动作结果未知，请重新截图核对。";
+    return diagnose();
+  }));
+  $("recapture").addEventListener("click", () => action("core.screenshot", {}, frame => {
+    $("capture-result").textContent = "新帧 " + frame.frame_id + " · " + frame.path;
+  }));
   $("btn-config-refresh").addEventListener("click", async () => {
     state.pageError = "";
     state.settingsMsg = { kind: "", text: "读取中…" };
@@ -816,6 +881,7 @@ function bindEvents() {
     const tr = e.target.closest("tr[data-seq]");
     if (!tr) return;
     state.selectedTraceSeq = Number(tr.dataset.seq);
+    void diagnose(state.traces.find(t => t.seq === state.selectedTraceSeq)?.run_id);
     renderTraces();
   });
 

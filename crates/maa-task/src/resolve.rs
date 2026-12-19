@@ -1263,3 +1263,30 @@ pub fn resolved_fields_map(task: &ResolvedTask) -> BTreeMap<&'static str, Value>
     m.insert("text", serde_json::json!(task.text));
     m
 }
+
+/// Immutable normalized program for one ordered recognition frontier.
+/// Do not eagerly walk the entire resource graph: @ prefixes may generate recursive names.
+#[derive(Clone, Debug)]
+pub struct NormalizedTaskIr {
+    candidates: Vec<(String, ResolvedTask)>,
+}
+impl NormalizedTaskIr {
+    pub fn compile(
+        resolver: &TaskResolver<'_>,
+        names: &[String],
+    ) -> Result<Self, (String, String)> {
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        for name in names {
+            if !seen.insert(name) {
+                continue;
+            }
+            let node = resolver.resolve(name).map_err(|err| (name.clone(), err))?;
+            candidates.push((name.clone(), node));
+        }
+        Ok(Self { candidates })
+    }
+    pub fn candidates(&self) -> &[(String, ResolvedTask)] {
+        &self.candidates
+    }
+}

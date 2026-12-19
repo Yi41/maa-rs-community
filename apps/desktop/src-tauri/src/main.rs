@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use maa_desktop_core::{
     daemon_status as core_daemon_status, discovery_path, follow_events_at, read_discovery_at,
-    rpc_call_proxy as core_rpc_call_proxy, rpc_call_proxy_at, DaemonStatus,
+    rpc_call, rpc_call_proxy_at, DaemonStatus,
 };
 use serde_json::{json, Value};
 
@@ -28,6 +28,7 @@ struct StreamState {
 
 #[derive(Clone, Default)]
 struct AppState {
+    lease: Arc<Mutex<Option<Value>>>,
     stream: Arc<Mutex<StreamState>>,
 }
 
@@ -38,11 +39,59 @@ async fn daemon_status() -> DaemonStatus {
     core_daemon_status().await
 }
 
-/// Generic RPC escape hatch for M1 controls (`task.start`, `events.subscribe` …).
-/// Reads the current discovery file on every call; never exposes the bearer token.
+/// Only the Rust side can read the privileged sidecar and see lease credentials.
 #[tauri::command]
-async fn rpc_call_proxy(method: String, params: Option<Value>) -> Result<Value, String> {
-    core_rpc_call_proxy(&method, params.unwrap_or_else(|| json!({}))).await
+async fn take_control(
+    state: tauri::State<'_, AppState>,
+    expected_epoch: Option<u64>,
+) -> Result<u64, String> {
+    let path = discovery_path();
+    let d = read_discovery_at(&path)?;
+    let key = read_discovery_at(&path.with_extension("write.json"))?;
+    if key.pid != d.pid || key.ws_url != d.ws_url || !d.ws_url.starts_with("ws://127.0.0.1:") {
+        return Err("daemon identity changed".into());
+    }
+    let mut params = json!({"owner":"gui","write_key":key.token});
+    if let Some(e) = expected_epoch {
+        params["expected_epoch"] = json!(e)
+    }
+    let lease = rpc_call(&d.ws_url, &d.token, "control.acquire", params)
+        .await
+        .map_err(|e| e.message)?;
+    let epoch = lease["epoch"].as_u64().ok_or("invalid lease")?;
+    *state.lease.lock().map_err(|_| "control unavailable")? = Some(lease);
+    Ok(epoch)
+}
+
+#[tauri::command]
+async fn rpc_call_proxy(
+    state: tauri::State<'_, AppState>,
+    method: String,
+    params: Option<Value>,
+    command_id: Option<String>,
+) -> Result<Value, String> {
+    let mut p = params.unwrap_or_else(|| json!({}));
+    if !p.is_object() || p.get("_control").is_some() {
+        return Err("invalid params".into());
+    }
+    match method.as_str() {
+        "core.status" | "control.status" | "task.list" | "task.catalog" | "trace.last"
+        | "trace.query" | "config.get" | "log.query" => {}
+        "core.screenshot" | "control.release" | "task.start" | "task.pause" | "task.resume"
+        | "task.stop" | "task.append" | "task.remove" | "core.connect" | "core.disconnect"
+        | "config.patch" => {
+            let mut lease = state
+                .lease
+                .lock()
+                .map_err(|_| "control unavailable")?
+                .clone()
+                .ok_or("请先获取控制权")?;
+            lease["command_id"] = json!(command_id.ok_or("missing command id")?);
+            p["_control"] = lease;
+        }
+        _ => return Err("method not exposed by desktop".into()),
+    }
+    rpc_call_proxy_at(&discovery_path(), &method, p).await
 }
 
 /// Drains buffered `event` / `log` notifications pushed by the daemon subscription worker.
@@ -137,6 +186,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             daemon_status,
+            take_control,
             rpc_call_proxy,
             stream_drain
         ])

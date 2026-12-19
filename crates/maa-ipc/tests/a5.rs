@@ -266,3 +266,19 @@ async fn follow_events_streams_filtered_notifications_over_ws() {
     core.request_shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
 }
+
+#[test]
+fn diagnostic_answers_without_reading_trace_rows() {
+    let live = run_fault_scenario();
+    let d = &live["diagnostic"];
+    assert_eq!(d["first_failed_node"], "NextNode");
+    assert_eq!(d["reason_code"], "action_failed");
+    assert_eq!(d["last_device_action"]["dispatch_status"], "failed");
+    assert_eq!(d["last_device_action"]["verification"], "unknown");
+    assert!(d["evidence_missing"].as_bool().unwrap());
+    assert!(d["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["target"] == "MissingCheck" && c["reason"].is_string()));
+}

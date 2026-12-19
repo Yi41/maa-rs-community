@@ -67,7 +67,7 @@ fn fixture_core() -> (Arc<CoreService>, tempfile::TempDir, tempfile::TempDir) {
         root.join("tasks/fixture.json"),
         r#"{
           "StartUp": {"algorithm": "MatchTemplate", "template": "a.png", "templThreshold": 0.9, "action": "ClickSelf", "next": ["Finish"]},
-          "Finish": {"algorithm": "JustReturn", "action": "Stop"}
+          "Finish": {"algorithm": "MatchTemplate", "template":"a.png", "templThreshold":0.9, "action": "Stop"}
         }"#,
     )
     .unwrap();
@@ -114,7 +114,9 @@ fn rpc(
     method: &str,
     params: Value,
 ) -> Value {
-    let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
+    let req =
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":authorized(id,method,params)})
+            .to_string();
     let out = handle_json(core, sess, &req);
     assert!(!out.is_empty(), "no response for {method}");
     let v = parse(&out[0]);
@@ -127,6 +129,7 @@ fn a2_rpc_surface_end_to_end() {
     let (core, _res, _state) = fixture_core();
     let mut sess = ConnSession::default();
 
+    bootstrap(&core);
     // connect + status + screenshot
     let conn = rpc(&core, &mut sess, 1, "core.connect", json!({}));
     assert_eq!(conn["backend"], "mock");
@@ -151,7 +154,7 @@ fn a2_rpc_surface_end_to_end() {
     assert_eq!(parse(&out[0])["error"]["code"], -32602);
 
     // task params guard, append/update/list/remove/start
-    let req = json!({"jsonrpc":"2.0","id":5,"method":"task.append","params":{"type":"StartUp","params":{"start_game_enabled":true}}}).to_string();
+    let req = json!({"jsonrpc":"2.0","id":5,"method":"task.append","params":{"_control":authorized(5,"task.append",json!({}))["_control"],"type":"StartUp","params":{"start_game_enabled":true}}}).to_string();
     let err = parse(&handle_json(&core, &mut sess, &req)[0]);
     assert_eq!(err["error"]["code"], -32000);
     assert_eq!(
@@ -227,6 +230,10 @@ fn a2_rpc_surface_end_to_end() {
     assert_eq!(q["run_summary"]["trace_count"], 2);
     let traces = q["traces"].as_array().unwrap();
     assert_eq!(traces.len(), 2);
+    let action = &q["diagnostic"]["last_device_action"];
+    assert_eq!(action["verification"], "verified");
+    assert_eq!(action["post_frame_id"], traces[1]["frame_id"]);
+    assert_eq!(traces[1]["stages"]["verifies_seq"], traces[0]["seq"]);
     let f_id = traces[0]["frame_id"].as_str().unwrap().to_string();
     let fi = rpc(&core, &mut sess, 14, "frame.get", json!({"frame_id": f_id}));
     assert!(fi["path"].as_str().unwrap().ends_with(".png"));
@@ -251,7 +258,7 @@ fn a2_rpc_surface_end_to_end() {
         json!({"patch":{"log_level":"debug","vision":{"max_concurrency":2}}}),
     );
     assert_eq!(cfg["log_level"], "debug");
-    let req = json!({"jsonrpc":"2.0","id":18,"method":"config.patch","params":{"patch":{"trace":{"trace_dir":"/nope"}}}}).to_string();
+    let req = json!({"jsonrpc":"2.0","id":18,"method":"config.patch","params":{"_control":authorized(18,"config.patch",json!({}))["_control"],"patch":{"trace":{"trace_dir":"/nope"}}}}).to_string();
     let err = parse(&handle_json(&core, &mut sess, &req)[0]);
     assert_eq!(err["error"]["code"], -32000);
     assert_eq!(err["error"]["data"]["maa_code"], "InvalidParams");
@@ -292,6 +299,7 @@ async fn ws_a2_bearer_token_never_echoed_and_log_level_filtered() {
     let port = listener.local_addr().unwrap().port();
     let url = format!("ws://127.0.0.1:{port}/rpc");
     let token = "a2-secret-token-9f8e7d6c5b4a".to_string();
+    bootstrap(&core);
     let sd = core.shutdown_rx();
     let srv = tokio::spawn(serve_ws(core.clone(), listener, token.clone(), sd));
 
@@ -345,7 +353,8 @@ async fn ws_a2_bearer_token_never_echoed_and_log_level_filtered() {
         (7, "log.query", json!({"limit": 1000})),
     ] {
         ws.send(Message::Text(
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":authorized(id,method,params)})
+                .to_string(),
         ))
         .await
         .unwrap();
@@ -370,7 +379,7 @@ async fn ws_a2_bearer_token_never_echoed_and_log_level_filtered() {
 
     // shutdown via RPC
     ws.send(Message::Text(
-        json!({"jsonrpc":"2.0","id":8,"method":"daemon.shutdown","params":{}}).to_string(),
+        json!({"jsonrpc":"2.0","id":8,"method":"daemon.shutdown","params":authorized(999,"daemon.shutdown",json!({}))}).to_string(),
     ))
     .await
     .unwrap();
@@ -390,4 +399,97 @@ fn ws_rejects_unauthorized_and_bad_logs_param() {
     let req = json!({"jsonrpc":"2.0","id":1,"method":"events.subscribe","params":{"logs":{"level":"bogus"}}}).to_string();
     let err = parse(&handle_json(&core, &mut sess, &req)[0]);
     assert_eq!(err["error"]["code"], -32602);
+}
+
+const TEST_KEY: &str = "01234567890123456789012345678901";
+fn bootstrap(core: &CoreService) {
+    core.enable_control(TEST_KEY, None).unwrap();
+    core.acquire(
+        &json!({"owner":"gui","write_key":TEST_KEY}),
+        "test-lease".into(),
+    )
+    .unwrap();
+}
+fn authorized(id: u64, method: &str, mut params: Value) -> Value {
+    if maa_ipc::server::WRITES.contains(&method) {
+        params["_control"] = json!({"lease_id":"test-lease","epoch":1,"command_id":id.to_string()});
+    }
+    params
+}
+
+#[test]
+fn writer_is_explicit_fenced_and_idempotent() {
+    use maa_ipc::server::dispatch;
+    let (core, _res, _state) = fixture_core();
+    let mut sess = ConnSession::default();
+    let mut call = |m: &str, p: Value| dispatch(&core, &mut sess, m, p).0;
+    assert!(call("task.append", json!({"type":"Award"})).is_err());
+    let ai = "abcdefghijklmnopqrstuvwxyz0123456789";
+    core.enable_control(TEST_KEY, Some(ai)).unwrap();
+    assert!(call(
+        "control.acquire",
+        json!({"owner":"ai","write_key":TEST_KEY})
+    )
+    .is_err());
+    let mut lease = call("control.acquire", json!({"owner":"ai","write_key":ai})).unwrap();
+    lease["command_id"] = json!("cmd-1");
+    assert!(call("config.patch", json!({"_control":lease})).is_err());
+    let p = json!({"type":"Award","_control":lease});
+    let first = call("task.append", p.clone()).unwrap();
+    assert_eq!(first, call("task.append", p.clone()).unwrap());
+    assert_eq!(core.task_list().len(), 1);
+    assert!(call("task.append", json!({"type":"StartUp","_control":lease})).is_err());
+    let take = json!({"owner":"gui","expected_epoch":1,"write_key":TEST_KEY});
+    assert_eq!(call("control.acquire", take.clone()).unwrap()["epoch"], 2);
+    assert!(call("control.acquire", take).is_err());
+    assert!(call("task.append", p).is_err());
+    assert!(!call("control.status", json!({}))
+        .unwrap()
+        .to_string()
+        .contains("lease_id"));
+    assert!(core.task_list().is_empty());
+    let mut gui = call(
+        "control.acquire",
+        json!({"owner":"gui","write_key":TEST_KEY}),
+    )
+    .unwrap();
+    gui["command_id"] = json!("release");
+    assert_eq!(
+        call("control.release", json!({"_control":gui})).unwrap()["released"],
+        true
+    );
+    assert_eq!(call("control.status", json!({})).unwrap()["owner"], "");
+    assert!(call("task.append", json!({"type":"Award","_control":gui})).is_err());
+    assert_eq!(
+        call("control.acquire", json!({"owner":"ai","write_key":ai})).unwrap()["epoch"],
+        3
+    );
+}
+
+#[test]
+fn simultaneous_writer_gets_busy_without_queueing() {
+    let (core, _res, _state) = fixture_core();
+    bootstrap(&core);
+    let p = json!({"epoch":1,"command_id":"once","lease_id":"test-lease"});
+    core.admit("task.append", &json!({}), &p, || {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(
+                    core.admit("task.start", &json!({}), &p, || panic!(
+                        "unexpected second writer"
+                    )),
+                    Err("busy")
+                );
+                assert_eq!(
+                    core.acquire(
+                        &json!({"owner":"cli","write_key":TEST_KEY,"expected_epoch":1}),
+                        "new".into()
+                    ),
+                    Err("busy")
+                );
+            });
+        });
+        json!({"Ok":true})
+    })
+    .unwrap();
 }

@@ -5,6 +5,8 @@
 //! expanded in M1-A3. All blocking device/vision work runs on the dedicated run thread.
 
 mod artifacts;
+mod control;
+mod diagnosis;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -151,6 +153,7 @@ impl VisionRuntime {
 }
 
 struct RecordingController {
+    cancel: Arc<AtomicBool>,
     inner: Arc<dyn Controller>,
     artifacts: Arc<ArtifactStore>,
     run_id: String,
@@ -171,10 +174,22 @@ impl Controller for RecordingController {
     }
 
     fn click(&self, x: f64, y: f64) -> Result<(), MaaError> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(MaaError::new(
+                MaaCode::InvalidState,
+                "cancelled before click",
+            ));
+        }
         self.inner.click(x, y)
     }
 
     fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(MaaError::new(
+                MaaCode::InvalidState,
+                "cancelled before swipe",
+            ));
+        }
         self.inner.swipe(from, to, duration_ms)
     }
 
@@ -188,6 +203,8 @@ impl Controller for RecordingController {
 }
 
 pub struct CoreService {
+    admission: control::Admission,
+    operation: Mutex<()>,
     inner: Mutex<Inner>,
     state_cv: Condvar,
     events_tx: broadcast::Sender<EventEnvelope>,
@@ -285,6 +302,8 @@ impl CoreService {
                 run_control: None,
                 run_finish_pending: false,
             }),
+            admission: Default::default(),
+            operation: Mutex::new(()),
             state_cv: Condvar::new(),
             events_tx,
             logs_tx,
@@ -741,6 +760,9 @@ impl CoreService {
         Ok(TraceQueryResult {
             schema_version: 1,
             query: Value::Object(query),
+            diagnostic: summary
+                .as_ref()
+                .map(|s| diagnosis::summarize(s, &inner.traces)),
             run_summary: summary,
             traces,
         })
@@ -758,6 +780,10 @@ impl CoreService {
     // ------------------------------------------------------------------ config
 
     pub fn config_patch(&self, patch: &Value) -> Result<CoreConfig, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let patch_obj = patch
             .as_object()
             .ok_or_else(|| RpcParamError::invalid("`patch` must be an object"))?;
@@ -887,6 +913,10 @@ impl CoreService {
     // ------------------------------------------------------------- connection
 
     pub fn connect(&self, params: &Value) -> Result<Value, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let cfg = self.config();
         let p = params.as_object();
         let param_str = |key: &str| -> Option<String> {
@@ -1067,11 +1097,20 @@ impl CoreService {
     }
 
     pub fn disconnect(&self) -> Result<Value, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         {
             let inner = self.inner.lock().unwrap();
             if matches!(inner.state, CoreState::Running | CoreState::Paused) {
                 drop(inner);
-                let _ = self.stop_run_and_wait(Duration::from_secs(2));
+                if !self.stop_run_and_wait(Duration::from_secs(2)) {
+                    return Err(MaaError::new(
+                        MaaCode::Timeout,
+                        "disconnect refused: stop not confirmed",
+                    ));
+                }
             }
         }
         let controller = {
@@ -1093,8 +1132,15 @@ impl CoreService {
     }
 
     pub fn screenshot(&self) -> Result<FrameInfo, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let controller = {
             let inner = self.inner.lock().unwrap();
+            if inner.current_run.is_some() || inner.run_finish_pending {
+                return Err(MaaError::new(MaaCode::Busy, "capture owned by task"));
+            }
             match (&inner.active_controller, inner.connection.state.as_str()) {
                 (Some(c), "connected") => c.clone(),
                 _ => {
@@ -1222,6 +1268,10 @@ impl CoreService {
     }
 
     pub fn task_append(&self, task_type: &str, params: Value) -> Result<TaskEntry, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         Self::validate_task_params(task_type, &params)?;
         let mut inner = self.inner.lock().unwrap();
         if matches!(
@@ -1252,6 +1302,10 @@ impl CoreService {
     }
 
     pub fn task_update(&self, task_id: i32, params: Value) -> Result<TaskEntry, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let mut inner = self.inner.lock().unwrap();
         if matches!(
             inner.state,
@@ -1288,6 +1342,10 @@ impl CoreService {
     }
 
     pub fn task_remove(&self, task_id: i32) -> Result<TaskEntry, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let mut inner = self.inner.lock().unwrap();
         if matches!(
             inner.state,
@@ -1330,13 +1388,17 @@ impl CoreService {
     }
 
     pub fn task_start(self: &Arc<Self>) -> Result<Value, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let entry;
         let controller;
         let run_id;
         let control = Arc::new(RunControl::default());
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.state != CoreState::Connected {
+            if inner.run_finish_pending || inner.state != CoreState::Connected {
                 return Err(MaaError::new(
                     MaaCode::InvalidState,
                     format!(
@@ -1473,6 +1535,10 @@ impl CoreService {
     }
 
     pub fn task_pause(&self) -> Result<Value, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let (control, state) = {
             let inner = self.inner.lock().unwrap();
             if !matches!(inner.state, CoreState::Running | CoreState::Paused) {
@@ -1500,6 +1566,10 @@ impl CoreService {
     }
 
     pub fn task_resume(&self) -> Result<Value, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let (control, state) = {
             let inner = self.inner.lock().unwrap();
             if inner.state != CoreState::Paused {
@@ -1527,6 +1597,10 @@ impl CoreService {
     }
 
     pub fn task_stop(&self) -> Result<Value, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         {
             let inner = self.inner.lock().unwrap();
             if !matches!(inner.state, CoreState::Running | CoreState::Paused) {
@@ -1539,9 +1613,21 @@ impl CoreService {
                 ));
             }
         }
-        let finished = self.stop_run_and_wait(Duration::from_secs(2));
+        self.inner
+            .lock()
+            .unwrap()
+            .queue
+            .retain(|e| e.state != "pending");
+        if !self.stop_run_and_wait(Duration::from_secs(2)) {
+            return Err(MaaError::new(
+                MaaCode::Timeout,
+                "stop pending; action outcome unknown, inspect status and recapture",
+            ));
+        }
         let state = self.status().state;
-        Ok(json!({"ok": true, "stopped": finished, "state": state.as_str()}))
+        Ok(
+            json!({"ok": true, "stopped": true, "state": state.as_str(),"action_result":"unknown","recovery":"core.screenshot"}),
+        )
     }
 
     fn stop_run_and_wait(&self, timeout: Duration) -> bool {
@@ -1550,7 +1636,9 @@ impl CoreService {
             (inner.run_control.clone(), inner.active_controller.clone())
         };
         let Some(control) = control else {
-            return true;
+            return self.wait_until(timeout, |i| {
+                !i.run_finish_pending && i.current_run.is_none()
+            });
         };
         control.request_stop();
         if let Some(controller) = controller {
@@ -1622,6 +1710,7 @@ impl CoreService {
             }
         };
         let recording = RecordingController {
+            cancel: control.cancel.clone(),
             inner: controller.clone(),
             artifacts: self.artifacts.clone(),
             run_id: run_id.clone(),
@@ -1770,6 +1859,9 @@ impl CoreService {
             let mut inner = self.inner.lock().unwrap();
             inner.trace_seq += 1;
             trace.seq = inner.trace_seq;
+            if let Some(previous) = inner.traces.back() {
+                diagnosis::correlate(previous, &mut trace);
+            }
             inner.traces.push_back(trace.clone());
             while inner.traces.len() > TRACE_RING {
                 inner.traces.pop_front();

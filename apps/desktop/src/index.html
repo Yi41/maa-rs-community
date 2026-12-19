@@ -3,12 +3,12 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>MAA · Rust 控制台 (M1 最小闭环)</title>
+    <title>maa-rs · 非官方控制台</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <header class="topbar">
-      <div class="brand">MAA <span class="tag">Rust · M1 最小闭环</span></div>
+      <div class="brand">maa-rs <span class="tag">非官方 · 单设备</span></div>
       <div class="statusbar" id="statusbar">
         <span class="dot" id="dot"></span>
         <span id="phase">连接中…</span>
@@ -68,11 +68,14 @@
 
         <section class="card">
           <h2>运行控制</h2>
+          <div class="row"><button id="take-control">获取控制权</button><button id="release-control" hidden>停止、清空并释放</button><span id="authority" class="muted" role="status">只读</span></div>
           <div class="row controls">
             <button id="btn-start" class="primary">开始</button>
             <button id="btn-pause">暂停</button>
             <button id="btn-resume">恢复</button>
-            <button id="btn-stop" class="danger">停止</button>
+            <button id="btn-stop" class="danger">停止并清空待执行</button>
+            <button id="recapture" disabled>重新截图</button>
+            <span id="capture-result" role="status"></span>
           </div>
           <div class="kv"><span>当前运行</span><span id="current-run">—</span></div>
           <div class="kv"><span>当前节点</span><span id="current-node">—</span></div>
@@ -119,9 +122,10 @@
       <section class="content">
         <section class="panel trace-panel">
           <div class="panel-head">
-            <h2>NodeTrace 简要面板</h2>
+            <h2>NodeTrace · 运行诊断</h2>
             <span id="trace-count" class="muted">0 条</span>
           </div>
+          <div id="diagnosis" role="status">等待运行记录</div>
           <div class="table-wrap" id="trace-wrap">
             <table>
               <thead>

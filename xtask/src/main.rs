@@ -218,7 +218,7 @@ fn cmd_schemas(check: bool) -> Result<()> {
             let path = dir.join(name);
             let expected = format!("{}\n", serde_json::to_string_pretty(value)?);
             match std::fs::read_to_string(&path) {
-                Ok(actual) if actual == expected => {}
+                Ok(actual) if actual.replace("\r\n", "\n") == expected => {}
                 Ok(_) => diffs.push(format!("differs: {name}")),
                 Err(_) => diffs.push(format!("missing: {name}")),
             }
@@ -402,7 +402,7 @@ fn cmd_m2_coverage(
     if check {
         let actual = std::fs::read_to_string(&target)
             .with_context(|| format!("read {}", target.display()))?;
-        if actual != markdown {
+        if actual.replace("\r\n", "\n") != markdown {
             bail!(
                 "m2 coverage report is stale: {} (run `cargo run -p xtask -- m2-coverage --out docs/acceptance/m2-coverage.md`)",
                 target.display()
@@ -468,7 +468,7 @@ fn cmd_startup_coverage(
     if check {
         let actual = std::fs::read_to_string(&target)
             .with_context(|| format!("read {}", target.display()))?;
-        if actual != markdown {
+        if actual.replace("\r\n", "\n") != markdown {
             bail!(
                 "startup coverage report is stale: {} (run `cargo run -p xtask -- startup-coverage --out docs/acceptance/startup-coverage.md`)",
                 target.display()

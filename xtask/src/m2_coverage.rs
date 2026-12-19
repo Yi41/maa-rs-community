@@ -57,7 +57,38 @@ pub const M2_TASKS: [DailyTaskSpec; 6] = [
 ];
 
 #[derive(Debug, Clone, Serialize)]
+pub enum Evidence {
+    Implemented,
+    Verified,
+    Unsupported,
+    Unknown,
+}
+fn evidence(key: &str, status: &str) -> Evidence {
+    match status {
+        "supported_m1"
+            if matches!(
+                key,
+                "baseTask"
+                    | "next"
+                    | "onErrorNext"
+                    | "exceededNext"
+                    | "reduceOtherTimes"
+                    | "fullMatch"
+                    | "maskRange"
+                    | "ClickRect"
+            ) =>
+        {
+            Evidence::Verified
+        }
+        "supported_m1" => Evidence::Implemented,
+        "needs_m2_impl" => Evidence::Unsupported,
+        _ => Evidence::Unknown,
+    }
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct M2ClassRow {
+    /// Verified means covered by a named offline fixture, not a device or every resource.
+    pub evidence: Evidence,
     pub name: String,
     pub count: usize,
     pub status: String,
@@ -185,6 +216,7 @@ fn map_rows(
         .map(|r| {
             let (status, note) = mapper(&r.name);
             M2ClassRow {
+                evidence: evidence(&r.name, status),
                 name: r.name.clone(),
                 count: r.count,
                 status: status.to_string(),
@@ -232,6 +264,7 @@ pub fn scan_daily(
                     all_unclassified.insert(r.name.clone());
                 }
                 M2ClassRow {
+                    evidence: evidence(&r.name, status),
                     name: r.name.clone(),
                     count: r.count,
                     status: status.to_string(),
@@ -293,6 +326,7 @@ pub fn scan_daily(
                 let (status, note) = mapper(&name);
                 let nodes: Vec<String> = nodes.into_iter().collect();
                 M2ClassRow {
+                    evidence: evidence(&name, status),
                     count: nodes.len(),
                     name,
                     status: status.to_string(),
@@ -308,6 +342,7 @@ pub fn scan_daily(
             let (status, note) = field_status(&name);
             let nodes: Vec<String> = nodes.into_iter().collect();
             M2ClassRow {
+                evidence: evidence(&name, status),
                 count: nodes.len(),
                 name,
                 status: status.to_string(),

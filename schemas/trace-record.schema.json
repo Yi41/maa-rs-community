@@ -291,6 +291,74 @@
         "y"
       ],
       "type": "object"
+    },
+    "Stages": {
+      "properties": {
+        "decision_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "dispatch_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "dispatch_status": {
+          "type": "string"
+        },
+        "failure_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "follows_dispatch": {
+          "default": null,
+          "description": "Back-reference to a previously dispatched action. Does not mutate earlier records.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "post_frame_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pre_frame_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "verification": {
+          "description": "\"verified\" means a named visual successor matched, never proof of a server transaction.",
+          "type": "string"
+        },
+        "verifies_seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "decision_ms",
+        "dispatch_ms",
+        "dispatch_status",
+        "revision",
+        "verification"
+      ],
+      "type": "object"
     }
   },
   "description": "One attempt of one ProcessTask node: observation -> decision -> action.",
@@ -333,6 +401,18 @@
       "format": "uint64",
       "minimum": 0.0,
       "type": "integer"
+    },
+    "stages": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Stages"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Added in trace revision 2. Absent on historical records."
     },
     "task_id": {
       "format": "int32",

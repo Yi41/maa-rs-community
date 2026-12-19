@@ -214,6 +214,7 @@ async fn ws_requires_bearer_token_and_streams_events() {
     let port = listener.local_addr().unwrap().port();
     let url = format!("ws://127.0.0.1:{port}/rpc");
     let token = "test-token-123".to_string();
+    bootstrap(&core);
     let sd = core.shutdown_rx();
     let srv = tokio::spawn(serve_ws(core.clone(), listener, token.clone(), sd));
 
@@ -282,7 +283,7 @@ async fn ws_requires_bearer_token_and_streams_events() {
 
     // daemon.shutdown → response, then server stops
     ws.send(Message::Text(
-        json!({"jsonrpc":"2.0","id":4,"method":"daemon.shutdown","params":{}}).to_string(),
+        json!({"jsonrpc":"2.0","id":4,"method":"daemon.shutdown","params":authorized(999,"daemon.shutdown",json!({}))}).to_string(),
     ))
     .await
     .unwrap();
@@ -341,4 +342,20 @@ fn status_and_logs_validate_against_generated_schemas() {
     event_schema
         .validate(&note["params"])
         .unwrap_or_else(|e| panic!("event invalid: {e}"));
+}
+
+const TEST_KEY: &str = "01234567890123456789012345678901";
+fn bootstrap(core: &CoreService) {
+    core.enable_control(TEST_KEY, None).unwrap();
+    core.acquire(
+        &json!({"owner":"gui","write_key":TEST_KEY}),
+        "test-lease".into(),
+    )
+    .unwrap();
+}
+fn authorized(id: u64, method: &str, mut params: Value) -> Value {
+    if maa_ipc::server::WRITES.contains(&method) {
+        params["_control"] = json!({"lease_id":"test-lease","epoch":1,"command_id":id.to_string()});
+    }
+    params
 }

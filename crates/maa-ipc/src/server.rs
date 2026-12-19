@@ -140,9 +140,12 @@ fn catalog() -> Value {
 fn discover_doc(core: &CoreService) -> Value {
     let schemas = maa_schema::generate_all();
     let methods = json!([
+        {"name":"control.release","description":"Stop active run, drop queued tasks, release current lease"},
+        {"name":"control.status","description":"Current owner and epoch; no credentials"},
+        {"name":"control.acquire","description":"Explicit write_key + owner (gui/cli/ai). Trusted takeover needs expected_epoch and stops the old run."},
         {"name": "system.ping", "introduced": "M0", "description": "daemon 存活与版本"},
         {"name": "rpc.discover", "introduced": "M0", "description": "协议自描述：方法列表与 JSON Schema"},
-        {"name": "daemon.shutdown", "introduced": "M0", "description": "请求 daemon 优雅退出（回环 + token）"},
+        {"name": "daemon.shutdown", "introduced": "M0", "description": "请求 daemon 优雅退出（需控制权）"},
         {"name": "core.status", "introduced": "M0", "description": "状态快照（state/connection/queue/current_run/seq/last_error）"},
         {"name": "resource.info", "introduced": "M0", "description": "已加载 resource 概要"},
         {"name": "resource.validate", "introduced": "M0", "description": "校验 resource 目录（可传 root 覆盖默认）"},
@@ -173,13 +176,64 @@ fn discover_doc(core: &CoreService) -> Value {
         "protocol_version": PROTOCOL_VERSION,
         "daemon": {"name": "maad", "version": core.version()},
         "methods": methods,
+        "control":{"default":"read_only","writes":WRITES,"cache":"4096 per epoch, no eviction; rotate with expected_epoch",
+        "params._control":{"type":"object","required":["lease_id","epoch","command_id"],"properties":{"lease_id":{"type":"string"},"epoch":{"type":"integer"},"command_id":{"type":"string","minLength":1,"maxLength":128}}},
+        "ai":["control.release","task.append","task.start","task.pause","task.resume","task.stop","core.screenshot"]},
         "not_implemented": not_implemented,
         "schemas": schemas,
     })
 }
 
-/// Dispatches one request; returns `(result, extra notifications)`.
+pub const WRITES: &[&str] = &[
+    "control.release",
+    "daemon.shutdown",
+    "config.patch",
+    "core.connect",
+    "core.disconnect",
+    "core.screenshot",
+    "task.append",
+    "task.update",
+    "task.remove",
+    "task.start",
+    "task.pause",
+    "task.resume",
+    "task.stop",
+];
+fn denied(code: &str) -> RpcError {
+    RpcError::new(-32001, code)
+        .with_data(json!({"category":"control","reason_code":code,"retriable":code=="busy"}))
+}
 pub fn dispatch(
+    core: &Arc<CoreService>,
+    session: &mut ConnSession,
+    method: &str,
+    mut params: Value,
+) -> (Result<Value, RpcError>, Vec<String>) {
+    let result = match method {
+        "control.status" => core.control_status().map_err(denied),
+        "control.acquire" => core
+            .acquire(&params, hex::encode(rand::random::<[u8; 32]>()))
+            .map_err(denied),
+        m if WRITES.contains(&m) => {
+            let proof = params
+                .as_object_mut()
+                .and_then(|p| p.remove("_control"))
+                .unwrap_or(Value::Null);
+            core.admit(method, &params, &proof, || {
+                let (result, _) = execute(core, session, method, params.clone());
+                json!(result)
+            })
+            .map_err(denied)
+            .and_then(|v| {
+                serde_json::from_value::<Result<Value, RpcError>>(v)
+                    .unwrap_or_else(|_| Err(denied("cache_error")))
+            })
+        }
+        _ => return execute(core, session, method, params),
+    };
+    (result, vec![])
+}
+fn execute(
     core: &Arc<CoreService>,
     session: &mut ConnSession,
     method: &str,
@@ -195,7 +249,16 @@ pub fn dispatch(
             "state_dir": core.state_dir().display().to_string(),
         })),
         "rpc.discover" => Ok(discover_doc(core)),
+        "control.release" => {
+            if core.status().current_run.is_some() {
+                core.task_stop().map_err(|e| maa_error_to_rpc(&e))?;
+            }
+            Ok(json!({"released":true}))
+        }
         "daemon.shutdown" => {
+            if core.status().current_run.is_some() {
+                core.task_stop().map_err(|e| maa_error_to_rpc(&e))?;
+            }
             session.shutdown_requested = true;
             Ok(json!({"ok": true}))
         }

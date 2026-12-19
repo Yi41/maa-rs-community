@@ -163,6 +163,18 @@ jobs:
       - name: OCR evaluation (proves ONNX Runtime executes on Windows)
         run: cargo run -p xtask -- ocr-eval
 
+      # P2-G additions (definition only; not yet executed on GitHub Actions)
+      - name: Hash manifest in sync (lockfiles, schemas, golden data)
+        run: cargo run -p xtask -- hash-manifest --check
+
+      - name: Trace lint on frozen fault fixture (no frames, no device)
+        run: cargo run -p xtask -- replay --trace testdata/fault_runs/startup_fail_trace.json --lint-only
+
+      - name: MCP gateway and offline replay tests
+        run: |
+          cargo test -p maa-mcp
+          cargo test -p maa-replay
+
   desktop-windows:
     name: desktop shell (windows-latest, Tauri 2 + WebView2 compile)
     runs-on: windows-latest

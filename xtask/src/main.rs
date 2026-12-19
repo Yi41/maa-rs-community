@@ -1,4 +1,7 @@
+mod diag_bundle;
+mod hash_manifest;
 mod m2_coverage;
+mod replay_cmd;
 mod startup_coverage;
 
 use std::path::{Path, PathBuf};
@@ -88,6 +91,48 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// Offline deterministic replay of a recorded run against recorded frames (no device),
+    /// or `--lint-only` structural checks for traces without frames. Exit 1 on divergence.
+    Replay {
+        /// runs/<run_id>/trace.jsonl, or a trace.query JSON (e.g. testdata/fault_runs/*.json)
+        #[arg(long)]
+        trace: PathBuf,
+        /// Recorded frames dir (default: <state>/frames/<run_id>)
+        #[arg(long)]
+        frames: Option<PathBuf>,
+        #[arg(long)]
+        resource: Option<PathBuf>,
+        #[arg(long, default_value = "CN")]
+        variant: String,
+        /// Override task type (default: from the trace)
+        #[arg(long)]
+        task_type: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        lint_only: bool,
+    },
+    /// Export a redacted diagnostic bundle directory (no frame pixels, no credentials)
+    DiagBundle {
+        /// daemon state dir (contains runs/ and frames/)
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Run ids to include (default: the newest --last runs)
+        #[arg(long = "run")]
+        runs: Vec<String>,
+        #[arg(long, default_value_t = 3)]
+        last: usize,
+        /// Optional exported logs (e.g. `maa rpc log.query '{"limit":500}' > logs.json` converted to JSONL)
+        #[arg(long)]
+        logs: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Write (or --check) docs/release/hash-manifest.json (lockfiles, schemas, golden data)
+    HashManifest {
+        #[arg(long)]
+        check: bool,
+    },
     /// Run full OCR (det+rec) on subset images and dump candidate lines (golden authoring aid)
     OcrProbe {
         #[arg(long)]
@@ -146,6 +191,44 @@ fn main() -> Result<()> {
             out,
             check,
         } => cmd_m2_coverage(resource, &variant, lock, json, out, check),
+        Cmd::Replay {
+            trace,
+            frames,
+            resource,
+            variant,
+            task_type,
+            out,
+            lint_only,
+        } => replay_cmd::run(
+            replay_cmd::ReplayArgs {
+                trace,
+                frames,
+                resource,
+                variant,
+                task_type,
+                out,
+                lint_only,
+            },
+            &workspace_root(),
+        ),
+        Cmd::DiagBundle {
+            state_dir,
+            runs,
+            last,
+            logs,
+            out,
+        } => {
+            let runs = if runs.is_empty() {
+                diag_bundle::latest_runs(&state_dir, last)?
+            } else {
+                runs
+            };
+            let m =
+                diag_bundle::build(&state_dir, &runs, &workspace_root(), logs.as_deref(), &out)?;
+            println!("{}", serde_json::to_string_pretty(&m)?);
+            Ok(())
+        }
+        Cmd::HashManifest { check } => hash_manifest::run(&workspace_root(), check),
     }
 }
 

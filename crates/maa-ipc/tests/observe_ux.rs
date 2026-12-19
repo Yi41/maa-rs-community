@@ -589,3 +589,251 @@ fn ai_config_patch_is_denied_without_its_own_flag() {
     .unwrap_err();
     assert_eq!(e["data"]["reason_code"], "write_denied");
 }
+
+// ---------------------------------------------------------------------------------------
+// P2-H: the static M2 matrix must agree with what task.append actually does.
+
+#[test]
+fn m2_matrix_agrees_with_task_append() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/m2_matrix.json");
+    let m: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (core, _ctrl, _res, _state) = connected_core();
+    let catalog = read(
+        &core,
+        &mut ConnSession::default(),
+        "task.catalog",
+        json!({}),
+    )
+    .unwrap();
+    let implemented: Vec<&str> = catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["implemented"] == true)
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    for (i, t) in m["tasks"].as_array().unwrap().iter().enumerate() {
+        let ty = t["type"].as_str().unwrap();
+        let status = t["status"].as_str().unwrap();
+        let params = t.get("append_params").cloned().unwrap_or_else(|| json!({}));
+        let mut sess = ConnSession::default();
+        let p = json!({"type": ty, "params": params, "_control": {"lease_id":"test-lease","epoch":1,"command_id":format!("m2-{i}")}});
+        let res = dispatch(&core, &mut sess, "task.append", p).0;
+        match status {
+            "Verified" | "Implemented" => {
+                assert!(
+                    res.is_ok(),
+                    "{ty} is {status} but task.append failed: {res:?}"
+                );
+                assert!(implemented.contains(&ty), "{ty} missing from task.catalog");
+            }
+            "Mapped" => {
+                let e = serde_json::to_value(res.unwrap_err()).unwrap();
+                assert_eq!(e["data"]["context"]["alias_of"], t["alias_of"], "{ty}");
+            }
+            "Unsupported" => {
+                let e = serde_json::to_value(res.unwrap_err()).unwrap();
+                assert_eq!(
+                    e["data"]["context"]["reason_code"], "unsupported_capability",
+                    "{ty}"
+                );
+                assert!(!implemented.contains(&ty));
+            }
+            other => panic!("unknown status {other}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// P2-J: security / concurrency.
+
+#[test]
+fn concurrent_readers_and_a_single_writer() {
+    let (core, _ctrl, _res, _state) = connected_core();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let core = core.clone();
+        let stop = stop.clone();
+        let progress = progress.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut sess = ConnSession::default();
+            let mut ok = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                // Pure readers (no admission lock): never blocked by, and never block, the writer.
+                for m in ["core.status", "trace.runs", "task.list", "trace.query"] {
+                    dispatch(&core, &mut sess, m, json!({}))
+                        .0
+                        .unwrap_or_else(|e| panic!("{m}: {e:?}"));
+                    ok += 1;
+                }
+                progress.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            ok
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while progress.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+        assert!(
+            Instant::now() < deadline,
+            "readers did not start before writer"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut sess = ConnSession::default();
+    for i in 0..10 {
+        write(
+            &core,
+            &mut sess,
+            100 + i,
+            "task.append",
+            json!({"type":"Award","params":{}}),
+        );
+    }
+    // A second would-be writer (different owner, no takeover) is refused while gui holds it.
+    let other = read(
+        &core,
+        &mut ConnSession::default(),
+        "control.acquire",
+        json!({"owner":"cli","write_key":TEST_KEY}),
+    )
+    .unwrap_err();
+    assert_eq!(other["data"]["reason_code"], "lease_held");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    for r in readers {
+        assert!(r.join().unwrap() > 0, "readers made progress");
+    }
+    assert_eq!(
+        core.task_list().len(),
+        10,
+        "writes applied exactly once each"
+    );
+}
+
+#[test]
+fn takeover_release_and_reopen_semantics() {
+    let (core, _ctrl, _res, _state) = connected_core();
+    let mut sess = ConnSession::default();
+    write(
+        &core,
+        &mut sess,
+        2,
+        "task.append",
+        json!({"type":"Award","params":{}}),
+    );
+    // Reopened GUI: same owner, no expected_epoch -> same lease back, nothing stopped or dropped.
+    let again = core
+        .acquire(
+            &json!({"owner":"gui","write_key":TEST_KEY}),
+            "ignored".into(),
+        )
+        .unwrap();
+    assert_eq!(again["epoch"], 1);
+    assert_eq!(again["lease_id"], "test-lease");
+    assert_eq!(
+        core.task_list()
+            .iter()
+            .filter(|t| t.state == "pending")
+            .count(),
+        1
+    );
+    // CLI takeover with expected_epoch: epoch rotates, pending dropped, old proof rejected.
+    let cli = read(
+        &core,
+        &mut ConnSession::default(),
+        "control.acquire",
+        json!({"owner":"cli","write_key":TEST_KEY,"expected_epoch":1}),
+    )
+    .unwrap();
+    assert_eq!(cli["epoch"], 2);
+    assert_eq!(
+        core.task_list()
+            .iter()
+            .filter(|t| t.state == "pending")
+            .count(),
+        0
+    );
+    let stale = dispatch(&core, &mut sess, "task.append", json!({"type":"Award","params":{},"_control":{"lease_id":"test-lease","epoch":1,"command_id":"old"}})).0.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(stale).unwrap()["data"]["reason_code"],
+        "stale_or_missing_lease"
+    );
+    // Stale takeover (wrong expected_epoch) is refused.
+    let bad = read(
+        &core,
+        &mut ConnSession::default(),
+        "control.acquire",
+        json!({"owner":"gui","write_key":TEST_KEY,"expected_epoch":1}),
+    )
+    .unwrap_err();
+    assert_eq!(bad["data"]["reason_code"], "stale_epoch");
+    // Release clears the owner.
+    let mut proof = cli.clone();
+    proof["command_id"] = json!("rel");
+    read(
+        &core,
+        &mut ConnSession::default(),
+        "control.release",
+        json!({"_control": proof}),
+    )
+    .unwrap();
+    assert_eq!(core.control_status().unwrap()["owner"], "");
+}
+
+#[test]
+fn restart_degrades_explicitly_old_leases_and_command_ids_are_rejected() {
+    // Session 1 executes a command under lease L/epoch 1 with command_id X.
+    let (core1, _c1, _r1, _s1) = connected_core();
+    let mut sess = ConnSession::default();
+    write(
+        &core1,
+        &mut sess,
+        7,
+        "task.append",
+        json!({"type":"Award","params":{}}),
+    );
+    // "Restart": a fresh daemon. Retrying the exact same proof must NOT re-execute.
+    let (core2, _c2, _r2, _s2) = connected_core();
+    let mut sess2 = ConnSession::default();
+    let before = core2.task_list().len();
+    let p = json!({"type":"Award","params":{},"_control":{"lease_id":"stale-from-session-1","epoch":1,"command_id":"ux-7"}});
+    let e = dispatch(&core2, &mut sess2, "task.append", p)
+        .0
+        .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(e).unwrap()["data"]["reason_code"],
+        "stale_or_missing_lease"
+    );
+    assert_eq!(core2.task_list().len(), before);
+    assert_ne!(
+        core1.started_at(),
+        "",
+        "clients key resumption on started_at"
+    );
+}
+
+#[test]
+fn unknown_action_after_stop_is_not_reported_as_verified() {
+    let (core, _ctrl, _res, _state) = connected_core();
+    let mut sess = ConnSession::default();
+    let run = run_once(&core, &mut sess, 60);
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run})).unwrap();
+    for t in q["traces"].as_array().unwrap() {
+        if let Some(s) = t.get("stages").filter(|s| s.is_object()) {
+            assert_ne!(
+                s["verification"], "verified",
+                "raw trace rows never claim verified: {t}"
+            );
+        }
+    }
+    // Diagnostic only says verified when a named successor matched (verifies_seq link).
+    let a = &q["diagnostic"]["last_device_action"];
+    if a["verification"] == "verified" {
+        assert!(q["traces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["stages"]["verifies_seq"].is_u64()));
+    }
+}

@@ -1,0 +1,22 @@
+# maa-rs line-ending / binary policy (see docs/release/reproducible-build.md §3).
+# Repository content is normalised to LF; Windows checkouts may still show CRLF (autocrlf).
+# Hash checks (resource.lock, xtask hash-manifest) hash raw bytes for binaries and
+# CRLF->LF-normalised bytes for text, so either checkout style verifies.
+* text=auto
+
+# Shell scripts must stay LF, PowerShell / batch CRLF (PS 5.1 + cmd friendliness).
+*.sh   text eol=lf
+*.ps1  text eol=crlf
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+
+# Byte-exact assets: never convert. keys.txt is hashed by resource.lock (CRLF changes the
+# SHA-256 from b5f2bf... to 769e7f... and breaks maa-ipc tests).
+keys.txt        -text
+*.png           binary
+*.jpg           binary
+*.onnx          binary
+*.dll           binary
+*.exe           binary
+*.ico           binary
+*.zip           binary

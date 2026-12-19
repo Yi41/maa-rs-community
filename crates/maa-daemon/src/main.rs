@@ -59,6 +59,69 @@ struct Args {
     ai_allow_config_patch: bool,
 }
 
+/// `<state_dir>/session.json`: the restart boundary, written at start and on clean exit.
+///
+/// Persistence is deliberately light (one JSON file, no database). What survives a restart:
+/// - `previous`: the prior session's `started_at`, `pid`, last event seq and whether it exited
+///   cleanly, so a client or a diag bundle can tell "seq went 0 because the daemon restarted".
+///
+/// What is *designed not to* survive (explicit degradation, see ADR-004):
+/// - lease ids / epochs: a new random lease space, so every old `_control` proof is rejected
+///   (`stale_or_missing_lease`) and a retried command can never execute twice;
+/// - the command_id idempotency cache: unnecessary once old leases are invalid;
+/// - event_seq: restarts at 0; clients must key resumption on `started_at` (desktop stream
+///   worker already does), never on seq alone.
+fn write_session(core: &CoreService, phase: &str) {
+    let path = core.state_dir().join("session.json");
+    let prior: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+    let seq = core.status().seq;
+    let doc = if phase == "start" {
+        let mut previous = prior;
+        if let Some(o) = previous.as_object_mut() {
+            o.remove("previous");
+        }
+        json!({
+            "schema": "maa-rs/session/1",
+            "started_at": core.started_at(),
+            "pid": std::process::id(),
+            "protocol_version": PROTOCOL_VERSION,
+            "running": true,
+            "previous": previous,
+            "restart_semantics": {
+                "leases": "invalidated (new lease ids, epoch restarts); old _control proofs are rejected",
+                "command_id_cache": "cleared; safe because old leases cannot be used",
+                "event_seq": "restarts at 0; resume only if started_at is unchanged",
+                "trace_jsonl": "kept on disk under runs/<run_id>/; trace.query only sees this session",
+            },
+        })
+    } else {
+        let mut d = prior;
+        if d.get("started_at").and_then(Value::as_str) != Some(core.started_at()) {
+            return; // another daemon owns the file now
+        }
+        d["running"] = json!(false);
+        d["ended_at"] =
+            json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        d["last_event_seq"] = json!(seq);
+        d["clean_shutdown"] = json!(true);
+        d
+    };
+    if let Err(e) = std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n",
+    ) {
+        core.push_log(
+            "warn",
+            "maad",
+            format!("cannot write session.json: {e}"),
+            json!({}),
+        );
+    }
+}
+
 fn apply_ai_policy(core: &CoreService, args: &Args, ai_key: Option<&str>) {
     if let Err(e) = core.set_ai_policy(args.direct_input, args.ai_allow_config_patch) {
         fail(
@@ -226,6 +289,7 @@ async fn main() {
         core.enable_control(&key, ai.as_deref())
             .expect("invalid control configuration");
         apply_ai_policy(&core, &args, ai.as_deref());
+        write_session(&core, "start");
         if let Err(e) = maa_ipc::serve_stdio(core.clone()).await {
             fail(
                 EXIT_INTERNAL,
@@ -234,6 +298,7 @@ async fn main() {
                 None,
             );
         }
+        write_session(&core, "stop");
         return;
     }
 
@@ -376,6 +441,7 @@ async fn main() {
     }
     // successful start clears any previous error
     let _ = std::fs::remove_file(discovery::last_error_path());
+    write_session(&core, "start");
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
@@ -398,6 +464,7 @@ async fn main() {
             core.request_shutdown();
         }
     }
+    write_session(&core, "stop");
     // cleanup own discovery file
     if let Ok(cur) = DiscoveryFile::read(&disc_path) {
         if cur.pid == std::process::id() {

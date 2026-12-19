@@ -1,0 +1,22 @@
+maa-rs — unofficial community Rust rewrite of MaaAssistantArknights (MAA)
+
+Copyright (C) maa-rs contributors
+
+This program is free software: you can redistribute it and/or modify it under the terms of
+the GNU Affero General Public License version 3 (AGPL-3.0-only) as published by the Free
+Software Foundation. See LICENSE for the full text.
+
+This project is NOT affiliated with, endorsed by, or a release of the official
+MaaAssistantArknights project. "MAA" and "MaaAssistantArknights" refer to the upstream
+project, whose code and resources are licensed by their authors under AGPL-3.0.
+
+Upstream materials used at build/test time are fetched into vendor/ (not redistributed here)
+and pinned by resource.lock:
+  - MaaAssistantArknights resource/ (task JSON, template images)      AGPL-3.0 (upstream)
+  - PaddleOCR PP-OCRv6 models                                          Apache-2.0 (upstream)
+  - ONNX Runtime 1.31.0 prebuilt binaries (via the `ort` crate)        MIT (upstream)
+  - OpenCV (system install, opencv_world510 on Windows)                Apache-2.0 (upstream)
+Game artwork contained in template images belongs to its respective rights holders.
+
+Third-party Rust crates and their licenses: docs/compliance/THIRD_PARTY.md
+(generate the authoritative report with cargo-about; that list is not a legal opinion).

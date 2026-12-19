@@ -44,6 +44,9 @@ cargo run -p xtask -- ocr-eval                          # 期望 OCR_EVAL ... ra
 | daemon 进程生命周期 / 退出码 | `crates/maa-daemon/src/main.rs` |
 | 控制 CLI | `crates/maa-cli/src/main.rs` |
 | MCP 网关（可选，薄转发；权限在 daemon） | `crates/maa-mcp/src/{gateway,policy,server,backend,audit}.rs`，测试 `tests/mcp.rs`，说明 `docs/mcp.md` |
+| 离线回放 / 决策差分 / trace lint | `crates/maa-replay/src/lib.rs`，`xtask replay`；黄金样例 `crates/maa-replay/tests/{golden,award_matrix}.rs` |
+| 诊断包 / 哈希清单 | `xtask/src/{diag_bundle,hash_manifest}.rs`；清单 `docs/release/hash-manifest.json` |
+| M2 矩阵（事实来源） | `testdata/m2_matrix.json`，一致性测试在 `crates/maa-ipc/tests/observe_ux.rs` |
 | 直写 / kill switch / AI 策略 | `crates/maa-core/src/control.rs`（`set_ai_policy`、`kill_switch`、`admit`），`input_tap/input_swipe` 在 `maa-core/src/lib.rs` |
 | 桌面外壳的 daemon 客户端（discovery / WS Bearer / 重连） | `crates/maa-desktop-core/src/lib.rs`，测试 `tests/reconnect.rs` |
 | 离线 fixture 生成 | `xtask/src/main.rs`、`tools/gen_template_fixtures.py` |

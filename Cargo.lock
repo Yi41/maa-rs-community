@@ -1081,6 +1081,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "maa-replay"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "maa-controller",
+ "maa-resource",
+ "maa-task",
+ "maa-types",
+ "maa-vision",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "maa-resource"
 version = "0.1.0"
 dependencies = [
@@ -2688,6 +2703,7 @@ dependencies = [
  "clap",
  "hex",
  "image",
+ "maa-replay",
  "maa-resource",
  "maa-schema",
  "maa-types",
@@ -2695,6 +2711,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]

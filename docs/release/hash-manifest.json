@@ -1,0 +1,30 @@
+{
+  "schema": "maa-rs/hash-manifest/1",
+  "algorithm": "sha256; text files CRLF->LF normalised before hashing",
+  "pins": {
+    "onnxruntime": "1.31.0 (ort =2.0.0-rc.15, download-binaries, CPU execution provider only)",
+    "opencv": "=0.102.0 crate (opencv_world510 on Windows)",
+    "resource": "see resource.lock (pinned upstream commit; never track upstream HEAD)"
+  },
+  "files": {
+    "Cargo.lock": "f74679fb0eb50c1686365b110f1bb19a4e822a40678926f44376f08bbf8d3a80",
+    "apps/desktop/src-tauri/Cargo.lock": "b1866664e7b9afb481e955e8f1fe45ff6af71bad44e2dda7f0697530c80fdbfb",
+    "resource.lock": "b3f54acd78c969a0560e76bd2f75dc1f8e3751425460db382b165b7e5d8ba88a",
+    "schemas/config.schema.json": "83bc86a8cd34320e59f3eb5db7e2cb61a3812941306ff8840e7cce59e1bcf660",
+    "schemas/event.schema.json": "a2cca3d4b87b27b5630779c18473c67701086af2140d8f194a99a29b8298d60b",
+    "schemas/frame-info.schema.json": "3df3d3fa0693916cd46ff76a21e41d25524e04e58725cb831ebee01d409b98c4",
+    "schemas/log-record.schema.json": "a7edb7f4a1e9ffc0d92dffe0cb9bda13d94225f7e9c72ff6f43a8387b0cb9df1",
+    "schemas/run-summary.schema.json": "fef47578b6403a37674e9ab5881daf1e86a1a988e331e3589e64beaae1375608",
+    "schemas/status.schema.json": "1fdb3fc8d85e26b26fa7cb780e628274693b6cd15237c9b4d30bb9cb5195233a",
+    "schemas/task-catalog-entry.schema.json": "e9c05d48c0055fead2d42069c0b1596581e76fb3df7a21eb66da02e2939ca42d",
+    "schemas/task-node.schema.json": "b4b9c56765d5887eef2e33472041024e615d0e8c2c1e191fc284ca5ede631538",
+    "schemas/task-params.schema.json": "0c579846a32d851dab371cb0a8c81fa717f17530bb5fba999da6190133205009",
+    "schemas/trace-query-result.schema.json": "ae0a2d799f803bd8f9799aad9521c081c597e98f5c2a99c16e7c1c0fa962a981",
+    "schemas/trace-record.schema.json": "31764eca3c1d155d9ea3a494a9cc372b3ba98d2e5de04830fc99664c207d4ac3",
+    "schemas/validation-report.schema.json": "f79b45db2b69aaa8bc69faf1e7dd3afdc608e44057a502baedb616a2350baa45",
+    "testdata/fault_runs/startup_fail_trace.json": "ea46a27724caf1e6e8d6b3e03db13405dade3039e1f860a5ad4b8eae0c255f5c",
+    "testdata/ocr_golden.json": "3117c0fdde3fb23bfe339ac28f564d49b54edb03b55a91e51642c084cd70cffc",
+    "testdata/ocr_subset.json": "9e96eefd8667a06f9a09bde6bff58ad566618d7641af5c01a582b7edf5c7b82a",
+    "testdata/template_fixtures/manifest.json": "3d3ec8e0cdaf535cd93d260e88340f436f206cac45faf954dbf091e68d24249c"
+  }
+}

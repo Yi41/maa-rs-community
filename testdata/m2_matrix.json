@@ -1,0 +1,36 @@
+{
+  "schema": "maa-rs/m2-matrix/1",
+  "statuses": {
+    "Verified": "implemented AND Win11 real-device acceptance recorded in docs/acceptance",
+    "Implemented": "task.append accepts it and an engine entry exists; offline/Mock tests only",
+    "Mapped": "not a task type of its own; rejected with an explicit alias (never silently rewritten)",
+    "Unsupported": "task.append rejects with reason_code=unsupported_capability",
+    "Unknown": "per-node runtime behaviour not yet exercised (static scan only)"
+  },
+  "tasks": [
+    {"type": "StartUp", "status": "Verified", "append_params": {"start_game_enabled": false},
+     "evidence": "docs/acceptance/m1-b-report.md (Win11 MuMu, 122 traces)", "blockers": ["start_game_enabled=true (cold start) unsupported", "account switch unsupported"]},
+    {"type": "Award", "status": "Verified", "append_params": {},
+     "evidence": "docs/acceptance/m2-award-slice.md (Win11 CLI 43 traces + GUI)", "offline_matrix": "crates/maa-replay/tests/award_matrix.rs",
+     "blockers": ["non-empty params unsupported"]},
+    {"type": "Mission", "status": "Mapped", "alias_of": "Award",
+     "evidence": "task.append error context.alias_of=Award", "blockers": ["tasks.json has no Mission key"]},
+    {"type": "Fight", "status": "Unsupported", "consumes_resources": true,
+     "static_scan": "docs/acceptance/m2-coverage.md (83 executable nodes, 0 unresolved)", "blockers": ["stage/sanity/medicine parameters", "real-device execution out of scope"]},
+    {"type": "Recruit", "status": "Unsupported", "consumes_resources": true,
+     "static_scan": "docs/acceptance/m2-coverage.md (43 executable nodes)", "blockers": ["recruit slots/permits/tag strategy", "real-device execution out of scope"]},
+    {"type": "Infrast", "status": "Unsupported", "consumes_resources": false,
+     "static_scan": "docs/acceptance/m2-coverage.md (47 executable nodes)", "blockers": ["facility/operator shift plans", "real-device execution out of scope"]},
+    {"type": "Mall", "status": "Unsupported", "consumes_resources": true,
+     "static_scan": "docs/acceptance/m2-coverage.md (45 executable nodes)", "blockers": ["credit shop purchase strategy", "real-device execution out of scope"]}
+  ],
+  "award_mock_matrix": [
+    {"case": "rewards available", "test": "rewards_available_claims_then_finishes", "expect": "completed; claim clicked"},
+    {"case": "no reward", "test": "no_reward_finishes_without_claiming", "expect": "completed; no claim click"},
+    {"case": "repeated execution", "test": "repeated_execution_is_deterministic", "expect": "identical decision stream"},
+    {"case": "popup interference", "test": "popup_is_closed_before_continuing", "expect": "popup closed, then claim"},
+    {"case": "stop", "test": "stop_at_boundary_sends_nothing_more", "expect": "cancelled; no action after stop"},
+    {"case": "disconnect", "test": "disconnect_fails_explicitly_with_device_error", "expect": "failed; capture_failed; category=device"},
+    {"case": "verification unknown", "test": "dispatched_actions_are_never_reported_verified_by_the_engine", "expect": "engine never claims verified"}
+  ]
+}

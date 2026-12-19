@@ -3,6 +3,18 @@
 以 Rust 重写 MAA 的核心（协议兼容 + 新 Rust API），配套新的 Tauri 2 桌面客户端，并面向 **AI 可理解 / 可操控** 设计：强类型 + JSON Schema、结构化 `NodeTrace`、本地 JSON-RPC 控制接口（`maad`）。
 
 > 完整计划、架构与分阶段验收见 [`docs/architecture.md`](docs/architecture.md)（v0.3，含 6 项确认 §0.1 A–F）。
+
+> **非官方社区重写**：本项目与 MaaAssistantArknights 官方无隶属关系，不是官方发行版。许可证 AGPL-3.0-only（[`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)、第三方清单 [`docs/compliance/THIRD_PARTY.md`](docs/compliance/THIRD_PARTY.md)）。与原版的优势和边界见 [`docs/comparison.md`](docs/comparison.md)：**短期功能覆盖远少于原版**（只有 StartUp 和 Award），仍依赖 OpenCV 和 ONNX Runtime，真机只在 Win11 上验证过。
+
+### 授权模型速览
+
+| 客户端 | 默认 | 写操作 |
+| --- | --- | --- |
+| 任意持有 bearer token 的本地客户端 | **只读**（状态、trace、日志、`observe.screenshot`） | 需要 `control.acquire` 拿租约（写密钥在 `daemon.write.json` 中，只给 GUI 和 CLI） |
+| AI（`owner=ai`） | 只读 | 需要单独的 `MAA_RS_AI_WRITE_KEY`；只能用 allowlist 里的方法；**不能接管人类** |
+| 直写（tap / swipe） | **关闭** | daemon 带 `--direct-input` 且 MCP 网关带 `--direct-write`；GUI 和 CLI 会醒目提示；kill switch 一键关闭 |
+
+MCP 网关见 [`docs/mcp.md`](docs/mcp.md)。诊断示例：`maa rpc trace.query '{"limit":1,"tail":true}'` 返回的 `diagnostic` 字段能直接回答"在哪失败（`first_failed_node`）、为什么（`reason_code` + `candidates`）、动作是否生效（`last_device_action.verification`）"。离线回放用 `cargo run -p xtask -- replay --trace <state>/runs/<run>/trace.jsonl`，脱敏诊断包用 `cargo run -p xtask -- diag-bundle --state-dir <state> --out <dir>`，构建锁定见 [`docs/release/reproducible-build.md`](docs/release/reproducible-build.md)。
 > M0 验收证据见 [`docs/acceptance/m0-report.md`](docs/acceptance/m0-report.md)；Windows 实机步骤见 [`docs/acceptance/windows-m0-checklist.md`](docs/acceptance/windows-m0-checklist.md)。
 
 ## 当前状态（严格三态）

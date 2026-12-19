@@ -66,6 +66,15 @@ fn opt_i32(m: &serde_json::Map<String, Value>, key: &str) -> Result<Option<i32>,
     }
 }
 
+fn req_i64(m: &serde_json::Map<String, Value>, key: &str) -> Result<i64, RpcError> {
+    match m.get(key) {
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| RpcError::new(INVALID_PARAMS, format!("`{key}` must be an integer"))),
+        None => Err(RpcError::new(INVALID_PARAMS, format!("missing `{key}`"))),
+    }
+}
+
 fn req_i32(m: &serde_json::Map<String, Value>, key: &str) -> Result<i32, RpcError> {
     opt_i32(m, key)?.ok_or_else(|| RpcError::new(INVALID_PARAMS, format!("missing `{key}`")))
 }
@@ -149,7 +158,7 @@ fn catalog() -> Value {
 
 fn discover_doc(core: &CoreService) -> Value {
     let schemas = maa_schema::generate_all();
-    let methods = json!([
+    let mut methods = json!([
         {"name":"control.release","description":"Stop active run, drop queued tasks, release current lease"},
         {"name":"control.status","description":"Current owner and epoch; no credentials"},
         {"name":"control.acquire","description":"Explicit write_key + owner (gui/cli/ai). Trusted takeover needs expected_epoch and stops the old run."},
@@ -178,11 +187,26 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name": "task.resume", "introduced": "M1-A2", "description": "从暂停边界继续运行"},
         {"name": "task.stop", "introduced": "M1-A2", "description": "停止当前运行并等待回到 connected（≤2s）"},
         {"name": "trace.query", "introduced": "M1-A2", "description": "按 run_id/task_id/node/since_seq/limit 查询 NodeTrace，返回含 run_summary 的自足 JSON；tail=true 取最近 limit 条；query 内含 matched_total/returned/has_more/next_since_seq 分页信息"},
-        {"name": "trace.runs", "introduced": "M2-UX", "read_only": true, "description": "已保留运行的 RunSummary 列表（新→旧），参数 {limit?=20, ≤200}；用于选择 run_id，无需翻 trace.jsonl"},
-        {"name": "observe.screenshot", "introduced": "M2-UX", "read_only": true, "description": "只读诊断抓帧：无需租约，不点击/不滑动/不改队列，失败不改变 core 状态；运行中拒绝（请用 trace 帧 + frame.get）；全局限流 2000 ms，超限返回 Busy + context.reason_code=observe_rate_limited/retry_after_ms"},
         {"name": "frame.get", "introduced": "M1-A2", "description": "按 frame_id 取帧或按实际像素 roi 裁剪，返回 FrameInfo（path/crop_path/roi/可 base64）"},
         {"name": "config.patch", "introduced": "M1-A2", "description": "运行时校验并应用配置补丁 {patch}，返回完整 CoreConfig"}
     ]);
+    // M2 additions live in a second literal: one giant json! hits the macro recursion limit.
+    let extra = json!([
+        {"name":"control.kill_switch","introduced":"M2-MCP","read_only":false,"needs_lease":false,"description":"Kill switch: disable direct input, stop the AI-owned run, drop its pending tasks, revoke the AI lease; AI cannot re-acquire until daemon restart. Only removes privileges, so no lease is required."},
+        {"name": "trace.runs", "introduced": "M2-UX", "read_only": true, "description": "已保留运行的 RunSummary 列表（新→旧），参数 {limit?=20, ≤200}；用于选择 run_id，无需翻 trace.jsonl",
+         "params": {"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200}},"additionalProperties":false},
+         "result": {"type":"array","items":{"$ref":"run-summary.schema.json"}}},
+        {"name": "input.tap", "introduced": "M2-MCP", "direct_input": true, "description": "直写：点击实际帧像素坐标 {x,y}；需 daemon 以 --direct-input 启动且持有租约；运行中拒绝；返回 dispatch_status=accepted、verification=unknown（需自行 observe 验证）",
+         "params": {"type":"object","required":["x","y"],"properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0}}}},
+        {"name": "input.swipe", "introduced": "M2-MCP", "direct_input": true, "description": "直写：滑动 {x1,y1,x2,y2,duration_ms?=300}（duration clamp 50..5000）；约束同 input.tap",
+         "params": {"type":"object","required":["x1","y1","x2","y2"],"properties":{"x1":{"type":"integer"},"y1":{"type":"integer"},"x2":{"type":"integer"},"y2":{"type":"integer"},"duration_ms":{"type":"integer","minimum":1}}}},
+        {"name": "observe.screenshot", "introduced": "M2-UX", "read_only": true, "description": "只读诊断抓帧：无需租约，不点击/不滑动/不改队列，失败不改变 core 状态；运行中拒绝（请用 trace 帧 + frame.get）；全局限流 2000 ms，超限返回 Busy + context.reason_code=observe_rate_limited/retry_after_ms",
+         "params": {"type":"object","properties":{},"additionalProperties":false},
+         "result": {"$ref":"frame-info.schema.json"}}
+    ]);
+    if let (Some(list), Value::Array(more)) = (methods.as_array_mut(), extra) {
+        list.extend(more);
+    }
     let not_implemented: Vec<Value> = Vec::new();
     json!({
         "protocol_version": PROTOCOL_VERSION,
@@ -191,6 +215,8 @@ fn discover_doc(core: &CoreService) -> Value {
         "control":{"default":"read_only","writes":WRITES,"cache":"4096 per epoch, no eviction; rotate with expected_epoch",
         "params._control":{"type":"object","required":["lease_id","epoch","command_id"],"properties":{"lease_id":{"type":"string"},"epoch":{"type":"integer"},"command_id":{"type":"string","minLength":1,"maxLength":128}}},
         "ai":["control.release","task.append","task.start","task.pause","task.resume","task.stop","core.screenshot"],
+        "ai_optional":{"input.tap":"daemon --direct-input","input.swipe":"daemon --direct-input","config.patch":"daemon --ai-allow-config-patch"},
+        "direct_input":{"methods":["input.tap","input.swipe"],"enable":"daemon start flag --direct-input only (no RPC can enable)","disable":"control.kill_switch (any authenticated client, no lease)","status":"control.status.direct_input / kill_switch"},
         "read_only_observe":{"methods":["observe.screenshot"],"min_interval_ms":maa_core::OBSERVE_MIN_INTERVAL.as_millis() as u64,"requires":"connected device, no active run","never":["click","swipe","task control","connect/reconnect","core state change"]}},
         "not_implemented": not_implemented,
         "schemas": schemas,
@@ -211,6 +237,8 @@ pub const WRITES: &[&str] = &[
     "task.pause",
     "task.resume",
     "task.stop",
+    "input.tap",
+    "input.swipe",
 ];
 fn denied(code: &str) -> RpcError {
     RpcError::new(-32001, code)
@@ -224,6 +252,7 @@ pub fn dispatch(
 ) -> (Result<Value, RpcError>, Vec<String>) {
     let result = match method {
         "control.status" => core.control_status().map_err(denied),
+        "control.kill_switch" => core.kill_switch().map_err(denied),
         "control.acquire" => core
             .acquire(&params, hex::encode(rand::random::<[u8; 32]>()))
             .map_err(denied),
@@ -376,6 +405,20 @@ fn execute(
             let m = parse_params_obj(&params)?;
             let limit = opt_u64(&m, "limit")?.map(|v| v as usize);
             Ok(serde_json::to_value(core.trace_runs(limit)).unwrap_or(Value::Null))
+        }
+        "input.tap" => {
+            let m = parse_params_obj(&params)?;
+            let x = req_i64(&m, "x")?;
+            let y = req_i64(&m, "y")?;
+            core.input_tap(x, y).map_err(|e| maa_error_to_rpc(&e))
+        }
+        "input.swipe" => {
+            let m = parse_params_obj(&params)?;
+            let from = (req_i64(&m, "x1")?, req_i64(&m, "y1")?);
+            let to = (req_i64(&m, "x2")?, req_i64(&m, "y2")?);
+            let duration = opt_u64(&m, "duration_ms")?.unwrap_or(300);
+            core.input_swipe(from, to, duration)
+                .map_err(|e| maa_error_to_rpc(&e))
         }
         "observe.screenshot" => {
             let info = core

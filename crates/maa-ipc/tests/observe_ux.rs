@@ -340,3 +340,252 @@ fn discover_lists_new_read_only_methods() {
         "observe.screenshot"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Schema / compatibility (P1-6): new fields stay inside the frozen schemas.
+
+fn schema(name: &str) -> jsonschema::Validator {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas")
+        .join(name);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    jsonschema::validator_for(&v).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+#[test]
+fn new_results_validate_against_existing_schemas() {
+    let (core, _ctrl, _res, _state) = connected_core();
+    let mut sess = ConnSession::default();
+    let run = run_once(&core, &mut sess, 40);
+    let q = read(
+        &core,
+        &mut sess,
+        "trace.query",
+        json!({"run_id": run, "limit": 1, "tail": true}),
+    )
+    .unwrap();
+    assert!(q["query"]["matched_total"].is_u64());
+    schema("trace-query-result.schema.json")
+        .validate(&q)
+        .unwrap_or_else(|e| panic!("trace.query with paging fields: {e}"));
+    let runs = read(&core, &mut sess, "trace.runs", json!({})).unwrap();
+    let rs = schema("run-summary.schema.json");
+    for r in runs.as_array().unwrap() {
+        rs.validate(r)
+            .unwrap_or_else(|e| panic!("trace.runs item: {e}"));
+    }
+    let frame = read(&core, &mut sess, "observe.screenshot", json!({})).unwrap();
+    schema("frame-info.schema.json")
+        .validate(&frame)
+        .unwrap_or_else(|e| panic!("observe.screenshot: {e}"));
+}
+
+#[test]
+fn pre_m2_trace_query_fixture_still_deserializes_and_validates() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/fault_runs/startup_fail_trace.json");
+    let old: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(
+        old["query"].get("matched_total").is_none(),
+        "fixture predates paging fields"
+    );
+    let parsed: maa_types::trace::TraceQueryResult = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(parsed.schema_version, 1);
+    schema("trace-query-result.schema.json")
+        .validate(&old)
+        .unwrap();
+}
+
+/// Compare trace JSON where non-numeric values must match exactly. `serde_json`'s default
+/// parser (without `float_roundtrip`) can be off by 1 ULP when parsing fractional numbers
+/// from `trace.jsonl`, while `trace.query` returns the in-memory f64 via `to_value`.
+fn assert_trace_json_matches(disk: &Value, mem: &Value, path: &str) {
+    match (disk, mem) {
+        (Value::Object(d), Value::Object(m)) => {
+            assert_eq!(
+                d.len(),
+                m.len(),
+                "object field count differs between trace.jsonl and trace.query at {path}"
+            );
+            for (k, dv) in d {
+                let mv = m
+                    .get(k)
+                    .unwrap_or_else(|| panic!("missing field `{path}.{k}` in trace.query"));
+                assert_trace_json_matches(dv, mv, &format!("{path}.{k}"));
+            }
+        }
+        (Value::Array(d), Value::Array(m)) => {
+            assert_eq!(
+                d.len(),
+                m.len(),
+                "array length differs between trace.jsonl and trace.query at {path}"
+            );
+            for (i, (dv, mv)) in d.iter().zip(m).enumerate() {
+                assert_trace_json_matches(dv, mv, &format!("{path}[{i}]"));
+            }
+        }
+        (Value::Number(d), Value::Number(m)) if d.is_f64() || m.is_f64() => {
+            let df = d.as_f64().unwrap();
+            let mf = m.as_f64().unwrap();
+            let abs = (df - mf).abs();
+            let rel = abs / df.abs().max(mf.abs()).max(f64::MIN_POSITIVE);
+            assert!(
+                abs <= 1e-6 || rel <= 1e-9,
+                "numeric mismatch between trace.jsonl and trace.query at {path}: \
+                 trace.jsonl={df} trace.query={mf} (abs={abs}, rel={rel})"
+            );
+        }
+        _ => assert_eq!(disk, mem, "trace.jsonl and trace.query disagree at {path}"),
+    }
+}
+
+#[test]
+fn trace_jsonl_matches_trace_query_rows() {
+    let (core, _ctrl, _res, _state) = connected_core();
+    let mut sess = ConnSession::default();
+    let run = run_once(&core, &mut sess, 50);
+    let q = read(
+        &core,
+        &mut sess,
+        "trace.query",
+        json!({"run_id": run, "limit": 2000}),
+    )
+    .unwrap();
+    let file = q["run_summary"]["trace_file"].as_str().expect("trace_file");
+    let disk: Vec<Value> = std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mem = q["traces"].as_array().unwrap();
+    assert_eq!(disk.len(), mem.len());
+    for (d, m) in disk.iter().zip(mem) {
+        for k in [
+            "seq", "run_id", "node", "attempt", "frame_id", "decision", "action", "stages",
+        ] {
+            assert_trace_json_matches(&d[k], &m[k], &format!("seq {} `{k}`", m["seq"]));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// M2-MCP admission: direct input, AI policy, kill switch (daemon side; gateway tests live in
+// crates/maa-mcp/tests).
+
+const AI: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+fn ai_core(
+    direct: bool,
+    cfg: bool,
+) -> (
+    Arc<CoreService>,
+    Arc<MockController>,
+    tempfile::TempDir,
+    tempfile::TempDir,
+) {
+    let (core, ctrl, res, state) = fixture_core();
+    core.enable_control(TEST_KEY, Some(AI)).unwrap();
+    core.set_ai_policy(direct, cfg).unwrap();
+    core.acquire(
+        &json!({"owner":"gui","write_key":TEST_KEY}),
+        "test-lease".into(),
+    )
+    .unwrap();
+    let mut sess = ConnSession::default();
+    write(&core, &mut sess, 1, "core.connect", json!({}));
+    (core, ctrl, res, state)
+}
+
+#[test]
+fn ai_policy_is_start_only() {
+    let (core, _ctrl, _res, _state) = connected_core();
+    assert_eq!(core.set_ai_policy(true, true), Err("policy_after_lease"));
+    let st = core.control_status().unwrap();
+    assert_eq!(st["direct_input"], false);
+    assert_eq!(st["ai_config_patch"], false);
+    // No RPC can flip it either.
+    let mut s = ConnSession::default();
+    assert!(read(
+        &core,
+        &mut s,
+        "control.set_ai_policy",
+        json!({"direct_input": true})
+    )
+    .is_err());
+}
+
+#[test]
+fn direct_input_needs_daemon_flag_even_for_humans() {
+    let (core, ctrl, _res, _state) = connected_core();
+    let mut sess = ConnSession::default();
+    let p = json!({"x": 10, "y": 10, "_control": {"lease_id":"test-lease","epoch":1,"command_id":"d1"}});
+    let err = dispatch(&core, &mut sess, "input.tap", p).0.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(err).unwrap()["data"]["reason_code"],
+        "direct_input_disabled"
+    );
+    assert!(ctrl.clicks().is_empty());
+
+    let (core, ctrl, _r2, _s2) = ai_core(true, false);
+    let r = write(&core, &mut sess, 2, "input.tap", json!({"x": 10, "y": 20}));
+    assert_eq!(r["verification"], "unknown");
+    assert_eq!(ctrl.clicks(), vec![(10.0, 20.0)]);
+}
+
+#[test]
+fn kill_switch_needs_no_lease_revokes_ai_and_keeps_human() {
+    let (core, _ctrl, _res, _state) = ai_core(true, false);
+    let mut ro = ConnSession::default();
+    // Human holds the lease: kill switch disables direct input but does not touch the human lease.
+    let k = read(&core, &mut ro, "control.kill_switch", json!({})).unwrap();
+    assert_eq!(k["ai_lease_revoked"], false);
+    let st = read(&core, &mut ro, "control.status", json!({})).unwrap();
+    assert_eq!(st["owner"], "gui");
+    assert_eq!(st["direct_input"], false);
+    assert_eq!(st["kill_switch"], true);
+    // Human direct input now refused too; AI can never acquire again.
+    let mut sess = ConnSession::default();
+    let p =
+        json!({"x": 1, "y": 1, "_control": {"lease_id":"test-lease","epoch":1,"command_id":"k1"}});
+    let err = dispatch(&core, &mut sess, "input.tap", p).0.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(err).unwrap()["data"]["reason_code"],
+        "direct_input_disabled"
+    );
+    write(&core, &mut sess, 3, "control.release", json!({}));
+    let e = read(
+        &core,
+        &mut ro,
+        "control.acquire",
+        json!({"owner":"ai","write_key":AI}),
+    )
+    .unwrap_err();
+    assert_eq!(e["data"]["reason_code"], "kill_switch_engaged");
+    // Idempotent.
+    let again = read(&core, &mut ro, "control.kill_switch", json!({})).unwrap();
+    assert_eq!(again["already_engaged"], true);
+}
+
+#[test]
+fn ai_config_patch_is_denied_without_its_own_flag() {
+    let (core, _ctrl, _res, _state) = ai_core(true, false);
+    let mut s = ConnSession::default();
+    write(&core, &mut s, 4, "control.release", json!({}));
+    let lease = read(
+        &core,
+        &mut s,
+        "control.acquire",
+        json!({"owner":"ai","write_key":AI}),
+    )
+    .unwrap();
+    let mut proof = lease.clone();
+    proof["command_id"] = json!("cp1");
+    let e = read(
+        &core,
+        &mut s,
+        "config.patch",
+        json!({"patch":{"log_level":"debug"},"_control":proof}),
+    )
+    .unwrap_err();
+    assert_eq!(e["data"]["reason_code"], "write_denied");
+}

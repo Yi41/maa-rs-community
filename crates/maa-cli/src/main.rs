@@ -45,6 +45,8 @@ enum Cmd {
     },
     /// system.ping
     Ping,
+    /// control.kill_switch: disable direct input, stop the AI run, revoke the AI lease (no lease needed)
+    KillSwitch,
     /// rpc.discover
     Discover,
     /// daemon.shutdown
@@ -298,6 +300,7 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
     Ok(match cmd {
         Cmd::Status { .. } => call("core.status", json!({})),
         Cmd::Ping => call("system.ping", json!({})),
+        Cmd::KillSwitch => call("control.kill_switch", json!({})),
         Cmd::Discover => call("rpc.discover", json!({})),
         Cmd::Shutdown => call("daemon.shutdown", json!({})),
         Cmd::Rpc { method, params } => RequestSpec::Call {
@@ -520,6 +523,24 @@ async fn main() -> Result<()> {
                 let seq = result["seq"].as_u64().unwrap_or(0);
                 let queue = result["queue"].as_array().map(|a| a.len()).unwrap_or(0);
                 println!("state={state} version={version} seq={seq} queue={queue}");
+                // Direct-write mode must be impossible to miss in the human status line.
+                if let Ok(ctl) = call_once(&url, &token, "control.status", json!({})).await {
+                    let owner = ctl["owner"].as_str().unwrap_or("");
+                    let epoch = ctl["epoch"].as_u64().unwrap_or(0);
+                    println!(
+                        "control owner={} epoch={epoch}",
+                        if owner.is_empty() { "-" } else { owner }
+                    );
+                    if ctl["direct_input"] == true || ctl["ai_config_patch"] == true {
+                        println!(
+                            "!!! DIRECT WRITE ENABLED (direct_input={} ai_config_patch={}) -- disable with: maa kill-switch",
+                            ctl["direct_input"], ctl["ai_config_patch"]
+                        );
+                    }
+                    if ctl["kill_switch"] == true {
+                        println!("kill_switch=engaged (AI writes revoked until daemon restart)");
+                    }
+                }
                 if let Some(err) = result.get("last_error").filter(|v| !v.is_null()) {
                     println!(
                         "last_error={}",

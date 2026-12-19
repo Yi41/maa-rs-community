@@ -56,7 +56,7 @@
 | `-32603` | Internal error |
 | `-32000` | 应用错误：`data={maa_code,category,retriable,context,detail}`，来自 `MaaError`（含 `InvalidParams`/`NotFound`/`InvalidState`/`DeviceError`/`Timeout`/`VisionError`…） |
 
-## 4. 方法表（29 个；M2-UX 新增 `trace.runs`、`observe.screenshot`）
+## 4. 方法表（32 个；M2-UX 新增 `trace.runs`、`observe.screenshot`；M2-MCP 新增 `input.tap`、`input.swipe`、`control.kill_switch`）
 
 ### 4.1 M0 基础方法
 
@@ -107,6 +107,18 @@
 - `core.screenshot` **仍是写操作**（失败会把 core 置 `error`，与旧行为一致），AI allowlist 不变。
 - `rpc.discover.control.read_only_observe` 自描述上述约束：`{methods:["observe.screenshot"], min_interval_ms, requires, never[]}`。
 - 脱敏：返回值只含 `frame_id/尺寸/路径`，不含 token / write_key / lease_id；路径位于 `state_dir` 下，与 `frame.get` 同级暴露面。
+
+### 4.2b M2-MCP：直写与 kill switch
+
+| 方法 | 类别 | 参数 | 语义 |
+| --- | --- | --- | --- |
+| `input.tap` | 写（`WRITES`） | `{x, y}`（实际帧像素） | 只有 daemon 以 `--direct-input` 启动时可用（否则任何 owner 都返回 `direct_input_disabled`）；要求设备已连接、没有运行中的任务（`direct_input_owned_by_task`）；越界返回 `InvalidParams` + `point_out_of_bounds`。返回 `{kind, point, dispatch_status:"accepted", verification:"unknown", elapsed_ms}`。**不产生 NodeTrace**，只写日志（`direct_input:true`）。 |
+| `input.swipe` | 写（`WRITES`） | `{x1,y1,x2,y2,duration_ms?=300}` | 约束同上；`duration_ms` 限制在 50..5000。 |
+| `control.kill_switch` | 控制（无需租约） | `{}` | 关闭直写；如果 owner 是 `ai`：停止运行、清空待执行任务、撤销租约。之后 `control.acquire{owner:"ai"}` 返回 `kill_switch_engaged`，直到 daemon 重启。人类租约不受影响。幂等（`already_engaged`）。 |
+
+- `control.status` 新增字段：`ai_write_enabled`、`direct_input`、`ai_config_patch`、`kill_switch`。
+- AI allowlist = 基础列表（不变）+ `--direct-input` 时的 `input.*` + `--ai-allow-config-patch` 时的 `config.patch`。这些开关只能由 daemon 启动参数设置（`set_ai_policy` 在首个租约之后调用返回 `policy_after_lease`）。
+- MCP 网关见 [`docs/mcp.md`](mcp.md)。
 
 ### 4.3 `TraceQueryResult` / `RunSummary` 字段（AI 自足契约）
 

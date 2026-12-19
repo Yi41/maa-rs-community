@@ -1059,6 +1059,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "maa-mcp"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "futures-util",
+ "hex",
+ "image",
+ "maa-controller",
+ "maa-core",
+ "maa-ipc",
+ "maa-resource",
+ "maa-types",
+ "rand",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "maa-resource"
 version = "0.1.0"
 dependencies = [

@@ -12,6 +12,7 @@ members = [
     "crates/maa-daemon",
     "crates/maa-cli",
     "crates/maa-desktop-core",
+    "crates/maa-mcp",
     "xtask",
 ]
 

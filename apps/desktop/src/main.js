@@ -30,6 +30,12 @@ const LABELS = {
   observe_rate_limited: "只读抓帧过于频繁",
   observe_capture_owned_by_task: "运行中由任务占用截图",
   observe_not_connected: "设备未连接",
+  // direct write / kill switch
+  direct_input_disabled: "直写未开启或已被 kill switch 关闭",
+  kill_switch_engaged: "kill switch 已触发，AI 不能再获取控制权",
+  direct_input_owned_by_task: "运行中禁止直写",
+  point_out_of_bounds: "坐标超出设备画面",
+  policy_after_lease: "策略只能在 daemon 启动时设置",
   // stages / verification
   verified: "已验证",
   unknown: "未验证（缺少后继帧证据）",
@@ -301,7 +307,24 @@ function canWrite() {
   return !!state.daemon?.connected && state.authority?.owner === "gui" && state.epoch === state.authority.epoch;
 }
 
+function renderDirectBanner() {
+  const a = state.authority;
+  const on = !!(a && (a.direct_input || a.ai_config_patch));
+  const banner = $("direct-banner");
+  banner.hidden = !on;
+  if (on) {
+    const parts = [];
+    if (a.direct_input) parts.push("AI 可直接点击 / 滑动设备（input.tap / input.swipe）");
+    if (a.ai_config_patch) parts.push("AI 可修改配置（config.patch）");
+    $("direct-text").textContent = parts.join("；") + `。当前控制者：${OWNER_LABELS[a.owner] || a.owner || "无"}。`;
+    $("btn-kill-switch").textContent = isArmed("kill") ? "再点一次确认关闭直写" : "关闭直写（kill switch）";
+    $("btn-kill-switch").disabled = state.busy;
+  }
+  document.body.classList.toggle("direct-on", on);
+}
+
 function renderAuthority() {
+  renderDirectBanner();
   const a = state.authority;
   const st = state.status?.state || "unknown";
   const running = ["running", "paused"].includes(st);
@@ -346,6 +369,7 @@ function renderAuthority() {
     hint.textContent = "获取控制权后才能连接、增删任务、开始/停止和保存设置。只读也能截图诊断。";
   }
   if (state.authority?.closed) hint.textContent = "daemon 正在关闭，不再接受控制。";
+  if (a?.kill_switch) hint.textContent = (hint.textContent ? hint.textContent + " " : "") + "kill switch 已触发：直写关闭，AI 写入已撤销（重启 daemon 才能恢复）。";
   take.textContent = takeLabel;
   take.title = takeTitle;
   take.disabled = !state.daemon?.connected || !a || state.busy || !!a.closed;
@@ -1250,6 +1274,23 @@ function bindEvents() {
     });
   });
   $("take-control").addEventListener("click", () => takeControl());
+  $("btn-kill-switch").addEventListener("click", async () => {
+    // Two clicks, but deliberately no lease: anyone at the keyboard can pull the plug.
+    if (!isArmed("kill")) {
+      arm("kill");
+      updateButtons();
+      return;
+    }
+    state.armed = null;
+    try {
+      const r = await rpc("control.kill_switch", {});
+      toast(`已关闭直写${r?.run_stopped ? "，已停止 AI 任务" : ""}${r?.ai_lease_revoked ? "，已撤销 AI 租约" : ""}`, "ok");
+    } catch (e) {
+      toast(`kill switch 失败：${errText(e)}`, "err");
+    }
+    await pollCoreNow();
+    updateButtons();
+  });
   $("error-dismiss").addEventListener("click", () => {
     state.pageError = "";
     renderError();

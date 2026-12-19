@@ -1,0 +1,83 @@
+# maa-mcp：MCP 网关（可选组件）
+
+`maa-mcp` 是一个**可选的薄网关**，把 `maad` 的本地 JSON-RPC 包装成 MCP（Model Context Protocol）工具，供 AI 客户端使用。它**不包含任何业务逻辑**：每个工具都对应一个现有的 daemon 方法，租约、epoch、写密钥、AI allowlist、command_id 幂等和 kill switch 全部由 daemon 执行。
+
+> 非官方社区重写（AGPL-3.0），不是官方 MAA。
+
+## 1. 三种模式
+
+| 模式 | 网关参数 | daemon 参数 | 暴露的工具 |
+| --- | --- | --- | --- |
+| **只读（默认）** | 无 | 无 | `maa_status` `maa_resource_info` `maa_task_catalog` `maa_trace_runs` `maa_trace_query` `maa_log_query` `maa_frame_get` `maa_observe_screenshot` `maa_kill_switch` |
+| 受控写 | `--allow-write` | 设置 `MAA_RS_AI_WRITE_KEY` | 只读工具，加上 `maa_task_append/start/pause/resume/stop` `maa_screenshot` `maa_release_control` |
+| **直写** | `--allow-write --direct-write` | `--direct-input`，加上 AI 写密钥 | 受控写工具，加上 `maa_tap` `maa_swipe` |
+| 附加：配置修改 | `--allow-config-patch` | `--ai-allow-config-patch` | 加上 `maa_config_patch` |
+| 附加：消耗型任务 | `--allow-consuming` | —— | 不新增工具，只是 `maa_task_append` 不再在网关这一层拒绝 Fight 等任务类型（M2 中 daemon 仍会以 unsupported 拒绝） |
+
+**两把钥匙**：直写和配置修改都必须让网关进程和 daemon 进程**各自用启动参数**开启。只开一边，daemon 会返回 `direct_input_disabled` 或 `write_denied`。
+
+**不能自我提权**：权限只来自进程启动参数。没有任何工具、资源或请求能修改策略。模型调用未开启的工具时，得到的是 `tool_not_enabled` 以及"需要人类重启并带上某个参数"的说明。
+
+**AI 永远不接管人类**：网关获取租约时从不发送 `expected_epoch`。人类持有控制权时，AI 得到 `lease_held`；人类接管之后，AI 手里的旧租约得到 `stale_or_missing_lease`。
+
+## 2. 启动
+
+```powershell
+# 终端 1：daemon（只读场景不需要任何额外参数）
+$env:MAA_RS_AI_WRITE_KEY = "<32..128 位随机串，只给 maad 和 maa-mcp>"
+cargo run -p maa-daemon -- --resource vendor\MaaAssistantArknights\resource            # 受控写
+cargo run -p maa-daemon -- --resource vendor\MaaAssistantArknights\resource --direct-input   # 直写
+
+# 终端 2：网关（通常由 MCP 客户端负责拉起）
+cargo run -p maa-mcp                                     # 只读
+cargo run -p maa-mcp -- --allow-write                    # 受控写
+cargo run -p maa-mcp -- --allow-write --direct-write     # 直写
+```
+
+MCP 客户端配置示例（stdio）：
+
+```json
+{
+  "mcpServers": {
+    "maa-rs": {
+      "command": "D:\\maa-rs-m1\\maa-rs\\target\\debug\\maa-mcp.exe",
+      "args": [],
+      "env": {}
+    }
+  }
+}
+```
+
+- bearer token 从 daemon 的发现文件读取，网关只在进程内使用。
+- AI 写密钥只从 `MAA_RS_AI_WRITE_KEY` 或 `--ai-key-file` 读取，**不接受命令行明文值**（避免出现在进程列表里）。
+- stdout 只输出协议消息，警告和横幅一律写到 stderr。
+
+## 3. 安全机制
+
+| 机制 | 位置 | 行为 |
+| --- | --- | --- |
+| 串行执行器 | 网关 + daemon | 网关内同一时间最多一个写操作；daemon 的设备操作锁让 `input.*` 和截图、配置修改互斥；运行中禁止直写（`direct_input_owned_by_task`） |
+| kill switch（daemon） | `control.kill_switch` | 不需要租约。关闭直写；如果 AI 持有租约，就停止它的运行、清空待执行任务、撤销租约；之后 AI 无法再获取租约，直到 daemon 重启。人类的租约不受影响 |
+| kill switch（网关） | `maa_kill_switch`、kill 文件 | 本网关的写工具永久拒绝；kill 文件（默认在运行时目录下的 `maa-mcp.kill`）只要存在就拒绝写入 |
+| 一键关闭 | GUI / CLI | GUI 顶部红色条纹横幅「⚠ 直写已开启」，按钮「关闭直写」点两次确认；CLI 用 `maa kill-switch`；`maa status` 会打印 `!!! DIRECT WRITE ENABLED` |
+| 审计 | 网关 | 每次工具调用记一行 JSONL（默认 `maa-mcp-audit.jsonl`）：工具、类别、脱敏后的参数、command_id、epoch、结果或 reason_code、耗时。永不包含密钥或 lease_id |
+| 参数卫生 | 网关 | 只接受 schema 里声明过的键；拒绝任何以 `_` 开头的键（不能夹带 `_control`） |
+| 结构化错误 | 网关 | `isError:true`，`structuredContent.error = {code, message, reason_code, data}` |
+| 不伪造验证 | daemon | `input.*` 只返回 `dispatch_status:"accepted"` 和 `verification:"unknown"`，需要模型自行 observe 确认效果 |
+
+## 4. 资源
+
+`maa://status`、`maa://trace/latest`（最近 50 条 trace + 诊断）、`maa://trace/runs`、`maa://catalog`、`maa://resource`。
+
+## 5. 传输
+
+- **stdio**：已实现，这是推荐方式。
+- **loopback HTTP/SSE**：本轮**未实现**，见 ADR-003 §3。要做的话，最小要求是：只绑定 `127.0.0.1`、bearer 鉴权、每连接限流、拒绝跨源 `Origin`。
+
+## 6. 手工握手示例
+
+`testdata/mcp/handshake.jsonl` 每行一个请求：
+
+```powershell
+Get-Content testdata\mcp\handshake.jsonl | target\debug\maa-mcp.exe
+```

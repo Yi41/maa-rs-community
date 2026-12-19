@@ -1,0 +1,186 @@
+//! Gateway policy: fixed at process start from command-line flags. Nothing at runtime can
+//! raise it (there is no tool, resource or request that writes it).
+
+use std::path::PathBuf;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+/// Task types that consume in-game resources or are irreversible. None of them is supported
+/// by the M2 slice (the daemon rejects them anyway); the gateway refuses them up front unless
+/// `--allow-consuming` was given, so the refusal is explicit and audited.
+pub const CONSUMING_TASK_TYPES: &[&str] = &[
+    "Fight",
+    "Recruit",
+    "Mall",
+    "Infrast",
+    "Roguelike",
+    "Copilot",
+    "SSSCopilot",
+    "Reclamation",
+];
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Policy {
+    /// Controlled writes (task.* / core.screenshot / control.release) under an `ai` lease.
+    pub allow_write: bool,
+    /// Direct device input (`input.tap` / `input.swipe`). Needs `allow_write`, and the daemon
+    /// must also run with `--direct-input` (two-key rule).
+    pub direct_write: bool,
+    /// `config.patch` under the `ai` lease. Needs `allow_write`; daemon needs `--ai-allow-config-patch`.
+    pub allow_config_patch: bool,
+    /// Allow appending task types listed in [`CONSUMING_TASK_TYPES`].
+    pub allow_consuming: bool,
+    /// While this file exists every write tool is refused (operator kill switch on disk).
+    #[serde(skip)]
+    pub kill_file: Option<PathBuf>,
+}
+
+impl Policy {
+    pub fn validate(&self) -> Result<(), String> {
+        if (self.direct_write || self.allow_config_patch || self.allow_consuming)
+            && !self.allow_write
+        {
+            return Err(
+                "--direct-write / --allow-config-patch / --allow-consuming require --allow-write"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn summary(&self) -> Value {
+        json!({
+            "mode": if self.direct_write { "direct_write" } else if self.allow_write { "controlled_write" } else { "read_only" },
+            "allow_write": self.allow_write,
+            "direct_write": self.direct_write,
+            "allow_config_patch": self.allow_config_patch,
+            "allow_consuming": self.allow_consuming,
+            "kill_file": self.kill_file.as_ref().map(|p| p.display().to_string()),
+            "change_policy": "restart maa-mcp with different flags (no runtime escalation)",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolClass {
+    Read,
+    Safety,
+    Write,
+    Direct,
+    ConfigPatch,
+}
+
+impl ToolClass {
+    pub fn enabled(self, p: &Policy) -> bool {
+        match self {
+            ToolClass::Read | ToolClass::Safety => true,
+            ToolClass::Write => p.allow_write,
+            ToolClass::Direct => p.allow_write && p.direct_write,
+            ToolClass::ConfigPatch => p.allow_write && p.allow_config_patch,
+        }
+    }
+
+    pub fn required_flag(self) -> &'static str {
+        match self {
+            ToolClass::Read | ToolClass::Safety => "",
+            ToolClass::Write => "--allow-write",
+            ToolClass::Direct => "--allow-write --direct-write (daemon: --direct-input)",
+            ToolClass::ConfigPatch => {
+                "--allow-write --allow-config-patch (daemon: --ai-allow-config-patch)"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolDef {
+    pub name: &'static str,
+    pub method: &'static str,
+    pub class: ToolClass,
+    pub description: &'static str,
+    pub schema: Value,
+}
+
+fn empty() -> Value {
+    json!({"type": "object", "properties": {}, "additionalProperties": false})
+}
+fn command_id_prop() -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": 128,
+           "description": "Reuse the same id only to retry the exact same call (daemon-side idempotency)"})
+}
+fn with_command_id(mut v: Value) -> Value {
+    v["properties"]["command_id"] = command_id_prop();
+    v
+}
+
+/// Full tool table (enabled or not). Built at runtime; filter with [`ToolClass::enabled`].
+pub fn tools() -> Vec<ToolDef> {
+    vec![
+    ToolDef { name: "maa_status", method: "core.status", class: ToolClass::Read,
+        description: "Core state, device connection, queue, current run, control owner/epoch, direct-write and kill-switch flags, and this gateway's policy.",
+        schema: empty() },
+    ToolDef { name: "maa_resource_info", method: "resource.info", class: ToolClass::Read,
+        description: "Loaded resource summary (variant, node/template counts, OCR versions).", schema: empty() },
+    ToolDef { name: "maa_task_catalog", method: "task.catalog", class: ToolClass::Read,
+        description: "Supported task types (StartUp, Award) and their parameter schemas.", schema: empty() },
+    ToolDef { name: "maa_trace_runs", method: "trace.runs", class: ToolClass::Read,
+        description: "Retained runs, newest first. Pick a run_id here, then call maa_trace_query.",
+        schema: json!({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200}},"additionalProperties":false}) },
+    ToolDef { name: "maa_trace_query", method: "trace.query", class: ToolClass::Read,
+        description: "NodeTrace rows plus run_summary and a diagnostic (last success, first failure, reason_code, candidates, last device action with dispatch/verification, recovery). tail=true returns the newest rows; query.has_more/next_since_seq page forward.",
+        schema: json!({"type":"object","properties":{
+            "run_id":{"type":"string"},"task_id":{"type":"integer"},"node":{"type":"string"},
+            "since_seq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":2000},
+            "tail":{"type":"boolean"}},"additionalProperties":false}) },
+    ToolDef { name: "maa_log_query", method: "log.query", class: ToolClass::Read,
+        description: "Redacted daemon log ring buffer.",
+        schema: json!({"type":"object","properties":{
+            "since_seq":{"type":"integer","minimum":0},"level":{"type":"string","enum":["trace","debug","info","warn","error"]},
+            "limit":{"type":"integer","minimum":1}},"additionalProperties":false}) },
+    ToolDef { name: "maa_frame_get", method: "frame.get", class: ToolClass::Read,
+        description: "Fetch a stored frame by frame_id, optionally cropped to roi [x,y,w,h] in actual frame pixels; delivery=base64 returns PNG bytes.",
+        schema: json!({"type":"object","required":["frame_id"],"properties":{
+            "frame_id":{"type":"string"},
+            "roi":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},
+            "delivery":{"type":"string","enum":["file","base64"]}},"additionalProperties":false}) },
+    ToolDef { name: "maa_observe_screenshot", method: "observe.screenshot", class: ToolClass::Read,
+        description: "Read-only diagnostic capture of the current screen. No lease, never clicks, never changes state. Rate limited (2 s, shared); refused while a run owns the device.",
+        schema: empty() },
+    ToolDef { name: "maa_kill_switch", method: "control.kill_switch", class: ToolClass::Safety,
+        description: "Emergency stop for AI control: disables direct input, stops the AI-owned run, revokes the AI lease, and blocks all further write tools in this gateway. Cannot be undone without restarting.",
+        schema: empty() },
+    ToolDef { name: "maa_task_append", method: "task.append", class: ToolClass::Write,
+        description: "Append a task {type, params}. M2 slice: StartUp (params.start_game_enabled must be false) or Award (params {}).",
+        schema: with_command_id(json!({"type":"object","required":["type"],"properties":{
+            "type":{"type":"string"},"params":{"type":"object"}},"additionalProperties":false})) },
+    ToolDef { name: "maa_task_start", method: "task.start", class: ToolClass::Write,
+        description: "Start the first pending task; returns run_id.", schema: with_command_id(empty()) },
+    ToolDef { name: "maa_task_pause", method: "task.pause", class: ToolClass::Write,
+        description: "Pause at the next decision boundary.", schema: with_command_id(empty()) },
+    ToolDef { name: "maa_task_resume", method: "task.resume", class: ToolClass::Write,
+        description: "Resume a paused run.", schema: with_command_id(empty()) },
+    ToolDef { name: "maa_task_stop", method: "task.stop", class: ToolClass::Write,
+        description: "Stop the current run and clear pending tasks; already dispatched actions are unverified afterwards.",
+        schema: with_command_id(empty()) },
+    ToolDef { name: "maa_screenshot", method: "core.screenshot", class: ToolClass::Write,
+        description: "Capture a frame as a write operation (failure moves the core to error). Prefer maa_observe_screenshot.",
+        schema: with_command_id(empty()) },
+    ToolDef { name: "maa_release_control", method: "control.release", class: ToolClass::Write,
+        description: "Stop the run, drop pending tasks and release the AI lease.", schema: with_command_id(empty()) },
+    ToolDef { name: "maa_tap", method: "input.tap", class: ToolClass::Direct,
+        description: "DIRECT WRITE: tap actual frame pixel (x, y). Refused during runs. Result is dispatched, not verified: observe a fresh frame to confirm.",
+        schema: with_command_id(json!({"type":"object","required":["x","y"],"properties":{
+            "x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0}},"additionalProperties":false})) },
+    ToolDef { name: "maa_swipe", method: "input.swipe", class: ToolClass::Direct,
+        description: "DIRECT WRITE: swipe (x1,y1)->(x2,y2) in actual frame pixels, duration_ms 50..5000 (default 300).",
+        schema: with_command_id(json!({"type":"object","required":["x1","y1","x2","y2"],"properties":{
+            "x1":{"type":"integer"},"y1":{"type":"integer"},"x2":{"type":"integer"},"y2":{"type":"integer"},
+            "duration_ms":{"type":"integer","minimum":1}},"additionalProperties":false})) },
+    ToolDef { name: "maa_config_patch", method: "config.patch", class: ToolClass::ConfigPatch,
+        description: "Apply a validated config patch {patch}. Off unless both gateway and daemon allow it.",
+        schema: with_command_id(json!({"type":"object","required":["patch"],"properties":{
+            "patch":{"type":"object"}},"additionalProperties":false})) },
+    ]
+}

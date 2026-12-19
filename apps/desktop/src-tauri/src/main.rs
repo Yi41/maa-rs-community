@@ -76,7 +76,9 @@ async fn rpc_call_proxy(
     }
     match method.as_str() {
         "core.status" | "control.status" | "task.list" | "task.catalog" | "trace.last"
-        | "trace.query" | "trace.runs" | "observe.screenshot" | "config.get" | "log.query" => {}
+        | "trace.query" | "trace.runs" | "observe.screenshot" | "config.get" | "log.query"
+        // Kill switch only removes privileges, so it needs no lease (one-click from the GUI).
+        | "control.kill_switch" => {}
         "core.screenshot" | "control.release" | "task.start" | "task.pause" | "task.resume"
         | "task.stop" | "task.append" | "task.remove" | "core.connect" | "core.disconnect"
         | "config.patch" => {

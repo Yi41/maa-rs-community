@@ -13,7 +13,27 @@ struct Authority {
     lease: String,
     cache: HashMap<String, ([u8; 32], Value)>,
     closed: bool,
+    /// Daemon start flag `--direct-input`: allows `input.tap` / `input.swipe` (any owner; AI too).
+    direct_input: bool,
+    /// Daemon start flag `--ai-allow-config-patch`: adds `config.patch` to the AI allowlist.
+    ai_config_patch: bool,
+    /// Kill switch tripped: direct input off, AI lease revoked, AI can no longer acquire.
+    /// Only a daemon restart clears it; there is no RPC that re-enables anything.
+    killed: bool,
 }
+
+/// Methods an `ai` owner may call with no extra daemon flags (unchanged baseline).
+pub const AI_BASE_ALLOWLIST: &[&str] = &[
+    "control.release",
+    "task.append",
+    "task.start",
+    "task.pause",
+    "task.resume",
+    "task.stop",
+    "core.screenshot",
+];
+/// Direct device input methods; need `--direct-input` on the daemon.
+pub const DIRECT_INPUT_METHODS: &[&str] = &["input.tap", "input.swipe"];
 #[derive(Default)]
 pub struct Admission(Mutex<Authority>);
 fn digest(s: &str) -> [u8; 32] {
@@ -39,9 +59,74 @@ impl CoreService {
         Ok(())
     }
 
+    /// Daemon-start policy for AI / direct input. Must be called before the first lease;
+    /// there is deliberately no RPC for this, so a connected client (or model) cannot raise
+    /// its own privileges at runtime.
+    pub fn set_ai_policy(
+        &self,
+        direct_input: bool,
+        ai_config_patch: bool,
+    ) -> Result<(), &'static str> {
+        let mut g = self.admission.0.lock().map_err(|_| "closed")?;
+        if g.epoch != 0 || !g.owner.is_empty() {
+            return Err("policy_after_lease");
+        }
+        g.direct_input = direct_input;
+        g.ai_config_patch = ai_config_patch;
+        Ok(())
+    }
+
     pub fn control_status(&self) -> Result<Value, &'static str> {
         let g = self.admission.0.try_lock().map_err(|_| "busy")?;
-        Ok(json!({"owner":g.owner,"epoch":g.epoch,"closed":g.closed}))
+        Ok(json!({
+            "owner": g.owner,
+            "epoch": g.epoch,
+            "closed": g.closed,
+            "ai_write_enabled": g.ai.is_some() && !g.killed,
+            "direct_input": g.direct_input && !g.killed,
+            "ai_config_patch": g.ai_config_patch && !g.killed,
+            "kill_switch": g.killed,
+        }))
+    }
+
+    /// Kill switch (`control.kill_switch`). Needs no lease: it only ever removes privileges.
+    /// Waits for an in-flight admitted command to finish (shares the admission lock), then:
+    /// turns direct input off, and if the AI holds the lease stops its run, drops pending
+    /// tasks and revokes the lease. Afterwards `control.acquire{owner:"ai"}` is refused.
+    pub fn kill_switch(&self) -> Result<Value, &'static str> {
+        let mut g = self.admission.0.lock().map_err(|_| "closed")?;
+        let already = g.killed;
+        g.killed = true;
+        let ai_held = g.owner == "ai";
+        let mut run_stopped = false;
+        if ai_held {
+            if self.inner.lock().unwrap().current_run.is_some() {
+                self.task_stop().map_err(|_| "stop_not_confirmed")?;
+                run_stopped = true;
+            }
+            self.inner
+                .lock()
+                .unwrap()
+                .queue
+                .retain(|e| e.state != "pending");
+            g.owner.clear();
+            g.lease.clear();
+            g.cache.clear();
+        }
+        drop(g);
+        self.push_log(
+            "warn",
+            "maa-core",
+            "kill switch engaged: direct input disabled, AI writes revoked",
+            json!({"ai_lease_revoked": ai_held, "run_stopped": run_stopped, "already": already}),
+        );
+        Ok(json!({
+            "kill_switch": true,
+            "direct_input": false,
+            "ai_lease_revoked": ai_held,
+            "run_stopped": run_stopped,
+            "already_engaged": already,
+        }))
     }
 
     pub fn acquire(&self, p: &Value, new_id: String) -> Result<Value, &'static str> {
@@ -55,6 +140,9 @@ impl CoreService {
             || (if owner == "ai" { g.ai } else { g.key }) != key
         {
             return Err("write_denied");
+        }
+        if owner == "ai" && g.killed {
+            return Err("kill_switch_engaged");
         }
         let takeover = p.get("expected_epoch");
         if takeover.is_some_and(|v| v.as_u64() != Some(g.epoch)) {
@@ -98,17 +186,14 @@ impl CoreService {
         {
             return Err("stale_or_missing_lease");
         }
+        let direct = DIRECT_INPUT_METHODS.contains(&method);
+        if direct && (!g.direct_input || g.killed) {
+            return Err("direct_input_disabled");
+        }
         if g.owner == "ai"
-            && !matches!(
-                method,
-                "control.release"
-                    | "task.append"
-                    | "task.start"
-                    | "task.pause"
-                    | "task.resume"
-                    | "task.stop"
-                    | "core.screenshot"
-            )
+            && !(AI_BASE_ALLOWLIST.contains(&method)
+                || direct
+                || (method == "config.patch" && g.ai_config_patch && !g.killed))
         {
             return Err("write_denied");
         }

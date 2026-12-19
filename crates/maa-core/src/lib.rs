@@ -8,6 +8,8 @@ mod artifacts;
 mod control;
 mod diagnosis;
 
+pub use control::{AI_BASE_ALLOWLIST, DIRECT_INPUT_METHODS};
+
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1333,6 +1335,118 @@ impl CoreService {
             json!({"frame_id": info.frame_id, "capture_ms": ms, "read_only": true}),
         );
         Ok(info)
+    }
+
+    /// Direct-input preconditions shared by `input.tap` / `input.swipe`: serialized through the
+    /// device operation lock, refused while a run owns the device, needs a connected controller,
+    /// and returns the device size for bounds checks. Admission (lease + `--direct-input`) is
+    /// enforced before this is reached.
+    fn direct_input_target(&self) -> Result<(Arc<dyn Controller>, u32, u32), MaaError> {
+        let inner = self.inner.lock().unwrap();
+        if inner.current_run.is_some() || inner.run_finish_pending {
+            return Err(
+                MaaError::new(MaaCode::Busy, "device owned by task").context(json!({
+                    "reason_code": "direct_input_owned_by_task",
+                    "hint": "task.stop first; direct input never interleaves with a run",
+                })),
+            );
+        }
+        match (&inner.active_controller, inner.connection.state.as_str()) {
+            (Some(c), "connected") => {
+                let (w, h) = inner
+                    .connection
+                    .device
+                    .as_ref()
+                    .map(|d| (d.width, d.height))
+                    .unwrap_or((1280, 720));
+                Ok((c.clone(), w, h))
+            }
+            (_, state) => Err(MaaError::new(
+                MaaCode::NotConnected,
+                "device is not connected (call core.connect first)",
+            )
+            .context(
+                json!({"reason_code": "direct_input_not_connected", "connection_state": state}),
+            )),
+        }
+    }
+
+    fn check_point(x: i64, y: i64, w: u32, h: u32, name: &str) -> Result<(), MaaError> {
+        if x < 0 || y < 0 || x >= i64::from(w) || y >= i64::from(h) {
+            return Err(MaaError::new(
+                MaaCode::InvalidParams,
+                format!("{name} ({x},{y}) is outside the device frame {w}x{h}"),
+            )
+            .context(
+                json!({"reason_code": "point_out_of_bounds", "point": [x, y], "device": [w, h]}),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `input.tap` (direct-write mode only). Coordinates are actual device-frame pixels, the
+    /// same space as `frame.get` ROIs. The result says `dispatched`, never `verified`:
+    /// the caller must observe a fresh frame to confirm the effect.
+    pub fn input_tap(&self, x: i64, y: i64) -> Result<Value, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
+        let (controller, w, h) = self.direct_input_target()?;
+        Self::check_point(x, y, w, h, "tap")?;
+        controller.clear_cancel();
+        let started = Instant::now();
+        let res = controller.click(x as f64, y as f64);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.push_log(
+            if res.is_ok() { "info" } else { "warn" },
+            "maa-core",
+            format!("direct input tap ({x},{y}) {}", if res.is_ok() { "dispatched" } else { "failed" }),
+            json!({"direct_input": true, "kind": "tap", "point": [x, y], "ok": res.is_ok(), "elapsed_ms": ms}),
+        );
+        res?;
+        Ok(
+            json!({"kind": "tap", "point": [x, y], "dispatch_status": "accepted", "verification": "unknown", "elapsed_ms": ms}),
+        )
+    }
+
+    /// `input.swipe` (direct-write mode only). `duration_ms` is clamped to 50..=5000.
+    pub fn input_swipe(
+        &self,
+        from: (i64, i64),
+        to: (i64, i64),
+        duration_ms: u64,
+    ) -> Result<Value, MaaError> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
+        let (controller, w, h) = self.direct_input_target()?;
+        Self::check_point(from.0, from.1, w, h, "swipe start")?;
+        Self::check_point(to.0, to.1, w, h, "swipe end")?;
+        let duration_ms = duration_ms.clamp(50, 5000);
+        controller.clear_cancel();
+        let started = Instant::now();
+        let res = controller.swipe(
+            (from.0 as f64, from.1 as f64),
+            (to.0 as f64, to.1 as f64),
+            duration_ms,
+        );
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.push_log(
+            if res.is_ok() { "info" } else { "warn" },
+            "maa-core",
+            format!(
+                "direct input swipe ({},{})->({},{}) {}ms {}",
+                from.0, from.1, to.0, to.1, duration_ms,
+                if res.is_ok() { "dispatched" } else { "failed" }
+            ),
+            json!({"direct_input": true, "kind": "swipe", "from": [from.0, from.1], "to": [to.0, to.1], "duration_ms": duration_ms, "ok": res.is_ok()}),
+        );
+        res?;
+        Ok(
+            json!({"kind": "swipe", "from": [from.0, from.1], "to": [to.0, to.1], "duration_ms": duration_ms, "dispatch_status": "accepted", "verification": "unknown", "elapsed_ms": ms}),
+        )
     }
 
     // ------------------------------------------------------------------ tasks

@@ -50,6 +50,42 @@ struct Args {
     /// Artifacts/state directory (runs/, frames/, trace.jsonl, run.json). Overrides config.trace.trace_dir.
     #[arg(long)]
     state_dir: Option<PathBuf>,
+    /// DIRECT WRITE: allow `input.tap` / `input.swipe` (also for the `ai` owner). Off by default.
+    /// Only this start flag can enable it; `control.kill_switch` turns it off until restart.
+    #[arg(long)]
+    direct_input: bool,
+    /// Let the `ai` owner call `config.patch`. Off by default; independent of --direct-input.
+    #[arg(long)]
+    ai_allow_config_patch: bool,
+}
+
+fn apply_ai_policy(core: &CoreService, args: &Args, ai_key: Option<&str>) {
+    if let Err(e) = core.set_ai_policy(args.direct_input, args.ai_allow_config_patch) {
+        fail(
+            EXIT_INTERNAL,
+            "Internal",
+            &format!("cannot apply AI policy: {e}"),
+            None,
+        );
+    }
+    if args.direct_input || args.ai_allow_config_patch {
+        eprintln!(
+            "{}",
+            json!({
+                "warning": "DIRECT_WRITE_ENABLED",
+                "direct_input": args.direct_input,
+                "ai_config_patch": args.ai_allow_config_patch,
+                "ai_key_configured": ai_key.is_some(),
+                "disable": "maa kill-switch  (or GUI: 关闭直写)",
+            })
+        );
+        core.push_log(
+            "warn",
+            "maad",
+            "DIRECT WRITE ENABLED by start flag",
+            json!({"direct_input": args.direct_input, "ai_config_patch": args.ai_allow_config_patch, "ai_key_configured": ai_key.is_some()}),
+        );
+    }
 }
 
 fn fail(code: i32, error: &str, message: &str, detail: Option<Value>) -> ! {
@@ -189,6 +225,7 @@ async fn main() {
             .unwrap_or_else(|_| hex::encode(rand::random::<[u8; 32]>()));
         core.enable_control(&key, ai.as_deref())
             .expect("invalid control configuration");
+        apply_ai_policy(&core, &args, ai.as_deref());
         if let Err(e) = maa_ipc::serve_stdio(core.clone()).await {
             fail(
                 EXIT_INTERNAL,
@@ -325,6 +362,7 @@ async fn main() {
     writer.token = hex::encode(rand::random::<[u8; 32]>());
     core.enable_control(&writer.token, ai.as_deref())
         .expect("invalid control configuration");
+    apply_ai_policy(&core, &args, ai.as_deref());
     if let Err(e) = writer.write(&disc_path.with_extension("write.json")) {
         fail(EXIT_INTERNAL, "Internal", &e, None);
     }

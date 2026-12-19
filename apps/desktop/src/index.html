@@ -21,6 +21,11 @@
       <button id="refresh" title="重新探测 daemon 并刷新队列/日志/trace">刷新</button>
     </header>
 
+    <div id="direct-banner" class="direct-banner" hidden>
+      <b>⚠ 直写已开启</b>
+      <span id="direct-text">AI 可直接点击 / 滑动设备（daemon 以 --direct-input 启动）。</span>
+      <button id="btn-kill-switch" class="danger" title="control.kill_switch：关闭直写，停止 AI 正在运行的任务，撤销 AI 租约；重启 daemon 前无法再开启">关闭直写（kill switch）</button>
+    </div>
     <div id="error-banner" class="error-banner" hidden>
       <b>错误</b>
       <span id="error-text"></span>

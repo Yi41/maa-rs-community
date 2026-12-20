@@ -1081,6 +1081,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "maa-pc-surface-poc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "image",
+ "maa-controller",
+ "maa-resource",
+ "maa-types",
+ "maa-vision",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows",
+]
+
+[[package]]
 name = "maa-replay"
 version = "0.1.0"
 dependencies = [

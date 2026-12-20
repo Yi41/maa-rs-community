@@ -144,7 +144,7 @@ maa-rs/
 │   ├── maa-schema/            # JSON Schema 生成与校验
 │   ├── maa-resource/          # resource/ 加载、合并、定位、交叉引用校验
 │   ├── maa-vision/            # 识别原语（OpenCV 模板匹配 + ort PP-OCR）
-│   ├── maa-controller/        # 控制器 trait + 各后端实现
+│   ├── maa-controller/        # Runtime Surface（ADR-006）+ 控制器 trait + ADB/Mock 后端
 │   ├── maa-task/              # ProcessTask 引擎、Task trait、决策轨迹
 │   ├── maa-core/              # 门面：生命周期、任务队列、事件总线、存储
 │   ├── maa-ipc/               # JSON-RPC 2.0 协议类型、服务端、客户端
@@ -166,7 +166,7 @@ maa-rs/
 | `maa-schema` | 生成 `schemas/*.json` 与 OpenRPC 风格清单；校验任务 JSON 与 resource（含负例报告） | maa-types、jsonschema | 完整，`cargo xtask schemas --check` 稳定 |
 | `maa-resource` | resource 根目录加载；CN 基础 + `global/<variant>` 覆盖合并；模板/OCR 模型定位；任务节点解析与交叉引用校验；开发期热重载 | maa-types、maa-schema | 完整，可加载官方快照 |
 | `maa-vision` | `RecognizeResult` 可解释结果；模板匹配（`Ccoeff` 等，mask/阈值/ROI 缩放）；PP-OCR（检测+识别，经 `ort` 加载 resource 内 ONNX 模型）；特征匹配等后续扩展 | maa-types、opencv、ort、image | 范围完整（模板匹配 + OCR） |
-| `maa-controller` | `Controller` trait（连接、截图、点击、滑动、按键等）；`MockController`；M1 实现 ADB 后端（adb 连接、截图、minitouch/maatouch 触控，可回退 `adb shell input`） | maa-types、tokio | trait + Mock 完整；ADB 在 M1 |
+| `maa-controller` | Runtime Surface（ADR-006）：`RuntimeProvider`（发现/打开/关闭、默认 ADB）、`SurfaceSession` 托管对象、`FrameSource`、`InputSink`、`Supervisor`、`SurfaceLifecycle`；兼容保留 `Controller` trait、`MockController`、`AdbController`（adb 连接、1280×720 截图、minitouch/maatouch 触控可回退 `adb shell input`） | maa-types、serde、image | 阶段 1：ADB 已迁入 Surface，Mock/注入控制器经适配器；PC 窗口/视频等后端未实现 |
 | `maa-task` | `ProcessTask` 引擎：`next` 条件求值、动作、重试/超时、暂停/停止；`Task` trait 与任务注册表；事件与 `NodeTrace` 产出 | maa-types、maa-resource、maa-vision、maa-controller | 最小内核，用 fixture 帧 + Mock 控制器跑通 3 节点测试链 |
 | `maa-core` | 门面：状态机、任务队列、`Run` 生命周期、事件总线（带 `seq`）、`TraceStore`/`ArtifactStore`（帧环形缓冲）、配置、日志与日志环形缓冲 | 以上全部 | 骨架 + Mock 端到端跑通 |
 | `maa-ipc` | JSON-RPC 2.0：请求/响应/通知帧；方法参数与结果 DTO；WebSocket 服务端/客户端；stdio NDJSON 传输；发现文件读写 | maa-types、tokio、tokio-tungstenite | 骨架：ping/status/discover 可用 |
@@ -180,7 +180,7 @@ maa-rs/
 
 - 依赖单向：`maa-types` →（`maa-schema` / `maa-resource` / `maa-vision` / `maa-controller`）→ `maa-task` → `maa-core` →（`maa-daemon` / `maa-cabi`）；`maa-ipc` 只依赖 `maa-types`，`maa-schema` 允许依赖 `maa-ipc` 以生成 RPC 清单。
 - Tauri、WebView、`maad` 可执行文件、stdio/WS 传输都不出现在 `maa-core` 及以下 crate 中。
-- `maa-vision` 不依赖 resource 文件布局（模型与模板路径由调用方注入），可脱离游戏资源做纯算法单测；`maa-task` 依赖 `Controller` trait，不依赖具体 ADB 实现，因此离线测试全部可用 Mock。
+- `maa-vision` 不依赖 resource 文件布局（模型与模板路径由调用方注入），可脱离游戏资源做纯算法单测；`maa-task` 只依赖统一 Surface（`SurfaceRef`），不依赖具体 ADB 实现，因此离线测试全部可用 Mock。
 - 原生依赖集中在 `maa-vision`：`opencv`（系统 OpenCV 4.x，版本记录在 `docs/toolchain.md`）、`ort`（ONNX Runtime，CPU 优先；DirectML 等执行提供者后置为可选特性）。不引入 FastDeploy、ncnn。
 
 ## 3. 协议、Schema 与决策轨迹（AI 可理解的基础）

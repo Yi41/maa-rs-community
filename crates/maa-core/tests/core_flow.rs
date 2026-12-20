@@ -209,6 +209,9 @@ fn mock_full_chain_screenshot_vision_trace_frame_events_logs_schema() {
     let conn = core.connect(&json!({})).unwrap();
     assert_eq!(conn["backend"], "mock");
     assert_eq!(conn["device"]["width"], 1280);
+    assert_eq!(conn["surface"]["provider"], "mock");
+    assert_eq!(conn["surface"]["geometry"]["width"], 1280);
+    assert_eq!(conn["surface"]["geometry"]["height"], 720);
     assert_eq!(core.status().state, CoreState::Connected);
 
     // append / update / list / remove
@@ -808,4 +811,41 @@ fn m2_award_vertical_slice_runs_with_chain_award_and_full_trace() {
     let ctrl = core.status();
     assert_eq!(ctrl.state, CoreState::Connected);
     assert_eq!(ctrl.queue[0].state, "done");
+}
+
+#[test]
+fn connect_provider_validation_happens_before_state_change() {
+    let pat = pattern_rgb(8, 8, 1);
+    let fx = load_fixture(
+        r#"{"StartUp": {"algorithm": "JustReturn", "action": "Stop"}}"#,
+        &[("a.png", 8, 8, &pat)],
+    );
+    let core = fx.core(None);
+
+    let err = core.connect(&json!({"provider": "window"})).unwrap_err();
+    assert_eq!(err.code, MaaCode::InvalidParams);
+    assert_eq!(err.context["reason_code"], "unsupported_provider");
+    let st = core.status();
+    assert_eq!(
+        st.state,
+        CoreState::Idle,
+        "unknown provider must not flip state"
+    );
+    assert!(st.last_error.is_none());
+
+    let err = core.connect(&json!({"touch_mode": "bogus"})).unwrap_err();
+    assert_eq!(err.code, MaaCode::InvalidParams);
+    assert!(
+        err.message
+            .contains("invalid touch_mode `bogus` (auto|minitouch|maatouch|adbinput)"),
+        "{}",
+        err.message
+    );
+    let st = core.status();
+    assert_eq!(
+        st.state,
+        CoreState::Idle,
+        "invalid touch_mode must not flip state"
+    );
+    assert!(st.last_error.is_none());
 }

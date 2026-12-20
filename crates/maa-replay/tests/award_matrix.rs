@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use maa_controller::{Controller, MockController};
+use maa_controller::{Controller, MockController, SurfaceRef};
 use maa_resource::{ClientVariant, ResourceSet};
 use maa_task::{run_award, BoundaryAction, EngineContext, RunOutcome, RunStatus};
 use maa_types::error::{MaaCode, MaaError};
@@ -147,7 +147,7 @@ fn run(
         task_id: 1,
         task_type: "Award",
         resources: res,
-        controller: ctrl,
+        surface: SurfaceRef::from_controller(ctrl),
         ocr: None,
         templates: &templates,
         cancel: &cancel,

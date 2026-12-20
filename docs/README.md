@@ -68,6 +68,7 @@
 | [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md) | `maa-mcp` 薄网关；权限由 daemon 执行；`input.tap/swipe` 默认关闭需 `--direct-input`；AI 不能运行时提权；`control.kill_switch` 无需租约且幂等；消耗型动作默认拒绝 | 采纳（P1），闸门已真机验证；直写实际下发未验证 |
 | [`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md) | P2 工程化：`maa-replay` 离线回放/差分/lint、session 持久化与重启降级、`diag-bundle`、`hash-manifest` / `release-check`、M2 矩阵、合规、安全补测 | 采纳；CI/打包仍为 definition only；OCR 黄金样例待固化 |
 | [`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) | 统一 Policy / Capability Kernel（`deny/ask/auto_allow/auto_deny`、带 scope+budget+conditions+audit 的自动授权与撤销、`Admission::admit` 顺序）、`trace.query.failure` 失败诊断摘要 + 脱敏诊断包 `diagnosis.export`、默认全部关闭的 P1 ADB 自愈/通知/定时 | 采纳；离线验证通过（policy 8 / failure 2 / automation 2 / policy_diag 5 等）；Win11 真机验证受环境阻塞（第三方进程 `GHAccelUnified.exe` 占满动态端口），已完成默认安全态截图，剩余项见 ADR-005 §6.2 |
+| [`adr/ADR-006-runtime-surface.md`](adr/ADR-006-runtime-surface.md) | Runtime Surface 抽象（阶段 0 审计 + 阶段 1 实现）：`RuntimeProvider` / `SurfaceSession` / `FrameSource` / `InputSink` / `Supervisor` / `SurfaceLifecycle`；ADB/MuMu 内部迁入，默认 provider 仍为 `adb`，`core.connect` 仅新增可选 `provider` 与只读 `surface` 字段 | 采纳（阶段 1）；PC Window / 虚拟显示 / VideoSurface 未实现，多分辨率归一化未做 |
 
 ## 6. 合规、发布与风险
 

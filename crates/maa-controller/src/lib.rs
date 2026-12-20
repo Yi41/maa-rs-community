@@ -1,11 +1,20 @@
-//! Controllers: device I/O abstraction, Mock controller (offline tests), and
-//! the ADB controller (M1-A1: raw-byte screenshots + minitouch/maatouch/adb-input touch).
+//! Controllers: device I/O abstraction, Mock controller (offline tests),
+//! the ADB controller (M1-A1: raw-byte screenshots + minitouch/maatouch/adb-input touch)
+//! and the unified Runtime Surface layer (ADR-006: `RuntimeProvider` / `SurfaceSession`).
 
 pub mod adb;
+pub mod surface;
 
 pub use adb::{
-    AdbConfig, AdbController, CaptureMetrics, TouchBackend, TouchMode, BASELINE_HEIGHT,
-    BASELINE_WIDTH,
+    AdbConfig, AdbController, AdbRuntimeProvider, CaptureMetrics, TouchBackend, TouchMode,
+    BASELINE_HEIGHT, BASELINE_WIDTH,
+};
+pub use surface::{
+    FrameSource, FrameSourceHealth, InputSink, RuntimeProvider, Supervisor, SupervisorReport,
+    SurfaceAvailability, SurfaceCapabilities, SurfaceGeometry, SurfaceInfo, SurfaceIo,
+    SurfaceLifecycle, SurfaceOpenRequest, SurfaceRef, SurfaceSession, SurfaceTarget, WindowFocus,
+    WindowState, WindowVisibility, FRAME_STALL_THRESHOLD, SURFACE_BASELINE_HEIGHT,
+    SURFACE_BASELINE_WIDTH,
 };
 
 use std::collections::VecDeque;
@@ -13,6 +22,37 @@ use std::sync::Mutex;
 
 use maa_types::error::{MaaCode, MaaError};
 use maa_types::frame::Frame;
+use serde_json::json;
+
+/// Default runtime provider id; ADB/MuMu remains the only backend in stage 1.
+pub const DEFAULT_RUNTIME_PROVIDER: &str = "adb";
+
+/// Resolve a provider-agnostic open request into a provider instance without opening it.
+/// Construction validates provider-specific options (e.g. `touch_mode`) before any state change.
+pub fn runtime_provider(
+    request: &SurfaceOpenRequest,
+) -> Result<Box<dyn RuntimeProvider>, MaaError> {
+    let name = request
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_RUNTIME_PROVIDER)
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "adb" => Ok(Box::new(AdbRuntimeProvider::from_request(request)?)),
+        other => Err(MaaError::new(
+            MaaCode::InvalidParams,
+            format!("unsupported runtime provider `{other}` (available: adb)"),
+        )
+        .context(json!({"reason_code": "unsupported_provider", "provider": other}))),
+    }
+}
+
+/// Convenience helper: resolve the provider and `open()` its managed surface session.
+pub fn open_surface(request: &SurfaceOpenRequest) -> Result<SurfaceSession, MaaError> {
+    runtime_provider(request)?.open()
+}
 
 pub trait Controller: Send + Sync {
     fn is_connected(&self) -> bool;
@@ -171,5 +211,97 @@ impl Controller for MockController {
         }
         st.swipes.push((from, to, duration_ms));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod runtime_surface_tests {
+    use super::*;
+    use crate::surface::SurfaceOpenRequest;
+
+    #[test]
+    fn default_provider_is_adb_and_unknown_provider_is_rejected() {
+        let provider = runtime_provider(&SurfaceOpenRequest::default()).unwrap();
+        assert_eq!(provider.provider(), "adb");
+        let targets = provider.discover().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].provider, "adb");
+        assert_eq!(targets[0].surface_id, "adb");
+
+        let req = SurfaceOpenRequest {
+            provider: Some("window".into()),
+            ..Default::default()
+        };
+        let err = match runtime_provider(&req) {
+            Ok(_) => panic!("unknown provider must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, MaaCode::InvalidParams);
+        assert_eq!(err.context["reason_code"], "unsupported_provider");
+    }
+
+    #[test]
+    fn adb_provider_parses_request_and_validates_touch_mode_without_touching_device() {
+        let mut req = SurfaceOpenRequest {
+            address: Some("127.0.0.1:16384".into()),
+            path: Some("D:\\fake\\adb.exe".into()),
+            ..Default::default()
+        };
+        req.options.insert("touch_mode".into(), json!("adb_input"));
+        let provider = runtime_provider(&req).unwrap();
+        assert_eq!(provider.provider(), "adb");
+        let cfg = AdbRuntimeProvider::from_request(&req).unwrap();
+        assert_eq!(
+            cfg.config().adb_path,
+            std::path::PathBuf::from("D:\\fake\\adb.exe")
+        );
+        assert_eq!(cfg.config().serial.as_deref(), Some("127.0.0.1:16384"));
+        assert_eq!(cfg.config().expected_size, Some((1280, 720)));
+        assert_eq!(cfg.config().touch_mode, TouchMode::AdbInput);
+        let targets = provider.discover().unwrap();
+        assert_eq!(targets[0].surface_id, "adb:127.0.0.1:16384");
+        assert_eq!(targets[0].address.as_deref(), Some("127.0.0.1:16384"));
+
+        req.options.insert("touch_mode".into(), json!("bogus"));
+        let err = match runtime_provider(&req) {
+            Ok(_) => panic!("invalid touch_mode must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, MaaCode::InvalidParams);
+        assert!(
+            err.message
+                .contains("invalid touch_mode `bogus` (auto|minitouch|maatouch|adbinput)"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn adb_surface_info_and_supervisor_report_are_honest_when_disconnected() {
+        let cfg = AdbConfig::new("adb").with_serial("127.0.0.1:16384");
+        let session = AdbController::new(cfg).into_surface_session();
+        assert_eq!(session.info().provider, "adb");
+        assert_eq!(session.info().surface_id, "adb:127.0.0.1:16384");
+        assert_eq!(session.geometry().width, 1280);
+        assert_eq!(session.geometry().height, 720);
+        assert_eq!(session.geometry().dpi, None);
+        assert!(session.info().capabilities.input_tap);
+        assert!(!session.info().capabilities.input_key);
+        assert!(!session.is_connected());
+
+        let report = session.supervise();
+        assert_eq!(report.state, SurfaceAvailability::Disconnected);
+        assert_eq!(report.window.visibility, WindowVisibility::NotApplicable);
+        assert_eq!(report.window.focus, WindowFocus::NotApplicable);
+        assert_eq!(report.window.minimized, None);
+        assert_eq!(report.black_frame, None);
+        assert!(!report.frame_stalled);
+
+        let err = session.capture().unwrap_err();
+        assert_eq!(err.code, MaaCode::DeviceError);
+        assert!(err.message.contains("not connected"));
+        let err = session.key("enter").unwrap_err();
+        assert_eq!(err.code, MaaCode::InvalidParams);
+        assert_eq!(err.context["capability"], "input:key");
     }
 }

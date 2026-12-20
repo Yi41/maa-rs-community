@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use maa_controller::MockController;
+use maa_controller::{MockController, SurfaceRef};
 use maa_replay::{capture_order, diff, lint, load_frames, replay, ReplaySpec};
 use maa_resource::{ClientVariant, ResourceSet};
 use maa_task::{run_award, run_startup, EngineContext};
@@ -118,7 +118,7 @@ fn live(
         task_id: 1,
         task_type,
         resources: res,
-        controller: &ctrl,
+        surface: SurfaceRef::from_controller(&ctrl),
         ocr: None,
         templates: &templates,
         cancel: &cancel,

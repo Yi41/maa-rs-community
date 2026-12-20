@@ -1,4 +1,9 @@
-//! ADB controller (M1-A1).
+//! ADB controller + ADB Runtime Surface backend (M1-A1 / ADR-006).
+//!
+//! `AdbController` keeps the M1-A1 low-level behavior (and remains a `Controller` for
+//! backwards compatibility). `AdbRuntimeProvider` exposes the same device through the unified
+//! `RuntimeProvider` / `SurfaceSession` facets (`AdbFrameSource`, `AdbInputSink`,
+//! `AdbSupervisor`, `AdbLifecycle`) so core and the task engine no longer depend on ADB types.
 //!
 //! Design constraints:
 //! - No shell string concatenation on the host: `adb` is always spawned with an
@@ -28,6 +33,11 @@ use maa_types::frame::Frame;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::surface::{
+    FrameSource, FrameSourceHealth, InputSink, RuntimeProvider, Supervisor, SupervisorReport,
+    SurfaceAvailability, SurfaceCapabilities, SurfaceGeometry, SurfaceInfo, SurfaceLifecycle,
+    SurfaceOpenRequest, SurfaceSession, SurfaceTarget, WindowState, FRAME_STALL_THRESHOLD,
+};
 use crate::Controller;
 
 /// Baseline screen size used by MAA resources (1280x720).
@@ -161,6 +171,9 @@ pub struct AdbController {
     connected: AtomicBool,
     frame_seq: AtomicU64,
     metrics: Mutex<CaptureMetrics>,
+    last_success: Mutex<Option<Instant>>,
+    last_frame_size: Mutex<Option<(u32, u32)>>,
+    consecutive_failures: AtomicU64,
     touch: Mutex<TouchState>,
     cancel: CancelToken,
 }
@@ -233,6 +246,9 @@ impl AdbController {
             connected: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
             metrics: Mutex::new(CaptureMetrics::default()),
+            last_success: Mutex::new(None),
+            last_frame_size: Mutex::new(None),
+            consecutive_failures: AtomicU64::new(0),
             touch: Mutex::new(TouchState {
                 initialized: false,
                 backend: TouchBackend::Uninitialized,
@@ -246,6 +262,184 @@ impl AdbController {
 
     pub fn config(&self) -> &AdbConfig {
         &self.config
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    /// Capture one frame through the ADB frame source and update health telemetry.
+    pub fn capture_frame(&self) -> Result<Frame, MaaError> {
+        if !self.is_connected() {
+            return Err(MaaError::new(
+                MaaCode::DeviceError,
+                "adb controller is not connected (call connect() or device went offline)",
+            ));
+        }
+        let started = Instant::now();
+        let result = self.capture_once();
+        let ms = started.elapsed().as_millis() as u64;
+        self.metrics.lock().unwrap().record(ms, result.is_ok());
+        match &result {
+            Ok(frame) => {
+                self.consecutive_failures.store(0, Ordering::SeqCst);
+                *self.last_success.lock().unwrap() = Some(Instant::now());
+                *self.last_frame_size.lock().unwrap() = Some((frame.width, frame.height));
+            }
+            Err(_) => {
+                self.consecutive_failures.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        result
+    }
+
+    /// Input sink tap: same coordinate mapping/clamping/fallback as legacy `Controller::click`.
+    pub fn tap(&self, x: f64, y: f64) -> Result<(), MaaError> {
+        if !self.is_connected() {
+            return Err(MaaError::new(
+                MaaCode::DeviceError,
+                "adb controller is not connected",
+            ));
+        }
+        let (cx, cy) = self.clamp_point(x, y)?;
+        self.ensure_touch()?;
+        {
+            let mut st = self.touch.lock().unwrap();
+            if let Some(session) = st.session.as_mut() {
+                let result = session.tap(cx, cy);
+                if let Err(e) = result {
+                    st.session.take();
+                    st.backend = TouchBackend::AdbInput;
+                    st.fallback_reason = Some(format!("minitouch_write_failed: {e}"));
+                } else {
+                    return Ok(());
+                }
+            }
+        }
+        self.adb_input_tap(cx, cy)
+    }
+
+    /// Input sink swipe: same coordinate mapping/clamping/fallback as legacy `Controller::swipe`.
+    pub fn swipe_input(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> Result<(), MaaError> {
+        if !self.is_connected() {
+            return Err(MaaError::new(
+                MaaCode::DeviceError,
+                "adb controller is not connected",
+            ));
+        }
+        let (x1, y1) = self.clamp_point(from.0, from.1)?;
+        let (x2, y2) = self.clamp_point(to.0, to.1)?;
+        self.ensure_touch()?;
+        {
+            let mut st = self.touch.lock().unwrap();
+            if let Some(session) = st.session.as_mut() {
+                let result = session.swipe((x1, y1), (x2, y2), duration_ms.max(1));
+                if let Err(e) = result {
+                    st.session.take();
+                    st.backend = TouchBackend::AdbInput;
+                    st.fallback_reason = Some(format!("minitouch_write_failed: {e}"));
+                } else {
+                    return Ok(());
+                }
+            }
+        }
+        self.adb_input_swipe((x1, y1), (x2, y2), duration_ms)
+    }
+
+    /// Surface description advertised to upper layers.
+    pub fn surface_info(&self) -> SurfaceInfo {
+        let (width, height) = self
+            .config
+            .expected_size
+            .unwrap_or((BASELINE_WIDTH, BASELINE_HEIGHT));
+        let address = self.config.serial.clone();
+        let surface_id = match &address {
+            Some(serial) => format!("adb:{serial}"),
+            None => "adb".to_string(),
+        };
+        SurfaceInfo {
+            surface_id,
+            provider: "adb".to_string(),
+            address,
+            geometry: SurfaceGeometry::new(width, height),
+            capabilities: SurfaceCapabilities::default(),
+        }
+    }
+
+    pub fn frame_source_health(&self) -> FrameSourceHealth {
+        let metrics = self.capture_metrics();
+        let last_frame_age_ms = self
+            .last_success
+            .lock()
+            .unwrap()
+            .map(|t| t.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        let size = *self.last_frame_size.lock().unwrap();
+        FrameSourceHealth {
+            connected: self.is_connected(),
+            captures: metrics.captures,
+            failures: metrics.failures,
+            consecutive_failures: self.consecutive_failures.load(Ordering::SeqCst),
+            last_capture_ms: metrics.last_ms,
+            last_frame_age_ms,
+            last_frame_width: size.map(|s| s.0),
+            last_frame_height: size.map(|s| s.1),
+        }
+    }
+
+    pub fn supervisor_report(&self) -> SupervisorReport {
+        let health = self.frame_source_health();
+        let cancel_requested = self.cancel.is_cancelled();
+        let frame_stalled = health.connected
+            && health
+                .last_frame_age_ms
+                .is_some_and(|age| age >= FRAME_STALL_THRESHOLD.as_millis() as u64);
+        let state = if !health.connected {
+            SurfaceAvailability::Disconnected
+        } else if cancel_requested {
+            SurfaceAvailability::Cancelled
+        } else if health.consecutive_failures > 0 || frame_stalled {
+            SurfaceAvailability::Degraded
+        } else {
+            SurfaceAvailability::Ready
+        };
+        SupervisorReport {
+            state,
+            connected: health.connected,
+            window: WindowState::not_applicable(),
+            black_frame: None,
+            frame_stalled,
+            last_frame_age_ms: health.last_frame_age_ms,
+            consecutive_capture_failures: health.consecutive_failures,
+            cancel_requested,
+        }
+    }
+
+    /// Build a unified surface that shares this controller's ADB state.
+    pub fn shared_surface_session(controller: Arc<Self>) -> SurfaceSession {
+        let info = controller.surface_info();
+        SurfaceSession::new(
+            info,
+            Arc::new(AdbFrameSource {
+                inner: controller.clone(),
+            }),
+            Arc::new(AdbInputSink {
+                inner: controller.clone(),
+            }),
+            Arc::new(AdbSupervisor {
+                inner: controller.clone(),
+            }),
+            Arc::new(AdbLifecycle { inner: controller }),
+        )
+    }
+
+    /// Consume this controller into a unified surface session (same state, now owned by `Arc`).
+    pub fn into_surface_session(self) -> SurfaceSession {
+        Self::shared_surface_session(Arc::new(self))
     }
 
     /// Verify that adb can see the configured device (`adb get-state` == `device`).
@@ -593,7 +787,7 @@ impl AdbController {
 
 impl Controller for AdbController {
     fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::SeqCst)
+        AdbController::is_connected(self)
     }
 
     fn connect(&self) -> Result<(), MaaError> {
@@ -613,68 +807,187 @@ impl Controller for AdbController {
     }
 
     fn capture(&self) -> Result<Frame, MaaError> {
-        if !self.is_connected() {
-            return Err(MaaError::new(
-                MaaCode::DeviceError,
-                "adb controller is not connected (call connect() or device went offline)",
-            ));
-        }
-        let started = Instant::now();
-        let result = self.capture_once();
-        let ms = started.elapsed().as_millis() as u64;
-        self.metrics.lock().unwrap().record(ms, result.is_ok());
-        result
+        self.capture_frame()
     }
 
     fn click(&self, x: f64, y: f64) -> Result<(), MaaError> {
-        if !self.is_connected() {
-            return Err(MaaError::new(
-                MaaCode::DeviceError,
-                "adb controller is not connected",
-            ));
-        }
-        let (cx, cy) = self.clamp_point(x, y)?;
-        self.ensure_touch()?;
-        {
-            let mut st = self.touch.lock().unwrap();
-            if let Some(session) = st.session.as_mut() {
-                let result = session.tap(cx, cy);
-                if let Err(e) = result {
-                    st.session.take();
-                    st.backend = TouchBackend::AdbInput;
-                    st.fallback_reason = Some(format!("minitouch_write_failed: {e}"));
-                } else {
-                    return Ok(());
-                }
-            }
-        }
-        self.adb_input_tap(cx, cy)
+        self.tap(x, y)
     }
 
     fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
-        if !self.is_connected() {
-            return Err(MaaError::new(
-                MaaCode::DeviceError,
-                "adb controller is not connected",
-            ));
-        }
-        let (x1, y1) = self.clamp_point(from.0, from.1)?;
-        let (x2, y2) = self.clamp_point(to.0, to.1)?;
-        self.ensure_touch()?;
+        self.swipe_input(from, to, duration_ms)
+    }
+}
+
+struct AdbFrameSource {
+    inner: Arc<AdbController>,
+}
+
+impl FrameSource for AdbFrameSource {
+    fn capture(&self) -> Result<Frame, MaaError> {
+        self.inner.capture_frame()
+    }
+
+    fn health(&self) -> FrameSourceHealth {
+        self.inner.frame_source_health()
+    }
+}
+
+struct AdbInputSink {
+    inner: Arc<AdbController>,
+}
+
+impl InputSink for AdbInputSink {
+    fn tap(&self, x: f64, y: f64) -> Result<(), MaaError> {
+        self.inner.tap(x, y)
+    }
+
+    fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
+        self.inner.swipe_input(from, to, duration_ms)
+    }
+}
+
+struct AdbSupervisor {
+    inner: Arc<AdbController>,
+}
+
+impl Supervisor for AdbSupervisor {
+    fn supervise(&self) -> SupervisorReport {
+        self.inner.supervisor_report()
+    }
+}
+
+struct AdbLifecycle {
+    inner: Arc<AdbController>,
+}
+
+impl SurfaceLifecycle for AdbLifecycle {
+    fn is_connected(&self) -> bool {
+        self.inner.is_connected()
+    }
+
+    fn connect(&self) -> Result<(), MaaError> {
+        self.inner.connect()
+    }
+
+    fn disconnect(&self) {
+        self.inner.disconnect();
+    }
+
+    fn cancel_inflight(&self) {
+        self.inner.cancel_inflight();
+    }
+
+    fn clear_cancel(&self) {
+        self.inner.clear_cancel();
+    }
+}
+
+fn parse_touch_mode(raw: Option<&str>) -> Result<TouchMode, MaaError> {
+    let normalized = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "auto" => Ok(TouchMode::Auto),
+        "minitouch" => Ok(TouchMode::Minitouch),
+        "maatouch" => Ok(TouchMode::Maatouch),
+        "adb" | "adbinput" | "adb_input" => Ok(TouchMode::AdbInput),
+        other => Err(MaaError::new(
+            MaaCode::InvalidParams,
+            format!("invalid touch_mode `{other}` (auto|minitouch|maatouch|adbinput)"),
+        )),
+    }
+}
+
+/// ADB runtime provider: discovery is static (the configured serial), `open()` attaches through
+/// `adb get-state` and returns a unified `SurfaceSession`. `close()` disconnects only; it never
+/// stops or restarts an external emulator.
+pub struct AdbRuntimeProvider {
+    config: AdbConfig,
+}
+
+impl AdbRuntimeProvider {
+    pub fn new(config: AdbConfig) -> Self {
+        Self { config }
+    }
+
+    /// Parse a provider-agnostic open request into an ADB config. Validates `touch_mode`
+    /// before any state change (same behavior/error message as the pre-surface core).
+    pub fn from_request(request: &SurfaceOpenRequest) -> Result<Self, MaaError> {
+        let touch_mode = parse_touch_mode(request.option_str("touch_mode"))?;
+        let path = request
+            .path
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("MAA_ADB_PATH")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "adb".to_string());
+        let mut config = AdbConfig::new(path)
+            .with_expected_size(Some((BASELINE_WIDTH, BASELINE_HEIGHT)))
+            .with_touch_mode(touch_mode);
+        if let Some(serial) = request
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            let mut st = self.touch.lock().unwrap();
-            if let Some(session) = st.session.as_mut() {
-                let result = session.swipe((x1, y1), (x2, y2), duration_ms.max(1));
-                if let Err(e) = result {
-                    st.session.take();
-                    st.backend = TouchBackend::AdbInput;
-                    st.fallback_reason = Some(format!("minitouch_write_failed: {e}"));
-                } else {
-                    return Ok(());
-                }
-            }
+            config = config.with_serial(serial);
         }
-        self.adb_input_swipe((x1, y1), (x2, y2), duration_ms)
+        let minitouch_root = request
+            .option_str("minitouch_root")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("MAA_MINITOUCH_ROOT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                let root = request.option_str("resource_root")?;
+                let candidate = Path::new(root).join("minitouch");
+                candidate.is_dir().then_some(candidate)
+            });
+        if let Some(root) = minitouch_root {
+            config = config.with_minitouch_root(root);
+        }
+        Ok(Self { config })
+    }
+
+    pub fn config(&self) -> &AdbConfig {
+        &self.config
+    }
+}
+
+impl RuntimeProvider for AdbRuntimeProvider {
+    fn provider(&self) -> &'static str {
+        "adb"
+    }
+
+    fn discover(&self) -> Result<Vec<SurfaceTarget>, MaaError> {
+        let address = self.config.serial.clone();
+        let surface_id = match &address {
+            Some(serial) => format!("adb:{serial}"),
+            None => "adb".to_string(),
+        };
+        Ok(vec![SurfaceTarget {
+            surface_id,
+            provider: "adb".to_string(),
+            address,
+            label: Some("configured ADB device".to_string()),
+        }])
+    }
+
+    fn open(&self) -> Result<SurfaceSession, MaaError> {
+        let controller = Arc::new(AdbController::new(self.config.clone()));
+        controller.connect()?;
+        Ok(AdbController::shared_surface_session(controller))
     }
 }
 

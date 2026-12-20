@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
-use maa_controller::Controller;
+use maa_controller::{Controller, SurfaceRef};
 use maa_resource::ResourceSet;
 use maa_task::{run_award, run_chain, run_startup, EngineContext, RunOutcome};
 use maa_types::error::{MaaCode, MaaError};
@@ -151,7 +151,7 @@ pub fn replay(spec: &ReplaySpec<'_>, frames: Vec<Frame>) -> ReplayRun {
         task_id: spec.task_id,
         task_type: spec.task_type,
         resources: spec.resources,
-        controller: &ctrl,
+        surface: SurfaceRef::from_controller(&ctrl),
         ocr: spec.ocr,
         templates: spec.templates,
         cancel: &cancel,

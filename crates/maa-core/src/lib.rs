@@ -21,7 +21,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use artifacts::ArtifactStore;
-use maa_controller::{AdbConfig, AdbController, Controller, TouchMode};
+use maa_controller::{
+    runtime_provider, Controller, FrameSource, FrameSourceHealth, InputSink, Supervisor,
+    SupervisorReport, SurfaceIo, SurfaceOpenRequest, SurfaceRef, SurfaceSession,
+};
 use maa_resource::{OcrAssets, ResourceLock, ResourceSet};
 use maa_task::{BoundaryAction, EngineContext, RunOutcome, RunStatus};
 use maa_types::config::CoreConfig;
@@ -63,7 +66,9 @@ struct Inner {
     next_task_id: i32,
     runs: HashMap<String, RunSummary>,
     run_order: Vec<String>,
-    active_controller: Option<Arc<dyn Controller>>,
+    /// The one managed runtime surface (ADR-006). Backend-agnostic: ADB, mock or future
+    /// providers all arrive here as `SurfaceSession`.
+    active_surface: Option<Arc<SurfaceSession>>,
     run_control: Option<Arc<RunControl>>,
     run_finish_pending: bool,
 }
@@ -162,9 +167,11 @@ impl VisionRuntime {
     }
 }
 
-struct RecordingController {
+/// Policy/trace wrapper for a run: implements the unified Surface facets around the managed
+/// `SurfaceSession` (policy enforcement, cancellation checks, frame persistence).
+struct RecordingSurface {
     cancel: Arc<AtomicBool>,
-    inner: Arc<dyn Controller>,
+    inner: Arc<SurfaceSession>,
     artifacts: Arc<ArtifactStore>,
     policy: Arc<policy::PolicyStore>,
     run_id: String,
@@ -173,7 +180,7 @@ struct RecordingController {
     actor: String,
 }
 
-impl RecordingController {
+impl RecordingSurface {
     fn authorize(&self, capability: &str) -> Result<(), MaaError> {
         let capability = if matches!(capability, "input:tap" | "input:swipe")
             && maa_types::task::task_capability(&self.task_type) == "task:consuming"
@@ -198,11 +205,7 @@ impl RecordingController {
     }
 }
 
-impl Controller for RecordingController {
-    fn is_connected(&self) -> bool {
-        self.inner.is_connected()
-    }
-
+impl FrameSource for RecordingSurface {
     fn capture(&self) -> Result<Frame, MaaError> {
         self.policy.enforce(&PolicyRequest {
             capability: "capture".into(),
@@ -221,7 +224,13 @@ impl Controller for RecordingController {
         Ok(frame)
     }
 
-    fn click(&self, x: f64, y: f64) -> Result<(), MaaError> {
+    fn health(&self) -> FrameSourceHealth {
+        self.inner.frame_health()
+    }
+}
+
+impl InputSink for RecordingSurface {
+    fn tap(&self, x: f64, y: f64) -> Result<(), MaaError> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(MaaError::new(
                 MaaCode::InvalidState,
@@ -229,7 +238,7 @@ impl Controller for RecordingController {
             ));
         }
         self.authorize("input:tap")?;
-        self.inner.click(x, y)
+        self.inner.tap(x, y)
     }
 
     fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
@@ -242,13 +251,11 @@ impl Controller for RecordingController {
         self.authorize("input:swipe")?;
         self.inner.swipe(from, to, duration_ms)
     }
+}
 
-    fn cancel_inflight(&self) {
-        self.inner.cancel_inflight();
-    }
-
-    fn clear_cancel(&self) {
-        self.inner.clear_cancel();
+impl Supervisor for RecordingSurface {
+    fn supervise(&self) -> SupervisorReport {
+        self.inner.supervise()
     }
 }
 
@@ -353,7 +360,7 @@ impl CoreService {
                 next_task_id: 1,
                 runs: HashMap::new(),
                 run_order: Vec::new(),
-                active_controller: None,
+                active_surface: None,
                 run_control: None,
                 run_finish_pending: false,
             }),
@@ -473,15 +480,15 @@ impl CoreService {
 
     pub fn request_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-        let (ctrl, controller) = {
+        let (ctrl, surface) = {
             let inner = self.inner.lock().unwrap();
-            (inner.run_control.clone(), inner.active_controller.clone())
+            (inner.run_control.clone(), inner.active_surface.clone())
         };
         if let Some(ctrl) = ctrl {
             ctrl.request_stop();
         }
-        if let Some(controller) = controller {
-            controller.cancel_inflight();
+        if let Some(surface) = surface {
+            surface.cancel_inflight();
         }
         self.state_cv.notify_all();
     }
@@ -1076,21 +1083,51 @@ impl CoreService {
                     .map(|c| c.address.trim().to_string())
                     .filter(|s| !s.is_empty())
             });
-        let touch_mode = match param_str("touch_mode")
-            .unwrap_or_else(|| "auto".to_string())
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "auto" => TouchMode::Auto,
-            "minitouch" => TouchMode::Minitouch,
-            "maatouch" => TouchMode::Maatouch,
-            "adb" | "adbinput" | "adb_input" => TouchMode::AdbInput,
-            other => {
-                return Err(MaaError::new(
-                    MaaCode::InvalidParams,
-                    format!("invalid touch_mode `{other}` (auto|minitouch|maatouch|adbinput)"),
-                ))
-            }
+        let minitouch_root = param_str("minitouch_root")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("MAA_MINITOUCH_ROOT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                let p = self.resources.root.join("minitouch");
+                p.is_dir().then_some(p)
+            });
+        let injected = self.injected_controller.is_some();
+        let mut options = serde_json::Map::new();
+        if let Some(mode) = param_str("touch_mode") {
+            options.insert("touch_mode".into(), json!(mode));
+        }
+        if let Some(root) = &minitouch_root {
+            options.insert("minitouch_root".into(), json!(root.display().to_string()));
+        }
+        options.insert(
+            "resource_root".into(),
+            json!(self.resources.root.display().to_string()),
+        );
+        // Only the provider-agnostic request crosses into maa-controller; no ADB types here.
+        let request = SurfaceOpenRequest {
+            provider: param_str("provider").map(|s| s.to_ascii_lowercase()),
+            address: serial.clone(),
+            path: Some(adb_path.clone()),
+            options,
+        };
+        // Resolve/validate the provider (e.g. touch_mode) before touching core state, matching
+        // the pre-surface behavior where invalid touch_mode left the state unchanged.
+        let provider = if injected {
+            None
+        } else {
+            Some(runtime_provider(&request)?)
+        };
+        let backend = if injected {
+            "mock".to_string()
+        } else {
+            provider
+                .as_ref()
+                .map(|p| p.provider().to_string())
+                .unwrap_or_else(|| "adb".to_string())
         };
 
         {
@@ -1109,20 +1146,13 @@ impl CoreService {
         self.push_log(
             "info",
             "maa-core",
-            format!(
-                "connecting device (backend={})",
-                if self.injected_controller.is_some() {
-                    "mock"
-                } else {
-                    "adb"
-                }
-            ),
-            json!({"serial": requested_address, "adb_path": adb_path}),
+            format!("connecting device (backend={backend})"),
+            json!({"serial": requested_address, "adb_path": adb_path, "provider": backend}),
         );
         self.set_connection(ConnectionStatus {
             state: "connecting".to_string(),
             address: requested_address.clone(),
-            config: Some(if self.injected_controller.is_some() {
+            config: Some(if injected {
                 "mock".to_string()
             } else {
                 adb_path.clone()
@@ -1131,45 +1161,31 @@ impl CoreService {
         });
         self.set_state(CoreState::Connecting, None);
 
-        let build_result: Result<Arc<dyn Controller>, MaaError> = (|| {
+        let build_result: Result<Arc<SurfaceSession>, MaaError> = (|| {
             if let Some(mock) = &self.injected_controller {
-                mock.connect()?;
-                if !mock.is_connected() {
+                let session = SurfaceSession::from_controller(
+                    "mock",
+                    serial.clone().or_else(|| Some("mock".to_string())),
+                    mock.clone(),
+                );
+                session.connect()?;
+                if !session.is_connected() {
                     return Err(MaaError::new(
                         MaaCode::DeviceError,
                         "mock controller failed to connect",
                     ));
                 }
-                Ok(mock.clone())
+                Ok(Arc::new(session))
             } else {
-                let mut acfg = AdbConfig::new(adb_path.clone())
-                    .with_expected_size(Some((1280, 720)))
-                    .with_touch_mode(touch_mode);
-                if let Some(s) = serial.as_deref() {
-                    acfg = acfg.with_serial(s);
-                }
-                let mini = param_str("minitouch_root")
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        std::env::var("MAA_MINITOUCH_ROOT")
-                            .ok()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(PathBuf::from)
-                    })
-                    .or_else(|| {
-                        let p = self.resources.root.join("minitouch");
-                        p.is_dir().then_some(p)
-                    });
-                if let Some(root) = mini {
-                    acfg = acfg.with_minitouch_root(root);
-                }
-                let controller = AdbController::new(acfg);
-                controller.connect()?;
-                Ok(Arc::new(controller) as Arc<dyn Controller>)
+                let provider = provider
+                    .as_ref()
+                    .expect("provider resolved for non-mock runtime");
+                let session = provider.open()?;
+                Ok(Arc::new(session))
             }
         })();
 
-        let controller = match build_result {
+        let surface = match build_result {
             Ok(c) => c,
             Err(e) => {
                 let data = e.data();
@@ -1192,18 +1208,15 @@ impl CoreService {
             }
         };
 
-        let backend = if self.injected_controller.is_some() {
-            "mock"
-        } else {
-            "adb"
-        };
+        let surface_info = surface.info().clone();
+        let backend = surface_info.provider.clone();
         let device = DeviceInfo {
-            width: 1280,
-            height: 720,
+            width: surface_info.geometry.width,
+            height: surface_info.geometry.height,
         };
         let conn = ConnectionStatus {
             state: "connected".to_string(),
-            address: serial.clone().or_else(|| Some(backend.to_string())),
+            address: serial.clone().or_else(|| Some(backend.clone())),
             config: Some(if backend == "mock" {
                 "mock".to_string()
             } else {
@@ -1213,7 +1226,7 @@ impl CoreService {
         };
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.active_controller = Some(controller);
+            inner.active_surface = Some(surface);
             inner.last_error = None;
         }
         self.set_connection(conn.clone());
@@ -1221,8 +1234,17 @@ impl CoreService {
         self.push_log(
             "info",
             "maa-core",
-            format!("device connected backend={backend} serial={:?}", conn.address),
-            json!({"backend": backend, "serial": conn.address, "device": {"width": 1280, "height": 720}}),
+            format!(
+                "device connected backend={backend} serial={:?}",
+                conn.address
+            ),
+            json!({
+                "backend": backend,
+                "serial": conn.address,
+                "device": {"width": device.width, "height": device.height},
+                "surface_id": surface_info.surface_id,
+                "provider": surface_info.provider,
+            }),
         );
         Ok(json!({
             "ok": true,
@@ -1230,6 +1252,7 @@ impl CoreService {
             "state": "connected",
             "device": {"width": device.width, "height": device.height},
             "connection": conn,
+            "surface": surface_info,
         }))
     }
 
@@ -1250,12 +1273,12 @@ impl CoreService {
                 }
             }
         }
-        let controller = {
+        let surface = {
             let mut inner = self.inner.lock().unwrap();
-            inner.active_controller.take()
+            inner.active_surface.take()
         };
-        if let Some(c) = &controller {
-            c.disconnect();
+        if let Some(s) = &surface {
+            s.disconnect();
         }
         {
             let mut inner = self.inner.lock().unwrap();
@@ -1273,12 +1296,12 @@ impl CoreService {
             .operation
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
-        let controller = {
+        let surface = {
             let inner = self.inner.lock().unwrap();
             if inner.current_run.is_some() || inner.run_finish_pending {
                 return Err(MaaError::new(MaaCode::Busy, "capture owned by task"));
             }
-            match (&inner.active_controller, inner.connection.state.as_str()) {
+            match (&inner.active_surface, inner.connection.state.as_str()) {
                 (Some(c), "connected") => c.clone(),
                 _ => {
                     return Err(MaaError::new(
@@ -1288,9 +1311,9 @@ impl CoreService {
                 }
             }
         };
-        controller.clear_cancel();
+        surface.clear_cancel();
         let started = Instant::now();
-        let mut frame = match controller.capture() {
+        let mut frame = match surface.capture() {
             Ok(f) => f,
             Err(e) => {
                 let data = e.data();
@@ -1357,7 +1380,7 @@ impl CoreService {
             .operation
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
-        let controller =
+        let surface =
             {
                 let inner = self.inner.lock().unwrap();
                 if inner.current_run.is_some() || inner.run_finish_pending {
@@ -1368,7 +1391,7 @@ impl CoreService {
                     }),
                 ));
                 }
-                match (&inner.active_controller, inner.connection.state.as_str()) {
+                match (&inner.active_surface, inner.connection.state.as_str()) {
                     (Some(c), "connected") => c.clone(),
                     (_, state) => return Err(MaaError::new(
                         MaaCode::NotConnected,
@@ -1380,10 +1403,10 @@ impl CoreService {
                     }))),
                 }
             };
-        // A previous task.stop leaves the cancel flag raised; no run owns the controller here.
-        controller.clear_cancel();
+        // A previous task.stop leaves the cancel flag raised; no run owns the surface here.
+        surface.clear_cancel();
         let started = Instant::now();
-        let mut frame = match controller.capture() {
+        let mut frame = match surface.capture() {
             Ok(f) => f,
             Err(e) => {
                 self.push_log(
@@ -1418,7 +1441,7 @@ impl CoreService {
     /// device operation lock, refused while a run owns the device, needs a connected controller,
     /// and returns the device size for bounds checks. Admission (lease + `--direct-input`) is
     /// enforced before this is reached.
-    fn direct_input_target(&self) -> Result<(Arc<dyn Controller>, u32, u32), MaaError> {
+    fn direct_input_target(&self) -> Result<(Arc<SurfaceSession>, u32, u32), MaaError> {
         let inner = self.inner.lock().unwrap();
         if inner.current_run.is_some() || inner.run_finish_pending {
             return Err(
@@ -1428,7 +1451,7 @@ impl CoreService {
                 })),
             );
         }
-        match (&inner.active_controller, inner.connection.state.as_str()) {
+        match (&inner.active_surface, inner.connection.state.as_str()) {
             (Some(c), "connected") => {
                 let (w, h) = inner
                     .connection
@@ -1469,11 +1492,11 @@ impl CoreService {
             .operation
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
-        let (controller, w, h) = self.direct_input_target()?;
+        let (surface, w, h) = self.direct_input_target()?;
         Self::check_point(x, y, w, h, "tap")?;
-        controller.clear_cancel();
+        surface.clear_cancel();
         let started = Instant::now();
-        let res = controller.click(x as f64, y as f64);
+        let res = surface.tap(x as f64, y as f64);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         self.push_log(
             if res.is_ok() { "info" } else { "warn" },
@@ -1498,13 +1521,13 @@ impl CoreService {
             .operation
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
-        let (controller, w, h) = self.direct_input_target()?;
+        let (surface, w, h) = self.direct_input_target()?;
         Self::check_point(from.0, from.1, w, h, "swipe start")?;
         Self::check_point(to.0, to.1, w, h, "swipe end")?;
         let duration_ms = duration_ms.clamp(50, 5000);
-        controller.clear_cancel();
+        surface.clear_cancel();
         let started = Instant::now();
-        let res = controller.swipe(
+        let res = surface.swipe(
             (from.0 as f64, from.1 as f64),
             (to.0 as f64, to.1 as f64),
             duration_ms,
@@ -1733,7 +1756,7 @@ impl CoreService {
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let entry;
-        let controller;
+        let surface;
         let run_id;
         let control = Arc::new(RunControl::default());
         {
@@ -1753,16 +1776,16 @@ impl CoreService {
                     "task queue has no pending task",
                 ));
             };
-            let Some(c) = inner.active_controller.clone() else {
+            let Some(c) = inner.active_surface.clone() else {
                 return Err(MaaError::new(MaaCode::NotConnected, "no active device"));
             };
             if !c.is_connected() {
                 return Err(MaaError::new(
                     MaaCode::DeviceError,
-                    "device controller is not connected",
+                    "device surface is not connected",
                 ));
             }
-            controller = c;
+            surface = c;
             entry = inner.queue[idx].clone();
             inner.queue[idx].state = "running".to_string();
             run_id = self.artifacts.new_run_id();
@@ -1850,13 +1873,7 @@ impl CoreService {
         let spawned = std::thread::Builder::new()
             .name(format!("maa-run-{run_id}"))
             .spawn(move || {
-                core.execute_run(
-                    entry_thread,
-                    controller,
-                    run_id_thread,
-                    control_thread,
-                    actor,
-                );
+                core.execute_run(entry_thread, surface, run_id_thread, control_thread, actor);
             });
         if let Err(e) = spawned {
             let err = MaaError::new(MaaCode::Internal, format!("cannot spawn run thread: {e}"));
@@ -1978,9 +1995,9 @@ impl CoreService {
     }
 
     fn stop_run_and_wait(&self, timeout: Duration) -> bool {
-        let (control, controller) = {
+        let (control, surface) = {
             let inner = self.inner.lock().unwrap();
-            (inner.run_control.clone(), inner.active_controller.clone())
+            (inner.run_control.clone(), inner.active_surface.clone())
         };
         let Some(control) = control else {
             return self.wait_until(timeout, |i| {
@@ -1988,8 +2005,8 @@ impl CoreService {
             });
         };
         control.request_stop();
-        if let Some(controller) = controller {
-            controller.cancel_inflight();
+        if let Some(surface) = surface {
+            surface.cancel_inflight();
         }
         self.push_log("info", "maa-core", "task.stop requested", json!({}));
         self.wait_until(timeout, |inner| {
@@ -2039,7 +2056,7 @@ impl CoreService {
     fn execute_run(
         self: Arc<Self>,
         entry: TaskEntry,
-        controller: Arc<dyn Controller>,
+        surface: Arc<SurfaceSession>,
         run_id: String,
         control: Arc<RunControl>,
         actor: String,
@@ -2057,9 +2074,9 @@ impl CoreService {
                 None
             }
         };
-        let recording = RecordingController {
+        let recording = RecordingSurface {
             cancel: control.cancel.clone(),
-            inner: controller.clone(),
+            inner: surface.clone(),
             artifacts: self.artifacts.clone(),
             policy: self.policy.clone(),
             run_id: run_id.clone(),
@@ -2084,7 +2101,7 @@ impl CoreService {
             task_id: entry.task_id,
             task_type: &entry.task_type,
             resources: &self.resources,
-            controller: &recording,
+            surface: SurfaceRef::from_surface(&recording as &dyn SurfaceIo),
             ocr: ocr_engine.as_deref(),
             templates: &self.vision.templates,
             cancel: cancel.as_ref(),
@@ -2096,7 +2113,7 @@ impl CoreService {
             "Award" => maa_task::run_award(&ctx, &mut on_trace),
             _ => maa_task::run_startup(&ctx, &mut on_trace),
         };
-        controller.clear_cancel();
+        surface.clear_cancel();
         self.finish_run(&run_id, entry.task_id, &entry.task_type, control, outcome);
     }
 

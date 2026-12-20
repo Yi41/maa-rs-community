@@ -59,6 +59,9 @@ enum Cmd {
     },
     /// Connect device (core.connect; ADB or injected mock)
     Connect {
+        /// Runtime provider id (default `adb`; `core.connect` param `provider`)
+        #[arg(long)]
+        provider: Option<String>,
         #[arg(long)]
         adb_path: Option<String>,
         #[arg(long)]
@@ -347,6 +350,7 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
             params: parse_json_arg(params)?,
         },
         Cmd::Connect {
+            provider,
             adb_path,
             serial,
             address,
@@ -354,6 +358,9 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
             minitouch_root,
         } => {
             let mut p = json!({});
+            if let Some(v) = provider {
+                p["provider"] = json!(v);
+            }
             if let Some(v) = adb_path {
                 p["adb_path"] = json!(v);
             }
@@ -664,6 +671,21 @@ mod tests {
         assert_eq!(p["adb_path"], "D:\\MuMuPlayer\\nx_main\\adb.exe");
         assert_eq!(p["serial"], "127.0.0.1:16384");
         assert_eq!(p["touch_mode"], "auto");
+        assert!(
+            p.get("provider").is_none(),
+            "provider omitted by default: {p}"
+        );
+        let (m, p) = call_parts(&[
+            "maa",
+            "connect",
+            "--provider",
+            "adb",
+            "--serial",
+            "mock-block",
+        ]);
+        assert_eq!(m, "core.connect");
+        assert_eq!(p["provider"], "adb");
+        assert_eq!(p["serial"], "mock-block");
     }
 
     #[test]

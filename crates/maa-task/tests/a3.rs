@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use maa_controller::MockController;
+use maa_controller::{MockController, SurfaceRef};
 use maa_resource::{ClientVariant, ResourceSet};
 use maa_task::{run_chain, run_task_list, ProcessTaskOptions, RunStatus, TaskResolver};
 use maa_types::frame::Frame;
@@ -106,7 +106,7 @@ fn run_with(
         task_id: 1,
         task_type: "Test",
         resources: res,
-        controller: ctrl,
+        surface: SurfaceRef::from_controller(ctrl),
         ocr: None,
         templates: &templates,
         cancel: &cancel,
@@ -132,7 +132,7 @@ fn run_list(
         task_id: 1,
         task_type: "Test",
         resources: res,
-        controller: ctrl,
+        surface: SurfaceRef::from_controller(ctrl),
         ocr: None,
         templates: &templates,
         cancel: &cancel,
@@ -375,7 +375,7 @@ fn real_resource_resolves_all_raw_nodes_and_p2_startup_nodes() {
         task_id: 1,
         task_type: "StartUp",
         resources: &res,
-        controller: &ctrl,
+        surface: SurfaceRef::from_controller(&ctrl),
         ocr: Some(&ocr_engine),
         templates: &templates,
         cancel: &cancel,

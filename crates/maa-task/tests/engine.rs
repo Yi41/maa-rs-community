@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use maa_controller::MockController;
+use maa_controller::{MockController, SurfaceRef};
 use maa_resource::{ClientVariant, ResourceSet};
 use maa_task::{run_chain, EngineContext, RunStatus};
 use maa_types::frame::Frame;
@@ -99,7 +99,7 @@ fn run(
         task_id: 1,
         task_type: "Fixture",
         resources: res,
-        controller: ctrl,
+        surface: SurfaceRef::from_controller(ctrl),
         ocr: None,
         templates: &templates,
         cancel: &cancel,

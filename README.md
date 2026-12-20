@@ -36,7 +36,7 @@
                     │  maa-core 状态机/队列/租约/轨迹 │
                     │  maa-task ProcessTask 引擎    │
                     │  maa-vision 模板匹配 + OCR    │
-                    │  maa-controller ADB / Mock    │
+                    │  maa-controller Surface + ADB/Mock │
                     │  maa-resource 资源加载与校验   │
                     └──────────────┬───────────────┘
                                    ▼
@@ -121,7 +121,7 @@ maa-rs/
 │   ├── maa-schema/            # JSON Schema（draft-07）生成与校验
 │   ├── maa-resource/          # resource/ 加载、CN+variant 合并、模板索引、校验诊断（带 JSONPath）
 │   ├── maa-vision/            # 模板匹配（OpenCV CCOEFF_NORMED）、PP-OCRv6（ort）、离线评估
-│   ├── maa-controller/        # Controller trait + MockController + ADB controller
+│   ├── maa-controller/        # Runtime Surface（RuntimeProvider/FrameSource/InputSink/Supervisor）+ ADB/Mock
 │   ├── maa-task/              # ProcessTask 引擎（MatchTemplate/OcrDetect/JustReturn + Click*/Swipe/Stop）
 │   ├── maa-core/              # CoreService：状态机、队列、租约、事件/日志/轨迹环形缓冲、会话持久化
 │   ├── maa-ipc/               # JSON-RPC 2.0 分发、WS 服务端/客户端、stdio、发现文件

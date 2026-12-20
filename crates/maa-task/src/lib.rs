@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use maa_controller::Controller;
+use maa_controller::SurfaceRef;
 use maa_resource::ResourceSet;
 use maa_types::error::{MaaCode, MaaError, MaaErrorData};
 use maa_types::frame::Frame;
@@ -67,7 +67,8 @@ pub struct EngineContext<'a> {
     pub task_id: i32,
     pub task_type: &'a str,
     pub resources: &'a ResourceSet,
-    pub controller: &'a dyn Controller,
+    /// Unified runtime surface (frame + input + supervisor); never names a concrete backend.
+    pub surface: SurfaceRef<'a>,
     pub ocr: Option<&'a OcrEngine>,
     pub templates: &'a TemplateLibrary,
     pub cancel: &'a AtomicBool,
@@ -550,7 +551,7 @@ fn execute_action_resolved(
                 rec.params["rectMove"] = json!(task.rect_move);
             }
             rec.point = Some([x, y]);
-            match ctx.controller.click(x, y) {
+            match ctx.surface.tap(x, y) {
                 Ok(()) => rec.ok = true,
                 Err(e) => {
                     rec.error = Some(e.message);
@@ -565,7 +566,7 @@ fn execute_action_resolved(
                 rec.params =
                     json!({"target": "specificRect", "rect": target.to_array(), "frame": [fw, fh]});
                 rec.point = Some([x, y]);
-                match ctx.controller.click(x, y) {
+                match ctx.surface.tap(x, y) {
                     Ok(()) => rec.ok = true,
                     Err(e) => {
                         rec.error = Some(e.message);
@@ -608,7 +609,7 @@ fn execute_action_resolved(
                     "frame": [fw, fh],
                 });
                 rec.point = Some([from.0, from.1]);
-                match ctx.controller.swipe(from, to, duration) {
+                match ctx.surface.swipe(from, to, duration) {
                     Ok(()) => rec.ok = true,
                     Err(e) => {
                         rec.error = Some(e.message);
@@ -1000,7 +1001,7 @@ pub fn run_chain(
             }
         }
 
-        let frame = match ctx.controller.capture() {
+        let frame = match ctx.surface.capture() {
             Ok(f) => f,
             Err(e) => {
                 if ctx.cancel.load(Ordering::SeqCst) {
@@ -1626,7 +1627,7 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                     return out;
                 }
 
-                let frame = match self.ctx.controller.capture() {
+                let frame = match self.ctx.surface.capture() {
                     Ok(f) => f,
                     Err(e) => {
                         if self.ctx.cancel.load(Ordering::SeqCst) {

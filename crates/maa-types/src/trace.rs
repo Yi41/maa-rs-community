@@ -136,6 +136,8 @@ pub struct TraceQueryResult {
     pub traces: Vec<NodeTrace>,
     #[serde(default)]
     pub diagnostic: Option<Diagnostic>,
+    #[serde(default)]
+    pub failure: Option<FailureReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -184,6 +186,26 @@ impl Stages {
                 .or_else(|| (d.outcome != "matched").then(|| d.reason.clone())),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FailureReport {
+    pub category: String,
+    pub summary: String,
+    pub last_successful_node: Option<String>,
+    pub first_failed_node: Option<String>,
+    pub evidence: String,
+    pub roi: Option<Rect>,
+    pub score: Option<f64>,
+    pub ocr_text: Option<String>,
+    pub candidates: Vec<Candidate>,
+    pub dispatch_status: Option<String>,
+    pub verification: Option<String>,
+    pub action_outcome: String,
+    pub device_state: Option<String>,
+    pub control_state: Option<String>,
+    pub policy_state: Option<String>,
+    pub suggested_action: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

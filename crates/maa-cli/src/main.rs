@@ -131,6 +131,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PolicyCmd,
     },
+    /// Export a redacted diagnostic bundle
+    DiagnosisExport {
+        run_id: Option<String>,
+        #[arg(long)]
+        out: Option<String>,
+    },
     /// Config queries / runtime patch
     Config {
         #[command(subcommand)]
@@ -475,6 +481,9 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
             PolicyCmd::Grant { request } => call("policy.grant", parse_json_arg(request)?),
             PolicyCmd::Revoke { grant_id } => call("policy.revoke", json!({"grant_id": grant_id})),
         },
+        Cmd::DiagnosisExport { run_id, out } => {
+            call("diagnosis.export", json!({"run_id": run_id, "out": out}))
+        }
         Cmd::Config { cmd } => match cmd {
             ConfigCmd::Get => call("config.get", json!({})),
             ConfigCmd::Patch { patch } => {

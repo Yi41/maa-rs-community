@@ -214,7 +214,8 @@ fn discover_doc(core: &CoreService) -> Value {
          "result": {"$ref":"frame-info.schema.json"}},
         {"name":"policy.status","introduced":"P0-A","read_only":true,"description":"Capability modes, auto_allow grants, remaining budgets and recent redacted audit"},
         {"name":"policy.grant","introduced":"P0-A","needs_lease":true,"human_only":true,"description":"Create bounded auto_allow grant: capability/subject/scope/budget/conditions/ttl/run_id; AI cannot self-elevate"},
-        {"name":"policy.revoke","introduced":"P0-A","needs_lease":true,"human_only":true,"description":"Immediately revoke grant by id"}
+        {"name":"policy.revoke","introduced":"P0-A","needs_lease":true,"human_only":true,"description":"Immediately revoke grant by id"},
+        {"name":"diagnosis.export","introduced":"P0-B","read_only":true,"capability":"export_bundle","description":"Export redacted trace/log/schema/resource/ROI/policy diagnostic bundle; no pixels or credentials"}
     ]);
     if let (Some(list), Value::Array(more)) = (methods.as_array_mut(), extra) {
         list.extend(more);
@@ -460,6 +461,19 @@ fn execute(
                 .observe_screenshot()
                 .map_err(|e| maa_error_to_rpc(&e))?;
             Ok(serde_json::to_value(info).unwrap_or(Value::Null))
+        }
+        "diagnosis.export" => {
+            core.policy()
+                .enforce(&PolicyRequest {
+                    capability: "export_bundle".into(),
+                    actor: "read_client".into(),
+                    source: "diagnosis_export".into(),
+                    ..PolicyRequest::default()
+                })
+                .map_err(|e| maa_error_to_rpc(&e))?;
+            Ok(core
+                .export_diagnostic_bundle(params["run_id"].as_str(), params["out"].as_str())
+                .map_err(|e| RpcError::new(-32000, e))?)
         }
         "policy.status" => {
             let m = parse_params_obj(&params)?;

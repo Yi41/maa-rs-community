@@ -1,0 +1,185 @@
+//! Redacted, screenshot-free diagnostic bundle export.
+use crate::CoreService;
+use maa_types::redact;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+impl CoreService {
+    pub fn export_diagnostic_bundle(
+        &self,
+        run_id: Option<&str>,
+        out: Option<&str>,
+    ) -> Result<Value, &'static str> {
+        let selected = self
+            .trace_runs(Some(100))
+            .into_iter()
+            .find(|r| run_id.is_none_or(|id| id == r.run_id))
+            .ok_or("run_not_found")?;
+        if run_id.is_none_or(|id| id == selected.run_id) && selected.run_id.is_empty() {
+            return Err("run_not_found");
+        }
+        let query = self
+            .trace_query_page(run_id, None, None, None, Some(5000), false)
+            .map_err(|_| "trace_query_failed")?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "clock")?
+            .as_millis();
+        let parent = out
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.state_dir().join("diagnostics"));
+        if parent.exists() && !parent.is_dir() {
+            return Err("diagnostic_output_not_directory");
+        }
+        let safe_run: String = selected
+            .run_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(100)
+            .collect();
+        let dir = parent.join(format!(
+            "diagnostic-{}-{now}",
+            if safe_run.is_empty() {
+                "run"
+            } else {
+                &safe_run
+            }
+        ));
+        fs::create_dir_all(&dir).map_err(|_| "diagnostic_output_unwritable")?;
+        let mut files = Vec::new();
+        let write_json =
+            |name: &str, value: &Value, files: &mut Vec<PathBuf>| -> Result<(), &'static str> {
+                let safe = redact::redact_value(value);
+                let text =
+                    serde_json::to_string_pretty(&safe).map_err(|_| "diagnostic_serialize")?;
+                write_file(&dir, name, text.as_bytes(), files)
+            };
+
+        write_json(
+            "status.json",
+            &json!({"core": self.status(), "control": self.control_status()?}),
+            &mut files,
+        )?;
+        write_json(
+            "trace.query.json",
+            &serde_json::to_value(&query).map_err(|_| "diagnostic_serialize")?,
+            &mut files,
+        )?;
+        write_json(
+            "diagnostic_summary.json",
+            &json!({"diagnostic": query.diagnostic, "failure": query.failure}),
+            &mut files,
+        )?;
+        write_json(
+            "policy_decisions.json",
+            &serde_json::to_value(self.policy.status(256)).map_err(|_| "diagnostic_serialize")?,
+            &mut files,
+        )?;
+        let resources = json!({"resource": self.resource_info(), "validation": self.validation()});
+        write_json("resource_hashes.json", &resources, &mut files)?;
+        let schemas = maa_schema::generate_all();
+        write_json(
+            "schema.json",
+            &serde_json::to_value(schemas).map_err(|_| "diagnostic_serialize")?,
+            &mut files,
+        )?;
+
+        let trace_out = dir.join("trace.jsonl");
+        let mut dst = fs::File::create(&trace_out).map_err(|_| "diagnostic_output_unwritable")?;
+        if let Some(trace_path) = selected
+            .trace_file
+            .as_deref()
+            .filter(|p| Path::new(p).is_file())
+        {
+            let source = fs::File::open(trace_path).map_err(|_| "diagnostic_trace_read")?;
+            for line in BufReader::new(source).lines() {
+                let line = line.map_err(|_| "diagnostic_trace_read")?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let safe = serde_json::from_str::<Value>(&line)
+                    .map(|v| {
+                        serde_json::to_string(&redact::redact_value(&v))
+                            .unwrap_or_else(|_| "{}".into())
+                    })
+                    .unwrap_or_else(|_| redact::redact_text(&line));
+                writeln!(dst, "{safe}").map_err(|_| "diagnostic_output_unwritable")?;
+            }
+        } else {
+            for row in &query.traces {
+                let mut value = serde_json::to_value(row).map_err(|_| "diagnostic_serialize")?;
+                value = redact::redact_value(&value);
+                writeln!(
+                    dst,
+                    "{}",
+                    serde_json::to_string(&value).map_err(|_| "diagnostic_serialize")?
+                )
+                .map_err(|_| "diagnostic_output_unwritable")?;
+            }
+        }
+        files.push(trace_out);
+
+        let logs = self.log_query(None, None, Some(500));
+        let log_text = logs
+            .into_iter()
+            .map(|l| {
+                format!(
+                    "#{} {} [{}] {} {}",
+                    l.seq,
+                    l.ts,
+                    l.level,
+                    l.target,
+                    redact::redact_text(&l.message)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        write_file(&dir, "logs-summary.txt", log_text.as_bytes(), &mut files)?;
+        let roi = json!({"failure": query.failure, "note": "ROI coordinates/scores/OCR only; no screenshot pixels copied"});
+        write_json("roi-evidence.json", &roi, &mut files)?;
+        write_file(&dir, "README.txt", b"MAA-RS redacted diagnostic bundle\nNo discovery, bearer token, write key, lease id, or screenshot pixels.\nSensitive values in JSON/log records are replaced with [REDACTED].\nThe source trace.jsonl is never modified.\n", &mut files)?;
+
+        let mut manifest = BTreeMap::new();
+        for path in &files {
+            let bytes = fs::read(path).map_err(|_| "diagnostic_output_read")?;
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or("diagnostic_output_name")?;
+            manifest.insert(name.to_string(), format!("{:x}", Sha256::digest(&bytes)));
+        }
+        let manifest_value = serde_json::to_value(&manifest).map_err(|_| "diagnostic_serialize")?;
+        write_json("manifest.json", &manifest_value, &mut files)?;
+        Ok(json!({
+            "schema_version": 1,
+            "bundle_dir": dir,
+            "run_id": selected.run_id,
+            "file_count": files.len(),
+            "redacted": true,
+            "screenshot_pixels_included": false,
+            "manifest": manifest,
+        }))
+    }
+}
+
+fn write_file(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    files: &mut Vec<PathBuf>,
+) -> Result<(), &'static str> {
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err("invalid_diagnostic_filename");
+    }
+    let path = dir.join(name);
+    fs::write(&path, bytes).map_err(|_| "diagnostic_output_unwritable")?;
+    files.push(path);
+    Ok(())
+}

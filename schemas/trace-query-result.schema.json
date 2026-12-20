@@ -209,6 +209,105 @@
       ],
       "type": "object"
     },
+    "FailureReport": {
+      "properties": {
+        "action_outcome": {
+          "type": "string"
+        },
+        "candidates": {
+          "items": {
+            "$ref": "#/definitions/Candidate"
+          },
+          "type": "array"
+        },
+        "category": {
+          "type": "string"
+        },
+        "control_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "device_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dispatch_status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "first_failed_node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_successful_node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ocr_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "roi": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Rect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "score": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "suggested_action": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "verification": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action_outcome",
+        "candidates",
+        "category",
+        "evidence",
+        "suggested_action",
+        "summary"
+      ],
+      "type": "object"
+    },
     "MaaCode": {
       "description": "Stable error codes shared by core, IPC, and trace records.",
       "enum": [
@@ -696,6 +795,17 @@
       "anyOf": [
         {
           "$ref": "#/definitions/Diagnostic"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "failure": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/FailureReport"
         },
         {
           "type": "null"

@@ -7,6 +7,8 @@
 mod artifacts;
 mod control;
 mod diagnosis;
+mod export;
+mod failure;
 pub mod policy;
 
 pub use control::{AI_BASE_ALLOWLIST, DIRECT_INPUT_METHODS};
@@ -866,12 +868,35 @@ impl CoreService {
                 query.insert("next_since_seq".to_string(), json!(last.seq));
             }
         }
+        let failure = summary.as_ref().map(|s| {
+            let mut report = failure::failure_report(s, &inner.traces);
+            report.device_state = Some(format!(
+                "{}/{}",
+                inner.state.as_str(),
+                inner.connection.state
+            ));
+            report.control_state = self.control_status().ok().map(|c| {
+                format!(
+                    "owner={} epoch={} kill_switch={}",
+                    c["owner"].as_str().unwrap_or(""),
+                    c["epoch"].as_u64().unwrap_or(0),
+                    c["kill_switch"].as_bool().unwrap_or(false)
+                )
+            });
+            let policy = self.policy.status(1);
+            report.policy_state = policy
+                .recent_audit
+                .first()
+                .map(|a| format!("{} {} audit#{}", a.decision, a.reason_code, a.id));
+            report
+        });
         Ok(TraceQueryResult {
             schema_version: 1,
             query: Value::Object(query),
             diagnostic: summary
                 .as_ref()
                 .map(|s| diagnosis::summarize(s, &inner.traces)),
+            failure,
             run_summary: summary,
             traces,
         })

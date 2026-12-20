@@ -123,6 +123,7 @@ const state = {
   tab: "events",
   config: null,
   settingsMsg: { kind: "", text: "" },
+  diagnosisExport: "",
 };
 
 // ------------------------------------------------------------------ helpers
@@ -413,7 +414,7 @@ function updateButtons() {
   renderSettings();
 }
 
-// ------------------------------------------------------------------ policy / unattended automation
+// ------------------------------------------------------------------ policy
 function renderPolicy() {
   const p = state.status?.policy;
   if (!p) return;
@@ -429,6 +430,7 @@ function renderPolicy() {
   $("policy-audit").innerHTML = audit.length
     ? `<details><summary>最近放行 / 拒绝审计</summary><ul>${audit.slice(0, 8).map((a) => `<li>#${esc(a.id)} ${esc(a.ts)} · ${esc(a.actor)}/${esc(a.capability)} · <b>${esc(a.decision)}</b> · ${esc(a.reason_code)} · 剩余 ${esc(a.remaining?.count ?? "—")}<br><span class="muted">${esc(a.reason)} · run=${esc(a.run_id || "—")} task=${esc(a.task_id ?? "—")} command=${esc(a.command_id || "—")}</span></li>`).join("")}</ul></details>`
     : "暂无策略审计";
+  $("diagnosis-export-result").textContent = state.diagnosisExport;
 }
 
 async function grantPolicy(effect) {
@@ -466,6 +468,7 @@ async function diagnose(runId) {
 function renderDiagnosis() {
   const el = $("diagnosis");
   const result = state.diag;
+  renderFailureSummary(result?.failure);
   const d = result?.diagnostic;
   if (!d) {
     el.innerHTML = `<span class="muted">${result ? "暂无运行诊断" : "诊断读取失败，检查 daemon 连接"}</span>`;
@@ -510,6 +513,21 @@ function renderDiagnosis() {
     `<button class="link" data-copy="diag-text">复制原文</button><button class="link" data-copy="diag-json">复制 JSON</button></div>` +
     lines.join("") +
     candHtml;
+}
+
+function renderFailureSummary(f) {
+  const el = $("failure-summary");
+  if (!f || f.category === "none") { el.hidden = true; el.textContent = ""; return; }
+  el.hidden = false;
+  const categoryLabels = {
+    adb_disconnected: "ADB 断开 / 设备不在线", capture_or_resolution: "分辨率 / 截图异常",
+    popup_or_unknown_surface: "弹窗 / 未知界面", recognition_mismatch: "模板 / OCR 不匹配",
+    permission_or_policy: "权限 / 租约 / Policy 拒绝", action_unknown: "动作 unknown / 验证失败", other: "其他失败",
+  };
+  el.innerHTML = `<b>失败结论：${esc(categoryLabels[f.category] || f.category)}</b><div>${esc(f.summary || "")}</div>` +
+    `<div class="small">最后成功：${esc(f.last_successful_node || "—")} · 首个失败：${esc(f.first_failed_node || "—")} · 动作 ${esc(f.dispatch_status || "—")}/${esc(f.verification || "—")}</div>` +
+    `<div class="small">设备：${esc(f.device_state || "—")} · 租约：${esc(f.control_state || "—")} · 策略：${esc(f.policy_state || "—")}</div>` +
+    `<div class="small">根因证据：${esc(f.evidence || "—")}</div><div class="small">建议：${esc(f.suggested_action || "—")}</div>`;
 }
 
 function diagnosisText() {
@@ -1424,6 +1442,15 @@ function bindEvents() {
     if (!b) return;
     try { await rpc("policy.revoke", { grant_id: b.dataset.revoke }); toast("授权已撤销并立即生效", "ok"); await pollCoreNow(); }
     catch (err) { toast(`撤销失败：${errText(err)}`, "err"); }
+  });
+  $("btn-export-diagnosis").addEventListener("click", async () => {
+    try {
+      const runId = state.diag?.run_summary?.run_id || currentRunId();
+      const r = await rpc("diagnosis.export", runId ? { run_id: runId } : {});
+      state.diagnosisExport = `已导出：${r.bundle_dir} · ${r.file_count} 个文件 · 脱敏检查通过`;
+      toast("脱敏诊断包已导出（不含截图像素与凭据）", "ok");
+    } catch (e) { state.diagnosisExport = `导出失败：${errText(e)}`; toast(state.diagnosisExport, "err"); }
+    renderPolicy();
   });
 
   $("task-queue").addEventListener("click", (e) => {

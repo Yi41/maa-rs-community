@@ -78,11 +78,13 @@ async fn rpc_call_proxy(
         "core.status" | "control.status" | "task.list" | "task.catalog" | "trace.last"
         | "trace.query" | "trace.runs" | "observe.screenshot" | "config.get" | "log.query"
         | "policy.status" | "diagnosis.export" | "automation.status"
-        // Kill switch only removes privileges, so it needs no lease (one-click from the GUI).
-        | "control.kill_switch" => {}
+        | "control.coop_status"
+        // Kill switch / privilege removal only: no lease required (one-click from the GUI).
+        | "control.kill_switch" | "control.coop_revoke" => {}
         "core.screenshot" | "control.release" | "task.start" | "task.pause" | "task.resume"
         | "task.stop" | "task.append" | "task.remove" | "core.connect" | "core.disconnect"
-        | "config.patch" | "policy.grant" | "policy.revoke" | "automation.configure" => {
+        | "config.patch" | "policy.grant" | "policy.revoke" | "automation.configure"
+        | "control.coop_grant" => {
             let mut lease = state
                 .lease
                 .lock()

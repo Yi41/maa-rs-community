@@ -150,3 +150,13 @@ pub trait RuntimeProvider: Send + Sync {
   旧 epoch/旧 lease 拒绝；截图与结果保存在 `artifacts/windows-surface/`（gitignored，不含敏感文件）。
 - 回滚：本轮为单独 commit，位于 `9958465` 之后；`git revert <commit>` 即可回到旧 `Controller` 路径
   （无持久化格式、无 schema、无 RPC 方法增删，回滚无数据迁移）。
+## 8. P0-SEC 增量：Surface 最小兼容增量（2026-12-21）
+
+为 P0 写一致性提供统一 Surface 语义，只增不改（旧数据/旧 trace 可缺省反序列化），不动默认 ADB 路径、不改 JSON-RPC 方法名/`rpc.discover` 必选字段、不改 OCR/视觉栈、固定 1280×720：
+
+- **Frame 可选字段**（`maa-types/src/frame.rs`，`Frame` 与 `FrameInfo`）：`timebase`（默认 `monotonic`；预留 `media_pts`/`wall_clock` 给未来视频/云游戏表面）、`media_pts_ns`、`frame_index`（Surface 会话内单调帧序号，ADB 抓帧填充）、`dpi_scale`、`health_flags`（结构化健康标记，如 `black_frame`/`minimized`/`occluded`，未来 PC/窗口 Provider 填充）。
+- **InputSink 结构化结果**（`maa-controller/src/surface.rs`）：`InputDispatchResult { status: InputDispatchStatus, detail? }`，`InputDispatchStatus = Accepted | Dropped | Unknown | PermissionDenied | Unsupported`，并提供 `from_legacy(Result<(), MaaError>)` 兼容映射；`SurfaceSession` 新增 `dispatch_tap/dispatch_swipe/dispatch_key`，ADB `AdbInputSink` 通过 `dispatch_*` 返回结构化结果；旧 `tap/swipe` 返回 `Result<(), MaaError>` 的行为保留（供 `Controller` 适配）。
+- **SurfaceCapabilities 增量**：`writable`（默认 `true`）、`supports_background_input`（默认 `false`）、`timebase`（默认 `monotonic`）。只读 Surface（`SurfaceSession::read_only`）无 InputSink 且 `writable=false`，所有写操作显式返回 `Unsupported`（`surface_not_writable`），绝不静默丢弃。
+- **坐标三层说明与校验**：① 1280×720 逻辑基准（资源/任务/JSON-RPC 坐标空间）↔ ② Surface 客户区物理像素（当前仍 1280×720，`Frame.width × Frame.height`；不做多分辨率归一化）↔ ③ 桌面全局坐标（仅未来 PC 窗口/显示器 Provider 映射）。`validate_surface_point` 要求有限且 `0 <= x < width`、`0 <= y < height`，越界/非有限点显式拒绝（`point_out_of_bounds` / `point_not_finite`，RPC 规范码 `ERR_COORDINATE_OUT_OF_BOUNDS`），不静默 clamp。
+- **验证**：`crates/maa-controller/tests/p0_surface.rs` 3 项（只读 Surface 写 Unsupported、越界/非有限拒绝、旧 Frame/SurfaceCapabilities 默认反序列化兼容）；真机与离线 P0 写一致性证据见 [`../acceptance/p0-write-consistency.md`](../acceptance/p0-write-consistency.md)。
+- **仍明确未实现**：PC Window Surface PoC 接入、WGC/虚拟显示器/虚拟 HID、IDD 驱动、VideoSurface/视频逆向、多分辨率归一化、Fight/Recruit/Mall/Infrast/肉鸽/Copilot/SSS。

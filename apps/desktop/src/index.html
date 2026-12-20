@@ -46,6 +46,11 @@
               <button id="take-control">获取控制权</button>
               <button id="release-control" hidden>停止、清空并释放</button>
             </div>
+            <div class="row" id="coop-row" hidden>
+              <button id="btn-coop-grant" title="control.coop_grant：人类 GUI 持有控制权时，临时授权 AI 进行有限次安全直写">授权 AI 直写 1 次</button>
+              <button id="btn-coop-revoke" title="control.coop_revoke：立即撤销协作授权（无需租约）">撤销协作授权</button>
+              <span id="coop-text" class="hint small"></span>
+            </div>
           </div>
           <div class="row controls">
             <button id="btn-start" class="primary">开始</button>

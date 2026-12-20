@@ -137,6 +137,92 @@ pub struct PolicyRequest {
     pub cost_units: f64,
     pub resource_kind: Option<String>,
     pub observed_resources: BTreeMap<String, f64>,
+    /// Audit context (optional; old callers/tests deserialize with defaults).
+    #[serde(default)]
+    pub actor_kind: Option<String>,
+    #[serde(default)]
+    pub lease_holder: Option<String>,
+    #[serde(default)]
+    pub epoch: Option<u64>,
+    #[serde(default)]
+    pub policy_version: Option<u64>,
+}
+
+/// Hard-redline capability classes that can never be auto-allowed, even when a grant was
+/// explicitly configured. Unclassified or consuming task capabilities fail closed here too.
+pub const HARD_REDLINE_CAPABILITIES: &[&str] = &["task:consuming"];
+/// Resource/task markers for irreversible or account/driver-level operations. These are
+/// deliberately narrow so ordinary safe UI taps (input:tap/input:swipe) stay usable.
+pub const HARD_REDLINE_MARKERS: &[&str] = &[
+    "gacha",
+    "pull",
+    "headhunt",
+    "orundum",
+    "shatter",
+    "shopping",
+    "mall",
+    "store",
+    "purchase",
+    "topup",
+    "recruit",
+    "expedite",
+    "urgency",
+    "account",
+    "login",
+    "password",
+    "driver",
+    "kernel",
+    "inject",
+    "hid",
+    "sendinput",
+];
+
+pub fn hard_redline_marker(value: &str) -> bool {
+    let v = value.to_ascii_lowercase();
+    HARD_REDLINE_MARKERS.iter().any(|m| v.contains(m))
+}
+
+/// Returns true when a policy request is an unconditional hard redline. Direct `input:tap`
+/// and `input:swipe` are explicit, classified UI actions and are NOT redlined; unknown tasks
+/// map to `task:consuming` upstream, so unclassified device writes fail closed.
+pub fn is_hard_redline_request(request: &PolicyRequest) -> bool {
+    if request.capability.is_empty()
+        || !CAPABILITIES.contains(&request.capability.as_str())
+        || HARD_REDLINE_CAPABILITIES.contains(&request.capability.as_str())
+    {
+        return true;
+    }
+    if request
+        .task_type
+        .as_deref()
+        .is_some_and(|v| hard_redline_marker(v) && !matches!(v, "StartUp" | "Award"))
+    {
+        return true;
+    }
+    request
+        .resource_kind
+        .as_deref()
+        .is_some_and(hard_redline_marker)
+}
+
+/// Cooperative human-to-non-human grant. Only the human GUI holding the active lease may
+/// create one; it is bound to grantee + allowed direct capabilities + short TTL + max actions.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CoopGrant {
+    pub grant_id: String,
+    /// Bound actor: `ai` or `automation`.
+    pub grantee: String,
+    pub allowed_caps: Vec<String>,
+    pub max_actions: u64,
+    #[serde(default)]
+    pub used_actions: u64,
+    pub remaining: u64,
+    pub ttl_seconds: u64,
+    pub created_at: String,
+    pub expires_at: String,
+    pub lease_epoch: u64,
+    #[serde(default)]
+    pub revoked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -150,6 +236,9 @@ pub struct PolicyDecision {
     pub scope: Option<GrantScope>,
     pub remaining: PolicyRemaining,
     pub audit_id: u64,
+    /// Optional audit convenience (post-decision used count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -179,6 +268,17 @@ pub struct PolicyAudit {
     pub cost_units: f64,
     pub resource_kind: Option<String>,
     pub remaining: PolicyRemaining,
+    /// Audit context for P0 write-consistency (optional for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -191,6 +291,9 @@ pub struct PolicyStatus {
     pub persistent_file: String,
     pub persistent_retained: bool,
     pub max_grants: usize,
+    /// Monotonic policy generation; incremented on grant/revoke/kill-switch.
+    #[serde(default)]
+    pub policy_version: u64,
 }
 
 pub const CAPABILITIES: &[&str] = &[

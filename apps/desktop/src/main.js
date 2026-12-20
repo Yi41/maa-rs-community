@@ -385,6 +385,19 @@ function renderAuthority() {
   $("release-control").hidden = !canWrite();
   $("release-control").disabled = state.busy;
   $("release-control").textContent = isArmed("release") ? "再点一次确认释放" : "停止、清空并释放";
+  const coop = a?.coop_grant;
+  const coopRow = $("coop-row");
+  if (coopRow) {
+    const showGrant = canWrite() && !!a?.direct_input && !a?.kill_switch && !coop;
+    coopRow.hidden = !(coop || showGrant);
+    $("btn-coop-grant").hidden = !showGrant;
+    $("btn-coop-revoke").hidden = !coop;
+    $("btn-coop-grant").disabled = state.busy;
+    $("btn-coop-revoke").disabled = state.busy;
+    $("coop-text").textContent = coop
+      ? `AI 协作授权：${coop.grantee} 剩余 ${coop.remaining}/${coop.max_actions} 次 · 到期 ${coop.expires_at}`
+      : "";
+  }
   const connected = state.status?.state === "connected";
   const rc = $("recapture");
   rc.disabled = !state.daemon?.connected || state.busy || !connected;
@@ -1380,6 +1393,30 @@ function bindEvents() {
     });
   });
   $("take-control").addEventListener("click", () => takeControl());
+  const coopGrantBtn = $("btn-coop-grant");
+  if (coopGrantBtn) {
+    coopGrantBtn.addEventListener("click", () => {
+      action("control.coop_grant", {
+        grantee: "ai",
+        allowed_caps: ["input:tap", "input:swipe"],
+        max_actions: 1,
+        ttl_seconds: 300,
+      }, () => toast("已授权 AI 一次安全直写（5 分钟内有效，控制权变更/撤销/kill switch 立即失效）", "ok"));
+    });
+  }
+  const coopRevokeBtn = $("btn-coop-revoke");
+  if (coopRevokeBtn) {
+    coopRevokeBtn.addEventListener("click", async () => {
+      try {
+        await rpc("control.coop_revoke", {});
+        toast("已撤销 AI 协作授权", "ok");
+      } catch (e) {
+        toast(`撤销协作授权失败：${errText(e)}`, "err");
+      }
+      await pollCoreNow();
+      updateButtons();
+    });
+  }
   $("btn-kill-switch").addEventListener("click", async () => {
     // Two clicks, but deliberately no lease: anyone at the keyboard can pull the plug.
     if (!isArmed("kill")) {

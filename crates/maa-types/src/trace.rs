@@ -96,6 +96,10 @@ pub struct ActionRecord {
     pub ok: bool,
     pub error: Option<String>,
     pub elapsed_ms: f64,
+    /// Structured dispatch outcome (`accepted` / `failed` / `unknown`), when an input action
+    /// went through the Surface dispatcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_status: Option<String>,
 }
 
 /// Self-contained summary of one run, included in every `trace.query` response.
@@ -165,12 +169,17 @@ impl Stages {
             revision: 2,
             pre_frame_id: (!frame.is_empty()).then(|| frame.to_string()),
             post_frame_id: None,
-            dispatch_status: match sent {
-                Some(a) if a.ok => "accepted",
-                Some(_) => "failed",
-                None => "not_sent",
-            }
-            .into(),
+            dispatch_status:
+                if sent.and_then(|a| a.dispatch_status.as_deref()) == Some("unknown") {
+                    "unknown"
+                } else {
+                    match sent {
+                        Some(a) if a.ok => "accepted",
+                        Some(_) => "failed",
+                        None => "not_sent",
+                    }
+                }
+                .into(),
             verification: if sent.is_some() {
                 "unknown"
             } else {

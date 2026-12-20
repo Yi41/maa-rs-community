@@ -56,14 +56,14 @@
 | `-32603` | Internal error |
 | `-32000` | 应用错误：`data={maa_code,category,retriable,context,detail}`，来自 `MaaError`（含 `InvalidParams`/`NotFound`/`InvalidState`/`DeviceError`/`Timeout`/`VisionError`…） |
 
-## 4. 方法表（41 个；M2-UX 新增 `trace.runs`、`observe.screenshot`；M2-MCP 新增 `input.tap`、`input.swipe`、`control.kill_switch`；P0-A/P0-B/P1 新增 `policy.status/grant/revoke`、`diagnosis.export`、`automation.status/configure`）
+## 4. 方法表（44 个；M2-UX 新增 `trace.runs`、`observe.screenshot`；M2-MCP 新增 `input.tap`、`input.swipe`、`control.kill_switch`；P0-A/P0-B/P1 新增 `policy.status/grant/revoke`、`diagnosis.export`、`automation.status/configure`；P0-SEC 新增 `control.coop_grant/coop_revoke/coop_status`）
 
 ### 4.1 M0 基础方法
 
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
 | `system.ping` | `{}` | `{version, uptime_ms, protocol_version, started_at, state_dir}` |
-| `rpc.discover` | `{}` | `{protocol_version, daemon:{name,version}, methods[41], not_implemented:[], schemas{15}}` |
+| `rpc.discover` | `{}` | `{protocol_version, daemon:{name,version}, methods[44], not_implemented:[], schemas{15}}` |
 | `daemon.shutdown` | `{}` | `{ok:true}`；回包后优雅退出并清理自己的发现文件 |
 | `core.status` | `{}` | `StatusSnapshot`（`schemas/status.schema.json`），并附加 `policy`（`audit_limit=20` 的 `PolicyStatus`）与 `automation`（`AutomationStore::status()`） |
 | `resource.info` | `{}` | `{root, client_variant, node_count, template_count, task_files, match_template_nodes, warnings, errors, validated, state_dir, ocr:{...}}` |
@@ -112,11 +112,14 @@
 
 | 方法 | 类别 | 参数 | 语义 |
 | --- | --- | --- | --- |
-| `input.tap` | 写（`WRITES`） | `{x, y}`（实际帧像素） | 只有 daemon 以 `--direct-input` 启动时可用（否则任何 owner 都返回 `direct_input_disabled`）；要求设备已连接、没有运行中的任务（`direct_input_owned_by_task`）；越界返回 `InvalidParams` + `point_out_of_bounds`。返回 `{kind, point, dispatch_status:"accepted", verification:"unknown", elapsed_ms}`。**不产生 NodeTrace**，只写日志（`direct_input:true`）。 |
+| `input.tap` | 写（`WRITES`） | `{x, y, _control?}`（表面像素/当前固定 1280×720） | 只有 daemon 以 `--direct-input` 启动时可用（否则返回 `ERR_DIRECT_INPUT_DISABLED`）；要求设备已连接、没有运行中的任务（`direct_input_owned_by_task`）；越界/非有限点返回 `InvalidParams` + `ERR_COORDINATE_OUT_OF_BOUNDS`。经过单写 executor：返回 `{kind, point, dispatch_status: accepted\|unknown, verification:"unknown", elapsed_ms, reason_code, actor_kind, lease_holder, epoch, command_id, policy_rule_id, policy_version, used_count, remaining, coop_grant_id?}`；人类 GUI 持有 active lease 时非人类直写直接 `ERR_HUMAN_LEASE_ACTIVE`；CoopGrant 有效时允许人类 GUI lease 下的一次 AI 直写。**不产生 NodeTrace**，只写日志（`direct_input:true`，含审计字段、脱敏）。 |
 | `input.swipe` | 写（`WRITES`） | `{x1,y1,x2,y2,duration_ms?=300}` | 约束同上；`duration_ms` 限制在 50..5000。 |
-| `control.kill_switch` | 控制（无需租约） | `{}` | 关闭直写；如果 owner 是 `ai`：停止运行、清空待执行任务、撤销租约。之后 `control.acquire{owner:"ai"}` 返回 `kill_switch_engaged`，直到 daemon 重启。人类租约不受影响。幂等（`already_engaged`）。 |
+| `control.kill_switch` | 控制（无需租约） | `{}` | 关闭直写；如果 owner 是 `ai`：停止运行、清空待执行任务、撤销租约；同时清除 CoopGrant、锁存 executor kill switch、撤销 AI/automation Policy 授权并递增 `policy_version`。之后 `control.acquire{owner:"ai"}` 返回 `kill_switch_engaged`（`ERR_KILL_SWITCH`），直到 daemon 重启。人类租约/运行不受影响。幂等（`already_engaged`）。 |
+| `control.coop_grant` | 写（`WRITES`） | `{grantee, allowed_caps, max_actions, ttl_seconds?, _control}` | 新增（P0-SEC）。仅人类 GUI 持 active lease 时显式开启；`grantee∈{ai,automation}`、`allowed_caps⊆{input:tap,input:swipe}`、`max_actions≥1`、`ttl_seconds` 默认 300 上限 1800；绑定当前 lease/epoch。返回 `CoopGrant`。人类切回/抢操作/release/revoke/kill 立即清除/失效。 |
+| `control.coop_revoke` | 控制（无需租约） | `{}` | 新增（P0-SEC）。立即撤销当前 CoopGrant（仅降权），返回 `{ok, revoked}`。 |
+| `control.coop_status` | 只读 | `{}` | 新增（P0-SEC）。返回当前 `CoopGrant` 或 `null`。 |
 
-- `control.status` 新增字段：`ai_write_enabled`、`direct_input`、`ai_config_patch`、`kill_switch`。
+- `control.status` 新增字段：`ai_write_enabled`、`direct_input`、`ai_config_patch`、`kill_switch`、`coop_grant`（当前 CoopGrant 或 `null`）、`policy_version`、`write_executor`（`stop_generation/kill_switch_latched/in_flight_unknown/dispatched_total/rejected_total/ledger_entries/recent[]` 审计快照，脱敏）；`core.status` 新增 `write_executor`、`coop_grant`、`in_flight_unknown`；`task.stop` 新增 `in_flight_unknown`。
 - AI allowlist = 基础列表（不变）+ `--direct-input` 时的 `input.*` + `--ai-allow-config-patch` 时的 `config.patch`。这些开关只能由 daemon 启动参数设置（`set_ai_policy` 在首个租约之后调用返回 `policy_after_lease`）。
 - MCP 网关见 [`docs/mcp.md`](mcp.md)。
 
@@ -124,14 +127,14 @@
 
 | 方法 | 类别 | 参数 | 语义 |
 | --- | --- | --- | --- |
-| `policy.status` | 只读 | `{audit_limit?}`（1..=256，默认 50） | `PolicyStatus`（`schemas/policy-status.schema.json`）：`capabilities`（能力→默认模式）、`grants[]`、`remaining{grant_id→{count,cost_units}}`、`recent_audit[]`（新→旧，已脱敏）、`persistent_file`、`persistent_retained`、`max_grants=64`。不返回任何凭据 |
+| `policy.status` | 只读 | `{audit_limit?}`（1..=256，默认 50） | `PolicyStatus`（`schemas/policy-status.schema.json`）：`capabilities`（能力→默认模式）、`grants[]`（含 `policy_version`/`revoked`/已有 `used_count`）、`remaining{grant_id→{count,cost_units}}`、`recent_audit[]`（新→旧，已脱敏；P0-SEC 增加 `actor_kind/lease_holder/epoch/policy_version/used_count`）、`policy_version`、`persistent_file`、`persistent_retained`、`max_grants=64`。不返回任何凭据 |
 | `policy.grant` | 写（`WRITES`） | `GrantRequest`（`schemas/grant-request.schema.json`）：`capability, subject, scope, effect, budget{count?,cost_units?,resource_kind?,cooldown_ms?,daily_limit?}, conditions{min_resources?,allowed_hours_utc?,allowed_task_types?,allowed_interfaces?}, reason?, ttl_seconds?, run_id?` | 需要持有租约；AI 调用一律 `write_denied`（不能自我提权）。创建有界授权并返回 `AutoGrant`；`once` 强制 `count=1`；`time_window` 必填 `ttl_seconds∈1..=604800`；活跃授权上限 64；`persistent` 原子写入 `state_dir/policy.json`（≤64 KiB，仅持久授权） |
 | `policy.revoke` | 写（`WRITES`） | `{grant_id}` | 需要租约且非 AI。立即置 `revoked=true` 并写 `grant_revoked` 审计（`persistent` 落盘保留 `revoked:true`，重启不复活）；未知/已撤销 id 返回 `-32000 InvalidParams`（`grant_not_found`） |
 | `diagnosis.export` | 只读 + Policy `export_bundle` | `{run_id?, out?}` | 先过 Policy（`capability="export_bundle", actor="read_client", source="diagnosis_export"`，默认 `auto_allow`），再生成脱敏诊断包目录（缺省 `state_dir/diagnostics/diagnostic-<run>-<ms>/`，11 个文件，含 SHA-256 `manifest.json`，**不含截图像素与凭据**）；返回 `{schema_version, bundle_dir, run_id, file_count, redacted:true, screenshot_pixels_included:false, manifest}`；缺失 run 等错误为 `-32000` + 字符串码（如 `run_not_found`） |
 | `automation.status` | 只读 | `{}` | 默认关闭配置快照：`{schema_version, config, last_result, defaults{reconnect_enabled:false, notifications_enabled:false, schedules:false}, read_only_status_endpoint:"not_implemented"}` |
 | `automation.configure` | 写（`WRITES`） | `{config: AutomationConfig}`（`schemas/automation-config.schema.json`） | 需要租约；Policy 能力 `config:write`（默认 `ask`，需人类先授权）。校验 `schedules≤8`、id 合法唯一、启用项仅 `StartUp`/`Award`、UTC `HH:MM`、webhook 仅 `http://` 回环/私有字面 IP（无 `@/?/#`）。按需创建/撤销 `subject="automation"` 的 persistent 授权并落盘 `state_dir/automation.json`；返回同 `automation.status` |
 
-- Policy 判定模型、默认策略表、`auto_allow` 格式与准入顺序：见 [`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) §2；控制拒绝统一 `-32001` + `data{category:"control", reason_code, retriable}`，Policy 原因码：`policy_approval_required`、`policy_budget_exhausted`、`policy_cooldown`、`policy_condition_failed`、`policy_denied`。
+- Policy 判定模型、默认策略表、`auto_allow` 格式与准入顺序：见 [`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) §2；P0-SEC 硬红线、单写 executor、CoopGrant 与审计见同 ADR §8。控制拒绝统一 `-32001` + `data{category:"control", reason_code, error_code, retriable}`；`error_code` 为规范码（如 `ERR_HUMAN_LEASE_ACTIVE`、`ERR_STALE_EPOCH`、`ERR_LEASE_HELD`、`ERR_KILL_SWITCH`、`ERR_POLICY_DENY_HARD_REDLINE`、`ERR_COOP_GRANT_INVALID`、`ERR_COOP_GRANT_DENIED`、`ERR_COMMAND_ID_CONFLICT`、`ERR_STOP_BARRIER`、`ERR_ACTION_OUTCOME_UNKNOWN`、`ERR_COORDINATE_OUT_OF_BOUNDS`、`ERR_POLICY_VERSION_CHANGED`），旧 `reason_code` 保留兼容（`policy_approval_required`、`policy_budget_exhausted`、`policy_cooldown`、`policy_condition_failed`、`policy_denied`、`stale_or_missing_lease`、`lease_held`、`write_denied` 等）。
 - `control.kill_switch` 追加行为：撤销 `subject ∈ {ai, client, automation, any}` 的授权（含 persistent，落盘）并释放空闲的 automation 租约；人类租约/运行与只读诊断能力不受影响。
 - `task.catalog` 每个条目追加 `policy_capability`、`consuming`、`irreversible`（来自 `maa_types::task::TASK_POLICY_METADATA`；未登记任务 → `task:consuming`）。
 - `observe.screenshot` 先过 Policy `capture`（默认 `auto_allow`）。
@@ -143,9 +146,10 @@
 
 - `RunSummary`：`run_id, task_id, task_type, chain, status("running"|"completed"|"failed"|"stopped"), started_at, finished_at?, steps, trace_count, error?: MaaErrorData, reason?, failed_node?, failed_attempt?, failed_reason_code?, last_action?, last_trace_seq?, trace_file?, summary_file?`。
 - `TraceQueryResult`：`schema_version, query, run_summary?, traces[], failure?: FailureReport`。`FailureReport`（P0-B，`schemas/trace-query-result.schema.json` 内定义）：`category ∈ adb_disconnected|capture_or_resolution|permission_or_policy|action_unknown|recognition_mismatch|popup_or_unknown_surface|other|none`、`summary`、`last_successful_node?`、`first_failed_node?`、`evidence?`、`roi?`、`score?`、`ocr_text?`、`candidates[]`、`dispatch_status`、`verification`、`action_outcome{dispatch_status, verification}`、`device_state`、`control_state`、`policy_state`、`suggested_action`。`first_failed_node`/证据按 `run_id` 过滤，跨 run 不串扰；字段缺省（旧响应/旧 fixture 无 `failure`）仍可反序列化。
-- `NodeTrace`：`seq, ts, run_id, task_id, task_type, chain, node, attempt, frame_id?, observation{algorithm,roi?,params,result{matched,score?,threshold?,rect?,ocr?,alternatives[],error?},elapsed_ms}, decision{outcome,reason_code,reason,next?,candidates[]}, action?{kind,params,point?,ok,error?,elapsed_ms}`。
+- `NodeTrace`：`seq, ts, run_id, task_id, task_type, chain, node, attempt, frame_id?, observation{algorithm,roi?,params,result{matched,score?,threshold?,rect?,ocr?,alternatives[],error?},elapsed_ms}, decision{outcome,reason_code,reason,next?,candidates[]}, action?{kind,params,point?,ok,error?,elapsed_ms,dispatch_status?}`。`action.dispatch_status`（`accepted`/`unknown` 等）与 `stages.dispatch_status` 为 P0-SEC 可选增量，旧 trace 缺省兼容；`unknown` 表示动作越过派发边界、效果未知且不自动重试。
 - 失败时 `failed_node/failed_attempt/failed_reason_code/last_action` 取自该 run 最后一条 trace；`run_summary.error` 为 `MaaErrorData`。`run.finished` 事件携带同一组摘要字段（含 `status/reason/error/steps/trace_count/failed_*/last_action`）。
 - **范围说明（A2）**：`trace.query` 从内存环形缓冲（4096 条）与 `runs` 摘要查询；daemon 重启后不自动从历史 `trace.jsonl` 回载。`trace.jsonl` 与 `run.json` 已持久化供外部工具读取。`keep_frames/save_all_frames` 当前只做校验/保存，尚未做磁盘淘汰策略。
+- **Surface 增量（P0-SEC）**：`Frame`/`FrameInfo` 可选 `timebase`（默认 `monotonic`）、`media_pts_ns`、`frame_index`、`dpi_scale`、`health_flags`；`InputDispatchResult.status ∈ Accepted|Dropped|Unknown|PermissionDenied|Unsupported`；`SurfaceCapabilities` 增加 `writable`/`supports_background_input`/`timebase`，只读 Surface 写操作显式 `Unsupported`；坐标三层：1280×720 逻辑基准 ↔ 客户区物理像素 ↔ 桌面全局（当前固定 1280×720，不做归一化），越界/非有限点拒绝。详见 [`adr/ADR-006-runtime-surface.md`](adr/ADR-006-runtime-surface.md) §8。
 
 ## 5. 状态机、事件与降级（M1-A2）
 

@@ -62,7 +62,8 @@ MCP 客户端配置示例（stdio）：
 | 一键关闭 | GUI / CLI | GUI 顶部红色条纹横幅「⚠ 直写已开启」，按钮「关闭直写」点两次确认；CLI 用 `maa kill-switch`；`maa status` 会打印 `!!! DIRECT WRITE ENABLED` |
 | 审计 | 网关 | 每次工具调用记一行 JSONL（默认 `maa-mcp-audit.jsonl`）：工具、类别、脱敏后的参数、command_id、epoch、结果或 reason_code、耗时。永不包含密钥或 lease_id |
 | 参数卫生 | 网关 | 只接受 schema 里声明过的键；拒绝任何以 `_` 开头的键（不能夹带 `_control`） |
-| 结构化错误 | 网关 | `isError:true`，`structuredContent.error = {code, message, reason_code, data}` |
+| 结构化错误 | 网关 | `isError:true`，`structuredContent.error = {code, message, reason_code, data}`；P0-SEC 起 `data.error_code` 为规范码（如 `ERR_HUMAN_LEASE_ACTIVE`、`ERR_STALE_EPOCH`、`ERR_POLICY_DENY_HARD_REDLINE`、`ERR_COMMAND_ID_CONFLICT`、`ERR_ACTION_OUTCOME_UNKNOWN`），旧 `reason_code` 保留兼容 |
+| 单写 executor / CoopGrant（P0-SEC） | daemon `DeviceWriteExecutor` + `CoopStore` | 直写与任务动作经同一个 `DeviceWriteExecutor` 线性化点（ledger/stop barrier/kill latch/Policy 两阶段预算）；人类 GUI 持 active lease 时 AI 直写直接 `ERR_HUMAN_LEASE_ACTIVE`。CoopGrant 只能人类 GUI 在 GUI/`control.coop_grant` 显式开启（短 TTL、绑定 lease/epoch、最多 `max_actions`），MCP 网关不暴露 `control.coop_grant/coop_revoke` 给 AI；`maa_kill_switch`/daemon kill switch 会清除 CoopGrant 并锁存 executor。`input.*` 仍只返回 `dispatch_status`（`accepted`/`unknown`）+ `verification:"unknown"`，不伪造效果确认 |
 | 不伪造验证 | daemon | `input.*` 只返回 `dispatch_status:"accepted"` 和 `verification:"unknown"`，需要模型自行 observe 确认效果 |
 | Policy / 能力内核（daemon） | `PolicyStore` + `Admission::admit` | 默认 `input:tap/swipe`、`task:consuming`、`config:write`、`device:reconnect` 为 `ask`（`policy_approval_required`）；只读/安全任务控制为有界 `auto_allow`。只有人类租约能 `policy.grant/revoke`，AI 调用一律 `write_denied`；`control.kill_switch` 同时撤销 `ai/client/automation/any` 授权。网关**不**暴露 `policy.grant/revoke`、`automation.configure`；只暴露只读 `maa_policy_status`、`maa_automation_status`、`maa_diagnosis_export`（导出脱敏诊断包，不含像素与凭据） |
 

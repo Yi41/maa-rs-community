@@ -45,15 +45,59 @@ impl RpcError {
     }
 }
 
+/// Canonical security-facing error aliases (`data.error_code`). The historical
+/// `data.reason_code` values remain unchanged for backward compatibility.
+pub fn canonical_error_code(code: &str) -> String {
+    match code {
+        "stale_or_missing_lease" | "stale_epoch" | "coop_grant_stale_epoch" => {
+            "ERR_STALE_EPOCH".to_string()
+        }
+        "lease_held" => "ERR_LEASE_HELD".to_string(),
+        "kill_switch_engaged" => "ERR_KILL_SWITCH".to_string(),
+        "direct_input_disabled" => "ERR_DIRECT_INPUT_DISABLED".to_string(),
+        "write_denied" => "ERR_WRITE_DENIED".to_string(),
+        "ERR_HUMAN_LEASE_ACTIVE" => "ERR_HUMAN_LEASE_ACTIVE".to_string(),
+        "ERR_POLICY_DENY_HARD_REDLINE" => "ERR_POLICY_DENY_HARD_REDLINE".to_string(),
+        "coop_grant_expired_or_missing" | "coop_grant_revoked" => {
+            "ERR_COOP_GRANT_INVALID".to_string()
+        }
+        "coop_grant_capability_denied"
+        | "coop_grant_exhausted"
+        | "coop_grant_grantee_mismatch"
+        | "coop_grant_owner_required" => "ERR_COOP_GRANT_DENIED".to_string(),
+        "command_id_conflict" => "ERR_COMMAND_ID_CONFLICT".to_string(),
+        "stop_barrier" => "ERR_STOP_BARRIER".to_string(),
+        "action_outcome_unknown" => "ERR_ACTION_OUTCOME_UNKNOWN".to_string(),
+        "point_out_of_bounds" | "point_not_finite" => "ERR_COORDINATE_OUT_OF_BOUNDS".to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub fn maa_error_to_rpc(e: &MaaError) -> RpcError {
     let detail = e.data();
-    let data = redact_value(&json!({
+    let reason_code = e
+        .context
+        .get("reason_code")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            e.context
+                .pointer("/context/reason_code")
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string);
+    let error_code = reason_code.as_deref().map(canonical_error_code);
+    let mut data = json!({
         "maa_code": serde_json::to_value(e.code).unwrap_or(Value::Null),
         "category": e.code.category(),
         "retriable": e.retriable,
         "context": e.context,
         "detail": detail,
-    }));
+    });
+    if let Some(reason) = reason_code {
+        data["reason_code"] = json!(reason);
+        data["error_code"] = json!(error_code.unwrap_or_else(|| canonical_error_code(&reason)));
+    }
+    let data = redact_value(&data);
     RpcError::new(APP_ERROR, redact_text(&e.message)).with_data(data)
 }
 

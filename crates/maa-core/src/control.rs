@@ -1,8 +1,9 @@
 //! Single-device RPC admission. No waiting writers, no lease expiry while a run is active.
 use crate::CoreService;
+use chrono::Utc;
 use maa_types::{
     error::{MaaCode, MaaError},
-    policy::PolicyRequest,
+    policy::{PolicyRemaining, PolicyRequest},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -20,7 +21,8 @@ struct Authority {
     lease: String,
     cache: HashMap<String, ([u8; 32], Value)>,
     closed: bool,
-    /// Daemon start flag `--direct-input`: allows `input.tap` / `input.swipe` (any owner; AI too).
+    /// Daemon start flag `--direct-input`: allows `input.tap` / `input.swipe` (any owner; AI
+    /// or a CoopGrant-bound non-human actor while the human GUI holds the lease).
     direct_input: bool,
     /// Daemon start flag `--ai-allow-config-patch`: adds `config.patch` to the AI allowlist.
     ai_config_patch: bool,
@@ -41,6 +43,24 @@ pub const AI_BASE_ALLOWLIST: &[&str] = &[
 ];
 /// Direct device input methods; need `--direct-input` on the daemon.
 pub const DIRECT_INPUT_METHODS: &[&str] = &["input.tap", "input.swipe"];
+
+/// Context handed to the RPC executor after admission succeeded. Used by the device-write
+/// linearization point and for redacted audit fields.
+#[derive(Debug, Clone)]
+pub struct AdmittedWrite {
+    pub method: String,
+    pub actor_kind: String,
+    pub lease_holder: String,
+    pub lease_id: String,
+    pub epoch: u64,
+    pub command_id: String,
+    pub capability: String,
+    /// Policy generation captured at admission; the executor checks this at reserve time.
+    pub policy_version: u64,
+    pub coop_grant_id: Option<String>,
+    pub direct: bool,
+}
+
 #[derive(Default)]
 pub struct Admission(Mutex<Authority>);
 fn digest(s: &str) -> [u8; 32] {
@@ -52,6 +72,26 @@ fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str, &'static str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= 128)
         .ok_or("invalid_control_field")
 }
+
+pub fn actor_kind_for_owner(owner: &str) -> &'static str {
+    match owner {
+        "gui" => "human_gui",
+        "cli" => "human_cli",
+        "ai" => "ai",
+        "automation" => "automation",
+        "human" => "human",
+        _ => "client",
+    }
+}
+
+pub fn policy_actor_for(actor_kind: &str, lease_holder: &str) -> String {
+    if crate::write::is_human_actor(actor_kind) {
+        lease_holder.to_string()
+    } else {
+        actor_kind.to_string()
+    }
+}
+
 impl CoreService {
     /// Provision once, before serving either transport. Bearer credentials never confer writes.
     pub fn enable_control(&self, key: &str, ai: Option<&str>) -> Result<(), &'static str> {
@@ -83,8 +123,44 @@ impl CoreService {
         Ok(())
     }
 
+    /// Best-effort context for direct Rust callers (RPC paths pass `AdmittedWrite`).
+    pub fn local_write_context(
+        &self,
+        method: &str,
+        command_id: &str,
+        capability: &str,
+        direct: bool,
+    ) -> AdmittedWrite {
+        let (owner, epoch, lease) = match self.admission.0.try_lock() {
+            Ok(g) => (g.owner.clone(), g.epoch, g.lease.clone()),
+            Err(_) => (String::new(), 0, String::new()),
+        };
+        let actor_kind = if owner.is_empty() {
+            "human"
+        } else {
+            actor_kind_for_owner(&owner)
+        };
+        AdmittedWrite {
+            method: method.to_string(),
+            actor_kind: actor_kind.to_string(),
+            lease_holder: if owner.is_empty() {
+                "human".into()
+            } else {
+                owner
+            },
+            lease_id: lease,
+            epoch,
+            command_id: command_id.to_string(),
+            capability: capability.to_string(),
+            policy_version: self.policy.version(),
+            coop_grant_id: None,
+            direct,
+        }
+    }
+
     pub fn control_status(&self) -> Result<Value, &'static str> {
         let g = self.admission.0.try_lock().map_err(|_| "busy")?;
+        let coop = self.coop.lock().unwrap().status(Utc::now());
         Ok(json!({
             "owner": g.owner,
             "epoch": g.epoch,
@@ -93,17 +169,27 @@ impl CoreService {
             "direct_input": g.direct_input && !g.killed,
             "ai_config_patch": g.ai_config_patch && !g.killed,
             "kill_switch": g.killed,
+            "coop_grant": coop,
+            "policy_version": self.policy.version(),
+            "write_executor": self.write_executor.snapshot(),
         }))
     }
 
     /// Kill switch (`control.kill_switch`). Needs no lease: it only ever removes privileges.
-    /// Waits for an in-flight admitted command to finish (shares the admission lock), then:
-    /// turns direct input off, and if the AI holds the lease stops its run, drops pending
+    /// Latches the executor atomics before taking the admission lock so an in-flight dispatch
+    /// is interrupted immediately; then waits for it to finalize as Unknown, turns direct
+    /// input off, clears CoopGrant, and if the AI holds the lease stops its run, drops pending
     /// tasks and revokes the lease. Afterwards `control.acquire{owner:"ai"}` is refused.
     pub fn kill_switch(&self) -> Result<Value, &'static str> {
+        self.write_executor.latch_kill();
+        let surface = self.inner.lock().unwrap().active_surface.clone();
+        if let Some(surface) = surface {
+            surface.cancel_inflight();
+        }
         let mut g = self.admission.0.lock().map_err(|_| "closed")?;
         let already = g.killed;
         g.killed = true;
+        self.coop.lock().unwrap().clear();
         let ai_held = matches!(g.owner.as_str(), "ai" | "automation");
         let mut run_stopped = false;
         if ai_held {
@@ -122,6 +208,18 @@ impl CoreService {
         }
         drop(g);
         self.policy.on_kill_switch();
+        self.policy.record_event(
+            "control:kill_switch",
+            "human",
+            "kill_switch",
+            "kill_switch_engaged",
+            "kill switch latched: direct input off, coop cleared, AI grants revoked",
+            None,
+            Some("human"),
+            None,
+            None,
+            PolicyRemaining::default(),
+        );
         self.push_log(
             "warn",
             "maa-core",
@@ -134,7 +232,117 @@ impl CoreService {
             "ai_lease_revoked": ai_held,
             "run_stopped": run_stopped,
             "already_engaged": already,
+            "in_flight_unknown": self.write_executor.in_flight_unknown(),
         }))
+    }
+
+    /// Create a short-lived CoopGrant. Only the human GUI holding the active lease may call
+    /// this (admission validates the GUI lease and `--direct-input`); it is bound to the
+    /// grantee, allowed direct capabilities, max actions, TTL, and current lease epoch.
+    pub fn coop_grant_create(
+        &self,
+        params: &Value,
+        ctx: &AdmittedWrite,
+    ) -> Result<Value, MaaError> {
+        if ctx.lease_holder != "gui" {
+            return Err(MaaError::new(
+                MaaCode::InvalidParams,
+                "coop grant requires the human GUI to hold the active lease",
+            )
+            .context(json!({"reason_code": "coop_grant_owner_required"})));
+        }
+        let grantee = params
+            .get("grantee")
+            .and_then(Value::as_str)
+            .unwrap_or("ai");
+        let caps: Vec<String> = params
+            .get("allowed_caps")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max_actions = params.get("max_actions").and_then(Value::as_u64);
+        let ttl_seconds = params.get("ttl_seconds").and_then(Value::as_u64);
+        let grant = self.coop.lock().unwrap().create(
+            grantee,
+            caps,
+            max_actions,
+            ttl_seconds,
+            ctx.epoch,
+            Utc::now(),
+        )?;
+        self.policy.record_event(
+            "control:coop_grant",
+            &ctx.lease_holder,
+            "granted",
+            "coop_grant_granted",
+            &format!(
+                "coop grant for {} caps={:?} max_actions={} ttl={}s",
+                grant.grantee, grant.allowed_caps, grant.max_actions, grant.ttl_seconds
+            ),
+            Some(&ctx.command_id),
+            Some(&ctx.actor_kind),
+            Some(&ctx.lease_holder),
+            Some(ctx.epoch),
+            PolicyRemaining {
+                count: Some(grant.remaining),
+                ..PolicyRemaining::default()
+            },
+        );
+        self.push_log(
+            "info",
+            "maa-core",
+            format!("coop grant created for {}", grant.grantee),
+            json!({
+                "grant_id": grant.grant_id,
+                "grantee": grant.grantee,
+                "allowed_caps": grant.allowed_caps,
+                "max_actions": grant.max_actions,
+                "ttl_seconds": grant.ttl_seconds,
+                "epoch": grant.lease_epoch,
+            }),
+        );
+        Ok(serde_json::to_value(grant).unwrap_or(Value::Null))
+    }
+
+    /// Revoke the active CoopGrant. Only removes privileges, so no lease is required.
+    pub fn coop_revoke(&self) -> Result<Value, MaaError> {
+        let prior = self.coop.lock().unwrap().revoke();
+        self.policy.record_event(
+            "control:coop_revoke",
+            "human",
+            "revoked",
+            "coop_grant_revoked",
+            "coop grant revoked; effective immediately",
+            None,
+            Some("human"),
+            None,
+            None,
+            PolicyRemaining::default(),
+        );
+        self.push_log(
+            "info",
+            "maa-core",
+            "coop grant revoked",
+            json!({"had_grant": prior.is_some()}),
+        );
+        Ok(json!({
+            "revoked": prior.is_some(),
+            "coop_grant": prior,
+            "effective_immediately": true,
+        }))
+    }
+
+    pub fn coop_status(&self) -> Value {
+        self.coop
+            .lock()
+            .unwrap()
+            .status(Utc::now())
+            .map(|g| serde_json::to_value(g).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null)
     }
 
     /// Internal scheduler client: never steals a lease, never starts a non-empty foreign queue.
@@ -194,6 +402,7 @@ impl CoreService {
                 chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
             );
             g.cache.clear();
+            self.coop.lock().unwrap().clear();
         }
         let appended = match self.task_append(task_type, json!({"start_game_enabled": false})) {
             Ok(v) => v,
@@ -205,7 +414,21 @@ impl CoreService {
                 return Err(e);
             }
         };
-        match self.task_start_with_actor("automation") {
+        match self.task_start_with_actor_and_lease(
+            "automation",
+            AdmittedWrite {
+                method: "task.start".into(),
+                actor_kind: "automation".into(),
+                lease_holder: g.owner.clone(),
+                lease_id: g.lease.clone(),
+                epoch: g.epoch,
+                command_id: "automation".into(),
+                capability: "task:start".into(),
+                policy_version: self.policy.version(),
+                coop_grant_id: None,
+                direct: false,
+            },
+        ) {
             Ok(v) => Ok(v),
             Err(e) => {
                 let _ = self.task_remove(appended.task_id);
@@ -229,6 +452,7 @@ impl CoreService {
             g.lease.clear();
             g.cache.clear();
             g.closed = false;
+            self.coop.lock().unwrap().clear();
         }
     }
 
@@ -269,12 +493,13 @@ impl CoreService {
             g.lease = new_id;
             g.owner = owner.to_owned();
             g.cache.clear();
+            // Any takeover / owner change / lease rotation invalidates a CoopGrant.
+            self.coop.lock().unwrap().clear();
         }
         Ok(json!({"lease_id":g.lease,"epoch":g.epoch}))
     }
 
-    /// Cache success AND error responses. Refuse further commands at capacity;
-    /// never silently evict an id and re-execute an old command.
+    /// Backward-compatible admission entry point (no write context exposed to the closure).
     pub fn admit(
         &self,
         method: &str,
@@ -282,14 +507,146 @@ impl CoreService {
         proof: &Value,
         run: impl FnOnce() -> Value,
     ) -> Result<Value, &'static str> {
+        self.admit_inner(method, params, proof, |_| run())
+    }
+
+    /// Admission that hands the linearization context to the RPC executor.
+    pub fn admit_with_write(
+        &self,
+        method: &str,
+        params: &Value,
+        proof: &Value,
+        run: impl FnOnce(&AdmittedWrite) -> Value,
+    ) -> Result<Value, &'static str> {
+        self.admit_inner(method, params, proof, run)
+    }
+
+    fn admit_inner(
+        &self,
+        method: &str,
+        params: &Value,
+        proof: &Value,
+        run: impl FnOnce(&AdmittedWrite) -> Value,
+    ) -> Result<Value, &'static str> {
         let mut g = self.admission.0.try_lock().map_err(|_| "busy")?;
-        if g.lease.is_empty()
-            || Some(g.epoch) != proof["epoch"].as_u64()
-            || proof["lease_id"].as_str() != Some(g.lease.as_str())
-        {
+        let direct = DIRECT_INPUT_METHODS.contains(&method);
+        let coop_id = proof
+            .get("coop_grant")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(coop_grant_id) = coop_id {
+            if !direct {
+                return Err("invalid_control_field");
+            }
+            let exact_lease = !g.lease.is_empty()
+                && Some(g.epoch) == proof["epoch"].as_u64()
+                && proof["lease_id"].as_str() == Some(g.lease.as_str());
+            if !exact_lease {
+                return Err(if matches!(g.owner.as_str(), "gui" | "cli") {
+                    "ERR_HUMAN_LEASE_ACTIVE"
+                } else {
+                    "stale_or_missing_lease"
+                });
+            }
+            if g.owner != "gui" {
+                return Err("coop_grant_owner_required");
+            }
+            if g.killed {
+                return Err("kill_switch_engaged");
+            }
+            if !g.direct_input {
+                return Err("direct_input_disabled");
+            }
+            let grantee = proof.get("grantee").and_then(Value::as_str).unwrap_or("ai");
+            let capability = if method == "input.tap" {
+                "input:tap"
+            } else {
+                "input:swipe"
+            };
+            let id = field(proof, "command_id")?;
+            let fingerprint = digest(&json!([method, params]).to_string());
+            // Idempotent replay is checked before CoopGrant validation/consumption so a
+            // repeated command_id after its single grant action was consumed returns the
+            // cached final result and never dispatches again.
+            if let Some((fp, result)) = g.cache.get(id) {
+                return if fp == &fingerprint {
+                    Ok(result.clone())
+                } else {
+                    Err("command_id_conflict")
+                };
+            }
+            if let Err(e) = self.coop.lock().unwrap().validate(
+                coop_grant_id,
+                grantee,
+                capability,
+                g.epoch,
+                Utc::now(),
+            ) {
+                let detail = e.message;
+                self.push_log(
+                    "warn",
+                    "maa-core",
+                    format!("coop grant denied: {detail}"),
+                    json!({"reason_code": e.code, "grantee": grantee, "capability": capability}),
+                );
+                return Err(e.code);
+            }
+            if g.closed || self.is_shutdown_requested() {
+                return Err("closed");
+            }
+            if g.cache.len() >= 4096 {
+                return Err("renew_lease");
+            }
+            let ctx = AdmittedWrite {
+                method: method.to_string(),
+                actor_kind: grantee.to_string(),
+                lease_holder: g.owner.clone(),
+                lease_id: g.lease.clone(),
+                epoch: g.epoch,
+                command_id: id.to_string(),
+                capability: capability.to_string(),
+                policy_version: self.policy.version(),
+                coop_grant_id: Some(coop_grant_id.to_string()),
+                direct: true,
+            };
+            let result = run(&ctx);
+            if result.get("Ok").is_some() {
+                let consumed = self.coop.lock().unwrap().consume(coop_grant_id, Utc::now());
+                if let Some(cg) = consumed {
+                    self.policy.record_event(
+                        "control:coop_grant",
+                        &ctx.actor_kind,
+                        "used",
+                        "coop_grant_used",
+                        "one coop action admitted",
+                        Some(&ctx.command_id),
+                        Some(&ctx.actor_kind),
+                        Some(&ctx.lease_holder),
+                        Some(ctx.epoch),
+                        PolicyRemaining {
+                            count: Some(cg.remaining),
+                            ..PolicyRemaining::default()
+                        },
+                    );
+                }
+            }
+            g.cache
+                .insert(id.to_string(), (fingerprint, result.clone()));
+            return Ok(result);
+        }
+
+        let exact_lease = !g.lease.is_empty()
+            && Some(g.epoch) == proof["epoch"].as_u64()
+            && proof["lease_id"].as_str() == Some(g.lease.as_str());
+        if !exact_lease {
+            // Human active lease + non-human/unknown direct write is explicit, never queued.
+            if direct && matches!(g.owner.as_str(), "gui" | "cli") {
+                return Err("ERR_HUMAN_LEASE_ACTIVE");
+            }
             return Err("stale_or_missing_lease");
         }
-        let direct = DIRECT_INPUT_METHODS.contains(&method);
         if g.killed && g.owner == "ai" {
             return Err("kill_switch_engaged");
         }
@@ -309,6 +666,15 @@ impl CoreService {
         if matches!(method, "policy.grant" | "policy.revoke") && g.owner == "ai" {
             return Err("write_denied");
         }
+        if method == "control.coop_grant" && (g.owner != "gui" || !g.direct_input || g.killed) {
+            return if g.killed {
+                Err("kill_switch_engaged")
+            } else if g.owner != "gui" {
+                Err("coop_grant_owner_required")
+            } else {
+                Err("direct_input_disabled")
+            };
+        }
         if g.owner == "ai"
             && !(AI_BASE_ALLOWLIST.contains(&method)
                 || direct
@@ -321,7 +687,14 @@ impl CoreService {
                 params.get("type").and_then(Value::as_str).unwrap_or(""),
             )
             .is_none();
-        if !matches!(method, "policy.grant" | "policy.revoke") && !unsupported_task {
+        // Direct input policy is enforced at the DeviceWriteExecutor linearization point
+        // (two-phase budget + hard redlines). control.coop_grant is a human GUI control.
+        if !matches!(
+            method,
+            "policy.grant" | "policy.revoke" | "control.coop_grant"
+        ) && !unsupported_task
+            && !direct
+        {
             let status = self.status();
             let current = status.current_run;
             let task_id = params
@@ -367,6 +740,7 @@ impl CoreService {
                 }
                 _ => "task:start",
             };
+            let actor_kind = actor_kind_for_owner(&g.owner);
             let decision = self.policy.authorize(&maa_types::policy::PolicyRequest {
                 capability: capability.into(),
                 actor: if g.owner.is_empty() {
@@ -381,6 +755,10 @@ impl CoreService {
                 command_id: Some(id.to_string()),
                 interface: current.and_then(|r| r.node),
                 cost_units: 0.0,
+                actor_kind: Some(actor_kind.to_string()),
+                lease_holder: (!g.owner.is_empty()).then(|| g.owner.clone()),
+                epoch: Some(g.epoch),
+                policy_version: Some(self.policy.version()),
                 ..maa_types::policy::PolicyRequest::default()
             });
             if !decision.allowed {
@@ -389,6 +767,7 @@ impl CoreService {
                     "policy_condition_failed" => "policy_condition_failed",
                     "policy_cooldown" => "policy_cooldown",
                     "policy_denied" => "policy_denied",
+                    "ERR_POLICY_DENY_HARD_REDLINE" => "ERR_POLICY_DENY_HARD_REDLINE",
                     _ => "policy_approval_required",
                 });
             }
@@ -401,7 +780,26 @@ impl CoreService {
         {
             return Err("renew_lease");
         }
-        let result = run();
+        let actor_kind = actor_kind_for_owner(&g.owner);
+        let capability = match method {
+            "control.coop_grant" => "config:write",
+            "input.tap" => "input:tap",
+            "input.swipe" => "input:swipe",
+            _ => "",
+        };
+        let ctx = AdmittedWrite {
+            method: method.to_string(),
+            actor_kind: actor_kind.to_string(),
+            lease_holder: g.owner.clone(),
+            lease_id: g.lease.clone(),
+            epoch: g.epoch,
+            command_id: id.to_string(),
+            capability: capability.to_string(),
+            policy_version: self.policy.version(),
+            coop_grant_id: None,
+            direct,
+        };
+        let result = run(&ctx);
         if method == "control.release" && result.get("Ok").is_some() {
             self.inner
                 .lock()
@@ -411,6 +809,7 @@ impl CoreService {
             g.owner.clear();
             g.lease.clear();
             g.cache.clear();
+            self.coop.lock().unwrap().clear();
             return Ok(result);
         }
         if method == "daemon.shutdown" && result.get("Ok").is_some() {

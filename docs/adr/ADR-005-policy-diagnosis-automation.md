@@ -104,3 +104,16 @@
 - `maa-mcp` 新增 3 个只读工具：`maa_policy_status`、`maa_automation_status`、`maa_diagnosis_export`（均 `ToolClass::Read`，不向 AI 暴露 grant/revoke/configure）。
 - `maa` CLI 新增：`maa policy status`、`maa policy grant <json>`（位置参数，JSON `GrantRequest`，缺省 `{}`）、`maa policy revoke <grant_id>`、`maa automation status`、`maa automation configure <json>`（位置参数，JSON `AutomationConfig`）、`maa diagnosis export [run_id] [--out <dir>]`。
 - Tauri 代理 allowlist 新增只读 `policy.status` / `automation.status` / `diagnosis.export` 与写 `policy.grant` / `policy.revoke` / `automation.configure`（写方法由宿主进程附加 `_control`）。
+## 8. P0-SEC：单写线性化点、CoopGrant、硬红线与写审计（2026-12-21）
+
+外部融合评审后的 P0 安全修复补充，验收实测见 [`../acceptance/p0-write-consistency.md`](../acceptance/p0-write-consistency.md)。
+
+- **单设备写线性化点**：`maa-core/src/write.rs::DeviceWriteExecutor`。直写 `input.tap/swipe` 与任务引擎 `RecordingSurface` 动作都经 `execute_input`：`command_id + payload_hash` ledger → kill-switch latch / stop-barrier / 人类 lease 适配 → Policy 硬红线 + `expected_policy_version` + 两阶段预算 reserve → `Dispatched` → `InputSink` → `Accepted/Dropped/Unknown/PermissionDenied/Unsupported`；Accepted/Unknown commit（Unknown 不自动重试），明确失败 rollback。`config.patch` 经 admission 后通过 `DeviceWriteExecutor::with_write_lock` 串行化（未进入 input ledger/两阶段 reserve，见验收记录 §6 边界说明）。
+- **人类 active lease**：`gui`/`cli` 持 lease 时，缺少精确 lease 证明的非人类直写直接返回 `ERR_HUMAN_LEASE_ACTIVE`，不挂起排队、不进入 executor。
+- **CoopGrant 最小版**（`maa-core/src/coop.rs`）：只能人类 GUI 持 active lease 时显式开启（`control.coop_grant`），绑定 `grantee`、`allowed_caps`（`input:tap`/`input:swipe`）、`max_actions`、短 TTL（默认 300 s，上限 1800 s）与当前 `lease_epoch`；人类切回/抢操作/release/revoke/kill switch 立即清除/失效并写审计。`control.coop_revoke` 无需 lease，`control.coop_status` 只读。
+- **Policy 硬红线**：抽卡、碎石、商城消费、公招加急、账号/驱动级操作、未分类直写 = 不可 `auto_allow`；即使配置授权也拒绝（`ERR_POLICY_DENY_HARD_REDLINE`）。`auto_allow` 仍强制 TTL、单次/单日频次、预算与条件；grant/revoke/kill switch 递增 `policy_version`，executor 在线性化点校验 `expected_policy_version`；并发预算采用 reserve → commit/rollback 两阶段防超支。
+- **停止屏障 / Unknown**：`task.stop` / shutdown 推进 stop barrier；越过 `Dispatched` 的动作停止后标 `Unknown`，不伪造成功或宣称零残留；`core.status.write_executor.in_flight_unknown` 与 `task.stop.in_flight_unknown` 可查询。任务动作 `dispatch_status = "unknown"` 写入 `ActionRecord`/`Stages` 与失败摘要。
+- **审计字段**：`WriteOutcome` / 直写返回 / `PolicyAudit` 新增 `actor_kind`、`lease_holder`、`epoch`、`command_id`、`capability`、`policy_rule_id`、`policy_version`、`decision`、`used_count`、`remaining`、`coop_grant_id` 等；脱敏输出，不含 token/write_key。
+- **RPC 错误码**：`error.data.error_code` 增加规范码（`ERR_HUMAN_LEASE_ACTIVE`、`ERR_STALE_EPOCH`、`ERR_LEASE_HELD`、`ERR_KILL_SWITCH`、`ERR_POLICY_DENY_HARD_REDLINE`、`ERR_COOP_GRANT_INVALID`、`ERR_COOP_GRANT_DENIED`、`ERR_COMMAND_ID_CONFLICT`、`ERR_STOP_BARRIER`、`ERR_ACTION_OUTCOME_UNKNOWN`、`ERR_COORDINATE_OUT_OF_BOUNDS`、`ERR_POLICY_VERSION_CHANGED` 等），旧 `reason_code` 保持兼容。
+- **RPC 追加**：`control.coop_grant`（写）、`control.coop_revoke`、`control.coop_status`（只读）；`control.status`/`core.status`/`task.stop` 追加只读字段；`rpc.discover` 与方法名保持兼容。
+- **离线 / 真机**：新增 `p0_write_consistency` 7 项、`p0_surface` 3 项，全 workspace 170 项通过；Win11 + MuMu 真机验证人类 lease 拒直写、GUI CoopGrant 控件 + 短 TTL 单次安全空白区 `(100,200)` 真机直写（真实鼠标不动）、幂等/冲突、Policy 审计/撤销、旧 epoch/lease、停止屏障、关闭 GUI 继续/重开接租约、ADB 断线重连、kill switch 与人类不受影响；证据路径与未验证项见验收记录。

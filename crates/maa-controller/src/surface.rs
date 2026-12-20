@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use maa_types::error::{MaaCode, MaaError};
-use maa_types::frame::Frame;
+use maa_types::frame::{Frame, FrameTimebase};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -62,6 +62,84 @@ impl Default for SurfaceGeometry {
     }
 }
 
+/// Structured dispatch outcome for input operations. `Unknown` means the action crossed the
+/// dispatch boundary and may have taken effect; callers must observe a fresh frame and must
+/// never auto-retry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputDispatchStatus {
+    Accepted,
+    Dropped,
+    Unknown,
+    PermissionDenied,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputDispatchResult {
+    pub status: InputDispatchStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl InputDispatchResult {
+    pub fn new(status: InputDispatchStatus, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            detail: Some(detail.into()),
+        }
+    }
+
+    pub fn accepted() -> Self {
+        Self {
+            status: InputDispatchStatus::Accepted,
+            detail: None,
+        }
+    }
+
+    pub fn dropped(detail: impl Into<String>) -> Self {
+        Self::new(InputDispatchStatus::Dropped, detail)
+    }
+
+    pub fn unknown(detail: impl Into<String>) -> Self {
+        Self::new(InputDispatchStatus::Unknown, detail)
+    }
+
+    pub fn permission_denied(detail: impl Into<String>) -> Self {
+        Self::new(InputDispatchStatus::PermissionDenied, detail)
+    }
+
+    pub fn unsupported(detail: impl Into<String>) -> Self {
+        Self::new(InputDispatchStatus::Unsupported, detail)
+    }
+
+    /// Legacy `Result<(), MaaError>` compatibility mapping.
+    pub fn from_legacy(result: Result<(), MaaError>) -> Self {
+        match result {
+            Ok(()) => Self::accepted(),
+            Err(e) => {
+                let reason = e
+                    .context
+                    .get("reason_code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if reason == "unsupported_capability"
+                    || e.message.contains("unsupported_capability")
+                {
+                    Self::unsupported(if reason.is_empty() { e.message } else { reason })
+                } else {
+                    Self::dropped(if reason.is_empty() { e.message } else { reason })
+                }
+            }
+        }
+    }
+
+    pub fn is_accepted(&self) -> bool {
+        self.status == InputDispatchStatus::Accepted
+    }
+}
+
 /// What a surface can actually do. Upper layers may consult this instead of matching on the
 /// provider name; unsupported operations return `unsupported_capability`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +149,20 @@ pub struct SurfaceCapabilities {
     pub input_swipe: bool,
     pub input_key: bool,
     pub supervisor: bool,
+    /// Whether the surface accepts any write/input at all. Read-only surfaces are false and
+    /// reject writes explicitly as `Unsupported` (never silently dropped).
+    #[serde(default = "default_true")]
+    pub writable: bool,
+    /// Whether input can be delivered without foreground focus (future PC/background providers).
+    #[serde(default)]
+    pub supports_background_input: bool,
+    /// Frame/input timebase exposed by this surface (backward-compatible default monotonic).
+    #[serde(default)]
+    pub timebase: FrameTimebase,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for SurfaceCapabilities {
@@ -81,6 +173,9 @@ impl Default for SurfaceCapabilities {
             input_swipe: true,
             input_key: false,
             supervisor: true,
+            writable: true,
+            supports_background_input: false,
+            timebase: FrameTimebase::Monotonic,
         }
     }
 }
@@ -211,6 +306,12 @@ pub trait FrameSource: Send + Sync {
 
 /// Input side of a surface. Coordinates are surface pixel coordinates; backends own the mapping
 /// to their native device coordinates (e.g. minitouch/maatouch scaled axes).
+///
+/// Coordinate layers (P0):
+/// 1. **Logical baseline** — 1280×720 resource/task/JSON-RPC space.
+/// 2. **Surface pixel space** — `Frame.width × Frame.height` (same 1280×720 in this phase; no
+///    multi-resolution normalization yet). Point validation happens here with overflow rejected.
+/// 3. **Desktop global space** — only future window/display providers map into OS coordinates.
 pub trait InputSink: Send + Sync {
     fn tap(&self, x: f64, y: f64) -> Result<(), MaaError>;
 
@@ -224,6 +325,40 @@ pub trait InputSink: Send + Sync {
             format!("key input `{key}` is not supported by this surface"),
         ))
     }
+
+    /// Structured dispatch entry points (default adapts legacy `Result<(), MaaError>`).
+    fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
+        InputDispatchResult::from_legacy(self.tap(x, y))
+    }
+
+    fn dispatch_swipe(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        InputDispatchResult::from_legacy(self.swipe(from, to, duration_ms))
+    }
+
+    fn dispatch_key(&self, key: &str) -> InputDispatchResult {
+        InputDispatchResult::from_legacy(self.key(key))
+    }
+}
+
+/// Validate coordinates in the surface pixel layer: finite and inside `[0, width) × [0, height)`.
+/// Out-of-bounds points are rejected explicitly (no silent clamping).
+pub fn validate_surface_point(
+    x: f64,
+    y: f64,
+    geometry: &SurfaceGeometry,
+) -> Result<(), &'static str> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("point_not_finite");
+    }
+    if x < 0.0 || y < 0.0 || x >= geometry.width as f64 || y >= geometry.height as f64 {
+        return Err("point_out_of_bounds");
+    }
+    Ok(())
 }
 
 /// Supervision/health side of a surface.
@@ -262,9 +397,44 @@ impl<T> SurfaceIo for T where T: FrameSource + InputSink + Supervisor + Send + S
 pub struct SurfaceSession {
     info: SurfaceInfo,
     frames: Arc<dyn FrameSource>,
-    input: Arc<dyn InputSink>,
+    input: Option<Arc<dyn InputSink>>,
     supervisor: Arc<dyn Supervisor>,
     lifecycle: Arc<dyn SurfaceLifecycle>,
+}
+
+struct UnsupportedInputSink;
+
+impl InputSink for UnsupportedInputSink {
+    fn tap(&self, _x: f64, _y: f64) -> Result<(), MaaError> {
+        Err(unsupported_capability(
+            "input:tap",
+            "surface is read-only (no input sink)",
+        ))
+    }
+
+    fn swipe(&self, _from: (f64, f64), _to: (f64, f64), _duration_ms: u64) -> Result<(), MaaError> {
+        Err(unsupported_capability(
+            "input:swipe",
+            "surface is read-only (no input sink)",
+        ))
+    }
+
+    fn dispatch_tap(&self, _x: f64, _y: f64) -> InputDispatchResult {
+        InputDispatchResult::unsupported("surface_not_writable")
+    }
+
+    fn dispatch_swipe(
+        &self,
+        _from: (f64, f64),
+        _to: (f64, f64),
+        _duration_ms: u64,
+    ) -> InputDispatchResult {
+        InputDispatchResult::unsupported("surface_not_writable")
+    }
+
+    fn dispatch_key(&self, _key: &str) -> InputDispatchResult {
+        InputDispatchResult::unsupported("surface_not_writable")
+    }
 }
 
 impl SurfaceSession {
@@ -278,7 +448,28 @@ impl SurfaceSession {
         Self {
             info,
             frames,
-            input,
+            input: Some(input),
+            supervisor,
+            lifecycle,
+        }
+    }
+
+    /// Construct a read-only surface with no InputSink. Every write returns an explicit
+    /// `Unsupported` dispatch result (never silently dropped, never queued).
+    pub fn new_read_only(
+        mut info: SurfaceInfo,
+        frames: Arc<dyn FrameSource>,
+        supervisor: Arc<dyn Supervisor>,
+        lifecycle: Arc<dyn SurfaceLifecycle>,
+    ) -> Self {
+        info.capabilities.writable = false;
+        info.capabilities.input_tap = false;
+        info.capabilities.input_swipe = false;
+        info.capabilities.input_key = false;
+        Self {
+            info,
+            frames,
+            input: None,
             supervisor,
             lifecycle,
         }
@@ -337,14 +528,69 @@ impl SurfaceSession {
         self.frames.health()
     }
 
-    pub fn tap(&self, x: f64, y: f64) -> Result<(), MaaError> {
-        if !self.info.capabilities.input_tap {
-            return Err(unsupported_capability(
-                "input:tap",
-                "tap input is not supported by this surface",
-            ));
+    fn input_for(&self, capability: &str) -> Result<&Arc<dyn InputSink>, InputDispatchResult> {
+        if !self.info.capabilities.writable {
+            return Err(InputDispatchResult::unsupported("surface_not_writable"));
         }
-        self.input.tap(x, y)
+        match &self.input {
+            Some(input) => Ok(input),
+            None => Err(InputDispatchResult::unsupported(format!(
+                "surface has no input sink for {capability}"
+            ))),
+        }
+    }
+
+    /// Structured tap dispatch. Validates capabilities + surface-pixel bounds; a read-only or
+    /// missing-input surface returns `Unsupported` explicitly.
+    pub fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
+        if !self.info.capabilities.input_tap {
+            return InputDispatchResult::unsupported("input_tap_unsupported");
+        }
+        let input = match self.input_for("input:tap") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if let Err(reason) = validate_surface_point(x, y, &self.info.geometry) {
+            return InputDispatchResult::dropped(reason);
+        }
+        input.dispatch_tap(x, y)
+    }
+
+    pub fn dispatch_swipe(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        if !self.info.capabilities.input_swipe {
+            return InputDispatchResult::unsupported("input_swipe_unsupported");
+        }
+        let input = match self.input_for("input:swipe") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if let Err(reason) = validate_surface_point(from.0, from.1, &self.info.geometry) {
+            return InputDispatchResult::dropped(reason);
+        }
+        if let Err(reason) = validate_surface_point(to.0, to.1, &self.info.geometry) {
+            return InputDispatchResult::dropped(reason);
+        }
+        input.dispatch_swipe(from, to, duration_ms)
+    }
+
+    pub fn dispatch_key(&self, key: &str) -> InputDispatchResult {
+        if !self.info.capabilities.input_key {
+            return InputDispatchResult::unsupported("input_key_unsupported");
+        }
+        let input = match self.input_for("input:key") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        input.dispatch_key(key)
+    }
+
+    pub fn tap(&self, x: f64, y: f64) -> Result<(), MaaError> {
+        dispatch_to_legacy("input:tap", self.dispatch_tap(x, y))
     }
 
     pub fn swipe(
@@ -353,23 +599,11 @@ impl SurfaceSession {
         to: (f64, f64),
         duration_ms: u64,
     ) -> Result<(), MaaError> {
-        if !self.info.capabilities.input_swipe {
-            return Err(unsupported_capability(
-                "input:swipe",
-                "swipe input is not supported by this surface",
-            ));
-        }
-        self.input.swipe(from, to, duration_ms)
+        dispatch_to_legacy("input:swipe", self.dispatch_swipe(from, to, duration_ms))
     }
 
     pub fn key(&self, key: &str) -> Result<(), MaaError> {
-        if !self.info.capabilities.input_key {
-            return Err(unsupported_capability(
-                "input:key",
-                format!("key input `{key}` is not supported by this surface"),
-            ));
-        }
-        self.input.key(key)
+        dispatch_to_legacy("input:key", self.dispatch_key(key))
     }
 
     pub fn supervise(&self) -> SupervisorReport {
@@ -402,7 +636,14 @@ impl SurfaceSession {
     }
 
     pub fn input(&self) -> Arc<dyn InputSink> {
-        self.input.clone()
+        self.input
+            .clone()
+            .unwrap_or_else(|| Arc::new(UnsupportedInputSink))
+    }
+
+    /// Whether an actual input sink is attached (false for read-only surfaces).
+    pub fn has_input(&self) -> bool {
+        self.input.is_some()
     }
 
     pub fn supervisor(&self) -> Arc<dyn Supervisor> {
@@ -426,16 +667,57 @@ impl FrameSource for SurfaceSession {
 
 impl InputSink for SurfaceSession {
     fn tap(&self, x: f64, y: f64) -> Result<(), MaaError> {
-        self.input.tap(x, y)
+        self.dispatch_tap(x, y).into_legacy_result("input:tap")
     }
 
     fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
-        self.input.swipe(from, to, duration_ms)
+        self.dispatch_swipe(from, to, duration_ms)
+            .into_legacy_result("input:swipe")
     }
 
     fn key(&self, key: &str) -> Result<(), MaaError> {
-        self.input.key(key)
+        self.dispatch_key(key).into_legacy_result("input:key")
     }
+
+    fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
+        SurfaceSession::dispatch_tap(self, x, y)
+    }
+
+    fn dispatch_swipe(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        SurfaceSession::dispatch_swipe(self, from, to, duration_ms)
+    }
+
+    fn dispatch_key(&self, key: &str) -> InputDispatchResult {
+        SurfaceSession::dispatch_key(self, key)
+    }
+}
+
+impl InputDispatchResult {
+    /// Convert a structured result back to the legacy `Result<(), MaaError>` API.
+    pub fn into_legacy_result(self, capability: &str) -> Result<(), MaaError> {
+        match self.status {
+            InputDispatchStatus::Accepted => Ok(()),
+            InputDispatchStatus::Unsupported => Err(unsupported_capability(
+                capability,
+                self.detail
+                    .unwrap_or_else(|| "action is unsupported by this surface".into()),
+            )),
+            status => Err(MaaError::new(
+                MaaCode::DeviceError,
+                self.detail.unwrap_or_else(|| format!("input {status:?}")),
+            )
+            .context(json!({"reason_code": format!("{status:?}").to_ascii_lowercase()}))),
+        }
+    }
+}
+
+fn dispatch_to_legacy(capability: &str, result: InputDispatchResult) -> Result<(), MaaError> {
+    result.into_legacy_result(capability)
 }
 
 impl Supervisor for SurfaceSession {
@@ -495,6 +777,25 @@ impl<'a> SurfaceRef<'a> {
         match self {
             Self::Surface(s) => s.tap(x, y),
             Self::Controller(c) => c.click(x, y),
+        }
+    }
+
+    pub fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
+        match self {
+            Self::Surface(s) => s.dispatch_tap(x, y),
+            Self::Controller(c) => InputDispatchResult::from_legacy(c.click(x, y)),
+        }
+    }
+
+    pub fn dispatch_swipe(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        match self {
+            Self::Surface(s) => s.dispatch_swipe(from, to, duration_ms),
+            Self::Controller(c) => InputDispatchResult::from_legacy(c.swipe(from, to, duration_ms)),
         }
     }
 

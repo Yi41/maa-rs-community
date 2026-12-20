@@ -175,6 +175,11 @@ impl ArtifactStore {
             roi: None,
             crop_path: None,
             bytes_base64: None,
+            timebase: frame.timebase,
+            media_pts_ns: frame.media_pts_ns,
+            frame_index: frame.frame_index,
+            dpi_scale: frame.dpi_scale,
+            health_flags: frame.health_flags.clone(),
         };
         let meta_text = format!(
             "{}\n",

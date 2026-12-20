@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use maa_core::{level_rank, CoreService};
+use maa_core::{level_rank, AdmittedWrite, CoreService};
 use maa_types::automation::AutomationConfig;
 use maa_types::event::{EventEnvelope, EventKind, LogRecord};
 use maa_types::policy::{GrantRequest, PolicyRequest};
@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 
 use crate::discovery::PROTOCOL_VERSION;
 use crate::jsonrpc::{
-    maa_error_to_rpc, notification, RpcError, RpcRequest, RpcResponse, INVALID_PARAMS,
-    INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+    canonical_error_code, maa_error_to_rpc, notification, RpcError, RpcRequest, RpcResponse,
+    INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
 };
 
 #[derive(Debug, Default)]
@@ -217,6 +217,9 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name":"policy.grant","introduced":"P0-A","needs_lease":true,"human_only":true,"description":"Create bounded auto_allow grant: capability/subject/scope/budget/conditions/ttl/run_id; AI cannot self-elevate"},
         {"name":"policy.revoke","introduced":"P0-A","needs_lease":true,"human_only":true,"description":"Immediately revoke grant by id"},
         {"name":"diagnosis.export","introduced":"P0-B","read_only":true,"capability":"export_bundle","description":"Export redacted trace/log/schema/resource/ROI/policy diagnostic bundle; no pixels or credentials"},
+        {"name":"control.coop_grant","introduced":"P0-SEC","needs_lease":true,"human_only":true,"description":"Human GUI only: issue a CoopGrant {grantee?=ai, allowed_caps?=[input:tap,input:swipe], max_actions?=1, ttl_seconds?=300 (max 1800)} bound to current lease epoch; any takeover/revoke/expiry/kill switch invalidates it"},
+        {"name":"control.coop_revoke","introduced":"P0-SEC","read_only":false,"needs_lease":false,"description":"Revoke the active CoopGrant immediately (no lease required; removal of privileges only)"},
+        {"name":"control.coop_status","introduced":"P0-SEC","read_only":true,"needs_lease":false,"description":"Active CoopGrant status (redacted; no tokens or keys)"},
         {"name":"automation.status","introduced":"P1","read_only":true,"description":"Default-off automation config, schedules and last result; read_only_status_endpoint is reported as not_implemented"},
         {"name":"automation.configure","introduced":"P1","needs_lease":true,"description":"Configure bounded ADB reconnect / notification / UTC StartUp|Award schedules; capability config:write; never bypasses lease or Policy"}
     ]);
@@ -229,9 +232,10 @@ fn discover_doc(core: &CoreService) -> Value {
         "daemon": {"name": "maad", "version": core.version()},
         "methods": methods,
         "control":{"default":"read_only","writes":WRITES,"cache":"4096 per epoch, no eviction; rotate with expected_epoch",
-        "params._control":{"type":"object","required":["lease_id","epoch","command_id"],"properties":{"lease_id":{"type":"string"},"epoch":{"type":"integer"},"command_id":{"type":"string","minLength":1,"maxLength":128}}},
+        "params._control":{"type":"object","required":["lease_id","epoch","command_id"],"properties":{"lease_id":{"type":"string"},"epoch":{"type":"integer"},"command_id":{"type":"string","minLength":1,"maxLength":128},"coop_grant":{"type":"string","description":"Optional CoopGrant id issued by the human GUI; only valid for direct input.tap/input.swipe while GUI holds the lease"},"grantee":{"type":"string","enum":["ai","automation"],"default":"ai"}}},
+        "coop_grant":{"methods":["control.coop_grant","control.coop_revoke","control.status"],"default_ttl_seconds":300,"max_ttl_seconds":1800,"allowed_caps":["input:tap","input:swipe"],"description":"Human GUI only: issue a short-lived bounded grant for AI/automation direct input; any takeover/rotation/revoke/kill switch invalidates it"},
         "ai":["control.release","task.append","task.start","task.pause","task.resume","task.stop","core.screenshot"],
-        "ai_optional":{"input.tap":"daemon --direct-input","input.swipe":"daemon --direct-input","config.patch":"daemon --ai-allow-config-patch"},
+        "ai_optional":{"input.tap":"daemon --direct-input + active CoopGrant","input.swipe":"daemon --direct-input + active CoopGrant","config.patch":"daemon --ai-allow-config-patch"},
         "direct_input":{"methods":["input.tap","input.swipe"],"enable":"daemon start flag --direct-input only (no RPC can enable)","disable":"control.kill_switch (any authenticated client, no lease)","status":"control.status.direct_input / kill_switch"},
         "read_only_observe":{"methods":["observe.screenshot"],"min_interval_ms":maa_core::OBSERVE_MIN_INTERVAL.as_millis() as u64,"requires":"connected device, no active run","never":["click","swipe","task control","connect/reconnect","core state change"]}},
         "not_implemented": not_implemented,
@@ -258,10 +262,15 @@ pub const WRITES: &[&str] = &[
     "policy.grant",
     "policy.revoke",
     "automation.configure",
+    "control.coop_grant",
 ];
 fn denied(code: &str) -> RpcError {
-    RpcError::new(-32001, code)
-        .with_data(json!({"category":"control","reason_code":code,"retriable":code=="busy"}))
+    RpcError::new(-32001, code).with_data(json!({
+        "category":"control",
+        "reason_code":code,
+        "error_code":canonical_error_code(code),
+        "retriable":code=="busy"
+    }))
 }
 pub fn dispatch(
     core: &Arc<CoreService>,
@@ -269,9 +278,12 @@ pub fn dispatch(
     method: &str,
     mut params: Value,
 ) -> (Result<Value, RpcError>, Vec<String>) {
+    let mut replay = Vec::new();
     let result = match method {
         "control.status" => core.control_status().map_err(denied),
         "control.kill_switch" => core.kill_switch().map_err(denied),
+        "control.coop_revoke" => core.coop_revoke().map_err(|e| maa_error_to_rpc(&e)),
+        "control.coop_status" => Ok(core.coop_status()),
         "control.acquire" => core
             .acquire(&params, hex::encode(rand::random::<[u8; 32]>()))
             .map_err(denied),
@@ -280,8 +292,9 @@ pub fn dispatch(
                 .as_object_mut()
                 .and_then(|p| p.remove("_control"))
                 .unwrap_or(Value::Null);
-            core.admit(method, &params, &proof, || {
-                let (result, _) = execute(core, session, method, params.clone());
+            core.admit_with_write(method, &params, &proof, |ctx| {
+                let (result, rp) = execute(core, session, method, params.clone(), Some(ctx));
+                replay = rp;
                 json!(result)
             })
             .map_err(denied)
@@ -290,15 +303,16 @@ pub fn dispatch(
                     .unwrap_or_else(|_| Err(denied("cache_error")))
             })
         }
-        _ => return execute(core, session, method, params),
+        _ => return execute(core, session, method, params, None),
     };
-    (result, vec![])
+    (result, replay)
 }
 fn execute(
     core: &Arc<CoreService>,
     session: &mut ConnSession,
     method: &str,
     params: Value,
+    ctx: Option<&AdmittedWrite>,
 ) -> (Result<Value, RpcError>, Vec<String>) {
     let mut replay = Vec::new();
     let res: Result<Value, RpcError> = (|| match method {
@@ -328,6 +342,9 @@ fn execute(
             status["policy"] =
                 serde_json::to_value(core.policy().status(20)).unwrap_or(Value::Null);
             status["automation"] = core.automation().status();
+            status["write_executor"] = core.write_executor_snapshot();
+            status["coop_grant"] = core.coop_grant_status();
+            status["in_flight_unknown"] = json!(core.write_in_flight_unknown());
             Ok(status)
         }
         "resource.info" => Ok(core.resource_info()),
@@ -410,12 +427,16 @@ fn execute(
         }
         "task.list" => Ok(serde_json::to_value(core.task_list()).unwrap_or(Value::Null)),
         "task.start" => {
-            let actor = core
-                .control_status()
-                .ok()
-                .and_then(|c| c["owner"].as_str().map(str::to_string))
-                .unwrap_or_else(|| "client".into());
-            core.task_start_with_actor(&actor)
+            let lease_ctx = match ctx {
+                Some(c) => c.clone(),
+                None => core.local_write_context("task.start", "task-start", "task:start", false),
+            };
+            let actor = if lease_ctx.lease_holder.is_empty() {
+                "client".to_string()
+            } else {
+                lease_ctx.lease_holder.clone()
+            };
+            core.task_start_with_actor_and_lease(&actor, lease_ctx)
                 .map_err(|e| maa_error_to_rpc(&e))
         }
         "task.pause" => core.task_pause().map_err(|e| maa_error_to_rpc(&e)),
@@ -443,14 +464,33 @@ fn execute(
             let m = parse_params_obj(&params)?;
             let x = req_i64(&m, "x")?;
             let y = req_i64(&m, "y")?;
-            core.input_tap(x, y).map_err(|e| maa_error_to_rpc(&e))
+            let lease_ctx = match ctx {
+                Some(c) => c.clone(),
+                None => core.local_write_context(
+                    "input.tap",
+                    &format!("local-tap-{}", core.write_in_flight_unknown()),
+                    "input:tap",
+                    true,
+                ),
+            };
+            core.input_tap_admitted(x, y, &lease_ctx)
+                .map_err(|e| maa_error_to_rpc(&e))
         }
         "input.swipe" => {
             let m = parse_params_obj(&params)?;
             let from = (req_i64(&m, "x1")?, req_i64(&m, "y1")?);
             let to = (req_i64(&m, "x2")?, req_i64(&m, "y2")?);
             let duration = opt_u64(&m, "duration_ms")?.unwrap_or(300);
-            core.input_swipe(from, to, duration)
+            let lease_ctx = match ctx {
+                Some(c) => c.clone(),
+                None => core.local_write_context(
+                    "input.swipe",
+                    &format!("local-swipe-{}", core.write_in_flight_unknown()),
+                    "input:swipe",
+                    true,
+                ),
+            };
+            core.input_swipe_admitted(from, to, duration, &lease_ctx)
                 .map_err(|e| maa_error_to_rpc(&e))
         }
         "observe.screenshot" => {
@@ -467,16 +507,25 @@ fn execute(
                 .map_err(|e| maa_error_to_rpc(&e))?;
             Ok(serde_json::to_value(info).unwrap_or(Value::Null))
         }
+        "control.coop_grant" => {
+            let lease_ctx = ctx.ok_or_else(|| denied("write_denied"))?;
+            core.coop_grant_create(&params, lease_ctx)
+                .map_err(|e| maa_error_to_rpc(&e))
+        }
         "automation.status" => Ok(core.automation().status()),
         "automation.configure" => {
             let config: AutomationConfig = serde_json::from_value(params["config"].clone())
                 .map_err(|e| {
                     RpcError::new(INVALID_PARAMS, format!("invalid automation config: {e}"))
                 })?;
-            let owner = core
-                .control_status()
-                .ok()
-                .and_then(|c| c["owner"].as_str().map(str::to_string))
+            let owner = ctx
+                .map(|c| c.lease_holder.clone())
+                .filter(|o| !o.is_empty())
+                .or_else(|| {
+                    core.control_status()
+                        .ok()
+                        .and_then(|c| c["owner"].as_str().map(str::to_string))
+                })
                 .unwrap_or_else(|| "human".into());
             Ok(core
                 .automation()
@@ -505,10 +554,14 @@ fn execute(
             let request: GrantRequest = serde_json::from_value(params)
                 .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid grant: {e}")))?;
             let active = core.status().current_run.map(|r| r.run_id);
-            let owner = core
-                .control_status()
-                .ok()
-                .and_then(|c| c["owner"].as_str().map(str::to_string))
+            let owner = ctx
+                .map(|c| c.lease_holder.clone())
+                .filter(|o| !o.is_empty())
+                .or_else(|| {
+                    core.control_status()
+                        .ok()
+                        .and_then(|c| c["owner"].as_str().map(str::to_string))
+                })
                 .unwrap_or_else(|| "human".into());
             let grant = core
                 .policy()
@@ -520,10 +573,14 @@ fn execute(
             let m = parse_params_obj(&params)?;
             let id = opt_str(&m, "grant_id")?
                 .ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing grant_id"))?;
-            let owner = core
-                .control_status()
-                .ok()
-                .and_then(|c| c["owner"].as_str().map(str::to_string))
+            let owner = ctx
+                .map(|c| c.lease_holder.clone())
+                .filter(|o| !o.is_empty())
+                .or_else(|| {
+                    core.control_status()
+                        .ok()
+                        .and_then(|c| c["owner"].as_str().map(str::to_string))
+                })
                 .unwrap_or_else(|| "human".into());
             core.policy()
                 .revoke(id, &owner)

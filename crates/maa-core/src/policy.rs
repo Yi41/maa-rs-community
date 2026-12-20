@@ -7,8 +7,9 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use maa_types::policy::{
-    AutoGrant, GrantEffect, GrantRequest, GrantScope, PolicyAudit, PolicyDecision, PolicyMode,
-    PolicyRemaining, PolicyRequest, PolicyStatus, CAPABILITIES,
+    is_hard_redline_request, AutoGrant, GrantEffect, GrantRequest, GrantScope, PolicyAudit,
+    PolicyDecision, PolicyMode, PolicyRemaining, PolicyRequest, PolicyStatus, CAPABILITIES,
+    HARD_REDLINE_CAPABILITIES,
 };
 use maa_types::{MaaCode, MaaError};
 use serde_json::{json, Value};
@@ -19,12 +20,25 @@ const MAX_POLICY_FILE: u64 = 64 * 1024;
 const MAX_TTL_SECONDS: u64 = 7 * 24 * 3600;
 const MAX_BUDGET: u64 = 100_000;
 
+#[derive(Clone)]
+struct Reservation {
+    grant_idx: Option<usize>,
+    builtin_key: Option<String>,
+    day: String,
+    cost_units: f64,
+    reserved_at: DateTime<Utc>,
+}
+
 #[derive(Default)]
 struct PolicyInner {
     grants: Vec<AutoGrant>,
     audits: VecDeque<PolicyAudit>,
     next_audit: u64,
     builtin_usage: HashMap<String, u64>,
+    policy_version: u64,
+    next_reservation: u64,
+    reservations: HashMap<u64, Reservation>,
+    builtin_reserved: HashMap<String, u64>,
 }
 
 pub struct PolicyStore {
@@ -103,7 +117,13 @@ impl PolicyStore {
             persistent_file: self.path.display().to_string(),
             persistent_retained: self.retain_persistent,
             max_grants: MAX_GRANTS,
+            policy_version: inner.policy_version,
         }
+    }
+
+    /// Monotonic policy generation used for linearization-point checks.
+    pub fn version(&self) -> u64 {
+        self.inner.lock().unwrap().policy_version
     }
 
     pub fn grant(
@@ -114,6 +134,12 @@ impl PolicyStore {
     ) -> Result<AutoGrant, MaaError> {
         if !CAPABILITIES.contains(&request.capability.as_str()) {
             return Err(policy_error("invalid_capability", "unknown capability"));
+        }
+        if HARD_REDLINE_CAPABILITIES.contains(&request.capability.as_str()) {
+            return Err(policy_error(
+                "ERR_POLICY_DENY_HARD_REDLINE",
+                "hard-redline capability can never be auto-allowed",
+            ));
         }
         if !matches!(
             request.subject.as_str(),
@@ -202,6 +228,7 @@ impl PolicyStore {
             revoked: false,
         };
         inner.grants.push(grant.clone());
+        inner.policy_version = inner.policy_version.saturating_add(1);
         drop(inner);
         self.persist()?;
         Ok(grant)
@@ -215,6 +242,8 @@ impl PolicyStore {
             .position(|g| g.id == id && !g.revoked)
             .ok_or_else(|| policy_error("grant_not_found", "active grant not found"))?;
         inner.grants[idx].revoked = true;
+        inner.policy_version = inner.policy_version.saturating_add(1);
+        let policy_version = inner.policy_version;
         let grant = inner.grants[idx].clone();
         inner.next_audit += 1;
         let audit_id = inner.next_audit;
@@ -222,7 +251,7 @@ impl PolicyStore {
             id: audit_id,
             ts: Utc::now().to_rfc3339(),
             capability: grant.capability.clone(),
-            actor: authorized_by.into(),
+            actor: redact_reason(authorized_by),
             source: "human_rpc".into(),
             decision: "revoked".into(),
             reason_code: "grant_revoked".into(),
@@ -237,6 +266,11 @@ impl PolicyStore {
             cost_units: 0.0,
             resource_kind: None,
             remaining: PolicyRemaining::default(),
+            actor_kind: Some("human".into()),
+            lease_holder: None,
+            epoch: None,
+            policy_version: Some(policy_version),
+            used_count: Some(grant.used_count),
         });
         trim_audit(&mut inner);
         drop(inner);
@@ -258,110 +292,303 @@ impl PolicyStore {
                 grant.revoked = true;
             }
         }
+        inner.policy_version = inner.policy_version.saturating_add(1);
         drop(inner);
         let _ = self.persist();
     }
 
-    pub fn authorize(&self, request: &PolicyRequest) -> PolicyDecision {
+    /// Push a redacted audit event for non-write policy lifecycle events (e.g. CoopGrant).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_event(
+        &self,
+        capability: &str,
+        actor: &str,
+        decision: &str,
+        reason_code: &str,
+        reason: &str,
+        command_id: Option<&str>,
+        actor_kind: Option<&str>,
+        lease_holder: Option<&str>,
+        epoch: Option<u64>,
+        remaining: PolicyRemaining,
+    ) {
         let mut inner = self.inner.lock().unwrap();
+        inner.next_audit += 1;
+        let audit_id = inner.next_audit;
+        let policy_version = inner.policy_version;
+        inner.audits.push_back(PolicyAudit {
+            id: audit_id,
+            ts: Utc::now().to_rfc3339(),
+            capability: redact_reason(capability),
+            actor: redact_reason(actor),
+            source: "control".into(),
+            decision: decision.into(),
+            reason_code: reason_code.into(),
+            reason: redact_reason(reason),
+            policy_id: format!("policy:{}", capability),
+            grant_id: None,
+            scope: Some(GrantScope::Session),
+            run_id: None,
+            task_id: None,
+            task_type: None,
+            command_id: command_id.map(redact_reason),
+            cost_units: 0.0,
+            resource_kind: None,
+            remaining,
+            actor_kind: actor_kind.map(str::to_string),
+            lease_holder: lease_holder.map(str::to_string),
+            epoch,
+            policy_version: Some(policy_version),
+            used_count: None,
+        });
+        trim_audit(&mut inner);
+    }
+
+    /// Backward-compatible one-shot authorization: reserve + immediate commit.
+    pub fn authorize(&self, request: &PolicyRequest) -> PolicyDecision {
+        match self.reserve(request, None) {
+            Ok((decision, ticket)) => {
+                if let Some(ticket) = ticket {
+                    let _ = self.commit(ticket);
+                }
+                decision
+            }
+            Err(e) => PolicyDecision {
+                mode: PolicyMode::Deny,
+                allowed: false,
+                reason_code: e
+                    .context
+                    .get("reason_code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("policy_denied")
+                    .to_string(),
+                reason: e.message,
+                policy_id: format!("builtin:{}", request.capability),
+                grant_id: None,
+                scope: None,
+                remaining: PolicyRemaining::default(),
+                audit_id: 0,
+                used_count: Some(0),
+            },
+        }
+    }
+
+    /// Two-phase authorization at the device-write linearization point.
+    ///
+    /// Reserves budget under the policy lock (so concurrent requests cannot overspend) and
+    /// returns a reservation ticket on success. The caller must call [`commit`] for Accepted /
+    /// Unknown dispatches or [`rollback`] for explicit failures. `expected_policy_version`
+    /// guards against a concurrent revoke/grant/kill-switch invalidating a stale snapshot.
+    pub fn reserve(
+        &self,
+        request: &PolicyRequest,
+        expected_policy_version: Option<u64>,
+    ) -> Result<(PolicyDecision, Option<u64>), MaaError> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(expected) = expected_policy_version {
+            if expected != inner.policy_version {
+                return Err(policy_error(
+                    "ERR_POLICY_VERSION_CHANGED",
+                    "policy changed before the write linearization point",
+                ));
+            }
+        }
         let now = Utc::now();
-        let safe_task_input = request.source == "task_engine"
-            && matches!(request.capability.as_str(), "input:tap" | "input:swipe")
-            && matches!(request.task_type.as_deref(), Some("StartUp" | "Award"));
-        let mode = if safe_task_input {
-            PolicyMode::AutoAllow
-        } else {
-            Self::defaults()
-                .get(&request.capability)
-                .copied()
-                .unwrap_or(PolicyMode::Deny)
-        };
-        let matching: Vec<usize> = inner
-            .grants
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| {
-                !g.revoked
-                    && g.capability == request.capability
-                    && (g.subject == "any" || g.subject == request.actor)
-                    && scope_matches(g, request, now)
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let day = day_key(now);
         let audit_id = inner.next_audit;
         inner.next_audit += 1;
-        let mut decision = if matches!(mode, PolicyMode::Ask | PolicyMode::AutoAllow)
-            && !matching.is_empty()
-        {
-            let idx = *matching.last().unwrap();
-            let effect = inner.grants[idx].effect;
-            let (allowed, code, reason, remaining) = if effect == GrantEffect::AutoDeny {
-                (
-                    false,
-                    "policy_denied",
-                    "remembered denial matched; fallback deny".into(),
-                    remaining_for(&inner.grants[idx]),
-                )
-            } else {
-                check_and_consume_grant(&mut inner.grants[idx], request, now)
-            };
-            PolicyDecision {
-                mode: if effect == GrantEffect::AutoDeny {
-                    PolicyMode::AutoDeny
-                } else if allowed {
-                    PolicyMode::AutoAllow
-                } else {
-                    PolicyMode::Ask
-                },
-                allowed,
-                reason_code: code.into(),
-                reason,
-                policy_id: inner.grants[idx].id.clone(),
-                grant_id: Some(inner.grants[idx].id.clone()),
-                scope: Some(inner.grants[idx].scope),
-                remaining,
-                audit_id,
-            }
+
+        let redline_always = request.capability.is_empty()
+            || !CAPABILITIES.contains(&request.capability.as_str())
+            || HARD_REDLINE_CAPABILITIES.contains(&request.capability.as_str());
+        let redline_markers = is_hard_redline_request(request);
+        let mut ticket: Option<u64> = None;
+
+        let mut decision = if redline_always {
+            hard_redline_decision(request, audit_id)
         } else {
-            match mode {
-                PolicyMode::AutoAllow => {
-                    let (allowed, code, remaining) = consume_builtin(&mut inner, request, now);
+            let safe_task_input = request.source == "task_engine"
+                && matches!(request.capability.as_str(), "input:tap" | "input:swipe")
+                && matches!(request.task_type.as_deref(), Some("StartUp" | "Award"));
+            let mode = if safe_task_input {
+                PolicyMode::AutoAllow
+            } else {
+                Self::defaults()
+                    .get(&request.capability)
+                    .copied()
+                    .unwrap_or(PolicyMode::Deny)
+            };
+            let matching: Vec<usize> = inner
+                .grants
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| {
+                    !g.revoked
+                        && g.capability == request.capability
+                        && (g.subject == "any" || g.subject == request.actor)
+                        && scope_matches(g, request, now)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if matches!(mode, PolicyMode::Ask | PolicyMode::AutoAllow) && !matching.is_empty() {
+                let idx = *matching.last().unwrap();
+                let effect = inner.grants[idx].effect;
+                if effect == GrantEffect::AutoDeny {
                     PolicyDecision {
-                        mode,
-                        allowed,
-                        reason_code: code.into(),
-                        reason: if allowed { "bounded built-in capability policy".into() } else { "built-in capability budget exhausted".into() },
-                        policy_id: format!("builtin:{}", request.capability),
-                        grant_id: None,
-                        scope: request.run_id.as_ref().map(|_| GrantScope::ThisRun).or(Some(GrantScope::Session)),
-                        remaining,
+                        mode: PolicyMode::AutoDeny,
+                        allowed: false,
+                        reason_code: "policy_denied".into(),
+                        reason: "remembered denial matched; fallback deny".into(),
+                        policy_id: inner.grants[idx].id.clone(),
+                        grant_id: Some(inner.grants[idx].id.clone()),
+                        scope: Some(inner.grants[idx].scope),
+                        remaining: remaining_for(&inner.grants[idx]),
+                        used_count: None,
                         audit_id,
                     }
+                } else {
+                    let totals = reservation_totals(&inner.reservations, idx, &day);
+                    let eval = check_grant_budget(&inner.grants[idx], request, now, &day, &totals);
+                    match eval {
+                        Err((code, reason)) => PolicyDecision {
+                            mode: PolicyMode::Ask,
+                            allowed: false,
+                            reason_code: code.into(),
+                            reason,
+                            policy_id: inner.grants[idx].id.clone(),
+                            grant_id: Some(inner.grants[idx].id.clone()),
+                            scope: Some(inner.grants[idx].scope),
+                            remaining: remaining_for_with_reserved(
+                                &inner.grants[idx],
+                                &inner.reservations,
+                                idx,
+                                &day,
+                            ),
+                            used_count: None,
+                            audit_id,
+                        },
+                        Ok(()) if redline_markers => hard_redline_decision(request, audit_id),
+                        Ok(()) => {
+                            let tid = allocate_reservation(
+                                &mut inner,
+                                Some(idx),
+                                None,
+                                &day,
+                                request.cost_units.max(0.0),
+                                now,
+                            );
+                            let remaining = remaining_for_with_reserved(
+                                &inner.grants[idx],
+                                &inner.reservations,
+                                idx,
+                                &day,
+                            );
+                            ticket = Some(tid);
+                            PolicyDecision {
+                                mode: PolicyMode::AutoAllow,
+                                allowed: true,
+                                reason_code: "auto_allow".into(),
+                                reason: "grant scope, conditions and budget admitted the action"
+                                    .into(),
+                                policy_id: inner.grants[idx].id.clone(),
+                                grant_id: Some(inner.grants[idx].id.clone()),
+                                scope: Some(inner.grants[idx].scope),
+                                remaining,
+                                used_count: None,
+                                audit_id,
+                            }
+                        }
+                    }
                 }
-                PolicyMode::Ask => PolicyDecision {
-                    mode,
-                    allowed: false,
-                    reason_code: "policy_approval_required".into(),
-                    reason: "explicit approval required; choose once/this_run/session/time_window/persistent".into(),
-                    policy_id: format!("builtin:{}", request.capability),
-                    grant_id: None,
-                    scope: None,
-                    remaining: PolicyRemaining::default(),
-                    audit_id,
-                },
-                PolicyMode::Deny | PolicyMode::AutoDeny => PolicyDecision {
-                    mode,
-                    allowed: false,
-                    reason_code: "policy_denied".into(),
-                    reason: "capability denied by deterministic policy".into(),
-                    policy_id: format!("builtin:{}", request.capability),
-                    grant_id: None,
-                    scope: None,
-                    remaining: PolicyRemaining::default(),
-                    audit_id,
-                },
+            } else {
+                match mode {
+                    PolicyMode::AutoAllow => {
+                        let (key, limit) = builtin_key_and_limit(request, now);
+                        let used = inner.builtin_usage.get(&key).copied().unwrap_or(0)
+                            + inner.builtin_reserved.get(&key).copied().unwrap_or(0);
+                        if used >= limit {
+                            PolicyDecision {
+                                mode,
+                                allowed: false,
+                                reason_code: "policy_budget_exhausted".into(),
+                                reason: "built-in capability budget exhausted".into(),
+                                policy_id: format!("builtin:{}", request.capability),
+                                grant_id: None,
+                                scope: request
+                                    .run_id
+                                    .as_ref()
+                                    .map(|_| GrantScope::ThisRun)
+                                    .or(Some(GrantScope::Session)),
+                                remaining: PolicyRemaining {
+                                    count: Some(0),
+                                    ..PolicyRemaining::default()
+                                },
+                                used_count: None,
+                                audit_id,
+                            }
+                        } else if redline_markers {
+                            hard_redline_decision(request, audit_id)
+                        } else {
+                            let tid = allocate_reservation(
+                                &mut inner,
+                                None,
+                                Some(key),
+                                &day,
+                                request.cost_units.max(0.0),
+                                now,
+                            );
+                            ticket = Some(tid);
+                            PolicyDecision {
+                                mode,
+                                allowed: true,
+                                reason_code: "auto_allow".into(),
+                                reason: "bounded built-in capability policy".into(),
+                                policy_id: format!("builtin:{}", request.capability),
+                                grant_id: None,
+                                scope: request
+                                    .run_id
+                                    .as_ref()
+                                    .map(|_| GrantScope::ThisRun)
+                                    .or(Some(GrantScope::Session)),
+                                remaining: PolicyRemaining {
+                                    count: Some(limit.saturating_sub(used + 1)),
+                                    ..PolicyRemaining::default()
+                                },
+                                used_count: None,
+                                audit_id,
+                            }
+                        }
+                    }
+                    PolicyMode::Ask => PolicyDecision {
+                        mode,
+                        allowed: false,
+                        reason_code: "policy_approval_required".into(),
+                        reason: "explicit approval required; choose once/this_run/session/time_window/persistent".into(),
+                        policy_id: format!("builtin:{}", request.capability),
+                        grant_id: None,
+                        scope: None,
+                        remaining: PolicyRemaining::default(),
+                        used_count: None,
+                        audit_id,
+                    },
+                    PolicyMode::Deny | PolicyMode::AutoDeny => PolicyDecision {
+                        mode,
+                        allowed: false,
+                        reason_code: "policy_denied".into(),
+                        reason: "capability denied by deterministic policy".into(),
+                        policy_id: format!("builtin:{}", request.capability),
+                        grant_id: None,
+                        scope: None,
+                        remaining: PolicyRemaining::default(),
+                        used_count: None,
+                        audit_id,
+                    },
+                }
             }
         };
+
+        let used_count = used_count_hint(&decision, &inner.grants);
+        decision.used_count = used_count;
         let audit = PolicyAudit {
             id: audit_id,
             ts: now.to_rfc3339(),
@@ -387,15 +614,71 @@ impl PolicyStore {
             cost_units: request.cost_units,
             resource_kind: request.resource_kind.as_deref().map(redact_reason),
             remaining: decision.remaining.clone(),
+            actor_kind: request
+                .actor_kind
+                .clone()
+                .or_else(|| Some(request.actor.clone())),
+            lease_holder: request.lease_holder.clone(),
+            epoch: request.epoch,
+            policy_version: Some(inner.policy_version),
+            used_count,
         };
         inner.audits.push_back(audit);
         trim_audit(&mut inner);
-        if decision.grant_id.is_some() {
-            drop(inner);
+        let persist_needed = decision.grant_id.is_some();
+        drop(inner);
+        if persist_needed {
             let _ = self.persist();
         }
         decision.remaining.count = decision.remaining.count.map(|v| v.min(MAX_BUDGET));
-        decision
+        Ok((decision, ticket))
+    }
+
+    /// Commit a successful or Unknown dispatch reservation.
+    pub fn commit(&self, ticket: u64) -> Option<PolicyRemaining> {
+        let mut inner = self.inner.lock().unwrap();
+        let res = inner.reservations.remove(&ticket)?;
+        if let Some(idx) = res.grant_idx {
+            {
+                let grant = &mut inner.grants[idx];
+                grant.used_count += 1;
+                *grant.daily_used.entry(res.day.clone()).or_insert(0) += 1;
+                grant.used_cost_units += res.cost_units;
+                grant.last_used_at = Some(res.reserved_at.to_rfc3339());
+            }
+            let grant = &inner.grants[idx];
+            Some(remaining_for_with_reserved(
+                grant,
+                &inner.reservations,
+                idx,
+                &res.day,
+            ))
+        } else {
+            let key = res.builtin_key?;
+            let used = inner.builtin_usage.entry(key).or_insert(0);
+            *used += 1;
+            Some(PolicyRemaining {
+                count: Some(0),
+                ..PolicyRemaining::default()
+            })
+        }
+    }
+
+    /// Roll back a reservation after an explicit dispatch failure (no budget consumed).
+    pub fn rollback(&self, ticket: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(res) = inner.reservations.remove(&ticket) else {
+            return false;
+        };
+        if let Some(key) = res.builtin_key {
+            if let Some(v) = inner.builtin_reserved.get_mut(&key) {
+                *v = v.saturating_sub(1);
+                if *v == 0 {
+                    inner.builtin_reserved.remove(&key);
+                }
+            }
+        }
+        true
     }
 
     pub fn enforce(&self, request: &PolicyRequest) -> Result<PolicyDecision, MaaError> {
@@ -453,44 +736,78 @@ fn scope_matches(grant: &AutoGrant, request: &PolicyRequest, now: DateTime<Utc>)
     }
 }
 
-fn check_and_consume_grant(
-    grant: &mut AutoGrant,
+#[derive(Default)]
+struct ReservationTotals {
+    count: u64,
+    daily: u64,
+    cost: f64,
+    last: Option<DateTime<Utc>>,
+}
+
+fn day_key(now: DateTime<Utc>) -> String {
+    format!("{}-{}-{}", now.year(), now.month(), now.day())
+}
+
+fn reservation_totals(
+    reservations: &HashMap<u64, Reservation>,
+    grant_idx: usize,
+    day: &str,
+) -> ReservationTotals {
+    let mut out = ReservationTotals::default();
+    for res in reservations.values() {
+        if res.grant_idx == Some(grant_idx) {
+            out.count += 1;
+            if res.day == day {
+                out.daily += 1;
+            }
+            out.cost += res.cost_units;
+            out.last = Some(match out.last {
+                Some(prev) if prev >= res.reserved_at => prev,
+                _ => res.reserved_at,
+            });
+        }
+    }
+    out
+}
+
+fn check_grant_budget(
+    grant: &AutoGrant,
     request: &PolicyRequest,
     now: DateTime<Utc>,
-) -> (bool, &'static str, String, PolicyRemaining) {
-    let day = format!("{}-{}-{}", now.year(), now.month(), now.day());
-    let daily = grant.daily_used.get(&day).copied().unwrap_or(0);
+    day: &str,
+    totals: &ReservationTotals,
+) -> Result<(), (&'static str, String)> {
+    let daily = grant.daily_used.get(day).copied().unwrap_or(0) + totals.daily;
     if grant
         .budget
         .count
-        .is_some_and(|max| grant.used_count >= max)
+        .is_some_and(|max| grant.used_count + totals.count >= max)
         || grant.budget.daily_limit.is_some_and(|max| daily >= max)
         || grant
             .budget
             .cost_units
-            .is_some_and(|max| grant.used_cost_units >= max)
+            .is_some_and(|max| grant.used_cost_units + totals.cost >= max)
     {
-        return (
-            false,
+        return Err((
             "policy_budget_exhausted",
             "grant budget exhausted; fallback ask".into(),
-            remaining_for(grant),
-        );
+        ));
     }
-    if let Some(last) = grant
+    let last = grant
         .last_used_at
         .as_deref()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-    {
-        if let Some(cooldown) = grant.budget.cooldown_ms {
-            if (now - last.with_timezone(&Utc)).num_milliseconds() < cooldown as i64 {
-                return (
-                    false,
-                    "policy_cooldown",
-                    "grant cooldown has not elapsed; fallback ask".into(),
-                    remaining_for(grant),
-                );
-            }
+        .map(|d| d.with_timezone(&Utc));
+    let last = match (last, totals.last) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if let (Some(last), Some(cooldown)) = (last, grant.budget.cooldown_ms) {
+        if (now - last).num_milliseconds() < cooldown as i64 {
+            return Err((
+                "policy_cooldown",
+                "grant cooldown has not elapsed; fallback ask".into(),
+            ));
         }
     }
     if !grant.conditions.allowed_task_types.is_empty()
@@ -499,12 +816,10 @@ fn check_and_consume_grant(
             .as_ref()
             .is_some_and(|t| grant.conditions.allowed_task_types.contains(t))
     {
-        return (
-            false,
+        return Err((
             "policy_condition_failed",
             "task type is outside grant conditions".into(),
-            remaining_for(grant),
-        );
+        ));
     }
     if !grant.conditions.allowed_interfaces.is_empty()
         && !request
@@ -512,12 +827,10 @@ fn check_and_consume_grant(
             .as_ref()
             .is_some_and(|i| grant.conditions.allowed_interfaces.contains(i))
     {
-        return (
-            false,
+        return Err((
             "policy_condition_failed",
             "interface is outside grant conditions".into(),
-            remaining_for(grant),
-        );
+        ));
     }
     if let Some([start, end]) = grant.conditions.allowed_hours_utc {
         let hour = now.hour() as u8;
@@ -527,12 +840,10 @@ fn check_and_consume_grant(
             hour >= start || hour <= end
         };
         if !ok {
-            return (
-                false,
+            return Err((
                 "policy_condition_failed",
                 "current UTC hour is outside grant conditions".into(),
-                remaining_for(grant),
-            );
+            ));
         }
     }
     for (name, min) in &grant.conditions.min_resources {
@@ -541,69 +852,114 @@ fn check_and_consume_grant(
             .get(name)
             .is_none_or(|v| *v < *min)
         {
-            return (
-                false,
+            return Err((
                 "policy_condition_failed",
                 format!("trusted resource observation `{name}` is missing or below threshold"),
-                remaining_for(grant),
-            );
+            ));
         }
     }
     if grant
         .budget
-        .count
-        .is_some_and(|max| grant.used_count >= max)
-        || grant.budget.daily_limit.is_some_and(|max| daily >= max)
-        || grant
-            .budget
-            .cost_units
-            .is_some_and(|max| grant.used_cost_units + request.cost_units.max(0.0) > max)
+        .cost_units
+        .is_some_and(|max| grant.used_cost_units + totals.cost + request.cost_units.max(0.0) > max)
         || (grant.budget.resource_kind.is_some()
             && grant.budget.resource_kind != request.resource_kind)
     {
-        return (
-            false,
+        return Err((
             "policy_budget_exhausted",
             "grant budget exhausted; fallback ask".into(),
-            remaining_for(grant),
-        );
+        ));
     }
-    grant.used_count += 1;
-    *grant.daily_used.entry(day).or_insert(0) += 1;
-    grant.used_cost_units += request.cost_units.max(0.0);
-    grant.last_used_at = Some(now.to_rfc3339());
-    (
-        true,
-        "auto_allow",
-        "grant scope, conditions and budget admitted the action".into(),
-        remaining_for(grant),
-    )
+    Ok(())
 }
 
-fn remaining_for(grant: &AutoGrant) -> PolicyRemaining {
-    let today = Utc::now();
-    let day = format!("{}-{}-{}", today.year(), today.month(), today.day());
+fn allocate_reservation(
+    inner: &mut PolicyInner,
+    grant_idx: Option<usize>,
+    builtin_key: Option<String>,
+    day: &str,
+    cost_units: f64,
+    now: DateTime<Utc>,
+) -> u64 {
+    inner.next_reservation = inner.next_reservation.saturating_add(1);
+    let ticket = inner.next_reservation;
+    if let Some(key) = &builtin_key {
+        *inner.builtin_reserved.entry(key.clone()).or_insert(0) += 1;
+    }
+    inner.reservations.insert(
+        ticket,
+        Reservation {
+            grant_idx,
+            builtin_key,
+            day: day.to_string(),
+            cost_units,
+            reserved_at: now,
+        },
+    );
+    ticket
+}
+
+fn hard_redline_decision(request: &PolicyRequest, audit_id: u64) -> PolicyDecision {
+    PolicyDecision {
+        mode: PolicyMode::Deny,
+        allowed: false,
+        reason_code: "ERR_POLICY_DENY_HARD_REDLINE".into(),
+        reason: "hard redline: consuming/account/driver-level/unclassified action cannot be auto-allowed".into(),
+        policy_id: format!("redline:{}", request.capability),
+        grant_id: None,
+        scope: None,
+        remaining: PolicyRemaining::default(),
+        used_count: None,
+        audit_id,
+    }
+}
+
+fn used_count_hint(decision: &PolicyDecision, grants: &[AutoGrant]) -> Option<u64> {
+    if let Some(grant_id) = &decision.grant_id {
+        if let Some(grant) = grants.iter().find(|g| &g.id == grant_id) {
+            return decision.remaining.count.map(|remaining| {
+                grant
+                    .budget
+                    .count
+                    .map(|max| max.saturating_sub(remaining))
+                    .unwrap_or(grant.used_count)
+            });
+        }
+    }
+    decision.remaining.count
+}
+
+fn remaining_for_with_reserved(
+    grant: &AutoGrant,
+    reservations: &HashMap<u64, Reservation>,
+    idx: usize,
+    day: &str,
+) -> PolicyRemaining {
+    let mut reserved_count = 0u64;
+    let mut reserved_daily = 0u64;
+    let mut reserved_cost = 0.0f64;
+    for res in reservations.values().filter(|r| r.grant_idx == Some(idx)) {
+        reserved_count += 1;
+        if res.day == day {
+            reserved_daily += 1;
+        }
+        reserved_cost += res.cost_units;
+    }
+    let daily = grant.daily_used.get(day).copied().unwrap_or(0) + reserved_daily;
     PolicyRemaining {
         count: grant
             .budget
             .count
-            .map(|v| v.saturating_sub(grant.used_count)),
+            .map(|v| v.saturating_sub(grant.used_count + reserved_count)),
         cost_units: grant
             .budget
             .cost_units
-            .map(|v| (v - grant.used_cost_units).max(0.0)),
-        daily_count: grant
-            .budget
-            .daily_limit
-            .map(|v| v.saturating_sub(grant.daily_used.get(&day).copied().unwrap_or(0))),
+            .map(|v| (v - grant.used_cost_units - reserved_cost).max(0.0)),
+        daily_count: grant.budget.daily_limit.map(|v| v.saturating_sub(daily)),
     }
 }
 
-fn consume_builtin(
-    inner: &mut PolicyInner,
-    request: &PolicyRequest,
-    now: DateTime<Utc>,
-) -> (bool, &'static str, PolicyRemaining) {
+fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String, u64) {
     let limit = match request.capability.as_str() {
         "read" => 100_000,
         "capture" => 10_000,
@@ -632,26 +988,26 @@ fn consume_builtin(
         request.actor,
         scope
     );
-    let used = inner.builtin_usage.get(&key).copied().unwrap_or(0);
-    if used >= limit {
-        return (
-            false,
-            "policy_budget_exhausted",
-            PolicyRemaining {
-                count: Some(0),
-                ..PolicyRemaining::default()
-            },
-        );
+    (key, limit)
+}
+
+fn remaining_for(grant: &AutoGrant) -> PolicyRemaining {
+    let today = Utc::now();
+    let day = format!("{}-{}-{}", today.year(), today.month(), today.day());
+    PolicyRemaining {
+        count: grant
+            .budget
+            .count
+            .map(|v| v.saturating_sub(grant.used_count)),
+        cost_units: grant
+            .budget
+            .cost_units
+            .map(|v| (v - grant.used_cost_units).max(0.0)),
+        daily_count: grant
+            .budget
+            .daily_limit
+            .map(|v| v.saturating_sub(grant.daily_used.get(&day).copied().unwrap_or(0))),
     }
-    inner.builtin_usage.insert(key, used + 1);
-    (
-        true,
-        "auto_allow",
-        PolicyRemaining {
-            count: Some(limit - used - 1),
-            ..PolicyRemaining::default()
-        },
-    )
 }
 
 fn trim_audit(inner: &mut PolicyInner) {

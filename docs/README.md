@@ -57,8 +57,9 @@
 | [`acceptance/m2-matrix.md`](acceptance/m2-matrix.md) | 任务静态语义矩阵（Verified / Mapped / Unsupported）与测试对齐 | `StartUp`、`Award` Verified；其余 Unsupported；`Mission`→`Award` |
 | [`acceptance/m2-coverage.md`](acceptance/m2-coverage.md) | 日常任务资源覆盖扫描（`supported_m1` / `needs_m2_impl` / `unclassified`） | 生成文档，`--check` 保一致 |
 | [`acceptance/startup-coverage.md`](acceptance/startup-coverage.md) | `StartUp` 闭包资源覆盖扫描（M1-A0） | 生成文档，`--check` 保一致 |
+| [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md) | P0-SEC 写一致性（单写 executor、人类 lease/CoopGrant、Policy 硬红线/预算/撤销、停止屏障/Unknown、审计、Surface 最小兼容增量） | 离线 170 tests + Win11 真机 PASS（MuMu 1280×720，真实 maad + GUI）；PC PoC 分支未接入 |
 
-**P1 / P2 / P0 / P1-自动化 相关结论**目前主要落在 [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md)、[`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md)、[`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) 与根 `README.md` §4/§5（对应真机日志在 `artifacts/windows-p1`、`artifacts/windows-p2`、`artifacts/windows-policy`，gitignored）。
+**P1 / P2 / P0 / P1-自动化 相关结论**目前主要落在 [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md)、[`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md)、[`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md)、[`adr/ADR-006-runtime-surface.md`](adr/ADR-006-runtime-surface.md) 与根 `README.md` §4/§5；P0-SEC 写一致性验收证据见 [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)（对应真机日志在 `artifacts/windows-p0`、`artifacts/windows-p1`、`artifacts/windows-p2`、`artifacts/windows-policy`，gitignored）。
 
 ## 5. 架构决策记录（`adr/`）
 

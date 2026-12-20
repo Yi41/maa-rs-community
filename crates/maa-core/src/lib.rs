@@ -7,23 +7,32 @@
 mod artifacts;
 mod automation;
 mod control;
+mod coop;
 mod diagnosis;
 mod export;
 mod failure;
 pub mod policy;
+mod write;
 
-pub use control::{AI_BASE_ALLOWLIST, DIRECT_INPUT_METHODS};
+pub use control::{
+    actor_kind_for_owner, policy_actor_for, AdmittedWrite, AI_BASE_ALLOWLIST, DIRECT_INPUT_METHODS,
+};
+pub use write::{
+    status_str, DeviceWriteAction, DeviceWriteExecutor, DeviceWriteRequest, WriteOutcome,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use artifacts::ArtifactStore;
+use coop::CoopStore;
 use maa_controller::{
-    runtime_provider, Controller, FrameSource, FrameSourceHealth, InputSink, Supervisor,
-    SupervisorReport, SurfaceIo, SurfaceOpenRequest, SurfaceRef, SurfaceSession,
+    runtime_provider, Controller, FrameSource, FrameSourceHealth, InputDispatchResult,
+    InputDispatchStatus, InputSink, Supervisor, SupervisorReport, SurfaceIo, SurfaceOpenRequest,
+    SurfaceRef, SurfaceSession,
 };
 use maa_resource::{OcrAssets, ResourceLock, ResourceSet};
 use maa_task::{BoundaryAction, EngineContext, RunOutcome, RunStatus};
@@ -174,34 +183,90 @@ struct RecordingSurface {
     inner: Arc<SurfaceSession>,
     artifacts: Arc<ArtifactStore>,
     policy: Arc<policy::PolicyStore>,
+    executor: Arc<DeviceWriteExecutor>,
     run_id: String,
     task_id: i32,
     task_type: String,
+    /// Policy subject (kept as the historical actor string for existing grants).
     actor: String,
+    actor_kind: String,
+    lease_holder: String,
+    lease_epoch: u64,
+    run_barrier: u64,
+    action_seq: AtomicU64,
 }
 
 impl RecordingSurface {
-    fn authorize(&self, capability: &str) -> Result<(), MaaError> {
-        let capability = if matches!(capability, "input:tap" | "input:swipe")
+    fn execute_input(
+        &self,
+        capability: &str,
+        action: DeviceWriteAction,
+        dispatch: impl FnOnce(&DeviceWriteAction) -> InputDispatchResult,
+    ) -> InputDispatchResult {
+        let eff_capability = if matches!(capability, "input:tap" | "input:swipe")
             && maa_types::task::task_capability(&self.task_type) == "task:consuming"
         {
             "task:consuming"
         } else {
             capability
         };
-        self.policy
-            .enforce(&PolicyRequest {
-                capability: capability.into(),
-                actor: self.actor.clone(),
-                source: "task_engine".into(),
-                run_id: Some(self.run_id.clone()),
-                task_id: Some(self.task_id),
-                task_type: Some(self.task_type.clone()),
-                interface: None,
-                cost_units: 0.0,
-                ..PolicyRequest::default()
-            })
-            .map(|_| ())
+        let seq = self.action_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let command_id = format!("task:{}:{}:{}", self.run_id, self.task_id, seq);
+        let policy_version = self.policy.version();
+        let policy_req = PolicyRequest {
+            capability: eff_capability.into(),
+            actor: self.actor.clone(),
+            source: "task_engine".into(),
+            run_id: Some(self.run_id.clone()),
+            task_id: Some(self.task_id),
+            task_type: Some(self.task_type.clone()),
+            command_id: Some(command_id.clone()),
+            interface: None,
+            cost_units: 0.0,
+            actor_kind: Some(self.actor_kind.clone()),
+            lease_holder: Some(self.lease_holder.clone()),
+            epoch: Some(self.lease_epoch),
+            policy_version: Some(policy_version),
+            ..PolicyRequest::default()
+        };
+        let req = DeviceWriteRequest {
+            actor_kind: self.actor_kind.clone(),
+            lease_holder: self.lease_holder.clone(),
+            epoch: self.lease_epoch,
+            command_id,
+            capability: eff_capability.into(),
+            action,
+            policy: policy_req,
+            expected_policy_version: Some(policy_version),
+            cancel: Some(self.cancel.clone()),
+            run_barrier: Some(self.run_barrier),
+            coop_grant_id: None,
+        };
+        let outcome = self.executor.execute_input(req, dispatch);
+        match outcome.status {
+            InputDispatchStatus::Accepted => InputDispatchResult::accepted(),
+            InputDispatchStatus::Unknown => InputDispatchResult::unknown(format!(
+                "action_outcome_unknown: {}",
+                outcome.detail.unwrap_or_default()
+            )),
+            InputDispatchStatus::PermissionDenied => {
+                InputDispatchResult::permission_denied(format!(
+                    "{}: {}",
+                    outcome.reason_code,
+                    outcome.detail.unwrap_or_default()
+                ))
+            }
+            InputDispatchStatus::Unsupported => InputDispatchResult::unsupported(format!(
+                "{}: {}",
+                outcome.reason_code,
+                outcome.detail.unwrap_or_default()
+            )),
+            InputDispatchStatus::Dropped => InputDispatchResult::dropped(format!(
+                "{}: {}",
+                outcome.reason_code,
+                outcome.detail.unwrap_or_default()
+            )),
+        }
     }
 }
 
@@ -231,25 +296,33 @@ impl FrameSource for RecordingSurface {
 
 impl InputSink for RecordingSurface {
     fn tap(&self, x: f64, y: f64) -> Result<(), MaaError> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err(MaaError::new(
-                MaaCode::InvalidState,
-                "cancelled before click",
-            ));
-        }
-        self.authorize("input:tap")?;
-        self.inner.tap(x, y)
+        self.dispatch_tap(x, y).into_legacy_result("input:tap")
     }
 
     fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err(MaaError::new(
-                MaaCode::InvalidState,
-                "cancelled before swipe",
-            ));
-        }
-        self.authorize("input:swipe")?;
-        self.inner.swipe(from, to, duration_ms)
+        self.dispatch_swipe(from, to, duration_ms)
+            .into_legacy_result("input:swipe")
+    }
+
+    fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
+        let action = DeviceWriteAction::Tap { x, y };
+        self.execute_input("input:tap", action, |_| self.inner.dispatch_tap(x, y))
+    }
+
+    fn dispatch_swipe(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        let action = DeviceWriteAction::Swipe {
+            from: [from.0, from.1],
+            to: [to.0, to.1],
+            duration_ms,
+        };
+        self.execute_input("input:swipe", action, |_| {
+            self.inner.dispatch_swipe(from, to, duration_ms)
+        })
     }
 }
 
@@ -277,6 +350,8 @@ pub struct CoreService {
     config: Mutex<CoreConfig>,
     artifacts: Arc<ArtifactStore>,
     policy: Arc<policy::PolicyStore>,
+    write_executor: Arc<DeviceWriteExecutor>,
+    coop: Mutex<CoopStore>,
     automation: automation::AutomationStore,
     vision: Arc<VisionRuntime>,
     injected_controller: Option<Arc<dyn Controller>>,
@@ -341,6 +416,7 @@ impl CoreService {
         let state_dir = resolve_state_dir(&config);
         let artifacts = Arc::new(ArtifactStore::new(&state_dir));
         let policy = Arc::new(policy::PolicyStore::load(&state_dir, true));
+        let write_executor = Arc::new(DeviceWriteExecutor::new(policy.clone()));
         let vision = Arc::new(VisionRuntime::new(&resources));
         let preload = config.ocr.preload;
         let ocr_cfg = config.ocr.clone();
@@ -379,6 +455,8 @@ impl CoreService {
             config: Mutex::new(config),
             artifacts,
             policy,
+            write_executor,
+            coop: Mutex::new(CoopStore::default()),
             automation: automation::AutomationStore::load(&state_dir),
             vision,
             injected_controller,
@@ -458,6 +536,18 @@ impl CoreService {
         &self.policy
     }
 
+    pub fn write_executor_snapshot(&self) -> Value {
+        self.write_executor.snapshot()
+    }
+
+    pub fn write_in_flight_unknown(&self) -> u64 {
+        self.write_executor.in_flight_unknown()
+    }
+
+    pub fn coop_grant_status(&self) -> Value {
+        self.coop_status()
+    }
+
     pub fn resources(&self) -> &ResourceSet {
         &self.resources
     }
@@ -480,6 +570,7 @@ impl CoreService {
 
     pub fn request_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.write_executor.request_stop_barrier();
         let (ctrl, surface) = {
             let inner = self.inner.lock().unwrap();
             (inner.run_control.clone(), inner.active_surface.clone())
@@ -928,6 +1019,11 @@ impl CoreService {
             .operation
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
+        self.write_executor
+            .with_write_lock(|| self.config_patch_body(patch))
+    }
+
+    fn config_patch_body(&self, patch: &Value) -> Result<CoreConfig, MaaError> {
         let patch_obj = patch
             .as_object()
             .ok_or_else(|| RpcParamError::invalid("`patch` must be an object"))?;
@@ -1486,8 +1582,24 @@ impl CoreService {
 
     /// `input.tap` (direct-write mode only). Coordinates are actual device-frame pixels, the
     /// same space as `frame.get` ROIs. The result says `dispatched`, never `verified`:
-    /// the caller must observe a fresh frame to confirm the effect.
+    /// the caller must observe a fresh frame to confirm the effect. All writes are linearized
+    /// through `DeviceWriteExecutor` (idempotency, policy reserve, stop barrier, audit).
     pub fn input_tap(&self, x: i64, y: i64) -> Result<Value, MaaError> {
+        let ctx = self.local_write_context(
+            "input.tap",
+            &format!("local-tap-{}", self.write_in_flight_unknown()),
+            "input:tap",
+            true,
+        );
+        self.input_tap_admitted(x, y, &ctx)
+    }
+
+    pub fn input_tap_admitted(
+        &self,
+        x: i64,
+        y: i64,
+        ctx: &AdmittedWrite,
+    ) -> Result<Value, MaaError> {
         let _operation = self
             .operation
             .try_lock()
@@ -1495,19 +1607,74 @@ impl CoreService {
         let (surface, w, h) = self.direct_input_target()?;
         Self::check_point(x, y, w, h, "tap")?;
         surface.clear_cancel();
+        let policy_req = self.direct_policy_request(ctx, "input:tap");
+        let req = DeviceWriteRequest {
+            actor_kind: ctx.actor_kind.clone(),
+            lease_holder: ctx.lease_holder.clone(),
+            epoch: ctx.epoch,
+            command_id: ctx.command_id.clone(),
+            capability: "input:tap".into(),
+            action: DeviceWriteAction::Tap {
+                x: x as f64,
+                y: y as f64,
+            },
+            policy: policy_req,
+            expected_policy_version: Some(ctx.policy_version),
+            cancel: None,
+            run_barrier: None,
+            coop_grant_id: ctx.coop_grant_id.clone(),
+        };
         let started = Instant::now();
-        let res = surface.tap(x as f64, y as f64);
+        let outcome = self
+            .write_executor
+            .execute_input(req, |_| surface.dispatch_tap(x as f64, y as f64));
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         self.push_log(
-            if res.is_ok() { "info" } else { "warn" },
+            if outcome.status == InputDispatchStatus::Accepted {
+                "info"
+            } else {
+                "warn"
+            },
             "maa-core",
-            format!("direct input tap ({x},{y}) {}", if res.is_ok() { "dispatched" } else { "failed" }),
-            json!({"direct_input": true, "kind": "tap", "point": [x, y], "ok": res.is_ok(), "elapsed_ms": ms}),
+            format!("direct input tap ({x},{y}) {}", status_str(outcome.status)),
+            json!({
+                "direct_input": true,
+                "kind": "tap",
+                "point": [x, y],
+                "ok": outcome.status == InputDispatchStatus::Accepted,
+                "dispatch_status": status_str(outcome.status),
+                "reason_code": outcome.reason_code,
+                "elapsed_ms": ms,
+                "actor_kind": outcome.actor_kind,
+                "lease_holder": outcome.lease_holder,
+                "epoch": outcome.epoch,
+                "command_id": outcome.command_id,
+                "policy_rule_id": outcome.policy_rule_id,
+                "used_count": outcome.used_count,
+                "remaining": outcome.remaining,
+                "coop_grant_id": outcome.coop_grant_id,
+            }),
         );
-        res?;
-        Ok(
-            json!({"kind": "tap", "point": [x, y], "dispatch_status": "accepted", "verification": "unknown", "elapsed_ms": ms}),
-        )
+        match outcome.status {
+            InputDispatchStatus::Accepted | InputDispatchStatus::Unknown => Ok(json!({
+                "kind": "tap",
+                "point": [x, y],
+                "dispatch_status": status_str(outcome.status),
+                "verification": "unknown",
+                "elapsed_ms": ms,
+                "reason_code": outcome.reason_code,
+                "actor_kind": outcome.actor_kind,
+                "lease_holder": outcome.lease_holder,
+                "epoch": outcome.epoch,
+                "command_id": outcome.command_id,
+                "policy_rule_id": outcome.policy_rule_id,
+                "policy_version": outcome.policy_version,
+                "used_count": outcome.used_count,
+                "remaining": outcome.remaining,
+                "coop_grant_id": outcome.coop_grant_id,
+            })),
+            _ => Err(outcome.to_maa_error()),
+        }
     }
 
     /// `input.swipe` (direct-write mode only). `duration_ms` is clamped to 50..=5000.
@@ -1516,6 +1683,22 @@ impl CoreService {
         from: (i64, i64),
         to: (i64, i64),
         duration_ms: u64,
+    ) -> Result<Value, MaaError> {
+        let ctx = self.local_write_context(
+            "input.swipe",
+            &format!("local-swipe-{}", self.write_in_flight_unknown()),
+            "input:swipe",
+            true,
+        );
+        self.input_swipe_admitted(from, to, duration_ms, &ctx)
+    }
+
+    pub fn input_swipe_admitted(
+        &self,
+        from: (i64, i64),
+        to: (i64, i64),
+        duration_ms: u64,
+        ctx: &AdmittedWrite,
     ) -> Result<Value, MaaError> {
         let _operation = self
             .operation
@@ -1526,27 +1709,111 @@ impl CoreService {
         Self::check_point(to.0, to.1, w, h, "swipe end")?;
         let duration_ms = duration_ms.clamp(50, 5000);
         surface.clear_cancel();
+        let policy_req = self.direct_policy_request(ctx, "input:swipe");
+        let req = DeviceWriteRequest {
+            actor_kind: ctx.actor_kind.clone(),
+            lease_holder: ctx.lease_holder.clone(),
+            epoch: ctx.epoch,
+            command_id: ctx.command_id.clone(),
+            capability: "input:swipe".into(),
+            action: DeviceWriteAction::Swipe {
+                from: [from.0 as f64, from.1 as f64],
+                to: [to.0 as f64, to.1 as f64],
+                duration_ms,
+            },
+            policy: policy_req,
+            expected_policy_version: Some(ctx.policy_version),
+            cancel: None,
+            run_barrier: None,
+            coop_grant_id: ctx.coop_grant_id.clone(),
+        };
         let started = Instant::now();
-        let res = surface.swipe(
-            (from.0 as f64, from.1 as f64),
-            (to.0 as f64, to.1 as f64),
-            duration_ms,
-        );
+        let outcome = self.write_executor.execute_input(req, |_| {
+            surface.dispatch_swipe(
+                (from.0 as f64, from.1 as f64),
+                (to.0 as f64, to.1 as f64),
+                duration_ms,
+            )
+        });
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         self.push_log(
-            if res.is_ok() { "info" } else { "warn" },
+            if outcome.status == InputDispatchStatus::Accepted {
+                "info"
+            } else {
+                "warn"
+            },
             "maa-core",
             format!(
                 "direct input swipe ({},{})->({},{}) {}ms {}",
-                from.0, from.1, to.0, to.1, duration_ms,
-                if res.is_ok() { "dispatched" } else { "failed" }
+                from.0,
+                from.1,
+                to.0,
+                to.1,
+                duration_ms,
+                status_str(outcome.status)
             ),
-            json!({"direct_input": true, "kind": "swipe", "from": [from.0, from.1], "to": [to.0, to.1], "duration_ms": duration_ms, "ok": res.is_ok()}),
+            json!({
+                "direct_input": true,
+                "kind": "swipe",
+                "from": [from.0, from.1],
+                "to": [to.0, to.1],
+                "duration_ms": duration_ms,
+                "ok": outcome.status == InputDispatchStatus::Accepted,
+                "dispatch_status": status_str(outcome.status),
+                "reason_code": outcome.reason_code,
+                "elapsed_ms": ms,
+                "actor_kind": outcome.actor_kind,
+                "lease_holder": outcome.lease_holder,
+                "epoch": outcome.epoch,
+                "command_id": outcome.command_id,
+                "policy_rule_id": outcome.policy_rule_id,
+                "used_count": outcome.used_count,
+                "remaining": outcome.remaining,
+                "coop_grant_id": outcome.coop_grant_id,
+            }),
         );
-        res?;
-        Ok(
-            json!({"kind": "swipe", "from": [from.0, from.1], "to": [to.0, to.1], "duration_ms": duration_ms, "dispatch_status": "accepted", "verification": "unknown", "elapsed_ms": ms}),
-        )
+        match outcome.status {
+            InputDispatchStatus::Accepted | InputDispatchStatus::Unknown => Ok(json!({
+                "kind": "swipe",
+                "from": [from.0, from.1],
+                "to": [to.0, to.1],
+                "duration_ms": duration_ms,
+                "dispatch_status": status_str(outcome.status),
+                "verification": "unknown",
+                "elapsed_ms": ms,
+                "reason_code": outcome.reason_code,
+                "actor_kind": outcome.actor_kind,
+                "lease_holder": outcome.lease_holder,
+                "epoch": outcome.epoch,
+                "command_id": outcome.command_id,
+                "policy_rule_id": outcome.policy_rule_id,
+                "policy_version": outcome.policy_version,
+                "used_count": outcome.used_count,
+                "remaining": outcome.remaining,
+                "coop_grant_id": outcome.coop_grant_id,
+            })),
+            _ => Err(outcome.to_maa_error()),
+        }
+    }
+
+    fn direct_policy_request(&self, ctx: &AdmittedWrite, capability: &str) -> PolicyRequest {
+        PolicyRequest {
+            capability: capability.into(),
+            actor: policy_actor_for(&ctx.actor_kind, &ctx.lease_holder),
+            source: "json_rpc".into(),
+            run_id: None,
+            task_id: None,
+            task_type: None,
+            command_id: Some(ctx.command_id.clone()),
+            interface: None,
+            cost_units: 0.0,
+            resource_kind: None,
+            observed_resources: Default::default(),
+            actor_kind: Some(ctx.actor_kind.clone()),
+            lease_holder: Some(ctx.lease_holder.clone()),
+            epoch: Some(ctx.epoch),
+            policy_version: Some(ctx.policy_version),
+        }
     }
 
     // ------------------------------------------------------------------ tasks
@@ -1751,6 +2018,26 @@ impl CoreService {
     }
 
     pub fn task_start_with_actor(self: &Arc<Self>, actor: &str) -> Result<Value, MaaError> {
+        let mut ctx = self.local_write_context(
+            "task.start",
+            &format!("task-start-{}", self.resources.nodes.len()),
+            "task:start",
+            false,
+        );
+        if actor == "automation" {
+            ctx.actor_kind = "automation".into();
+            ctx.lease_holder = "automation".into();
+        } else if actor == "human" {
+            ctx.actor_kind = "human".into();
+        }
+        self.task_start_with_actor_and_lease(actor, ctx)
+    }
+
+    pub fn task_start_with_actor_and_lease(
+        self: &Arc<Self>,
+        actor: &str,
+        lease: AdmittedWrite,
+    ) -> Result<Value, MaaError> {
         let _operation = self
             .operation
             .try_lock()
@@ -1865,15 +2152,29 @@ impl CoreService {
             json!({"run_id": run_id, "task_id": entry.task_id, "task_type": entry.task_type}),
         );
 
+        let run_barrier = self.write_executor.stop_generation();
         let core = Arc::clone(self);
         let run_id_thread = run_id.clone();
         let entry_thread = entry.clone();
         let control_thread = control.clone();
         let actor = actor.to_string();
+        let actor_kind = lease.actor_kind.clone();
+        let lease_holder = lease.lease_holder.clone();
+        let lease_epoch = lease.epoch;
         let spawned = std::thread::Builder::new()
             .name(format!("maa-run-{run_id}"))
             .spawn(move || {
-                core.execute_run(entry_thread, surface, run_id_thread, control_thread, actor);
+                core.execute_run(
+                    entry_thread,
+                    surface,
+                    run_id_thread,
+                    control_thread,
+                    actor,
+                    actor_kind,
+                    lease_holder,
+                    lease_epoch,
+                    run_barrier,
+                );
             });
         if let Err(e) = spawned {
             let err = MaaError::new(MaaCode::Internal, format!("cannot spawn run thread: {e}"));
@@ -1989,8 +2290,9 @@ impl CoreService {
             ));
         }
         let state = self.status().state;
+        let in_flight_unknown = self.write_executor.in_flight_unknown();
         Ok(
-            json!({"ok": true, "stopped": true, "state": state.as_str(),"action_result":"unknown","recovery":"core.screenshot"}),
+            json!({"ok": true, "stopped": true, "state": state.as_str(),"action_result":"unknown","in_flight_unknown":in_flight_unknown,"recovery":"core.screenshot"}),
         )
     }
 
@@ -2004,6 +2306,7 @@ impl CoreService {
                 !i.run_finish_pending && i.current_run.is_none()
             });
         };
+        self.write_executor.request_stop_barrier();
         control.request_stop();
         if let Some(surface) = surface {
             surface.cancel_inflight();
@@ -2053,6 +2356,7 @@ impl CoreService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_run(
         self: Arc<Self>,
         entry: TaskEntry,
@@ -2060,6 +2364,10 @@ impl CoreService {
         run_id: String,
         control: Arc<RunControl>,
         actor: String,
+        actor_kind: String,
+        lease_holder: String,
+        lease_epoch: u64,
+        run_barrier: u64,
     ) {
         let ocr_cfg = self.config().ocr;
         let ocr_engine = match self.vision.ensure_ocr(&ocr_cfg) {
@@ -2079,10 +2387,16 @@ impl CoreService {
             inner: surface.clone(),
             artifacts: self.artifacts.clone(),
             policy: self.policy.clone(),
+            executor: self.write_executor.clone(),
             run_id: run_id.clone(),
             task_id: entry.task_id,
             task_type: entry.task_type.clone(),
             actor,
+            actor_kind,
+            lease_holder,
+            lease_epoch,
+            run_barrier,
+            action_seq: AtomicU64::new(0),
         };
         let cancel = control.cancel.clone();
         let core_b = self.clone();

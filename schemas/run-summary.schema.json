@@ -3,6 +3,13 @@
   "definitions": {
     "ActionRecord": {
       "properties": {
+        "dispatch_status": {
+          "description": "Structured dispatch outcome (`accepted` / `failed` / `unknown`), when an input action went through the Surface dispatcher.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "elapsed_ms": {
           "format": "double",
           "type": "number"

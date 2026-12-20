@@ -77,6 +77,7 @@
 | `Award` 垂直切片 | Win11 PASS：CLI 43 条 trace + GUI 勾选/运行/停止 | [`m2-award-slice.md`](docs/acceptance/m2-award-slice.md) |
 | 任务矩阵与 `unsupported` 语义 | 静态矩阵与 `task.append` / `task.catalog` 行为由测试核对；`Fight/Recruit/Infrast/Mall` 显式 `unsupported` | [`m2-matrix.md`](docs/acceptance/m2-matrix.md)、[`m2-coverage.md`](docs/acceptance/m2-coverage.md) |
 | 控制权 / 租约 | 真机 PASS：`epoch` 递增、`command_id` 重试同 task、重启后旧租约证明被拒（`pending_after_old_proof=0`）、GUI 重开接回既有租约、GUI 关闭任务不中断 | `m1-a4-report.md`、`m1-b-report.md`、[`m1-b-suite-b.md`](docs/acceptance/m1-b-suite-b.md) |
+| P0-SEC 写一致性 / CoopGrant | 离线 170 tests + Win11 真机 PASS：人类 lease 拒 AI 直写、CoopGrant 短 TTL 单次安全空白区真实下发且真实鼠标不动、幂等/预算/硬红线/停止屏障/旧 epoch 拒绝/kill switch/ADB 断线重连回归 | [`p0-write-consistency.md`](docs/acceptance/p0-write-consistency.md) |
 | `observe.screenshot`（只读截图） | 真机 PASS：只读可用、2s 限流（`observe_rate_limited`）、任务运行时由任务持有（`observe_capture_owned_by_task`） | `docs/adr/ADR-002`、`docs/mcp.md` |
 | MCP 只读模式 | 真机 PASS：9 个只读工具可用，写工具 `tool_not_enabled` | [`docs/mcp.md`](docs/mcp.md) |
 | MCP 受控写 / 直写两钥匙 | 真机 PASS：单边开启被拒、两把钥匙齐开才生效、消耗型动作仍 `consuming_action_disabled`、越界点被拒（`point_out_of_bounds`） | 同上，`docs/adr/ADR-003` |

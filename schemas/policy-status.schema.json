@@ -164,6 +164,13 @@
         "actor": {
           "type": "string"
         },
+        "actor_kind": {
+          "description": "Audit context for P0 write-consistency (optional for backward compatibility).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "capability": {
           "type": "string"
         },
@@ -180,6 +187,14 @@
         "decision": {
           "type": "string"
         },
+        "epoch": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "grant_id": {
           "type": [
             "string",
@@ -191,8 +206,22 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "lease_holder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "policy_id": {
           "type": "string"
+        },
+        "policy_version": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "reason": {
           "type": "string"
@@ -243,6 +272,14 @@
         },
         "ts": {
           "type": "string"
+        },
+        "used_count": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -370,6 +407,13 @@
     },
     "persistent_retained": {
       "type": "boolean"
+    },
+    "policy_version": {
+      "default": 0,
+      "description": "Monotonic policy generation; incremented on grant/revoke/kill-switch.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
     },
     "recent_audit": {
       "items": {

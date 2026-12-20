@@ -1,5 +1,16 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "FrameTimebase": {
+      "description": "Timebase of frame timestamps. `monotonic` is the default for local surfaces; future video or cloud surfaces may report media timestamps (`media_pts_ns`).",
+      "enum": [
+        "monotonic",
+        "media_pts",
+        "wall_clock"
+      ],
+      "type": "string"
+    }
+  },
   "description": "Public reference returned by `core.screenshot`, `frame.get` and stored in frame metadata.",
   "properties": {
     "bytes_base64": {
@@ -26,13 +37,42 @@
         "null"
       ]
     },
+    "dpi_scale": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
     "frame_id": {
       "type": "string"
+    },
+    "frame_index": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "health_flags": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "height": {
       "format": "uint32",
       "minimum": 0.0,
       "type": "integer"
+    },
+    "media_pts_ns": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
     },
     "metadata_path": {
       "description": "Sidecar metadata JSON absolute path (`<frame_id>.json`).",
@@ -65,6 +105,15 @@
     "source_frame_id": {
       "description": "Original frame id this image was derived from (equals `frame_id` for originals).",
       "type": "string"
+    },
+    "timebase": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/FrameTimebase"
+        }
+      ],
+      "default": "monotonic",
+      "description": "Optional surface timebase (default `monotonic`; old metadata deserializes without it)."
     },
     "width": {
       "format": "uint32",

@@ -34,9 +34,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::surface::{
-    FrameSource, FrameSourceHealth, InputSink, RuntimeProvider, Supervisor, SupervisorReport,
-    SurfaceAvailability, SurfaceCapabilities, SurfaceGeometry, SurfaceInfo, SurfaceLifecycle,
-    SurfaceOpenRequest, SurfaceSession, SurfaceTarget, WindowState, FRAME_STALL_THRESHOLD,
+    FrameSource, FrameSourceHealth, InputDispatchResult, InputSink, RuntimeProvider, Supervisor,
+    SupervisorReport, SurfaceAvailability, SurfaceCapabilities, SurfaceGeometry, SurfaceInfo,
+    SurfaceLifecycle, SurfaceOpenRequest, SurfaceSession, SurfaceTarget, WindowState,
+    FRAME_STALL_THRESHOLD,
 };
 use crate::Controller;
 
@@ -551,16 +552,30 @@ impl AdbController {
         (w.max(1) as i64, h.max(1) as i64)
     }
 
+    /// Validate and round touch coordinates in surface pixel space. Out-of-bounds points are
+    /// rejected explicitly (no silent clamping).
     fn clamp_point(&self, x: f64, y: f64) -> Result<(i64, i64), MaaError> {
         if !x.is_finite() || !y.is_finite() {
             return Err(MaaError::new(
                 MaaCode::InvalidParams,
                 format!("touch coordinates must be finite, got ({x}, {y})"),
-            ));
+            )
+            .context(json!({"reason_code": "point_not_finite"})));
         }
         let (w, h) = self.screen_bounds();
-        let cx = (x.round() as i64).clamp(0, w - 1);
-        let cy = (y.round() as i64).clamp(0, h - 1);
+        let cx = x.round() as i64;
+        let cy = y.round() as i64;
+        if cx < 0 || cy < 0 || cx >= w || cy >= h {
+            return Err(MaaError::new(
+                MaaCode::InvalidParams,
+                format!("touch point ({x}, {y}) is outside the surface {w}x{h}"),
+            )
+            .context(json!({
+                "reason_code": "point_out_of_bounds",
+                "point": [x, y],
+                "surface": [w, h],
+            })));
+        }
         Ok((cx, cy))
     }
 
@@ -583,7 +598,9 @@ impl AdbController {
         let (w, h, rgba) = decode_screenshot(&out.stdout, self.config.expected_size)?;
         let seq = self.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        Ok(Frame::new(format!("adb-{seq}"), w, h, rgba).with_timestamp(ts))
+        Ok(Frame::new(format!("adb-{seq}"), w, h, rgba)
+            .with_timestamp(ts)
+            .with_frame_index(seq))
     }
 
     /// Initialize touch backend lazily (queries ABI, pushes binaries, falls back to adb input).
@@ -844,6 +861,19 @@ impl InputSink for AdbInputSink {
 
     fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
         self.inner.swipe_input(from, to, duration_ms)
+    }
+
+    fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
+        InputDispatchResult::from_legacy(self.inner.tap(x, y))
+    }
+
+    fn dispatch_swipe(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        InputDispatchResult::from_legacy(self.inner.swipe_input(from, to, duration_ms))
     }
 }
 

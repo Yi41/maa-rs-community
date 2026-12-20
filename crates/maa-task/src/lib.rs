@@ -529,6 +529,7 @@ fn execute_action_resolved(
         ok: false,
         error: None,
         elapsed_ms: 0.0,
+        dispatch_status: None,
     };
     let mut failure: Option<(String, MaaCode)> = None;
 
@@ -551,13 +552,7 @@ fn execute_action_resolved(
                 rec.params["rectMove"] = json!(task.rect_move);
             }
             rec.point = Some([x, y]);
-            match ctx.surface.tap(x, y) {
-                Ok(()) => rec.ok = true,
-                Err(e) => {
-                    rec.error = Some(e.message);
-                    failure = Some(("action_failed".to_string(), MaaCode::DeviceError));
-                }
-            }
+            apply_dispatch(&mut rec, &mut failure, ctx.surface.dispatch_tap(x, y));
         }
         "ClickRect" => {
             if let Some(specific) = task.specific_rect {
@@ -566,13 +561,7 @@ fn execute_action_resolved(
                 rec.params =
                     json!({"target": "specificRect", "rect": target.to_array(), "frame": [fw, fh]});
                 rec.point = Some([x, y]);
-                match ctx.surface.tap(x, y) {
-                    Ok(()) => rec.ok = true,
-                    Err(e) => {
-                        rec.error = Some(e.message);
-                        failure = Some(("action_failed".to_string(), MaaCode::DeviceError));
-                    }
-                }
+                apply_dispatch(&mut rec, &mut failure, ctx.surface.dispatch_tap(x, y));
             } else {
                 rec.error = Some("ClickRect requires `specificRect`".to_string());
                 failure = Some(("action_failed".to_string(), MaaCode::InvalidParams));
@@ -609,13 +598,11 @@ fn execute_action_resolved(
                     "frame": [fw, fh],
                 });
                 rec.point = Some([from.0, from.1]);
-                match ctx.surface.swipe(from, to, duration) {
-                    Ok(()) => rec.ok = true,
-                    Err(e) => {
-                        rec.error = Some(e.message);
-                        failure = Some(("action_failed".to_string(), MaaCode::DeviceError));
-                    }
-                }
+                apply_dispatch(
+                    &mut rec,
+                    &mut failure,
+                    ctx.surface.dispatch_swipe(from, to, duration),
+                );
             } else {
                 rec.error =
                     Some("Swipe requires `specificRect` (start) and `rectMove` (end)".to_string());
@@ -641,6 +628,44 @@ fn execute_action_resolved(
     ActionOutcome {
         record: rec,
         failure,
+    }
+}
+
+/// Map a structured surface dispatch result onto an `ActionRecord`. `Unknown` is never
+/// reported as success: the action failed with dispatch_status=unknown and must be verified
+/// by a fresh observation.
+fn apply_dispatch(
+    rec: &mut ActionRecord,
+    failure: &mut Option<(String, MaaCode)>,
+    result: maa_controller::InputDispatchResult,
+) {
+    use maa_controller::InputDispatchStatus;
+    match result.status {
+        InputDispatchStatus::Accepted => {
+            rec.ok = true;
+            rec.dispatch_status = Some("accepted".to_string());
+        }
+        InputDispatchStatus::Unknown => {
+            rec.ok = false;
+            rec.dispatch_status = Some("unknown".to_string());
+            rec.error = Some(format!(
+                "action_outcome_unknown: {}",
+                result
+                    .detail
+                    .unwrap_or_else(|| "dispatch outcome unknown".into())
+            ));
+            *failure = Some(("action_outcome_unknown".to_string(), MaaCode::DeviceError));
+        }
+        _ => {
+            rec.ok = false;
+            rec.dispatch_status = Some("failed".to_string());
+            rec.error = Some(
+                result
+                    .detail
+                    .unwrap_or_else(|| "input dispatch failed".into()),
+            );
+            *failure = Some(("action_failed".to_string(), MaaCode::DeviceError));
+        }
     }
 }
 

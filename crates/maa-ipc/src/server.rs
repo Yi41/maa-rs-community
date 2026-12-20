@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use maa_core::{level_rank, CoreService};
 use maa_types::event::{EventEnvelope, EventKind, LogRecord};
+use maa_types::policy::{GrantRequest, PolicyRequest};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
@@ -135,17 +136,25 @@ fn catalog() -> Value {
         .get("task-params.schema.json")
         .cloned()
         .unwrap_or(Value::Null);
+    let startup = maa_types::task::task_policy_metadata("StartUp").unwrap();
+    let award = maa_types::task::task_policy_metadata("Award").unwrap();
     json!([
         {
             "type": "StartUp",
             "display_name": "开始唤醒 / StartUp",
             "implemented": true,
+            "policy_capability": startup.capability,
+            "consuming": startup.consuming,
+            "irreversible": startup.irreversible,
             "params_schema": params_schema,
         },
         {
             "type": "Award",
             "display_name": "任务奖励 / Award（M2 垂直切片，不消耗理智）",
             "implemented": true,
+            "policy_capability": award.capability,
+            "consuming": award.consuming,
+            "irreversible": award.irreversible,
             "params_schema": {
                 "type": "object",
                 "properties": {},
@@ -202,7 +211,10 @@ fn discover_doc(core: &CoreService) -> Value {
          "params": {"type":"object","required":["x1","y1","x2","y2"],"properties":{"x1":{"type":"integer"},"y1":{"type":"integer"},"x2":{"type":"integer"},"y2":{"type":"integer"},"duration_ms":{"type":"integer","minimum":1}}}},
         {"name": "observe.screenshot", "introduced": "M2-UX", "read_only": true, "description": "只读诊断抓帧：无需租约，不点击/不滑动/不改队列，失败不改变 core 状态；运行中拒绝（请用 trace 帧 + frame.get）；全局限流 2000 ms，超限返回 Busy + context.reason_code=observe_rate_limited/retry_after_ms",
          "params": {"type":"object","properties":{},"additionalProperties":false},
-         "result": {"$ref":"frame-info.schema.json"}}
+         "result": {"$ref":"frame-info.schema.json"}},
+        {"name":"policy.status","introduced":"P0-A","read_only":true,"description":"Capability modes, auto_allow grants, remaining budgets and recent redacted audit"},
+        {"name":"policy.grant","introduced":"P0-A","needs_lease":true,"human_only":true,"description":"Create bounded auto_allow grant: capability/subject/scope/budget/conditions/ttl/run_id; AI cannot self-elevate"},
+        {"name":"policy.revoke","introduced":"P0-A","needs_lease":true,"human_only":true,"description":"Immediately revoke grant by id"}
     ]);
     if let (Some(list), Value::Array(more)) = (methods.as_array_mut(), extra) {
         list.extend(more);
@@ -239,6 +251,8 @@ pub const WRITES: &[&str] = &[
     "task.stop",
     "input.tap",
     "input.swipe",
+    "policy.grant",
+    "policy.revoke",
 ];
 fn denied(code: &str) -> RpcError {
     RpcError::new(-32001, code)
@@ -304,7 +318,12 @@ fn execute(
             session.shutdown_requested = true;
             Ok(json!({"ok": true}))
         }
-        "core.status" => Ok(serde_json::to_value(core.status()).unwrap_or(Value::Null)),
+        "core.status" => {
+            let mut status = serde_json::to_value(core.status()).unwrap_or(Value::Null);
+            status["policy"] =
+                serde_json::to_value(core.policy().status(20)).unwrap_or(Value::Null);
+            Ok(status)
+        }
         "resource.info" => Ok(core.resource_info()),
         "resource.validate" => {
             let m = parse_params_obj(&params)?;
@@ -384,7 +403,15 @@ fn execute(
             Ok(serde_json::to_value(entry).unwrap_or(Value::Null))
         }
         "task.list" => Ok(serde_json::to_value(core.task_list()).unwrap_or(Value::Null)),
-        "task.start" => core.task_start().map_err(|e| maa_error_to_rpc(&e)),
+        "task.start" => {
+            let actor = core
+                .control_status()
+                .ok()
+                .and_then(|c| c["owner"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "client".into());
+            core.task_start_with_actor(&actor)
+                .map_err(|e| maa_error_to_rpc(&e))
+        }
         "task.pause" => core.task_pause().map_err(|e| maa_error_to_rpc(&e)),
         "task.resume" => core.task_resume().map_err(|e| maa_error_to_rpc(&e)),
         "task.stop" => core.task_stop().map_err(|e| maa_error_to_rpc(&e)),
@@ -421,10 +448,51 @@ fn execute(
                 .map_err(|e| maa_error_to_rpc(&e))
         }
         "observe.screenshot" => {
+            core.policy()
+                .enforce(&PolicyRequest {
+                    capability: "capture".into(),
+                    actor: "read_client".into(),
+                    source: "observe_screenshot".into(),
+                    ..PolicyRequest::default()
+                })
+                .map_err(|e| maa_error_to_rpc(&e))?;
             let info = core
                 .observe_screenshot()
                 .map_err(|e| maa_error_to_rpc(&e))?;
             Ok(serde_json::to_value(info).unwrap_or(Value::Null))
+        }
+        "policy.status" => {
+            let m = parse_params_obj(&params)?;
+            let limit = opt_u64(&m, "audit_limit")?.unwrap_or(50) as usize;
+            Ok(serde_json::to_value(core.policy().status(limit)).unwrap_or(Value::Null))
+        }
+        "policy.grant" => {
+            let request: GrantRequest = serde_json::from_value(params)
+                .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid grant: {e}")))?;
+            let active = core.status().current_run.map(|r| r.run_id);
+            let owner = core
+                .control_status()
+                .ok()
+                .and_then(|c| c["owner"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "human".into());
+            let grant = core
+                .policy()
+                .grant(request, &owner, active.as_deref())
+                .map_err(|e| maa_error_to_rpc(&e))?;
+            Ok(serde_json::to_value(grant).unwrap_or(Value::Null))
+        }
+        "policy.revoke" => {
+            let m = parse_params_obj(&params)?;
+            let id = opt_str(&m, "grant_id")?
+                .ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing grant_id"))?;
+            let owner = core
+                .control_status()
+                .ok()
+                .and_then(|c| c["owner"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "human".into());
+            core.policy()
+                .revoke(id, &owner)
+                .map_err(|e| maa_error_to_rpc(&e))
         }
         "frame.get" => {
             let m = parse_params_obj(&params)?;

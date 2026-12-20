@@ -249,6 +249,17 @@ fn a2_rpc_surface_end_to_end() {
     let err = parse(&handle_json(&core, &mut sess, &req)[0]);
     assert_eq!(err["error"]["data"]["maa_code"], "NotFound");
 
+    // New policy: a human GUI/CLI lease explicitly grants two config writes.
+    rpc(
+        &core,
+        &mut sess,
+        160,
+        "policy.grant",
+        json!({
+            "capability":"config:write", "subject":"gui", "scope":"session",
+            "budget":{"count":2,"daily_limit":2}
+        }),
+    );
     // config.patch accepted + rejected
     let cfg = rpc(
         &core,
@@ -471,7 +482,7 @@ fn simultaneous_writer_gets_busy_without_queueing() {
     let (core, _res, _state) = fixture_core();
     bootstrap(&core);
     let p = json!({"epoch":1,"command_id":"once","lease_id":"test-lease"});
-    core.admit("task.append", &json!({}), &p, || {
+    core.admit("task.append", &json!({"type":"StartUp"}), &p, || {
         std::thread::scope(|s| {
             s.spawn(|| {
                 assert_eq!(

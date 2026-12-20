@@ -1,0 +1,404 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AutoGrant": {
+      "properties": {
+        "authorized_by": {
+          "type": "string"
+        },
+        "budget": {
+          "$ref": "#/definitions/PolicyBudget"
+        },
+        "capability": {
+          "type": "string"
+        },
+        "conditions": {
+          "$ref": "#/definitions/GrantConditions"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "daily_used": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "effect": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/GrantEffect"
+            }
+          ],
+          "default": "auto_allow"
+        },
+        "expires_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "last_used_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "revoked": {
+          "default": false,
+          "type": "boolean"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/definitions/GrantScope"
+        },
+        "source": {
+          "type": "string"
+        },
+        "subject": {
+          "description": "`human`, `ai`, `client`, `automation`, or `any`.",
+          "type": "string"
+        },
+        "used_cost_units": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "used_count": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "authorized_by",
+        "budget",
+        "capability",
+        "conditions",
+        "created_at",
+        "id",
+        "reason",
+        "scope",
+        "source",
+        "subject"
+      ],
+      "type": "object"
+    },
+    "GrantConditions": {
+      "properties": {
+        "allowed_hours_utc": {
+          "default": null,
+          "description": "Inclusive UTC hour range, e.g. [8, 23]. [23, 6] wraps midnight.",
+          "items": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "allowed_interfaces": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allowed_task_types": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "min_resources": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "default": {},
+          "description": "Compared only with deterministic observations supplied by the task/engine. Missing observations fail closed; caller-provided guesses are not treated as evidence.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "GrantEffect": {
+      "enum": [
+        "auto_allow",
+        "auto_deny"
+      ],
+      "type": "string"
+    },
+    "GrantScope": {
+      "enum": [
+        "once",
+        "this_run",
+        "session",
+        "time_window",
+        "persistent"
+      ],
+      "type": "string"
+    },
+    "PolicyAudit": {
+      "properties": {
+        "actor": {
+          "type": "string"
+        },
+        "capability": {
+          "type": "string"
+        },
+        "command_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cost_units": {
+          "format": "double",
+          "type": "number"
+        },
+        "decision": {
+          "type": "string"
+        },
+        "grant_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "policy_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": "string"
+        },
+        "remaining": {
+          "$ref": "#/definitions/PolicyRemaining"
+        },
+        "resource_kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GrantScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "task_id": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "task_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ts": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "actor",
+        "capability",
+        "cost_units",
+        "decision",
+        "id",
+        "policy_id",
+        "reason",
+        "reason_code",
+        "remaining",
+        "source",
+        "ts"
+      ],
+      "type": "object"
+    },
+    "PolicyBudget": {
+      "properties": {
+        "cooldown_ms": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost_units": {
+          "default": null,
+          "description": "Generic resource budget; `resource_kind` optionally labels sanity/orundum/etc.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "count": {
+          "default": 1,
+          "description": "Maximum admitted actions. A once grant is always capped at one.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "daily_limit": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "resource_kind": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PolicyMode": {
+      "enum": [
+        "deny",
+        "ask",
+        "auto_allow",
+        "auto_deny"
+      ],
+      "type": "string"
+    },
+    "PolicyRemaining": {
+      "properties": {
+        "cost_units": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "count": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "daily_count": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "properties": {
+    "capabilities": {
+      "additionalProperties": {
+        "$ref": "#/definitions/PolicyMode"
+      },
+      "type": "object"
+    },
+    "grants": {
+      "items": {
+        "$ref": "#/definitions/AutoGrant"
+      },
+      "type": "array"
+    },
+    "max_grants": {
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "persistent_file": {
+      "type": "string"
+    },
+    "persistent_retained": {
+      "type": "boolean"
+    },
+    "recent_audit": {
+      "items": {
+        "$ref": "#/definitions/PolicyAudit"
+      },
+      "type": "array"
+    },
+    "remaining": {
+      "additionalProperties": {
+        "$ref": "#/definitions/PolicyRemaining"
+      },
+      "type": "object"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "capabilities",
+    "grants",
+    "max_grants",
+    "persistent_file",
+    "persistent_retained",
+    "recent_audit",
+    "remaining",
+    "schema_version"
+  ],
+  "title": "PolicyStatus",
+  "type": "object"
+}

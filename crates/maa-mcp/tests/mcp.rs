@@ -285,8 +285,10 @@ fn direct_write_needs_both_keys() {
     let st = ok(&s, "maa_status", json!({}));
     assert_eq!(st["mcp"]["direct_write_active"], false);
 
-    // Both enabled.
+    // Both enabled; a human explicitly pre-approves two bounded direct-input actions.
     let (core, ctrl, _t2) = connected(true, false);
+    human_allow_ai(&core, "input:tap", 4);
+    human_allow_ai(&core, "input:swipe", 2);
     let s = gateway(&core, direct_policy(), Some(AI_KEY));
     init(&s);
     let r = ok(&s, "maa_tap", json!({"x": 100, "y": 200}));
@@ -345,6 +347,7 @@ fn config_patch_is_a_separate_switch() {
         "write_denied"
     );
     let (core, _c, _t2) = connected(false, true);
+    human_allow_ai(&core, "config:write", 2);
     let s = gateway(
         &core,
         Policy {
@@ -366,6 +369,7 @@ fn config_patch_is_a_separate_switch() {
 #[test]
 fn kill_switch_stops_everything_and_cannot_be_undone_by_the_model() {
     let (core, ctrl, _t) = connected(true, false);
+    human_allow_ai(&core, "input:tap", 2);
     let s = gateway(&core, direct_policy(), Some(AI_KEY));
     init(&s);
     ok(&s, "maa_tap", json!({"x": 1, "y": 1}));

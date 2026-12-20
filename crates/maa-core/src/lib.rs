@@ -7,6 +7,7 @@
 mod artifacts;
 mod control;
 mod diagnosis;
+pub mod policy;
 
 pub use control::{AI_BASE_ALLOWLIST, DIRECT_INPUT_METHODS};
 
@@ -24,6 +25,7 @@ use maa_types::config::CoreConfig;
 use maa_types::error::{MaaCode, MaaError, MaaErrorData};
 use maa_types::event::{EventEnvelope, EventKind, LogRecord};
 use maa_types::frame::{Frame, FrameInfo};
+use maa_types::policy::PolicyRequest;
 use maa_types::redact::{redact_text, redact_value};
 use maa_types::status::{
     ConnectionStatus, CoreState, CurrentRun, DeviceInfo, StatusSnapshot, TaskEntry,
@@ -161,7 +163,36 @@ struct RecordingController {
     cancel: Arc<AtomicBool>,
     inner: Arc<dyn Controller>,
     artifacts: Arc<ArtifactStore>,
+    policy: Arc<policy::PolicyStore>,
     run_id: String,
+    task_id: i32,
+    task_type: String,
+    actor: String,
+}
+
+impl RecordingController {
+    fn authorize(&self, capability: &str) -> Result<(), MaaError> {
+        let capability = if matches!(capability, "input:tap" | "input:swipe")
+            && maa_types::task::task_capability(&self.task_type) == "task:consuming"
+        {
+            "task:consuming"
+        } else {
+            capability
+        };
+        self.policy
+            .enforce(&PolicyRequest {
+                capability: capability.into(),
+                actor: self.actor.clone(),
+                source: "task_engine".into(),
+                run_id: Some(self.run_id.clone()),
+                task_id: Some(self.task_id),
+                task_type: Some(self.task_type.clone()),
+                interface: None,
+                cost_units: 0.0,
+                ..PolicyRequest::default()
+            })
+            .map(|_| ())
+    }
 }
 
 impl Controller for RecordingController {
@@ -170,6 +201,15 @@ impl Controller for RecordingController {
     }
 
     fn capture(&self) -> Result<Frame, MaaError> {
+        self.policy.enforce(&PolicyRequest {
+            capability: "capture".into(),
+            actor: self.actor.clone(),
+            source: "task_engine".into(),
+            run_id: Some(self.run_id.clone()),
+            task_id: Some(self.task_id),
+            task_type: Some(self.task_type.clone()),
+            ..PolicyRequest::default()
+        })?;
         let started = Instant::now();
         let mut frame = self.inner.capture()?;
         let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -185,6 +225,7 @@ impl Controller for RecordingController {
                 "cancelled before click",
             ));
         }
+        self.authorize("input:tap")?;
         self.inner.click(x, y)
     }
 
@@ -195,6 +236,7 @@ impl Controller for RecordingController {
                 "cancelled before swipe",
             ));
         }
+        self.authorize("input:swipe")?;
         self.inner.swipe(from, to, duration_ms)
     }
 
@@ -224,6 +266,7 @@ pub struct CoreService {
     lock: Option<ResourceLock>,
     config: Mutex<CoreConfig>,
     artifacts: Arc<ArtifactStore>,
+    policy: Arc<policy::PolicyStore>,
     vision: Arc<VisionRuntime>,
     injected_controller: Option<Arc<dyn Controller>>,
 }
@@ -286,6 +329,7 @@ impl CoreService {
         let started_at = now_ts();
         let state_dir = resolve_state_dir(&config);
         let artifacts = Arc::new(ArtifactStore::new(&state_dir));
+        let policy = Arc::new(policy::PolicyStore::load(&state_dir, true));
         let vision = Arc::new(VisionRuntime::new(&resources));
         let preload = config.ocr.preload;
         let ocr_cfg = config.ocr.clone();
@@ -323,6 +367,7 @@ impl CoreService {
             lock,
             config: Mutex::new(config),
             artifacts,
+            policy,
             vision,
             injected_controller,
         });
@@ -395,6 +440,10 @@ impl CoreService {
 
     pub fn state_dir(&self) -> PathBuf {
         self.artifacts.state_dir().to_path_buf()
+    }
+
+    pub fn policy(&self) -> &policy::PolicyStore {
+        &self.policy
     }
 
     pub fn resources(&self) -> &ResourceSet {
@@ -1647,6 +1696,10 @@ impl CoreService {
     }
 
     pub fn task_start(self: &Arc<Self>) -> Result<Value, MaaError> {
+        self.task_start_with_actor("human")
+    }
+
+    pub fn task_start_with_actor(self: &Arc<Self>, actor: &str) -> Result<Value, MaaError> {
         let _operation = self
             .operation
             .try_lock()
@@ -1765,10 +1818,17 @@ impl CoreService {
         let run_id_thread = run_id.clone();
         let entry_thread = entry.clone();
         let control_thread = control.clone();
+        let actor = actor.to_string();
         let spawned = std::thread::Builder::new()
             .name(format!("maa-run-{run_id}"))
             .spawn(move || {
-                core.execute_run(entry_thread, controller, run_id_thread, control_thread);
+                core.execute_run(
+                    entry_thread,
+                    controller,
+                    run_id_thread,
+                    control_thread,
+                    actor,
+                );
             });
         if let Err(e) = spawned {
             let err = MaaError::new(MaaCode::Internal, format!("cannot spawn run thread: {e}"));
@@ -1954,6 +2014,7 @@ impl CoreService {
         controller: Arc<dyn Controller>,
         run_id: String,
         control: Arc<RunControl>,
+        actor: String,
     ) {
         let ocr_cfg = self.config().ocr;
         let ocr_engine = match self.vision.ensure_ocr(&ocr_cfg) {
@@ -1972,7 +2033,11 @@ impl CoreService {
             cancel: control.cancel.clone(),
             inner: controller.clone(),
             artifacts: self.artifacts.clone(),
+            policy: self.policy.clone(),
             run_id: run_id.clone(),
+            task_id: entry.task_id,
+            task_type: entry.task_type.clone(),
+            actor,
         };
         let cancel = control.cancel.clone();
         let core_b = self.clone();

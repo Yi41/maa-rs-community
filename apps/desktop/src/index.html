@@ -155,6 +155,14 @@
               <div class="kv"><span>trace_dir</span><span id="cfg-trace-dir">—</span></div>
             </fieldset>
           </details>
+
+          <details class="card fold" id="policy-panel">
+            <summary><h2>策略与自动授权</h2><span id="policy-summary" class="muted small">默认安全</span></summary>
+            <label class="field"><span>能力 / 主体</span><div class="row"><select id="policy-capability"><option>input:tap</option><option>input:swipe</option><option>config:write</option><option>task:consuming</option><option>task:start</option></select><select id="policy-subject"><option value="gui">human/gui</option><option value="cli">human/cli</option><option value="ai">ai</option><option value="automation">automation</option><option value="any">any</option></select></div></label>
+            <div class="row"><select id="policy-scope" title="记住选择作用域"><option value="once">once</option><option value="this_run">this_run</option><option value="session" selected>session</option><option value="time_window">time_window</option><option value="persistent">persistent</option></select><input id="policy-count" type="number" min="1" max="100000" value="10" title="次数预算" style="width:82px"><input id="policy-ttl" type="number" min="1" max="604800" value="3600" title="time_window 秒数" style="width:92px"></div>
+            <div class="row"><button id="policy-grant">按范围自动允许</button><button id="policy-deny" class="danger">拒绝并记住</button></div>
+            <div class="hint small">超预算/条件回退 ask；持久授权可撤销；kill switch 永远优先。</div><div id="policy-grants" class="hint small"></div><div id="policy-audit" class="hint small"></div>
+          </details>
         </div>
       </aside>
 

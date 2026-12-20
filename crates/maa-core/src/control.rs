@@ -114,6 +114,7 @@ impl CoreService {
             g.cache.clear();
         }
         drop(g);
+        self.policy.on_kill_switch();
         self.push_log(
             "warn",
             "maa-core",
@@ -187,8 +188,24 @@ impl CoreService {
             return Err("stale_or_missing_lease");
         }
         let direct = DIRECT_INPUT_METHODS.contains(&method);
+        if g.killed && g.owner == "ai" {
+            return Err("kill_switch_engaged");
+        }
         if direct && (!g.direct_input || g.killed) {
             return Err("direct_input_disabled");
+        }
+        let id = field(proof, "command_id")?;
+        let fingerprint = digest(&json!([method, params]).to_string());
+        // Idempotent replay must not consume policy budget a second time.
+        if let Some((fp, result)) = g.cache.get(id) {
+            return if fp == &fingerprint {
+                Ok(result.clone())
+            } else {
+                Err("command_id_conflict")
+            };
+        }
+        if matches!(method, "policy.grant" | "policy.revoke") && g.owner == "ai" {
+            return Err("write_denied");
         }
         if g.owner == "ai"
             && !(AI_BASE_ALLOWLIST.contains(&method)
@@ -197,14 +214,82 @@ impl CoreService {
         {
             return Err("write_denied");
         }
-        let id = field(proof, "command_id")?;
-        let fingerprint = digest(&json!([method, params]).to_string());
-        if let Some((fp, result)) = g.cache.get(id) {
-            return if fp == &fingerprint {
-                Ok(result.clone())
-            } else {
-                Err("command_id_conflict")
+        let unsupported_task = method == "task.append"
+            && maa_types::task::task_policy_metadata(
+                params.get("type").and_then(Value::as_str).unwrap_or(""),
+            )
+            .is_none();
+        if !matches!(method, "policy.grant" | "policy.revoke") && !unsupported_task {
+            let status = self.status();
+            let current = status.current_run;
+            let task_id = params
+                .get("task_id")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .or_else(|| current.as_ref().map(|r| r.task_id));
+            let queued_task_type = {
+                let inner = self.inner.lock().unwrap();
+                match method {
+                    "task.start" => inner
+                        .queue
+                        .iter()
+                        .find(|t| t.state == "pending")
+                        .map(|t| t.task_type.clone()),
+                    "task.update" | "task.remove" => inner
+                        .queue
+                        .iter()
+                        .find(|t| Some(t.task_id) == task_id)
+                        .map(|t| t.task_type.clone()),
+                    _ => None,
+                }
             };
+            let task_type = params
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(queued_task_type)
+                .or_else(|| current.as_ref().map(|r| r.task_type.clone()));
+            let capability = match method {
+                "input.tap" => "input:tap",
+                "input.swipe" => "input:swipe",
+                "config.patch" => "config:write",
+                "core.connect" => "device:connect",
+                "core.screenshot" => "capture",
+                "task.pause" => "task:pause",
+                "task.resume" => "task:resume",
+                "task.stop" | "core.disconnect" | "control.release" | "daemon.shutdown" => {
+                    "task:stop"
+                }
+                "task.append" | "task.update" | "task.remove" | "task.start" => {
+                    maa_types::task::task_capability(task_type.as_deref().unwrap_or(""))
+                }
+                _ => "task:start",
+            };
+            let decision = self.policy.authorize(&maa_types::policy::PolicyRequest {
+                capability: capability.into(),
+                actor: if g.owner.is_empty() {
+                    "client".into()
+                } else {
+                    g.owner.clone()
+                },
+                source: "json_rpc".into(),
+                run_id: current.as_ref().map(|r| r.run_id.clone()),
+                task_id,
+                task_type,
+                command_id: Some(id.to_string()),
+                interface: current.and_then(|r| r.node),
+                cost_units: 0.0,
+                ..maa_types::policy::PolicyRequest::default()
+            });
+            if !decision.allowed {
+                return Err(match decision.reason_code.as_str() {
+                    "policy_budget_exhausted" => "policy_budget_exhausted",
+                    "policy_condition_failed" => "policy_condition_failed",
+                    "policy_cooldown" => "policy_cooldown",
+                    "policy_denied" => "policy_denied",
+                    _ => "policy_approval_required",
+                });
+            }
         }
         if g.closed || self.is_shutdown_requested() {
             return Err("closed");

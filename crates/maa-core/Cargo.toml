@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 maa-types.workspace = true
+maa-schema.workspace = true
 maa-resource.workspace = true
 maa-controller.workspace = true
 maa-task.workspace = true

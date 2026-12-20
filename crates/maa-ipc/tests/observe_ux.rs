@@ -527,6 +527,19 @@ fn direct_input_needs_daemon_flag_even_for_humans() {
     assert!(ctrl.clicks().is_empty());
 
     let (core, ctrl, _r2, _s2) = ai_core(true, false);
+    let denied = dispatch(&core, &mut sess, "input.tap", json!({"x":10,"y":20,"_control":{"lease_id":"test-lease","epoch":1,"command_id":"policy-first"}})).0.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(denied).unwrap()["data"]["reason_code"],
+        "policy_approval_required"
+    );
+    assert!(ctrl.clicks().is_empty());
+    write(
+        &core,
+        &mut sess,
+        20,
+        "policy.grant",
+        json!({"capability":"input:tap","subject":"gui","scope":"once"}),
+    );
     let r = write(&core, &mut sess, 2, "input.tap", json!({"x": 10, "y": 20}));
     assert_eq!(r["verification"], "unknown");
     assert_eq!(ctrl.clicks(), vec![(10.0, 20.0)]);

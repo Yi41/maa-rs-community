@@ -57,6 +57,14 @@ pub fn generate_all() -> BTreeMap<String, Value> {
         "trace-query-result.schema.json".to_string(),
         serde_json::to_value(schemars::schema_for!(trace::TraceQueryResult)).unwrap(),
     );
+    out.insert(
+        "policy-status.schema.json".to_string(),
+        serde_json::to_value(schemars::schema_for!(maa_types::policy::PolicyStatus)).unwrap(),
+    );
+    out.insert(
+        "grant-request.schema.json".to_string(),
+        serde_json::to_value(schemars::schema_for!(maa_types::policy::GrantRequest)).unwrap(),
+    );
     out
 }
 

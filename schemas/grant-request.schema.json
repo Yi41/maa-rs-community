@@ -1,0 +1,187 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "GrantConditions": {
+      "properties": {
+        "allowed_hours_utc": {
+          "default": null,
+          "description": "Inclusive UTC hour range, e.g. [8, 23]. [23, 6] wraps midnight.",
+          "items": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "allowed_interfaces": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allowed_task_types": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "min_resources": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "default": {},
+          "description": "Compared only with deterministic observations supplied by the task/engine. Missing observations fail closed; caller-provided guesses are not treated as evidence.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "GrantEffect": {
+      "enum": [
+        "auto_allow",
+        "auto_deny"
+      ],
+      "type": "string"
+    },
+    "GrantScope": {
+      "enum": [
+        "once",
+        "this_run",
+        "session",
+        "time_window",
+        "persistent"
+      ],
+      "type": "string"
+    },
+    "PolicyBudget": {
+      "properties": {
+        "cooldown_ms": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost_units": {
+          "default": null,
+          "description": "Generic resource budget; `resource_kind` optionally labels sanity/orundum/etc.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "count": {
+          "default": 1,
+          "description": "Maximum admitted actions. A once grant is always capped at one.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "daily_limit": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "resource_kind": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "properties": {
+    "budget": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/PolicyBudget"
+        }
+      ],
+      "default": {
+        "cooldown_ms": null,
+        "cost_units": null,
+        "count": 1,
+        "daily_limit": null,
+        "resource_kind": null
+      }
+    },
+    "capability": {
+      "type": "string"
+    },
+    "conditions": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/GrantConditions"
+        }
+      ],
+      "default": {
+        "allowed_hours_utc": null,
+        "allowed_interfaces": [],
+        "allowed_task_types": [],
+        "min_resources": {}
+      }
+    },
+    "effect": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/GrantEffect"
+        }
+      ],
+      "default": "auto_allow"
+    },
+    "reason": {
+      "default": "explicit human approval",
+      "type": "string"
+    },
+    "run_id": {
+      "description": "Required for this_run when there is no active run.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "scope": {
+      "$ref": "#/definitions/GrantScope"
+    },
+    "subject": {
+      "default": "human",
+      "type": "string"
+    },
+    "ttl_seconds": {
+      "description": "Required for time_window, capped by the core policy engine.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "capability",
+    "scope"
+  ],
+  "title": "GrantRequest",
+  "type": "object"
+}

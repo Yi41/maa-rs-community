@@ -4,6 +4,48 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Explicit task safety metadata shared by RPC catalog and the policy kernel.
+/// Unknown/unregistered tasks fail closed as consuming; no heuristic name inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskPolicyMetadata {
+    pub task_type: &'static str,
+    pub capability: &'static str,
+    pub consuming: bool,
+    pub irreversible: bool,
+}
+
+pub const TASK_POLICY_METADATA: &[TaskPolicyMetadata] = &[
+    TaskPolicyMetadata {
+        task_type: "StartUp",
+        capability: "task:start",
+        consuming: false,
+        irreversible: false,
+    },
+    TaskPolicyMetadata {
+        task_type: "Award",
+        capability: "task:start",
+        consuming: false,
+        irreversible: false,
+    },
+    // Legacy API alias: task.append normalizes Mission to the Award implementation before execution.
+    TaskPolicyMetadata {
+        task_type: "Mission",
+        capability: "task:start",
+        consuming: false,
+        irreversible: false,
+    },
+];
+
+pub fn task_policy_metadata(task_type: &str) -> Option<&'static TaskPolicyMetadata> {
+    TASK_POLICY_METADATA
+        .iter()
+        .find(|m| m.task_type == task_type)
+}
+
+pub fn task_capability(task_type: &str) -> &'static str {
+    task_policy_metadata(task_type).map_or("task:consuming", |m| m.capability)
+}
+
 /// A JSON field that MAA allows to be either a single string or a list of strings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]

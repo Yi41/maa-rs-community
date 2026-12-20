@@ -36,6 +36,11 @@ const LABELS = {
   direct_input_owned_by_task: "运行中禁止直写",
   point_out_of_bounds: "坐标超出设备画面",
   policy_after_lease: "策略只能在 daemon 启动时设置",
+  policy_approval_required: "需要人工批准：可在策略区选择 once/this_run/session/time_window/persistent",
+  policy_budget_exhausted: "自动授权预算已用完，回退人工批准",
+  policy_condition_failed: "不满足自动授权条件，回退人工批准",
+  policy_cooldown: "自动授权冷却中",
+  policy_denied: "策略已拒绝（可能来自“拒绝并记住”）",
   // stages / verification
   verified: "已验证",
   unknown: "未验证（缺少后继帧证据）",
@@ -299,6 +304,7 @@ function renderCore() {
   }
   $("last-event").textContent = state.lastEvent ? `#${state.lastEvent.seq} ${state.lastEvent.kind}` : "—";
 
+  renderPolicy();
   renderError();
   updateButtons();
 }
@@ -405,6 +411,47 @@ function updateButtons() {
   $("btn-resume").disabled = !daemonOk || busy || st !== "paused";
   $("btn-stop").disabled = !daemonOk || busy || !["running", "paused"].includes(st);
   renderSettings();
+}
+
+// ------------------------------------------------------------------ policy / unattended automation
+function renderPolicy() {
+  const p = state.status?.policy;
+  if (!p) return;
+  const active = (p.grants || []).filter((g) => !g.revoked);
+  $("policy-summary").textContent = `${active.length} 项授权 · ${(p.recent_audit || []).length} 条审计`;
+  $("policy-grants").innerHTML = active.length
+    ? `<b>自动授权（剩余预算）</b><ul>${active.slice(0, 12).map((g) => {
+        const r = p.remaining?.[g.id] || {};
+        return `<li><span class="chip ${g.effect === "auto_deny" ? "err" : "ok"}">${esc(g.effect || "auto_allow")}</span> ${esc(g.capability)} · ${esc(g.subject)} · ${esc(g.scope)} · 剩余 ${esc(r.count ?? "—")} 次${r.cost_units != null ? ` / ${esc(r.cost_units)} cost` : ""} <button class="link" data-revoke="${esc(g.id)}">立即撤销</button><br><span class="muted">${esc(g.id)} · ${esc(g.reason || "")}</span></li>`;
+      }).join("")}</ul>`
+    : "当前无自动授权。默认：只读/安全任务有界自动；直写、config:write、消耗型动作需要批准。";
+  const audit = p.recent_audit || [];
+  $("policy-audit").innerHTML = audit.length
+    ? `<details><summary>最近放行 / 拒绝审计</summary><ul>${audit.slice(0, 8).map((a) => `<li>#${esc(a.id)} ${esc(a.ts)} · ${esc(a.actor)}/${esc(a.capability)} · <b>${esc(a.decision)}</b> · ${esc(a.reason_code)} · 剩余 ${esc(a.remaining?.count ?? "—")}<br><span class="muted">${esc(a.reason)} · run=${esc(a.run_id || "—")} task=${esc(a.task_id ?? "—")} command=${esc(a.command_id || "—")}</span></li>`).join("")}</ul></details>`
+    : "暂无策略审计";
+}
+
+async function grantPolicy(effect) {
+  if (!canWrite()) { toast("请先获取 GUI 控制权；AI 不能自行提权", "err"); return; }
+  const scope = $("policy-scope").value;
+  const current = state.status?.current_run;
+  if (scope === "this_run" && !current) { toast("this_run 需要活动 run", "err"); return; }
+  const request = {
+    capability: $("policy-capability").value,
+    subject: $("policy-subject").value,
+    scope,
+    effect,
+    budget: { count: Number($("policy-count").value), daily_limit: Number($("policy-count").value), cooldown_ms: 0 },
+    conditions: { allowed_task_types: current?.task_type ? [current.task_type] : [] },
+    reason: effect === "auto_deny" ? "human remembered denial" : "human remembered approval",
+    ttl_seconds: scope === "time_window" ? Number($("policy-ttl").value) : null,
+    run_id: scope === "this_run" ? current?.run_id : null,
+  };
+  try {
+    await rpc("policy.grant", request);
+    toast(effect === "auto_deny" ? "已记住拒绝，可立即撤销" : "已按作用域和预算自动放行", "ok");
+    await pollCoreNow();
+  } catch (e) { toast(`授权失败：${errText(e)}`, "err"); }
 }
 
 // ------------------------------------------------------------------ diagnosis
@@ -1370,6 +1417,14 @@ function bindEvents() {
     renderSettings();
   });
   $("btn-config-save").addEventListener("click", () => saveConfig());
+  $("policy-grant").addEventListener("click", () => grantPolicy("auto_allow"));
+  $("policy-deny").addEventListener("click", () => grantPolicy("auto_deny"));
+  $("policy-grants").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-revoke]");
+    if (!b) return;
+    try { await rpc("policy.revoke", { grant_id: b.dataset.revoke }); toast("授权已撤销并立即生效", "ok"); await pollCoreNow(); }
+    catch (err) { toast(`撤销失败：${errText(err)}`, "err"); }
+  });
 
   $("task-queue").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-remove]");

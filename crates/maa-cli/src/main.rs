@@ -126,6 +126,11 @@ enum Cmd {
         #[arg(long)]
         timeout_secs: Option<u64>,
     },
+    /// Policy/Capability grants, budgets and audit
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
     /// Config queries / runtime patch
     Config {
         #[command(subcommand)]
@@ -215,6 +220,19 @@ enum TraceCmd {
         since_seq: Option<u64>,
         #[arg(long)]
         limit: Option<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PolicyCmd {
+    Status,
+    /// JSON GrantRequest: capability/subject/scope/effect/budget/conditions/ttl_seconds/run_id
+    Grant {
+        #[arg(default_value = "{}")]
+        request: String,
+    },
+    Revoke {
+        grant_id: String,
     },
 }
 
@@ -452,6 +470,11 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
             }
             call("events.subscribe", params)
         }
+        Cmd::Policy { cmd } => match cmd {
+            PolicyCmd::Status => call("policy.status", json!({})),
+            PolicyCmd::Grant { request } => call("policy.grant", parse_json_arg(request)?),
+            PolicyCmd::Revoke { grant_id } => call("policy.revoke", json!({"grant_id": grant_id})),
+        },
         Cmd::Config { cmd } => match cmd {
             ConfigCmd::Get => call("config.get", json!({})),
             ConfigCmd::Patch { patch } => {

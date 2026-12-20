@@ -176,6 +176,31 @@ pub fn connected(
     (core, ctrl, vec![res, state])
 }
 
+/// Human pre-approves one bounded AI capability for the gateway success-path tests.
+/// Policy still requires explicit human grants for direct input and config:write.
+pub fn human_allow_ai(core: &CoreService, capability: &str, count: u64) {
+    use maa_types::policy::{GrantConditions, GrantRequest, GrantScope, PolicyBudget};
+    core.policy()
+        .grant(
+            GrantRequest {
+                capability: capability.into(),
+                subject: "ai".into(),
+                scope: GrantScope::Session,
+                budget: PolicyBudget {
+                    count: Some(count),
+                    daily_limit: Some(count),
+                    ..PolicyBudget::default()
+                },
+                conditions: GrantConditions::default(),
+                reason: "test human bounded approval".into(),
+                ..GrantRequest::default()
+            },
+            "human",
+            None,
+        )
+        .unwrap();
+}
+
 pub fn wait_idle(core: &CoreService) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {

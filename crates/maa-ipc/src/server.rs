@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use maa_core::{level_rank, CoreService};
+use maa_types::automation::AutomationConfig;
 use maa_types::event::{EventEnvelope, EventKind, LogRecord};
 use maa_types::policy::{GrantRequest, PolicyRequest};
 use serde_json::{json, Value};
@@ -215,7 +216,9 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name":"policy.status","introduced":"P0-A","read_only":true,"description":"Capability modes, auto_allow grants, remaining budgets and recent redacted audit"},
         {"name":"policy.grant","introduced":"P0-A","needs_lease":true,"human_only":true,"description":"Create bounded auto_allow grant: capability/subject/scope/budget/conditions/ttl/run_id; AI cannot self-elevate"},
         {"name":"policy.revoke","introduced":"P0-A","needs_lease":true,"human_only":true,"description":"Immediately revoke grant by id"},
-        {"name":"diagnosis.export","introduced":"P0-B","read_only":true,"capability":"export_bundle","description":"Export redacted trace/log/schema/resource/ROI/policy diagnostic bundle; no pixels or credentials"}
+        {"name":"diagnosis.export","introduced":"P0-B","read_only":true,"capability":"export_bundle","description":"Export redacted trace/log/schema/resource/ROI/policy diagnostic bundle; no pixels or credentials"},
+        {"name":"automation.status","introduced":"P1","read_only":true,"description":"Default-off automation config, schedules and last result; read_only_status_endpoint is reported as not_implemented"},
+        {"name":"automation.configure","introduced":"P1","needs_lease":true,"description":"Configure bounded ADB reconnect / notification / UTC StartUp|Award schedules; capability config:write; never bypasses lease or Policy"}
     ]);
     if let (Some(list), Value::Array(more)) = (methods.as_array_mut(), extra) {
         list.extend(more);
@@ -254,6 +257,7 @@ pub const WRITES: &[&str] = &[
     "input.swipe",
     "policy.grant",
     "policy.revoke",
+    "automation.configure",
 ];
 fn denied(code: &str) -> RpcError {
     RpcError::new(-32001, code)
@@ -323,6 +327,7 @@ fn execute(
             let mut status = serde_json::to_value(core.status()).unwrap_or(Value::Null);
             status["policy"] =
                 serde_json::to_value(core.policy().status(20)).unwrap_or(Value::Null);
+            status["automation"] = core.automation().status();
             Ok(status)
         }
         "resource.info" => Ok(core.resource_info()),
@@ -461,6 +466,22 @@ fn execute(
                 .observe_screenshot()
                 .map_err(|e| maa_error_to_rpc(&e))?;
             Ok(serde_json::to_value(info).unwrap_or(Value::Null))
+        }
+        "automation.status" => Ok(core.automation().status()),
+        "automation.configure" => {
+            let config: AutomationConfig = serde_json::from_value(params["config"].clone())
+                .map_err(|e| {
+                    RpcError::new(INVALID_PARAMS, format!("invalid automation config: {e}"))
+                })?;
+            let owner = core
+                .control_status()
+                .ok()
+                .and_then(|c| c["owner"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "human".into());
+            Ok(core
+                .automation()
+                .configure(core, config, &owner)
+                .map_err(|e| maa_error_to_rpc(&e))?)
         }
         "diagnosis.export" => {
             core.policy()

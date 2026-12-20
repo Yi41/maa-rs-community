@@ -1,8 +1,15 @@
 //! Single-device RPC admission. No waiting writers, no lease expiry while a run is active.
 use crate::CoreService;
+use maa_types::{
+    error::{MaaCode, MaaError},
+    policy::PolicyRequest,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Default)]
 struct Authority {
@@ -97,7 +104,7 @@ impl CoreService {
         let mut g = self.admission.0.lock().map_err(|_| "closed")?;
         let already = g.killed;
         g.killed = true;
-        let ai_held = g.owner == "ai";
+        let ai_held = matches!(g.owner.as_str(), "ai" | "automation");
         let mut run_stopped = false;
         if ai_held {
             if self.inner.lock().unwrap().current_run.is_some() {
@@ -128,6 +135,101 @@ impl CoreService {
             "run_stopped": run_stopped,
             "already_engaged": already,
         }))
+    }
+
+    /// Internal scheduler client: never steals a lease, never starts a non-empty foreign queue.
+    /// Holds admission across append+start so a human/AI takeover cannot race the queue mutation.
+    pub fn automation_start(self: &Arc<Self>, task_type: &str) -> Result<Value, MaaError> {
+        if !matches!(task_type, "StartUp" | "Award") {
+            return Err(MaaError::new(
+                MaaCode::InvalidParams,
+                "automation task is not explicitly allowed",
+            ));
+        }
+        let mut g = self
+            .admission
+            .0
+            .lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "admission closed"))?;
+        if g.killed || g.closed || self.is_shutdown_requested() {
+            return Err(MaaError::new(
+                MaaCode::InvalidState,
+                "kill switch or shutdown blocks automation",
+            ));
+        }
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.current_run.is_some() || !inner.queue.is_empty() {
+                return Err(MaaError::new(
+                    MaaCode::Busy,
+                    "automation skipped: device run or queue is busy",
+                ));
+            }
+        }
+        if !g.owner.is_empty() && g.owner != "automation" {
+            return Err(MaaError::new(
+                MaaCode::Busy,
+                "automation skipped: human/AI lease is held",
+            ));
+        }
+        let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        self.policy.enforce(&PolicyRequest {
+            capability: "task:start".into(),
+            actor: "automation".into(),
+            source: "scheduler".into(),
+            task_type: Some(task_type.into()),
+            command_id: Some(format!("automation:{task_type}:{date}")),
+            ..PolicyRequest::default()
+        })?;
+        let new_lease = g.owner.is_empty();
+        if new_lease {
+            g.epoch = g
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| MaaError::new(MaaCode::Internal, "epoch exhausted"))?;
+            g.owner = "automation".into();
+            g.lease = format!(
+                "automation-{}-{}",
+                g.epoch,
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            g.cache.clear();
+        }
+        let appended = match self.task_append(task_type, json!({"start_game_enabled": false})) {
+            Ok(v) => v,
+            Err(e) => {
+                if new_lease {
+                    g.owner.clear();
+                    g.lease.clear();
+                }
+                return Err(e);
+            }
+        };
+        match self.task_start_with_actor("automation") {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let _ = self.task_remove(appended.task_id);
+                if new_lease {
+                    g.owner.clear();
+                    g.lease.clear();
+                    g.cache.clear();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Release only the internal scheduler lease after its run has fully finished.
+    pub fn automation_release_idle(&self) {
+        let Ok(mut g) = self.admission.0.try_lock() else {
+            return;
+        };
+        if g.owner == "automation" && self.inner.lock().unwrap().current_run.is_none() {
+            g.owner.clear();
+            g.lease.clear();
+            g.cache.clear();
+            g.closed = false;
+        }
     }
 
     pub fn acquire(&self, p: &Value, new_id: String) -> Result<Value, &'static str> {
@@ -252,7 +354,7 @@ impl CoreService {
             let capability = match method {
                 "input.tap" => "input:tap",
                 "input.swipe" => "input:swipe",
-                "config.patch" => "config:write",
+                "config.patch" | "automation.configure" => "config:write",
                 "core.connect" => "device:connect",
                 "core.screenshot" => "capture",
                 "task.pause" => "task:pause",

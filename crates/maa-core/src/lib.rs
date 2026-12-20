@@ -5,6 +5,7 @@
 //! expanded in M1-A3. All blocking device/vision work runs on the dedicated run thread.
 
 mod artifacts;
+mod automation;
 mod control;
 mod diagnosis;
 mod export;
@@ -269,6 +270,7 @@ pub struct CoreService {
     config: Mutex<CoreConfig>,
     artifacts: Arc<ArtifactStore>,
     policy: Arc<policy::PolicyStore>,
+    automation: automation::AutomationStore,
     vision: Arc<VisionRuntime>,
     injected_controller: Option<Arc<dyn Controller>>,
 }
@@ -370,6 +372,7 @@ impl CoreService {
             config: Mutex::new(config),
             artifacts,
             policy,
+            automation: automation::AutomationStore::load(&state_dir),
             vision,
             injected_controller,
         });

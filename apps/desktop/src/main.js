@@ -123,7 +123,9 @@ const state = {
   tab: "events",
   config: null,
   settingsMsg: { kind: "", text: "" },
+  automation: null,
   diagnosisExport: "",
+  notifiedRuns: new Set(),
 };
 
 // ------------------------------------------------------------------ helpers
@@ -414,7 +416,7 @@ function updateButtons() {
   renderSettings();
 }
 
-// ------------------------------------------------------------------ policy
+// ------------------------------------------------------------------ policy / unattended automation
 function renderPolicy() {
   const p = state.status?.policy;
   if (!p) return;
@@ -430,6 +432,16 @@ function renderPolicy() {
   $("policy-audit").innerHTML = audit.length
     ? `<details><summary>最近放行 / 拒绝审计</summary><ul>${audit.slice(0, 8).map((a) => `<li>#${esc(a.id)} ${esc(a.ts)} · ${esc(a.actor)}/${esc(a.capability)} · <b>${esc(a.decision)}</b> · ${esc(a.reason_code)} · 剩余 ${esc(a.remaining?.count ?? "—")}<br><span class="muted">${esc(a.reason)} · run=${esc(a.run_id || "—")} task=${esc(a.task_id ?? "—")} command=${esc(a.command_id || "—")}</span></li>`).join("")}</ul></details>`
     : "暂无策略审计";
+  const a = state.automation;
+  if (a) {
+    $("auto-reconnect").checked = !!a.reconnect_enabled;
+    $("auto-notify").checked = !!a.notifications_enabled;
+    $("auto-schedule").checked = (a.schedules || []).some((s) => s.enabled);
+    $("auto-webhook").value = a.webhook_url || "";
+    const s = (a.schedules || [])[0];
+    if (s) { $("auto-time").value = s.time_utc || "08:00"; $("auto-task").value = s.task_type || "StartUp"; }
+    $("automation-status").textContent = `reconnect=${!!a.reconnect_enabled} notify=${!!a.notifications_enabled} schedules=${(a.schedules || []).filter((s) => s.enabled).length} · ${a.last_result || "未执行"}`;
+  }
   $("diagnosis-export-result").textContent = state.diagnosisExport;
 }
 
@@ -456,12 +468,38 @@ async function grantPolicy(effect) {
   } catch (e) { toast(`授权失败：${errText(e)}`, "err"); }
 }
 
+async function saveAutomation() {
+  if (!canWrite()) { toast("请先获取 GUI 控制权", "err"); return; }
+  const enabled = $("auto-schedule").checked;
+  const config = {
+    reconnect_enabled: $("auto-reconnect").checked,
+    notifications_enabled: $("auto-notify").checked,
+    webhook_url: $("auto-webhook").value.trim() || null,
+    schedules: [{ enabled, time_utc: $("auto-time").value, task_type: $("auto-task").value }],
+  };
+  try {
+    if (config.notifications_enabled && "Notification" in window && Notification.permission === "default") await Notification.requestPermission();
+    const r = await rpc("automation.configure", { config });
+    state.automation = { ...r.config, last_result: r.last_result };
+    toast("自动化配置已保存；执行仍受 Policy/租约/预算限制", "ok");
+    await pollCoreNow();
+  } catch (e) {
+    $("policy-panel").open = true;
+    toast(`保存自动化失败：${errText(e)}。若是 policy_approval_required，请先在策略区批准 config:write`, "err");
+  }
+}
+
 // ------------------------------------------------------------------ diagnosis
 async function diagnose(runId) {
   const ticket = ++state.diagnosisRequest;
   const result = await safeRpc("trace.query", { ...(runId ? { run_id: runId } : {}), limit: 1, tail: true });
   if (ticket !== state.diagnosisRequest) return;
   state.diag = result;
+  const run = result?.run_summary;
+  if (run && ["completed", "failed"].includes(run.status) && state.automation?.notifications_enabled && !state.notifiedRuns.has(run.run_id)) {
+    state.notifiedRuns.add(run.run_id);
+    if ("Notification" in window && Notification.permission === "granted") new Notification(`MAA-RS ${run.task_type} ${run.status}`, { body: run.run_id });
+  }
   renderDiagnosis();
 }
 
@@ -1218,7 +1256,10 @@ async function pollCoreNow() {
     state.authority = await safeRpc("control.status");
     const prevRun = state.status?.current_run?.run_id || null;
     const st = await safeRpc("core.status", {});
-    if (st) state.status = st;
+    if (st) {
+      state.status = st;
+      if (st.automation?.config) state.automation = { ...st.automation.config, last_result: st.automation.last_result };
+    }
     const tasks = await safeRpc("task.list", {});
     if (Array.isArray(tasks)) state.tasks = tasks;
     const logs = await safeRpc("log.query", { since_seq: state.maxLogSeq, limit: 200 });
@@ -1443,6 +1484,7 @@ function bindEvents() {
     try { await rpc("policy.revoke", { grant_id: b.dataset.revoke }); toast("授权已撤销并立即生效", "ok"); await pollCoreNow(); }
     catch (err) { toast(`撤销失败：${errText(err)}`, "err"); }
   });
+  $("auto-save").addEventListener("click", () => saveAutomation());
   $("btn-export-diagnosis").addEventListener("click", async () => {
     try {
       const runId = state.diag?.run_summary?.run_id || currentRunId();

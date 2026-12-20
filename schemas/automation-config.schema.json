@@ -1,0 +1,81 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AutomationSchedule": {
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "id": {
+          "default": "default",
+          "type": "string"
+        },
+        "last_attempt_date": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_result": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_type": {
+          "default": "StartUp",
+          "description": "Explicitly limited to StartUp/Award; no name guessing or new task types.",
+          "type": "string"
+        },
+        "time_utc": {
+          "default": "08:00",
+          "description": "UTC HH:MM. The daemon must be running; missed schedules are not replayed.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "properties": {
+    "export_on_failure": {
+      "default": false,
+      "type": "boolean"
+    },
+    "notifications_enabled": {
+      "default": false,
+      "type": "boolean"
+    },
+    "pause_on_disconnect": {
+      "default": true,
+      "type": "boolean"
+    },
+    "reconnect_enabled": {
+      "default": false,
+      "type": "boolean"
+    },
+    "schedules": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/AutomationSchedule"
+      },
+      "type": "array"
+    },
+    "screenshot_after_reconnect": {
+      "default": true,
+      "type": "boolean"
+    },
+    "webhook_url": {
+      "default": null,
+      "description": "Loopback/private HTTP only; HTTPS/public hosts/userinfo/query are rejected.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "AutomationConfig",
+  "type": "object"
+}

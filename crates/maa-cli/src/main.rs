@@ -131,6 +131,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PolicyCmd,
     },
+    /// Optional unattended automation (all disabled by default)
+    Automation {
+        #[command(subcommand)]
+        cmd: AutomationCmd,
+    },
     /// Export a redacted diagnostic bundle
     DiagnosisExport {
         run_id: Option<String>,
@@ -239,6 +244,16 @@ enum PolicyCmd {
     },
     Revoke {
         grant_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AutomationCmd {
+    Status,
+    /// JSON AutomationConfig; omitted fields retain safe defaults
+    Configure {
+        #[arg(default_value = "{}")]
+        config: String,
     },
 }
 
@@ -480,6 +495,13 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
             PolicyCmd::Status => call("policy.status", json!({})),
             PolicyCmd::Grant { request } => call("policy.grant", parse_json_arg(request)?),
             PolicyCmd::Revoke { grant_id } => call("policy.revoke", json!({"grant_id": grant_id})),
+        },
+        Cmd::Automation { cmd } => match cmd {
+            AutomationCmd::Status => call("automation.status", json!({})),
+            AutomationCmd::Configure { config } => call(
+                "automation.configure",
+                json!({"config": parse_json_arg(config)?}),
+            ),
         },
         Cmd::DiagnosisExport { run_id, out } => {
             call("diagnosis.export", json!({"run_id": run_id, "out": out}))

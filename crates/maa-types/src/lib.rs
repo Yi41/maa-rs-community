@@ -4,6 +4,7 @@
 //! RPC DTOs) is defined here with serde + schemars so that JSON Schemas in
 //! `schemas/` can be generated from the same types.
 
+pub mod automation;
 pub mod config;
 pub mod error;
 pub mod event;

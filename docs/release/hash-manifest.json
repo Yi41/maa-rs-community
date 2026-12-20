@@ -4,6 +4,7 @@
     "Cargo.lock": "f74679fb0eb50c1686365b110f1bb19a4e822a40678926f44376f08bbf8d3a80",
     "apps/desktop/src-tauri/Cargo.lock": "b1866664e7b9afb481e955e8f1fe45ff6af71bad44e2dda7f0697530c80fdbfb",
     "resource.lock": "b3f54acd78c969a0560e76bd2f75dc1f8e3751425460db382b165b7e5d8ba88a",
+    "schemas/automation-config.schema.json": "c38900dd5e548d7b16328b02384fd2d594f2126065ccbc2681855a3eebbf3c3b",
     "schemas/config.schema.json": "83bc86a8cd34320e59f3eb5db7e2cb61a3812941306ff8840e7cce59e1bcf660",
     "schemas/event.schema.json": "a2cca3d4b87b27b5630779c18473c67701086af2140d8f194a99a29b8298d60b",
     "schemas/frame-info.schema.json": "3df3d3fa0693916cd46ff76a21e41d25524e04e58725cb831ebee01d409b98c4",

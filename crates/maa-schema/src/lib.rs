@@ -65,6 +65,13 @@ pub fn generate_all() -> BTreeMap<String, Value> {
         "grant-request.schema.json".to_string(),
         serde_json::to_value(schemars::schema_for!(maa_types::policy::GrantRequest)).unwrap(),
     );
+    out.insert(
+        "automation-config.schema.json".to_string(),
+        serde_json::to_value(schemars::schema_for!(
+            maa_types::automation::AutomationConfig
+        ))
+        .unwrap(),
+    );
     out
 }
 

@@ -163,6 +163,16 @@
             <div class="row"><button id="policy-grant">按范围自动允许</button><button id="policy-deny" class="danger">拒绝并记住</button></div>
             <div class="hint small">超预算/条件回退 ask；持久授权可撤销；kill switch 永远优先。</div><div id="policy-grants" class="hint small"></div><div id="policy-audit" class="hint small"></div>
           </details>
+
+          <details class="card fold" id="automation-panel">
+            <summary><h2>无人值守</h2><span class="pill small">默认关闭</span></summary>
+            <label><input id="auto-reconnect" type="checkbox"> ADB 安全自愈（不抢租约）</label>
+            <label><input id="auto-notify" type="checkbox"> 完成/失败本地通知</label>
+            <label><input id="auto-schedule" type="checkbox"> 每日定时 StartUp/Award</label>
+            <label class="field"><span>回环 HTTP Webhook（可选，脱敏）</span><input id="auto-webhook" type="text" placeholder="http://127.0.0.1:8765/hook"></label>
+            <div class="row"><input id="auto-time" type="time" value="08:00"><select id="auto-task"><option>StartUp</option><option>Award</option></select><button id="auto-save">保存配置</button></div>
+            <div id="automation-status" class="hint small">不会自动恢复危险写；仅回环 HTTP Webhook。</div>
+          </details>
         </div>
       </aside>
 

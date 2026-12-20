@@ -280,6 +280,14 @@ async fn main() {
     };
     let validation = report;
     let core: Arc<CoreService> = CoreService::new(config, resources, validation, lock);
+    let automation_core = core.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let core = automation_core.clone();
+            let _ = tokio::task::spawn_blocking(move || core.automation_tick()).await;
+        }
+    });
 
     // ---------- stdio mode ----------
     let ai = std::env::var("MAA_RS_AI_WRITE_KEY").ok();

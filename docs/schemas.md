@@ -7,7 +7,7 @@ cargo run -p xtask -- schemas          # 重新生成 schemas/*.schema.json
 cargo run -p xtask -- schemas --check  # CI：无差异返回 0
 ```
 
-## 1. Schema 清单（12 个）
+## 1. Schema 清单（15 个）
 
 | 文件 | 根类型 | 用途 |
 | --- | --- | --- |
@@ -22,9 +22,12 @@ cargo run -p xtask -- schemas --check  # CI：无差异返回 0
 | `schemas/validation-report.schema.json` | `ValidationReport` | `resource.validate` 结果与 `maa` 校验报告 |
 | `schemas/frame-info.schema.json` | `FrameInfo` | `core.screenshot` / `frame.get` 返回（M1-A2）：frame_id/run_id/width/height/captured_at/capture_ms/path/original_path/metadata_path/source_frame_id/roi?/crop_path?/bytes_base64? |
 | `schemas/run-summary.schema.json` | `RunSummary` | 每次运行摘要（M1-A2）：status/error/failed_node/failed_attempt/failed_reason_code/last_action/steps/trace_count/trace_file/summary_file/timestamps |
-| `schemas/trace-query-result.schema.json` | `TraceQueryResult` | `trace.query` 自足响应（M1-A2）：schema_version/query/run_summary?/traces[] |
+| `schemas/trace-query-result.schema.json` | `TraceQueryResult` | `trace.query` 自足响应（M1-A2）：schema_version/query/run_summary?/traces[]/failure?（P0-B 追加可选 `FailureReport` 定义） |
+| `schemas/policy-status.schema.json` | `PolicyStatus` | `policy.status` / `core.status.policy`（P0-A）：capabilities/grants/remaining/recent_audit/persistent_file/persistent_retained/max_grants |
+| `schemas/grant-request.schema.json` | `GrantRequest` | `policy.grant` 请求（P0-A）：capability/subject/scope/effect/budget/conditions/reason/ttl_seconds/run_id |
+| `schemas/automation-config.schema.json` | `AutomationConfig` | `automation.configure` / `automation.status.config`（P1）：默认全部关闭的自愈/通知/定时配置 |
 
-`maa-schema` 还提供 `validate_task_node(&Value)` 与 `generate_all()`（`rpc.discover.schemas` 即返回这 12 个 schema）。
+`maa-schema` 还提供 `validate_task_node(&Value)` 与 `generate_all()`（`rpc.discover.schemas` 即返回这 15 个 schema）。
 
 ## 2. 任务节点（`TaskNode`）与校验
 
@@ -58,7 +61,7 @@ OCR 摘要校验：`PaddleOCR/rec/version.txt` 内含 `ONNX SHA-256` 与 `Dictio
 
 - `FrameInfo`（`schemas/frame-info.schema.json`）：`frame_id, run_id, width, height, captured_at, capture_ms?, path, original_path, metadata_path, source_frame_id, roi?: [x,y,w,h], crop_path?, bytes_base64?`。`path` 恒为当前可查看图片绝对路径；`frame.get` 带 ROI 时返回裁剪图路径 `crop_path`、实际像素坐标 `roi`（越界已 clamp）、`source_frame_id` 原 frame_id；`bytes_base64` 仅在 `delivery="base64"` 出现。帧 PNG 与同名 `.json` 落盘在 `<state_dir>/frames/<run_id>/`。
 - `RunSummary`（`schemas/run-summary.schema.json`）：`run_id, task_id, task_type, chain, status(running|completed|failed|stopped), started_at, finished_at?, steps, trace_count, error?, reason?, failed_node?, failed_attempt?, failed_reason_code?, last_action?, last_trace_seq?, trace_file?, summary_file?`。
-- `TraceQueryResult`（`schemas/trace-query-result.schema.json`）：`schema_version, query{run_id?, task_id?, node?, since_seq?, limit?, run_id_inferred?}, run_summary?, traces[]`。`trace.query` 默认 limit 200（clamp 1..2000），响应自身足以回答“哪步失败/分支原因/动作结果”，无需另读 GUI 日志。
+- `TraceQueryResult`（`schemas/trace-query-result.schema.json`）：`schema_version, query{run_id?, task_id?, node?, since_seq?, limit?, run_id_inferred?}, run_summary?, traces[], failure?: FailureReport`。`trace.query` 默认 limit 200（clamp 1..2000），响应自身足以回答“哪步失败/分支原因/动作结果”，无需另读 GUI 日志。`failure` 为 P0-B 追加的可选字段（`#[serde(default)]`）：`category, summary, last_successful_node?, first_failed_node?, evidence?, roi?, score?, ocr_text?, candidates[], dispatch_status, verification, action_outcome{dispatch_status, verification}, device_state, control_state, policy_state, suggested_action`；旧 fixture 无该字段仍可反序列化并通过 schema 校验。
 
 ## 4. `NodeTrace`（决策轨迹，AI 可解释核心）
 

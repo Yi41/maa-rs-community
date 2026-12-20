@@ -8,7 +8,7 @@
 
 | 模式 | 网关参数 | daemon 参数 | 暴露的工具 |
 | --- | --- | --- | --- |
-| **只读（默认）** | 无 | 无 | `maa_status` `maa_resource_info` `maa_task_catalog` `maa_trace_runs` `maa_trace_query` `maa_log_query` `maa_frame_get` `maa_observe_screenshot` `maa_kill_switch` |
+| **只读（默认）** | 无 | 无 | `maa_status` `maa_resource_info` `maa_policy_status` `maa_automation_status` `maa_diagnosis_export` `maa_task_catalog` `maa_trace_runs` `maa_trace_query` `maa_log_query` `maa_frame_get` `maa_observe_screenshot` `maa_kill_switch` |
 | 受控写 | `--allow-write` | 设置 `MAA_RS_AI_WRITE_KEY` | 只读工具，加上 `maa_task_append/start/pause/resume/stop` `maa_screenshot` `maa_release_control` |
 | **直写** | `--allow-write --direct-write` | `--direct-input`，加上 AI 写密钥 | 受控写工具，加上 `maa_tap` `maa_swipe` |
 | 附加：配置修改 | `--allow-config-patch` | `--ai-allow-config-patch` | 加上 `maa_config_patch` |
@@ -64,6 +64,7 @@ MCP 客户端配置示例（stdio）：
 | 参数卫生 | 网关 | 只接受 schema 里声明过的键；拒绝任何以 `_` 开头的键（不能夹带 `_control`） |
 | 结构化错误 | 网关 | `isError:true`，`structuredContent.error = {code, message, reason_code, data}` |
 | 不伪造验证 | daemon | `input.*` 只返回 `dispatch_status:"accepted"` 和 `verification:"unknown"`，需要模型自行 observe 确认效果 |
+| Policy / 能力内核（daemon） | `PolicyStore` + `Admission::admit` | 默认 `input:tap/swipe`、`task:consuming`、`config:write`、`device:reconnect` 为 `ask`（`policy_approval_required`）；只读/安全任务控制为有界 `auto_allow`。只有人类租约能 `policy.grant/revoke`，AI 调用一律 `write_denied`；`control.kill_switch` 同时撤销 `ai/client/automation/any` 授权。网关**不**暴露 `policy.grant/revoke`、`automation.configure`；只暴露只读 `maa_policy_status`、`maa_automation_status`、`maa_diagnosis_export`（导出脱敏诊断包，不含像素与凭据） |
 
 ## 4. 资源
 

@@ -1,6 +1,6 @@
 # 控制接口协议（`maad`，M1-A5 实现）
 
-传输：**回环 WebSocket**（`ws://127.0.0.1:<port>/rpc`，Bearer token）与 **stdio NDJSON**（`maad --stdio`，每行一个 JSON 帧）。协议版本 `protocol_version = 1`（`maa-core::PROTOCOL_VERSION`）。机器可读的方法表与 12 个 schema 以 `rpc.discover` 返回为准；`not_implemented` 在 M1-A2 已清空。
+传输：**回环 WebSocket**（`ws://127.0.0.1:<port>/rpc`，Bearer token）与 **stdio NDJSON**（`maad --stdio`，每行一个 JSON 帧）。协议版本 `protocol_version = 1`（`maa-core::PROTOCOL_VERSION`）。机器可读的方法表与 15 个 schema 以 `rpc.discover` 返回为准；`not_implemented` 在 M1-A2 已清空。
 
 ## 1. 发现文件与运行时目录
 
@@ -56,16 +56,16 @@
 | `-32603` | Internal error |
 | `-32000` | 应用错误：`data={maa_code,category,retriable,context,detail}`，来自 `MaaError`（含 `InvalidParams`/`NotFound`/`InvalidState`/`DeviceError`/`Timeout`/`VisionError`…） |
 
-## 4. 方法表（32 个；M2-UX 新增 `trace.runs`、`observe.screenshot`；M2-MCP 新增 `input.tap`、`input.swipe`、`control.kill_switch`）
+## 4. 方法表（41 个；M2-UX 新增 `trace.runs`、`observe.screenshot`；M2-MCP 新增 `input.tap`、`input.swipe`、`control.kill_switch`；P0-A/P0-B/P1 新增 `policy.status/grant/revoke`、`diagnosis.export`、`automation.status/configure`）
 
 ### 4.1 M0 基础方法
 
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
 | `system.ping` | `{}` | `{version, uptime_ms, protocol_version, started_at, state_dir}` |
-| `rpc.discover` | `{}` | `{protocol_version, daemon:{name,version}, methods[27], not_implemented:[], schemas{12}}` |
+| `rpc.discover` | `{}` | `{protocol_version, daemon:{name,version}, methods[41], not_implemented:[], schemas{15}}` |
 | `daemon.shutdown` | `{}` | `{ok:true}`；回包后优雅退出并清理自己的发现文件 |
-| `core.status` | `{}` | `StatusSnapshot`（`schemas/status.schema.json`） |
+| `core.status` | `{}` | `StatusSnapshot`（`schemas/status.schema.json`），并附加 `policy`（`audit_limit=20` 的 `PolicyStatus`）与 `automation`（`AutomationStore::status()`） |
 | `resource.info` | `{}` | `{root, client_variant, node_count, template_count, task_files, match_template_nodes, warnings, errors, validated, state_dir, ocr:{...}}` |
 | `resource.validate` | `{root?}` | `ValidationReport` |
 | `resource.resolve_task` | `{name}` | `{name, client_variant, node, resolved:{...}, source}`；未知节点 `-32000 NotFound` |
@@ -120,9 +120,29 @@
 - AI allowlist = 基础列表（不变）+ `--direct-input` 时的 `input.*` + `--ai-allow-config-patch` 时的 `config.patch`。这些开关只能由 daemon 启动参数设置（`set_ai_policy` 在首个租约之后调用返回 `policy_after_lease`）。
 - MCP 网关见 [`docs/mcp.md`](mcp.md)。
 
+### 4.2c P0-A / P0-B / P1：Policy、诊断与自动化
+
+| 方法 | 类别 | 参数 | 语义 |
+| --- | --- | --- | --- |
+| `policy.status` | 只读 | `{audit_limit?}`（1..=256，默认 50） | `PolicyStatus`（`schemas/policy-status.schema.json`）：`capabilities`（能力→默认模式）、`grants[]`、`remaining{grant_id→{count,cost_units}}`、`recent_audit[]`（新→旧，已脱敏）、`persistent_file`、`persistent_retained`、`max_grants=64`。不返回任何凭据 |
+| `policy.grant` | 写（`WRITES`） | `GrantRequest`（`schemas/grant-request.schema.json`）：`capability, subject, scope, effect, budget{count?,cost_units?,resource_kind?,cooldown_ms?,daily_limit?}, conditions{min_resources?,allowed_hours_utc?,allowed_task_types?,allowed_interfaces?}, reason?, ttl_seconds?, run_id?` | 需要持有租约；AI 调用一律 `write_denied`（不能自我提权）。创建有界授权并返回 `AutoGrant`；`once` 强制 `count=1`；`time_window` 必填 `ttl_seconds∈1..=604800`；活跃授权上限 64；`persistent` 原子写入 `state_dir/policy.json`（≤64 KiB，仅持久授权） |
+| `policy.revoke` | 写（`WRITES`） | `{grant_id}` | 需要租约且非 AI。立即置 `revoked=true` 并写 `grant_revoked` 审计（`persistent` 落盘保留 `revoked:true`，重启不复活）；未知/已撤销 id 返回 `-32000 InvalidParams`（`grant_not_found`） |
+| `diagnosis.export` | 只读 + Policy `export_bundle` | `{run_id?, out?}` | 先过 Policy（`capability="export_bundle", actor="read_client", source="diagnosis_export"`，默认 `auto_allow`），再生成脱敏诊断包目录（缺省 `state_dir/diagnostics/diagnostic-<run>-<ms>/`，11 个文件，含 SHA-256 `manifest.json`，**不含截图像素与凭据**）；返回 `{schema_version, bundle_dir, run_id, file_count, redacted:true, screenshot_pixels_included:false, manifest}`；缺失 run 等错误为 `-32000` + 字符串码（如 `run_not_found`） |
+| `automation.status` | 只读 | `{}` | 默认关闭配置快照：`{schema_version, config, last_result, defaults{reconnect_enabled:false, notifications_enabled:false, schedules:false}, read_only_status_endpoint:"not_implemented"}` |
+| `automation.configure` | 写（`WRITES`） | `{config: AutomationConfig}`（`schemas/automation-config.schema.json`） | 需要租约；Policy 能力 `config:write`（默认 `ask`，需人类先授权）。校验 `schedules≤8`、id 合法唯一、启用项仅 `StartUp`/`Award`、UTC `HH:MM`、webhook 仅 `http://` 回环/私有字面 IP（无 `@/?/#`）。按需创建/撤销 `subject="automation"` 的 persistent 授权并落盘 `state_dir/automation.json`；返回同 `automation.status` |
+
+- Policy 判定模型、默认策略表、`auto_allow` 格式与准入顺序：见 [`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) §2；控制拒绝统一 `-32001` + `data{category:"control", reason_code, retriable}`，Policy 原因码：`policy_approval_required`、`policy_budget_exhausted`、`policy_cooldown`、`policy_condition_failed`、`policy_denied`。
+- `control.kill_switch` 追加行为：撤销 `subject ∈ {ai, client, automation, any}` 的授权（含 persistent，落盘）并释放空闲的 automation 租约；人类租约/运行与只读诊断能力不受影响。
+- `task.catalog` 每个条目追加 `policy_capability`、`consuming`、`irreversible`（来自 `maa_types::task::TASK_POLICY_METADATA`；未登记任务 → `task:consuming`）。
+- `observe.screenshot` 先过 Policy `capture`（默认 `auto_allow`）。
+- `trace.query` 响应追加可选 `failure: FailureReport`（见 §4.3），旧客户端可忽略。
+- 幂等：`command_id` replay 命中缓存直接返回缓存结果，**不重复扣 Policy 预算**；同 id 不同参数 → `command_id_conflict`。
+- AI 允许列表不变（见 §4.2b）；`policy.grant/revoke` 与 `automation.configure` 不对 AI 开放。MCP 网关新增只读工具 `maa_policy_status`、`maa_automation_status`、`maa_diagnosis_export`，见 [`mcp.md`](mcp.md)。
+
 ### 4.3 `TraceQueryResult` / `RunSummary` 字段（AI 自足契约）
 
 - `RunSummary`：`run_id, task_id, task_type, chain, status("running"|"completed"|"failed"|"stopped"), started_at, finished_at?, steps, trace_count, error?: MaaErrorData, reason?, failed_node?, failed_attempt?, failed_reason_code?, last_action?, last_trace_seq?, trace_file?, summary_file?`。
+- `TraceQueryResult`：`schema_version, query, run_summary?, traces[], failure?: FailureReport`。`FailureReport`（P0-B，`schemas/trace-query-result.schema.json` 内定义）：`category ∈ adb_disconnected|capture_or_resolution|permission_or_policy|action_unknown|recognition_mismatch|popup_or_unknown_surface|other|none`、`summary`、`last_successful_node?`、`first_failed_node?`、`evidence?`、`roi?`、`score?`、`ocr_text?`、`candidates[]`、`dispatch_status`、`verification`、`action_outcome{dispatch_status, verification}`、`device_state`、`control_state`、`policy_state`、`suggested_action`。`first_failed_node`/证据按 `run_id` 过滤，跨 run 不串扰；字段缺省（旧响应/旧 fixture 无 `failure`）仍可反序列化。
 - `NodeTrace`：`seq, ts, run_id, task_id, task_type, chain, node, attempt, frame_id?, observation{algorithm,roi?,params,result{matched,score?,threshold?,rect?,ocr?,alternatives[],error?},elapsed_ms}, decision{outcome,reason_code,reason,next?,candidates[]}, action?{kind,params,point?,ok,error?,elapsed_ms}`。
 - 失败时 `failed_node/failed_attempt/failed_reason_code/last_action` 取自该 run 最后一条 trace；`run_summary.error` 为 `MaaErrorData`。`run.finished` 事件携带同一组摘要字段（含 `status/reason/error/steps/trace_count/failed_*/last_action`）。
 - **范围说明（A2）**：`trace.query` 从内存环形缓冲（4096 条）与 `runs` 摘要查询；daemon 重启后不自动从历史 `trace.jsonl` 回载。`trace.jsonl` 与 `run.json` 已持久化供外部工具读取。`keep_frames/save_all_frames` 当前只做校验/保存，尚未做磁盘淘汰策略。
@@ -174,5 +194,8 @@
 | `maa trace last [--limit]` / `trace query [--run-id] [--task-id] [--node] [--since-seq] [--limit]` | `trace.last` / `trace.query` |
 | `maa events [--follow] [--json] [--since-seq] [--kinds a,b] [--logs] [--log-level] [--max-events] [--timeout-secs]` | `events.subscribe`；`--follow` 通过 WebSocket 订阅并输出 NDJSON（`event`/`log` 推送帧），`--max-events` / `--timeout-secs` 到限退出，ack 校验 `subscribed=true` |
 | `maa config get` / `config patch --patch <json>` | `config.get` / `config.patch` |
+| `maa policy status` / `policy grant <json>` / `policy revoke <grant_id>` | `policy.status` / `policy.grant`（位置参数为 JSON `GrantRequest`，缺省 `{}`）/ `policy.revoke` |
+| `maa automation status` / `automation configure <json>` | `automation.status` / `automation.configure`（位置参数为 JSON `AutomationConfig`，缺省 `{}`） |
+| `maa diagnosis export [run_id] [--out <dir>]` | `diagnosis.export`（输出脱敏诊断包目录，不含像素与凭据） |
 
 `maa-ipc::client::follow_events(url, token, params, timeout, max_messages, on_message)` 是 `events --follow --json` 的库实现，A5 测试覆盖 ack、kinds 过滤、max_messages 与错误关闭。

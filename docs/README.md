@@ -11,7 +11,7 @@
 | 第一次接触这个仓库 | 根 [`README.md`](../README.md) §1 定位 → §2 架构 → §4 已验证范围 → §5 未验证项 |
 | 想判断「能不能替代原版 MAA」 | [`comparison.md`](comparison.md) → 根 `README.md` §5 → [`acceptance/m2-matrix.md`](acceptance/m2-matrix.md) |
 | 想接 AI / 写自动化客户端 | [`ai-quickstart.md`](ai-quickstart.md) → [`protocol.md`](protocol.md) → [`schemas.md`](schemas.md) → [`mcp.md`](mcp.md) |
-| 想审计安全性（租约 / 直写 / kill switch） | [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md) → [`mcp.md`](mcp.md) → [`protocol.md`](protocol.md) → [`adr/ADR-002-m2-ux-gui-ai-observe.md`](adr/ADR-002-m2-ux-gui-ai-observe.md) |
+| 想审计安全性（租约 / 直写 / kill switch / Policy） | [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md) → [`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) → [`mcp.md`](mcp.md) → [`protocol.md`](protocol.md) → [`adr/ADR-002-m2-ux-gui-ai-observe.md`](adr/ADR-002-m2-ux-gui-ai-observe.md) |
 | 想核对「验证到底做没做」 | [`acceptance/m0-report.md`](acceptance/m0-report.md) → [`acceptance/m1-a-report.md`](acceptance/m1-a-report.md) → [`acceptance/m1-b-report.md`](acceptance/m1-b-report.md) → [`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md) |
 | 想复现构建 / 准备发布 | [`release/reproducible-build.md`](release/reproducible-build.md) → [`release/hash-manifest.json`](release/hash-manifest.json) → [`compliance/THIRD_PARTY.md`](compliance/THIRD_PARTY.md) |
 | 要给 AI 编码助手交接这个仓库 | [`../AGENTS.md`](../AGENTS.md) → [`architecture.md`](architecture.md) §0.1 |
@@ -58,7 +58,7 @@
 | [`acceptance/m2-coverage.md`](acceptance/m2-coverage.md) | 日常任务资源覆盖扫描（`supported_m1` / `needs_m2_impl` / `unclassified`） | 生成文档，`--check` 保一致 |
 | [`acceptance/startup-coverage.md`](acceptance/startup-coverage.md) | `StartUp` 闭包资源覆盖扫描（M1-A0） | 生成文档，`--check` 保一致 |
 
-**P1 / P2 相关结论**目前主要落在 [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md)、[`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md) 与根 `README.md` §4/§5（对应真机日志在 `artifacts/windows-p1`、`artifacts/windows-p2`，gitignored）。
+**P1 / P2 / P0 / P1-自动化 相关结论**目前主要落在 [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md)、[`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md)、[`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) 与根 `README.md` §4/§5（对应真机日志在 `artifacts/windows-p1`、`artifacts/windows-p2`、`artifacts/windows-policy`，gitignored）。
 
 ## 5. 架构决策记录（`adr/`）
 
@@ -67,6 +67,7 @@
 | [`adr/ADR-002-m2-ux-gui-ai-observe.md`](adr/ADR-002-m2-ux-gui-ai-observe.md) | 引入只读 `observe.screenshot`（与写动作 `core.screenshot` 区分）、trace 查询分页与 `trace.runs`、GUI `reason_code` 映射、同 owner 接回租约、ADB 手动恢复 | 采纳（M2-UX 增量）；后置项含离线回放、持久化、可复现构建、合规、安全补测 |
 | [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md) | `maa-mcp` 薄网关；权限由 daemon 执行；`input.tap/swipe` 默认关闭需 `--direct-input`；AI 不能运行时提权；`control.kill_switch` 无需租约且幂等；消耗型动作默认拒绝 | 采纳（P1），闸门已真机验证；直写实际下发未验证 |
 | [`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md) | P2 工程化：`maa-replay` 离线回放/差分/lint、session 持久化与重启降级、`diag-bundle`、`hash-manifest` / `release-check`、M2 矩阵、合规、安全补测 | 采纳；CI/打包仍为 definition only；OCR 黄金样例待固化 |
+| [`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) | 统一 Policy / Capability Kernel（`deny/ask/auto_allow/auto_deny`、带 scope+budget+conditions+audit 的自动授权与撤销、`Admission::admit` 顺序）、`trace.query.failure` 失败诊断摘要 + 脱敏诊断包 `diagnosis.export`、默认全部关闭的 P1 ADB 自愈/通知/定时 | 采纳；离线验证通过（policy 8 / failure 2 / automation 2 / policy_diag 5 等）；Win11 真机验证受环境阻塞（第三方进程 `GHAccelUnified.exe` 占满动态端口），已完成默认安全态截图，剩余项见 ADR-005 §6.2 |
 
 ## 6. 合规、发布与风险
 
@@ -74,7 +75,7 @@
 | --- | --- | --- |
 | [`compliance/THIRD_PARTY.md`](compliance/THIRD_PARTY.md) | 第三方依赖与资源来源清单（上游 resource、PaddleOCR 模型、ONNX Runtime、OpenCV、WebView2、测试数据） | **许可证一栏统一为「待核对」**：尚未用 `cargo about` / `cargo deny check licenses` 产出权威结论；模板图含游戏美术，再分发需单独评估 |
 | [`release/reproducible-build.md`](release/reproducible-build.md) | 版本锁定（`Cargo.lock`、`resource.lock`、`opencv` / `ort` 精确版本）、Windows 环境要点、CRLF/BOM 约定、发布前检查清单 | CI 与打包脚本为 **definition only**（未在 GitHub Actions 跑过）；验收以本机 Win11 结果为准 |
-| [`release/hash-manifest.json`](release/hash-manifest.json) | 受控文件哈希清单（两个 lockfile、`resource.lock`、`schemas/*`、OCR/模板/故障黄金数据），由 `cargo run -p xtask -- hash-manifest [--check]` 生成或校验 | 本机 `--check` 通过（19 个文件） |
+| [`release/hash-manifest.json`](release/hash-manifest.json) | 受控文件哈希清单（两个 lockfile、`resource.lock`、`schemas/*`、OCR/模板/故障黄金数据），由 `cargo run -p xtask -- hash-manifest [--check]` 生成或校验 | 本机 `--check` 通过（22 个文件） |
 
 ### 已知风险与未验证项（汇总，详见根 `README.md` §5）
 

@@ -676,10 +676,11 @@ fn pause_at_decision_boundary_resume_and_stop_within_2s() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(wait_until(Duration::from_secs(2), || core
-        .trace_last(Some(10))
-        .len()
-        >= 4));
+    // Wait until run2 node 2's capture is actually in flight (blocked in the controller gate),
+    // then request pause. Waiting on trace row 4 alone would race with the engine: the pause
+    // request may legitimately land on the boundary before capture #5 starts, which pauses
+    // one decision boundary earlier than this test intends to exercise.
+    assert!(wait_until(Duration::from_secs(2), || gated.entered() >= 5));
     core.task_pause().unwrap();
     gated.allow(1); // let capture #5 finish, then pause at next boundary
     assert!(core.wait_for_state(CoreState::Paused, Duration::from_secs(2)));

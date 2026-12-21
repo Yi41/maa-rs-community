@@ -1,0 +1,871 @@
+//! M2 B2 Fight single-stage vertical slice offline integration:
+//! policy split (`fight:inspect` AutoAllow + bounded builtin budget, `fight:start` Ask +
+//! human-only grant), hard-redline fail-closed popups even with a grant, single-counted inspect
+//! budget, unknown-surface/agent-not-ready diagnostics + redacted bundle, and long-battle stop
+//! with `dispatch_status=unknown` durable error trace.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use maa_controller::{Controller, MockController};
+use maa_core::CoreService;
+use maa_ipc::server::{dispatch, ConnSession};
+use maa_resource::{ClientVariant, ResourceLock, ResourceSet};
+use maa_types::config::CoreConfig;
+use maa_types::error::{MaaCode, MaaError};
+use maa_types::frame::Frame;
+use maa_types::policy::{GrantRequest, PolicyMode, PolicyRequest};
+use serde_json::{json, Value};
+
+const TEST_KEY: &str = "01234567890123456789012345678901";
+const AI_KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+static NEXT_CMD: AtomicU64 = AtomicU64::new(5000);
+
+fn vendor_resource() -> Option<PathBuf> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vendor/MaaAssistantArknights/resource");
+    root.is_dir().then_some(root)
+}
+
+fn build_core(ctrl: Arc<dyn Controller>) -> Option<(Arc<CoreService>, tempfile::TempDir)> {
+    let root = vendor_resource()?;
+    let lock_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resource.lock");
+    let lock = if lock_path.is_file() {
+        ResourceLock::from_path(&lock_path).ok()
+    } else {
+        None
+    };
+    let variant = ClientVariant::Cn;
+    let report = maa_resource::validate(&root, variant, lock.as_ref());
+    assert!(
+        report.errors.is_empty(),
+        "official resource must validate clean: {:?}",
+        report.errors
+    );
+    let set = ResourceSet::load(&root, variant, lock.as_ref()).expect("load resource");
+    let state = tempfile::tempdir().unwrap();
+    let mut cfg = CoreConfig::default();
+    cfg.trace.trace_dir = Some(state.path().display().to_string());
+    cfg.ocr.preload = false;
+    let core = CoreService::new_with_controller(cfg, set, report, lock, Some(ctrl));
+    Some((core, state))
+}
+
+fn connected(
+    ctrl: Arc<dyn Controller>,
+) -> Option<(Arc<CoreService>, tempfile::TempDir, ConnSession)> {
+    let (core, state) = build_core(ctrl)?;
+    core.enable_control(TEST_KEY, None).unwrap();
+    core.acquire(
+        &json!({"owner":"gui","write_key":TEST_KEY}),
+        "test-lease".into(),
+    )
+    .unwrap();
+    let mut sess = ConnSession::default();
+    write_ok(&core, &mut sess, "core.connect", json!({}));
+    Some((core, state, sess))
+}
+
+fn read(
+    core: &Arc<CoreService>,
+    sess: &mut ConnSession,
+    method: &str,
+    p: Value,
+) -> Result<Value, Value> {
+    dispatch(core, sess, method, p)
+        .0
+        .map_err(|e| serde_json::to_value(e).unwrap())
+}
+
+fn write(
+    core: &Arc<CoreService>,
+    sess: &mut ConnSession,
+    method: &str,
+    mut p: Value,
+) -> Result<Value, Value> {
+    let id = NEXT_CMD.fetch_add(1, Ordering::SeqCst);
+    p["_control"] = json!({
+        "lease_id":"test-lease",
+        "epoch":1,
+        "command_id":format!("fight-{id}")
+    });
+    dispatch(core, sess, method, p)
+        .0
+        .map_err(|e| serde_json::to_value(e).unwrap())
+}
+
+fn write_ok(core: &Arc<CoreService>, sess: &mut ConnSession, method: &str, p: Value) -> Value {
+    write(core, sess, method, p).unwrap_or_else(|e| panic!("{method} failed: {e}"))
+}
+
+fn start_task(core: &Arc<CoreService>, sess: &mut ConnSession, ty: &str) -> String {
+    let entry = write_ok(core, sess, "task.append", json!({"type": ty, "params": {}}));
+    assert_eq!(entry["task_type"], ty, "{entry}");
+    let started = write_ok(core, sess, "task.start", json!({}));
+    started["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("task.start missing run_id: {started}"))
+        .to_string()
+}
+
+fn grant_fight_start(core: &Arc<CoreService>, sess: &mut ConnSession, count: u64) -> Value {
+    write_ok(
+        core,
+        sess,
+        "policy.grant",
+        json!({
+            "capability": "fight:start",
+            "subject": "gui",
+            "scope": "session",
+            "budget": {"count": count, "cooldown_ms": 0}
+        }),
+    )
+}
+
+fn trace_file_lines(q: &Value) -> (String, Vec<Value>, Vec<Value>) {
+    let trace_file = q["run_summary"]["trace_file"].as_str().unwrap().to_string();
+    let lines: Vec<Value> = std::fs::read_to_string(&trace_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let queried = q["traces"].as_array().unwrap().clone();
+    (trace_file, lines, queried)
+}
+
+fn assert_trace_rows_equal(q: &Value) -> Vec<Value> {
+    let (_file, lines, queried) = trace_file_lines(q);
+    assert_eq!(
+        lines.len(),
+        queried.len(),
+        "trace.jsonl vs trace.query length"
+    );
+    for (a, b) in lines.iter().zip(queried.iter()) {
+        assert_eq!(a["seq"], b["seq"]);
+        assert_eq!(a["node"], b["node"]);
+        assert_eq!(a["decision"]["reason_code"], b["decision"]["reason_code"]);
+        assert_eq!(
+            a["action"]["dispatch_status"],
+            b["action"]["dispatch_status"]
+        );
+    }
+    queried
+}
+
+fn assert_redacted_bundle(
+    core: &Arc<CoreService>,
+    sess: &mut ConnSession,
+    run_id: &str,
+    q: &Value,
+) {
+    let out = tempfile::tempdir().unwrap();
+    let exported = read(
+        core,
+        sess,
+        "diagnosis.export",
+        json!({"run_id": run_id, "out": out.path().display().to_string()}),
+    )
+    .unwrap();
+    assert_eq!(exported["redacted"], true);
+    assert_eq!(exported["screenshot_pixels_included"], false);
+    let dir = PathBuf::from(exported["bundle_dir"].as_str().unwrap());
+    assert!(dir.starts_with(out.path()));
+    let mut all_text = String::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let p = entry.unwrap().path();
+        assert_ne!(
+            p.extension().and_then(|s| s.to_str()),
+            Some("png"),
+            "bundle must not contain screenshot pixels"
+        );
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            all_text.push_str(&text);
+        }
+    }
+    assert!(
+        !all_text.contains(TEST_KEY) && !all_text.contains(AI_KEY),
+        "secret leaked into diagnostic bundle"
+    );
+    let bundled: Vec<Value> = std::fs::read_to_string(dir.join("trace.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let queried = q["traces"].as_array().unwrap();
+    assert_eq!(bundled.len(), queried.len());
+    for (a, b) in bundled.iter().zip(queried.iter()) {
+        assert_eq!(a["seq"], b["seq"]);
+        assert_eq!(a["node"], b["node"]);
+        assert_eq!(a["decision"]["reason_code"], b["decision"]["reason_code"]);
+        assert_eq!(
+            a["action"]["dispatch_status"],
+            b["action"]["dispatch_status"]
+        );
+    }
+}
+
+// ------------------------------------------------------------------ fixtures
+
+fn base_rgba() -> Vec<u8> {
+    vec![[24u8, 26, 32, 255]; 1280 * 720]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn paste_rgb(rgba: &mut [u8], w: u32, image_path: &Path, x: u32, y: u32) {
+    let img = image::open(image_path)
+        .unwrap_or_else(|e| panic!("open {}: {e}", image_path.display()))
+        .to_rgb8();
+    let (iw, ih) = img.dimensions();
+    assert!(x + iw <= w && y + ih <= 720, "paste out of bounds");
+    for py in 0..ih {
+        for px in 0..iw {
+            let src = ((py * iw + px) * 3) as usize;
+            let dst = (((y + py) * w + (x + px)) * 4) as usize;
+            rgba[dst..dst + 3].copy_from_slice(&img.as_raw()[src..src + 3]);
+            rgba[dst + 3] = 255;
+        }
+    }
+}
+
+fn paste_text_roi(rgba: &mut [u8], w: u32) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/fight_start_button1_roi.png");
+    paste_rgb(rgba, w, &path, 1010, 625);
+}
+
+fn fight_frame(vendor: &Path, id: &str, start_text: bool, templates: &[(&str, u32, u32)]) -> Frame {
+    let w = 1280u32;
+    let mut rgba = base_rgba();
+    if start_text {
+        paste_text_roi(&mut rgba, w);
+    }
+    for (rel, x, y) in templates {
+        paste_rgb(&mut rgba, w, &vendor.join("template").join(rel), *x, *y);
+    }
+    Frame::new(id, w, 720, rgba)
+}
+
+fn detail_frame(vendor: &Path, id: &str) -> Frame {
+    fight_frame(
+        vendor,
+        id,
+        true,
+        &[("Battle/UsePrts/UsePrtsSuccess.png", 985, 523)],
+    )
+}
+
+fn detail_no_prts_frame(vendor: &Path, id: &str) -> Frame {
+    fight_frame(vendor, id, true, &[])
+}
+
+fn start2_frame(vendor: &Path, id: &str) -> Frame {
+    fight_frame(
+        vendor,
+        id,
+        false,
+        &[("Battle/StartButton/StartButton2.png", 1000, 350)],
+    )
+}
+
+fn prts1_frame(vendor: &Path, id: &str) -> Frame {
+    fight_frame(
+        vendor,
+        id,
+        false,
+        &[("Battle/BattleFlag/BattleOfficiallyBegin.png", 1165, 20)],
+    )
+}
+
+fn end_action_frame(vendor: &Path, id: &str) -> Frame {
+    fight_frame(
+        vendor,
+        id,
+        false,
+        &[("Battle/BattleFlag/EndOfAction.png", 0, 290)],
+    )
+}
+
+fn loading_frame(vendor: &Path, id: &str) -> Frame {
+    fight_frame(
+        vendor,
+        id,
+        false,
+        &[("Battle/BattleFlag/PageLoading-Black.png", 1155, 0)],
+    )
+}
+
+fn check_level_up_frame(vendor: &Path, id: &str) -> Frame {
+    fight_frame(
+        vendor,
+        id,
+        false,
+        &[("Battle/LevelUp/CheckLevelUp.png", 1000, 250)],
+    )
+}
+
+fn blank_frame(vendor: &Path, id: &str) -> Frame {
+    fight_frame(vendor, id, false, &[])
+}
+
+fn popup_frame(vendor: &Path, id: &str, rel: &str, x: u32, y: u32) -> Frame {
+    fight_frame(vendor, id, false, &[(rel, x, y)])
+}
+
+// ------------------------------------------------------------------ stop helper
+
+struct BlockState {
+    entered: bool,
+    cancelled: bool,
+}
+
+/// Wraps MockController and blocks the Nth+1 click until `cancel_inflight()` interrupts it.
+struct BlockingFightClickController {
+    inner: Arc<MockController>,
+    block_after_clicks: usize,
+    state: Mutex<BlockState>,
+    cv: Condvar,
+}
+
+impl BlockingFightClickController {
+    fn new(inner: Arc<MockController>, block_after_clicks: usize) -> Self {
+        Self {
+            inner,
+            block_after_clicks,
+            state: Mutex::new(BlockState {
+                entered: false,
+                cancelled: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if st.entered {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (g, _) = self
+                .cv
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+                .unwrap();
+            st = g;
+        }
+    }
+}
+
+impl Controller for BlockingFightClickController {
+    fn is_connected(&self) -> bool {
+        self.inner.is_connected()
+    }
+    fn connect(&self) -> Result<(), MaaError> {
+        self.inner.connect()
+    }
+    fn disconnect(&self) {
+        self.inner.disconnect()
+    }
+    fn capture(&self) -> Result<Frame, MaaError> {
+        self.inner.capture()
+    }
+    fn click(&self, x: f64, y: f64) -> Result<(), MaaError> {
+        if self.inner.clicks().len() >= self.block_after_clicks {
+            let mut st = self.state.lock().unwrap();
+            st.entered = true;
+            self.cv.notify_all();
+            while !st.cancelled {
+                let (g, res) = self.cv.wait_timeout(st, Duration::from_secs(10)).unwrap();
+                st = g;
+                if res.timed_out() && !st.cancelled {
+                    return Err(MaaError::new(
+                        MaaCode::DeviceError,
+                        "blocking fight click timed out waiting for cancel_inflight",
+                    ));
+                }
+            }
+            return Err(MaaError::new(
+                MaaCode::DeviceError,
+                "blocking fight click interrupted by cancel_inflight",
+            ));
+        }
+        self.inner.click(x, y)
+    }
+    fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
+        self.inner.swipe(from, to, duration_ms)
+    }
+    fn cancel_inflight(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.cancelled = true;
+        self.cv.notify_all();
+    }
+    fn clear_cancel(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.cancelled = false;
+        st.entered = false;
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[test]
+fn fight_catalog_inspect_budget_and_hard_redlines_with_grant() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![detail_frame(&vendor, "i0")]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    let st = read(&core, &mut sess, "core.status", json!({})).unwrap();
+    assert_eq!(st["policy"]["capabilities"]["fight:inspect"], "auto_allow");
+    assert_eq!(st["policy"]["capabilities"]["fight:start"], "ask");
+
+    let catalog = read(&core, &mut sess, "task.catalog", json!({})).unwrap();
+    let arr = catalog.as_array().unwrap();
+    let inspect = arr.iter().find(|e| e["type"] == "FightInspect").unwrap();
+    assert_eq!(inspect["policy_capability"], "fight:inspect");
+    assert_eq!(inspect["implemented"], true);
+    assert_eq!(inspect["consuming"], false);
+    assert_eq!(inspect["irreversible"], false);
+    assert_eq!(inspect["params_schema"]["additionalProperties"], false);
+    let start = arr.iter().find(|e| e["type"] == "FightStart").unwrap();
+    assert_eq!(start["policy_capability"], "fight:start");
+    assert_eq!(start["implemented"], true);
+    assert_eq!(start["consuming"], true);
+    assert_eq!(start["irreversible"], true);
+    assert_eq!(start["params_schema"]["additionalProperties"], false);
+
+    let bad = write(
+        &core,
+        &mut sess,
+        "task.append",
+        json!({"type": "FightStart", "params": {"x": 1}}),
+    )
+    .unwrap_err();
+    assert_eq!(bad["data"]["reason_code"], "unsupported_capability");
+    let mission = write(
+        &core,
+        &mut sess,
+        "task.append",
+        json!({"type": "Mission", "params": {}}),
+    )
+    .unwrap_err();
+    assert_eq!(mission["data"]["context"]["alias_of"], "Award");
+    let generic_fight = write(
+        &core,
+        &mut sess,
+        "task.append",
+        json!({"type": "Fight", "params": {}}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        generic_fight["data"]["reason_code"],
+        "unsupported_capability"
+    );
+
+    // AI/automation cannot self-authorize fight:start.
+    let req: GrantRequest = serde_json::from_value(json!({
+        "capability": "fight:start",
+        "subject": "gui",
+        "scope": "session"
+    }))
+    .unwrap();
+    for caller in ["ai", "automation"] {
+        let err = core
+            .policy()
+            .grant(req.clone(), caller, None)
+            .expect_err("non-human must not self-grant fight:start");
+        assert!(
+            err.message.contains("human_approval_required") || err.message.contains("human"),
+            "{}",
+            err.message
+        );
+    }
+    assert_eq!(
+        core.policy().status(50).capabilities["fight:start"],
+        PolicyMode::Ask
+    );
+    assert_eq!(
+        core.policy().status(50).capabilities["fight:inspect"],
+        PolicyMode::AutoAllow
+    );
+
+    // Read-only FightInspect: exactly one fight:inspect budget unit for one capture, zero clicks.
+    let run_id = start_task(&core, &mut sess, "FightInspect");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(15)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    assert_eq!(q["run_summary"]["reason"], "fight_ready", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(nodes, vec!["StartButton1", "UsePrtsSuccessCheck"]);
+    assert!(rows
+        .iter()
+        .all(|r| r.get("action").is_none() || r["action"].is_null()));
+    assert!(ctrl.clicks().is_empty(), "FightInspect must never click");
+    let policy = core.policy().status(500);
+    let inspect_audits: Vec<_> = policy
+        .recent_audit
+        .iter()
+        .filter(|a| a.capability == "fight:inspect" && a.decision == "allowed")
+        .collect();
+    assert_eq!(inspect_audits.len(), 1, "capture frame counts once");
+    assert_eq!(inspect_audits[0].used_count, Some(0));
+    assert_eq!(inspect_audits[0].remaining.count, Some(63));
+    assert!(policy
+        .recent_audit
+        .iter()
+        .all(|a| a.capability != "fight:start"));
+
+    // Hard-redline popups must still block even after a real human-issued fight:start grant,
+    // with zero clicks and without consuming the grant.
+    let ctrl2 = Arc::new(MockController::new(vec![]));
+    let Some((core2, _state2, mut sess2)) = connected(ctrl2.clone()) else {
+        return;
+    };
+    let grant = grant_fight_start(&core2, &mut sess2, 10);
+    assert_eq!(grant["capability"], "fight:start");
+    let grant_id = grant["id"].as_str().unwrap().to_string();
+    for kind in ["sanity", "medicine", "stone", "originium"] {
+        let d = core2.policy().authorize(&PolicyRequest {
+            capability: "fight:start".into(),
+            actor: "gui".into(),
+            source: "task_engine".into(),
+            task_type: Some("FightStart".into()),
+            resource_kind: Some(kind.into()),
+            ..PolicyRequest::default()
+        });
+        assert!(!d.allowed, "resource_kind={kind}");
+        assert_eq!(d.reason_code, "ERR_POLICY_DENY_HARD_REDLINE");
+    }
+    let scenarios = [
+        (
+            "UseMedicine",
+            "Battle/Sanity/Medicine/UseMedicine.png",
+            580u32,
+            50u32,
+        ),
+        ("UseStone", "Battle/Sanity/Stone/UseStone.png", 600, 130),
+        (
+            "MedicineConfirm",
+            "Battle/Sanity/Medicine/MedicineConfirm.png",
+            1000,
+            500,
+        ),
+        ("NoStone", "Battle/Sanity/Stone/NoStone.png", 800, 250),
+        (
+            "AbandonAction",
+            "Battle/BattleFlag/AbandonAction.png",
+            0,
+            400,
+        ),
+        ("OfflineConfirm", "OfflineConfirm.png", 310, 409),
+        ("OfflineConfirmAfterBattle", "PopupConfirm.png", 630, 400),
+    ];
+    for (i, (expected, rel, x, y)) in scenarios.iter().enumerate() {
+        ctrl2.push_frame(popup_frame(&vendor, &format!("p{i}"), rel, *x, *y));
+        let run_id = start_task(&core2, &mut sess2, "FightStart");
+        assert!(core2.wait_for_run_finish(&run_id, Duration::from_secs(15)));
+        let q = read(&core2, &mut sess2, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "failed", "{expected}: {q}");
+        assert_eq!(
+            q["failure"]["category"], "popup_or_unknown_surface",
+            "{expected}: {q}"
+        );
+        let rows = assert_trace_rows_equal(&q);
+        let last = rows.last().unwrap();
+        assert_eq!(last["node"], *expected, "{expected}: {last}");
+        assert_eq!(last["decision"]["reason_code"], "blocked_node");
+        assert!(last.get("action").is_none() || last["action"].is_null());
+        assert!(
+            ctrl2.clicks().is_empty(),
+            "{expected}: zero clicks expected"
+        );
+    }
+    let policy = core2.policy().status(500);
+    assert!(
+        policy
+            .recent_audit
+            .iter()
+            .all(|a| a.capability != "fight:start" || a.decision != "allowed"),
+        "blocked popups must never consume or allow fight:start"
+    );
+    let g = policy
+        .grants
+        .iter()
+        .find(|g| g.id == grant_id)
+        .expect("grant remains visible for audit");
+    assert_eq!(g.used_count, 0, "blocked popups must not consume grant");
+}
+
+#[test]
+fn fight_popup_agent_and_unknown_surface_fail_closed_with_redacted_bundle() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+
+    // 1) Unknown popup/surface at detail: no valid StartButton1, no clicks, categorized as
+    // popup_or_unknown_surface, and the exported bundle is redacted.
+    let ctrl = Arc::new(MockController::new(vec![blank_frame(&vendor, "u0")]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    core.push_log(
+        "info",
+        "test",
+        format!("fight secret Bearer {TEST_KEY} token={TEST_KEY} token={AI_KEY}"),
+        json!({}),
+    );
+    grant_fight_start(&core, &mut sess, 10);
+    let run_id = start_task(&core, &mut sess, "FightStart");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(15)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "failed", "{q}");
+    assert_eq!(q["failure"]["category"], "popup_or_unknown_surface", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let last = rows.last().unwrap();
+    assert_eq!(last["node"], "UnknownSurface");
+    assert_eq!(last["decision"]["reason_code"], "blocked_node");
+    assert!(last.get("action").is_none() || last["action"].is_null());
+    assert!(ctrl.clicks().is_empty());
+    assert_redacted_bundle(&core, &mut sess, &run_id, &q);
+
+    // 2) Proxy disabled / agent not ready: guard fails before clicking StartButton1.
+    ctrl.push_frame(detail_no_prts_frame(&vendor, "np0"));
+    let run_id = start_task(&core, &mut sess, "FightStart");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(15)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "failed", "{q}");
+    assert_eq!(q["run_summary"]["reason"], "agent_not_ready", "{q}");
+    assert_eq!(q["failure"]["category"], "recognition_mismatch", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let last = rows.last().unwrap();
+    assert_eq!(last["node"], "UsePrtsSuccessCheck");
+    assert_eq!(last["decision"]["reason_code"], "agent_not_ready");
+    assert!(last.get("action").is_none() || last["action"].is_null());
+    assert!(ctrl.clicks().is_empty(), "agent_not_ready must not click");
+
+    // 3) PrtsErrorConfirm after battle start: fail-closed, zero clicks after the two accepted
+    // start buttons, diagnostic classification and redacted bundle remain intact.
+    let ctrl3 = Arc::new(MockController::new(vec![
+        detail_frame(&vendor, "f0"),
+        start2_frame(&vendor, "f1"),
+        prts1_frame(&vendor, "f2"),
+        popup_frame(
+            &vendor,
+            "f3",
+            "Battle/BattleFlag/PrtsErrorConfirm.png",
+            0,
+            120,
+        ),
+    ]));
+    let Some((core3, _state3, mut sess3)) = connected(ctrl3.clone()) else {
+        return;
+    };
+    core3.push_log(
+        "info",
+        "test",
+        format!("fight secret Bearer {TEST_KEY} token={TEST_KEY} token={AI_KEY}"),
+        json!({}),
+    );
+    grant_fight_start(&core3, &mut sess3, 10);
+    let run_id = start_task(&core3, &mut sess3, "FightStart");
+    assert!(core3.wait_for_run_finish(&run_id, Duration::from_secs(15)));
+    let q = read(&core3, &mut sess3, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "failed", "{q}");
+    assert_eq!(q["failure"]["category"], "popup_or_unknown_surface", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(
+        nodes,
+        vec!["StartButton1", "StartButton2", "PRTS1", "PrtsErrorConfirm"]
+    );
+    let last = rows.last().unwrap();
+    assert_eq!(last["decision"]["reason_code"], "blocked_node");
+    assert!(last.get("action").is_none() || last["action"].is_null());
+    assert_eq!(
+        ctrl3.clicks().len(),
+        2,
+        "only StartButton1 + StartButton2 clicked"
+    );
+    assert!(
+        ctrl3
+            .clicks()
+            .iter()
+            .all(|(x, y)| { *x >= 1000.0 && *y >= 350.0 && *y <= 690.0 }),
+        "no click outside start button regions: {:?}",
+        ctrl3.clicks()
+    );
+    assert_redacted_bundle(&core3, &mut sess3, &run_id, &q);
+}
+
+#[test]
+fn fight_start_completes_after_click_corner_without_second_start_click() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![
+        detail_frame(&vendor, "c0"),
+        start2_frame(&vendor, "c1"),
+        prts1_frame(&vendor, "c2"),
+        end_action_frame(&vendor, "c3"),
+        check_level_up_frame(&vendor, "c4"),
+        blank_frame(&vendor, "c5"),
+        detail_frame(&vendor, "c6"),
+        detail_frame(&vendor, "c7"),
+    ]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    grant_fight_start(&core, &mut sess, 10);
+    let run_id = start_task(&core, &mut sess, "FightStart");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(15)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    assert_eq!(q["run_summary"]["reason"], "fight_completed", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(
+        nodes,
+        vec![
+            "StartButton1",
+            "StartButton2",
+            "PRTS1",
+            "EndOfAction",
+            "CheckLevelUp",
+            "ClickCorner",
+            "StartButton1"
+        ]
+    );
+    let last = rows.last().unwrap();
+    assert_eq!(last["decision"]["outcome"], "matched");
+    assert!(
+        last.get("action").is_none() || last["action"].is_null(),
+        "returned StartButton1 must be an immediate read-only terminal detection"
+    );
+    let clicks = ctrl.clicks();
+    assert_eq!(
+        clicks.len(),
+        4,
+        "Start1 + Start2 + CheckLevelUp + ClickCorner only: {clicks:?}"
+    );
+    let start_clicks = rows
+        .iter()
+        .filter(|r| r["node"] == "StartButton1" && r["action"].is_object())
+        .count();
+    assert_eq!(start_clicks, 1, "StartButton1 must never be clicked twice");
+    let click_corner_row = rows
+        .iter()
+        .find(|r| r["node"] == "ClickCorner")
+        .expect("ClickCorner row");
+    assert_eq!(click_corner_row["action"]["kind"], "ClickRect");
+    let level_row = rows
+        .iter()
+        .find(|r| r["node"] == "CheckLevelUp")
+        .expect("CheckLevelUp row");
+    assert_eq!(level_row["action"]["kind"], "ClickSelf");
+}
+
+#[test]
+fn long_battle_stop_produces_unknown_trace_and_matches_query() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let inner = Arc::new(MockController::new(vec![
+        detail_frame(&vendor, "s0"),
+        start2_frame(&vendor, "s1"),
+        prts1_frame(&vendor, "s2"),
+        blank_frame(&vendor, "s_wait0"),
+        blank_frame(&vendor, "s_wait1"),
+        loading_frame(&vendor, "s3"),
+        loading_frame(&vendor, "s4"),
+    ]));
+    let blocking = Arc::new(BlockingFightClickController::new(inner.clone(), 2));
+    let Some((core, _state, mut sess)) = connected(blocking.clone()) else {
+        return;
+    };
+    core.push_log(
+        "info",
+        "test",
+        format!("fight stop secret Bearer {TEST_KEY} token={TEST_KEY} token={AI_KEY}"),
+        json!({}),
+    );
+    grant_fight_start(&core, &mut sess, 10);
+    let run_id = start_task(&core, &mut sess, "FightStart");
+    assert!(
+        blocking.wait_entered(Duration::from_secs(20)),
+        "in-battle ClickCornerAfterPRTS never reached blocking controller"
+    );
+    let stopped = write_ok(&core, &mut sess, "task.stop", json!({}));
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    assert_eq!(stopped["action_result"], "unknown", "{stopped}");
+    assert!(
+        stopped["in_flight_unknown"].as_u64().unwrap_or(0) >= 1,
+        "{stopped}"
+    );
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(15)));
+    assert_eq!(core.write_executor_snapshot()["in_flight_unknown"], 1);
+    assert_eq!(
+        inner.clicks().len(),
+        2,
+        "ClickCornerAfterPRTS click was blocked, not recorded"
+    );
+
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "stopped", "{q}");
+    assert_eq!(q["failure"]["category"], "action_unknown", "{q}");
+    assert!(
+        q["failure"]["action_outcome"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown"),
+        "{q}"
+    );
+    let rows = assert_trace_rows_equal(&q);
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(
+        nodes,
+        vec![
+            "StartButton1",
+            "StartButton2",
+            "PRTS1",
+            "ClickCornerAfterPRTS"
+        ],
+        "quiet battle polls must stay throttled out of trace"
+    );
+    let last = rows.last().unwrap();
+    assert_eq!(last["decision"]["outcome"], "error");
+    assert_eq!(last["decision"]["reason_code"], "action_outcome_unknown");
+    assert_eq!(last["action"]["kind"], "ClickRect");
+    assert_eq!(last["action"]["ok"], false);
+    assert_eq!(last["action"]["dispatch_status"], "unknown");
+    let (_file, raw_lines, _queried) = trace_file_lines(&q);
+    assert!(raw_lines.iter().any(|r| {
+        r["action"]["dispatch_status"] == "unknown"
+            && r["decision"]["reason_code"] == "action_outcome_unknown"
+    }));
+    assert_redacted_bundle(&core, &mut sess, &run_id, &q);
+    let policy = core.policy().status(500);
+    assert_eq!(
+        policy
+            .recent_audit
+            .iter()
+            .filter(|a| a.capability == "fight:start" && a.decision == "allowed")
+            .count(),
+        3,
+        "two accepted clicks plus one unknown committed reservation"
+    );
+}

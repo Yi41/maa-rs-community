@@ -46,6 +46,18 @@ pub const TASK_POLICY_METADATA: &[TaskPolicyMetadata] = &[
         consuming: false,
         irreversible: false,
     },
+    TaskPolicyMetadata {
+        task_type: "FightInspect",
+        capability: "fight:inspect",
+        consuming: false,
+        irreversible: false,
+    },
+    TaskPolicyMetadata {
+        task_type: "FightStart",
+        capability: "fight:start",
+        consuming: true,
+        irreversible: true,
+    },
 ];
 
 pub fn task_policy_metadata(task_type: &str) -> Option<&'static TaskPolicyMetadata> {

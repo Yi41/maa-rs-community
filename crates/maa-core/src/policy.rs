@@ -110,7 +110,7 @@ impl PolicyStore {
         for cap in CAPABILITIES {
             let mode = match *cap {
                 "input:tap" | "input:swipe" | "task:consuming" | "config:write"
-                | "device:reconnect" | "mail:claim" => PolicyMode::Ask,
+                | "device:reconnect" | "mail:claim" | "fight:start" => PolicyMode::Ask,
                 _ => PolicyMode::AutoAllow,
             };
             out.insert((*cap).to_string(), mode);
@@ -165,12 +165,17 @@ impl PolicyStore {
                 "hard-redline capability can never be auto-allowed",
             ));
         }
-        // mail:claim may only be explicitly granted by a human-facing owner; an AI/automation
-        // caller can never self-authorize claim writes.
-        if request.capability == "mail:claim" && !matches!(authorized_by, "human" | "gui" | "cli") {
+        // Human-facing capabilities (mail claims, consuming fight starts) may only be explicitly
+        // granted by a human-facing owner; an AI/automation caller can never self-authorize.
+        if matches!(request.capability.as_str(), "mail:claim" | "fight:start")
+            && !matches!(authorized_by, "human" | "gui" | "cli")
+        {
             return Err(policy_error(
                 "human_approval_required",
-                "mail:claim requires explicit human authorization",
+                &format!(
+                    "{} requires explicit human authorization",
+                    request.capability
+                ),
             ));
         }
         if !matches!(
@@ -1101,6 +1106,7 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
         "input:tap" => 10_000,
         "input:swipe" => 1_000,
         "mail:inspect" => 64,
+        "fight:inspect" => 64,
         "device:connect" => 1_000,
         "task:start" => 256,
         "task:pause" | "task:resume" | "task:stop" => 10_000,
@@ -1109,7 +1115,8 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
     let scope = if request.capability == "task:start"
         || ((request.capability == "input:tap"
             || request.capability == "input:swipe"
-            || request.capability == "mail:inspect")
+            || request.capability == "mail:inspect"
+            || request.capability == "fight:inspect")
             && request.source == "task_engine")
     {
         request.run_id.as_deref().unwrap_or("queue")
@@ -1328,13 +1335,13 @@ mod tests {
         g.budget.count = Some(10);
         g.budget.cooldown_ms = None;
         g.budget.cost_units = Some(5.0);
-        g.budget.resource_kind = Some("sanity".into());
+        g.budget.resource_kind = Some("lmd".into());
         g.conditions.allowed_task_types = vec!["StartUp".into()];
         p.grant(g, "human", None).unwrap();
         let mut r = req("human");
         r.task_type = Some("StartUp".into());
         r.cost_units = 3.0;
-        r.resource_kind = Some("sanity".into());
+        r.resource_kind = Some("lmd".into());
         assert!(p.authorize(&r).allowed);
         let mut over = r.clone();
         over.cost_units = 3.0;
@@ -1621,5 +1628,132 @@ mod tests {
         let text = serde_json::to_string(&p.status(10)).unwrap();
         assert!(text.contains("***"), "{text}");
         assert!(!text.contains("abcdef0123456789"), "{text}");
+    }
+
+    #[test]
+    fn fight_capabilities_defaults_and_human_only_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let st = p.status(1);
+        assert_eq!(
+            st.capabilities.get("fight:inspect"),
+            Some(&PolicyMode::AutoAllow)
+        );
+        assert_eq!(st.capabilities.get("fight:start"), Some(&PolicyMode::Ask));
+        let g = GrantRequest {
+            capability: "fight:start".into(),
+            subject: "gui".into(),
+            scope: GrantScope::Session,
+            budget: PolicyBudget {
+                count: Some(2),
+                cooldown_ms: None,
+                ..PolicyBudget::default()
+            },
+            ..GrantRequest::default()
+        };
+        for bad in ["ai", "automation", "system", ""] {
+            assert!(
+                p.grant(g.clone(), bad, None).is_err(),
+                "authorized_by={bad:?} must be denied"
+            );
+        }
+        for good in ["human", "gui", "cli"] {
+            p.grant(g.clone(), good, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn fight_hard_redline_markers_block_even_with_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let mut g = GrantRequest {
+            capability: "fight:start".into(),
+            subject: "gui".into(),
+            scope: GrantScope::Session,
+            budget: PolicyBudget {
+                count: Some(10),
+                cooldown_ms: None,
+                ..PolicyBudget::default()
+            },
+            ..GrantRequest::default()
+        };
+        g.conditions.allowed_task_types = vec!["FightStart".into()];
+        p.grant(g, "human", None).unwrap();
+        for kind in ["sanity", "medicine", "stone", "originium", "orundum"] {
+            let d = p.authorize(&PolicyRequest {
+                capability: "fight:start".into(),
+                actor: "gui".into(),
+                source: "task_engine".into(),
+                task_type: Some("FightStart".into()),
+                resource_kind: Some(kind.into()),
+                ..PolicyRequest::default()
+            });
+            assert!(!d.allowed, "resource_kind={kind}");
+            assert_eq!(d.reason_code, "ERR_POLICY_DENY_HARD_REDLINE");
+        }
+        for task in [
+            "UseMedicine",
+            "MedicineConfirm",
+            "UseStone",
+            "StoneConfirmWait",
+            "CloseStonePage",
+        ] {
+            let d = p.authorize(&PolicyRequest {
+                capability: "fight:start".into(),
+                actor: "gui".into(),
+                source: "task_engine".into(),
+                task_type: Some(task.into()),
+                ..PolicyRequest::default()
+            });
+            assert!(!d.allowed, "task_type={task}");
+            assert_eq!(d.reason_code, "ERR_POLICY_DENY_HARD_REDLINE");
+        }
+        let ok = p.authorize(&PolicyRequest {
+            capability: "fight:start".into(),
+            actor: "gui".into(),
+            source: "task_engine".into(),
+            task_type: Some("FightStart".into()),
+            resource_kind: Some("lmd".into()),
+            ..PolicyRequest::default()
+        });
+        assert!(
+            ok.allowed,
+            "safe lmd context should still be grantable: {}",
+            ok.reason_code
+        );
+    }
+
+    #[test]
+    fn fight_inspect_budget_is_single_counted_per_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let req = PolicyRequest {
+            capability: "fight:inspect".into(),
+            actor: "core".into(),
+            source: "task_engine".into(),
+            run_id: Some("run-fight-inspect".into()),
+            task_id: Some(7),
+            task_type: Some("FightInspect".into()),
+            ..PolicyRequest::default()
+        };
+        let (d1, t1) = p.reserve(&req, None).unwrap();
+        assert!(d1.allowed);
+        assert_eq!(d1.reason_code, "auto_allow");
+        let (used1, rem1) = p.commit_detailed(t1.unwrap()).unwrap();
+        assert_eq!(used1, 1);
+        assert_eq!(rem1.count, Some(63));
+        let (d2, t2) = p.reserve(&req, None).unwrap();
+        assert!(d2.allowed);
+        let (used2, rem2) = p.commit_detailed(t2.unwrap()).unwrap();
+        assert_eq!(used2, 2);
+        assert_eq!(rem2.count, Some(62));
+        assert_eq!(
+            p.status(2)
+                .recent_audit
+                .iter()
+                .filter(|a| a.capability == "fight:inspect")
+                .count(),
+            2
+        );
     }
 }

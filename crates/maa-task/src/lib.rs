@@ -1691,6 +1691,1574 @@ fn run_mail_slice(
     )
 }
 
+// ---------------------------------------------------------------------------
+// M2 B2 Fight single-stage vertical slice (read-only inspect + single controlled start)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FightMode {
+    Inspect,
+    Start,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FightNameClass {
+    Allowed,
+    BlockedDangerous,
+    BlockedUnknown,
+}
+
+enum FightWatch {
+    Clear,
+    Matched(String, Observation),
+    Fatal(String, Observation, String),
+}
+
+const FIGHT_INPUT_CAPABILITY: &str = "fight:start";
+const FIGHT_POLL_MS: u64 = 500;
+const FIGHT_CORNER_AFTER_PRTS_DELAY_MS: u64 = 3_000;
+const FIGHT_BATTLE_MAX_WAIT_MS: u64 = 300_000;
+const FIGHT_START2_MAX_WAIT_MS: u64 = 15_000;
+const FIGHT_CHECK_LEVEL_UP_MAX: u32 = 3;
+const FIGHT_CLICK_CORNER_MAX: u32 = 10;
+const FIGHT_CORNER_AFTER_PRTS_MAX: u32 = 10;
+
+/// Runtime watch list for dangerous dialogs. Only unique templates that cannot collide with
+/// normal safe screens are included: `MedicineConfirmed` shares StartButton1 OCR and
+/// `StartButton2TryAgain` shares StartButton2 template, so those are never runtime-watched;
+/// they are instead blocked structurally by the strict allowlist / state machine.
+const FIGHT_WATCH_TEMPLATE_NODES: &[&str] = &[
+    "UseMedicine",
+    "UseStone",
+    "NoStone",
+    "MedicineConfirm",
+    "AbandonAction",
+    "PrtsErrorConfirm",
+    "OfflineConfirm",
+    "OfflineConfirmAfterBattle",
+    "AnnihilationConfirm",
+];
+const FIGHT_WATCH_OCR_NODES: &[&str] = &["FightMissionFailed"];
+
+/// All nodes that must resolve before a Fight slice starts; a missing watch/execution node
+/// fails closed instead of silently skipping a dangerous popup detector.
+const FIGHT_REQUIRED_NODES: &[&str] = &[
+    "StartButton1",
+    "UsePrtsSuccessCheck",
+    "StartButton2",
+    "PRTS1",
+    "EndOfAction",
+    "PrtsStillLoading",
+    "CheckLevelUp",
+    "ClickCorner",
+    "ClickCornerAfterPRTS",
+    "UseMedicine",
+    "MedicineConfirm",
+    "UseStone",
+    "NoStone",
+    "AbandonAction",
+    "PrtsErrorConfirm",
+    "OfflineConfirm",
+    "OfflineConfirmAfterBattle",
+    "AnnihilationConfirm",
+    "FightMissionFailed",
+];
+
+const FIGHT_DANGEROUS_PREFIXES: &[&str] = &[
+    "UseMedicine",
+    "MedicineConfirm",
+    "MedicineNotConfirmed",
+    "MedicineConfirmed",
+    "UseStone",
+    "NoStone",
+    "StoneConfirm",
+    "CloseStonePage",
+    "AbandonAction",
+    "PrtsErrorConfirm",
+    "FightMissionFailed",
+    "OfflineConfirm",
+    "AnnihilationConfirm",
+    "StartButton1TryAgain",
+    "StartButton2TryAgain",
+];
+
+fn fight_segments(name: &str) -> Vec<&str> {
+    name.split('@')
+        .map(|seg| seg.split('#').next().unwrap_or(seg))
+        .collect()
+}
+
+fn fight_dangerous_segment(seg: &str) -> bool {
+    FIGHT_DANGEROUS_PREFIXES
+        .iter()
+        .any(|prefix| seg.starts_with(prefix))
+}
+
+fn fight_allowed_base(mode: FightMode, base: &str) -> bool {
+    match base {
+        "StartButton1" | "UsePrtsSuccessCheck" | "UnableToAgent2" => true,
+        "StartButton2"
+        | "PRTS1"
+        | "EndOfAction"
+        | "PrtsStillLoading"
+        | "CheckLevelUp"
+        | "ClickCorner"
+        | "ClickCornerAfterPRTS" => mode == FightMode::Start,
+        _ => false,
+    }
+}
+
+fn fight_classify_name(mode: FightMode, name: &str) -> FightNameClass {
+    let segs = fight_segments(name);
+    if segs.iter().any(|s| fight_dangerous_segment(s)) {
+        return FightNameClass::BlockedDangerous;
+    }
+    // Fight deliberately never falls back to a generic Stop action.
+    if segs.last().is_some_and(|s| *s == "Stop") {
+        return FightNameClass::BlockedUnknown;
+    }
+    for i in 0..segs.len() {
+        let suffix = segs[i..].join("@");
+        if fight_allowed_base(mode, &suffix) {
+            return FightNameClass::Allowed;
+        }
+    }
+    FightNameClass::BlockedUnknown
+}
+
+fn fight_action_safe(action: &str) -> bool {
+    matches!(action, "ClickSelf" | "ClickRect" | "DoNothing")
+}
+
+fn fight_expected_action(node: &str) -> Option<&'static str> {
+    match node {
+        "StartButton1" | "StartButton2" | "CheckLevelUp" => Some("ClickSelf"),
+        "ClickCorner" | "ClickCornerAfterPRTS" => Some("ClickRect"),
+        _ => None,
+    }
+}
+
+fn fight_input_capability(mode: FightMode, node: &str) -> Option<&'static str> {
+    if mode == FightMode::Start && fight_expected_action(node).is_some() {
+        Some(FIGHT_INPUT_CAPABILITY)
+    } else {
+        None
+    }
+}
+
+fn fight_battle_timed_out(elapsed: Duration) -> bool {
+    elapsed.as_millis() as u64 >= FIGHT_BATTLE_MAX_WAIT_MS
+}
+
+fn fight_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
+    fight_classify_name(FightMode::Start, node) == FightNameClass::Allowed
+        && fight_expected_action(node) == Some(task.action.as_str())
+        && fight_action_safe(&task.action)
+}
+
+fn fight_check_level_up_strict(task: &ResolvedTask) -> bool {
+    task.algorithm == "MatchTemplate"
+        && task.templates.iter().any(|t| t == "CheckLevelUp.png")
+        && task.action == "ClickSelf"
+        && fight_action_safe(&task.action)
+}
+
+fn fight_validate_resource(resolver: &TaskResolver) -> Result<(), (String, String)> {
+    for name in FIGHT_REQUIRED_NODES {
+        if let Err(e) = resolver.resolve(name) {
+            return Err((
+                (*name).to_string(),
+                format!("resource node `{name}` unavailable: {}", e),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn fight_unknown_obs(reason: String) -> Observation {
+    Observation {
+        algorithm: "Unknown".to_string(),
+        roi: None,
+        params: Value::Null,
+        result: ObserveResult {
+            matched: false,
+            score: None,
+            threshold: None,
+            rect: None,
+            ocr: None,
+            alternatives: vec![],
+            error: Some(reason),
+        },
+        elapsed_ms: 0.0,
+    }
+}
+
+fn fight_candidates(node: &str, obs: &Observation) -> Vec<Candidate> {
+    vec![Candidate {
+        index: 0,
+        target: node.to_string(),
+        matched: obs.result.matched,
+        score: obs.result.score,
+        reason: None,
+    }]
+}
+
+fn fight_cancel_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
+    RunOutcome {
+        status: RunStatus::Cancelled,
+        last_node: sink.last_node.clone(),
+        steps: sink.steps,
+        traces: sink.traces,
+        error: None,
+        reason: Some(reason.to_string()),
+    }
+}
+
+fn fight_failed_outcome(sink: &TraceSink<'_>, reason: &str, error: MaaErrorData) -> RunOutcome {
+    RunOutcome {
+        status: RunStatus::Failed,
+        last_node: sink.last_node.clone(),
+        steps: sink.steps,
+        traces: sink.traces,
+        error: Some(error),
+        reason: Some(reason.to_string()),
+    }
+}
+
+fn fight_completed_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
+    RunOutcome {
+        status: RunStatus::Completed,
+        last_node: sink.last_node.clone(),
+        steps: sink.steps,
+        traces: sink.traces,
+        error: None,
+        reason: Some(reason.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fight_error_outcome(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    reason_code: &str,
+    reason: String,
+    code: MaaCode,
+    run_reason: &str,
+) -> RunOutcome {
+    let decision = Decision {
+        outcome: "error".to_string(),
+        reason_code: reason_code.to_string(),
+        reason: reason.clone(),
+        next: None,
+        candidates: vec![Candidate {
+            index: 0,
+            target: node.to_string(),
+            matched: obs.result.matched,
+            score: obs.result.score,
+            reason: Some(reason_code.to_string()),
+        }],
+    };
+    sink.emit(ctx, chain, node, 1, frame_id, obs, decision, None);
+    fight_failed_outcome(sink, run_reason, MaaError::new(code, reason).data())
+}
+
+fn fight_blocked_outcome(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    detail: String,
+) -> RunOutcome {
+    fight_error_outcome(
+        ctx,
+        sink,
+        chain,
+        node,
+        frame_id,
+        obs,
+        "blocked_node",
+        format!("blocked_node: {detail}"),
+        MaaCode::InvalidState,
+        "blocked_node",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fight_emit_matched(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    reason: String,
+    next: Option<&str>,
+    candidates: Vec<Candidate>,
+) {
+    let decision = Decision {
+        outcome: "matched".to_string(),
+        reason_code: "matched".to_string(),
+        reason,
+        next: next.map(str::to_string),
+        candidates,
+    };
+    sink.emit(ctx, chain, node, 1, frame_id, obs, decision, None);
+}
+
+fn fight_observe(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    task: &ResolvedTask,
+    frame: &Frame,
+) -> (Observation, Option<FatalObservation>) {
+    let mut no_cache: Option<&mut OcrCacheMap> = None;
+    observe_resolved(ctx, name, task, frame, &mut no_cache)
+}
+
+fn fight_watch_popups(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+) -> FightWatch {
+    for name in FIGHT_WATCH_TEMPLATE_NODES {
+        let task = match resolver.resolve(name) {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("watch node `{name}` unavailable: {}", e);
+                return FightWatch::Fatal(name.to_string(), fight_unknown_obs(msg.clone()), msg);
+            }
+        };
+        let (obs, fatal) = fight_observe(ctx, name, &task, frame);
+        if let Some(f) = fatal {
+            return FightWatch::Fatal(name.to_string(), obs, f.message);
+        }
+        if obs.result.matched {
+            return FightWatch::Matched((*name).to_string(), obs);
+        }
+    }
+    if ctx.ocr.is_some() {
+        for name in FIGHT_WATCH_OCR_NODES {
+            let task = match resolver.resolve(name) {
+                Ok(t) => t,
+                Err(e) => {
+                    let msg = format!("watch node `{name}` unavailable: {}", e);
+                    return FightWatch::Fatal(
+                        name.to_string(),
+                        fight_unknown_obs(msg.clone()),
+                        msg,
+                    );
+                }
+            };
+            let (obs, fatal) = fight_observe(ctx, name, &task, frame);
+            if let Some(f) = fatal {
+                return FightWatch::Fatal(name.to_string(), obs, f.message);
+            }
+            if obs.result.matched {
+                return FightWatch::Matched((*name).to_string(), obs);
+            }
+        }
+    }
+    FightWatch::Clear
+}
+
+fn fight_capture_frame(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+) -> Result<Frame, Box<RunOutcome>> {
+    match ctx.surface.capture() {
+        Ok(frame) => Ok(frame),
+        Err(e) => {
+            if let Some(reason) = check_boundary_and_cancel(ctx) {
+                let _ = reason;
+                return Err(Box::new(fight_cancel_outcome(sink, "stopped")));
+            }
+            let msg = format!("device capture failed: {}", e.message);
+            let obs = fight_unknown_obs(msg.clone());
+            let decision = Decision {
+                outcome: "error".to_string(),
+                reason_code: "capture_failed".to_string(),
+                reason: msg,
+                next: None,
+                candidates: vec![],
+            };
+            sink.emit(ctx, chain, node, 1, "", obs, decision, None);
+            Err(Box::new(fight_failed_outcome(
+                sink,
+                "capture_failed",
+                e.data(),
+            )))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fight_execute_action(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    task: &ResolvedTask,
+    frame_size: (i32, i32),
+    success_reason: String,
+    next: Option<&str>,
+    candidates: Vec<Candidate>,
+) -> Result<ActionRecord, Box<RunOutcome>> {
+    let capability = fight_input_capability(FightMode::Start, node);
+    let action_out = execute_action_resolved(ctx, task, &obs, frame_size, capability);
+    let rec = action_out.record;
+    let cancel = ctx.cancel.load(Ordering::SeqCst);
+    if !rec.ok {
+        let dispatch_unknown = rec.dispatch_status.as_deref() == Some("unknown");
+        let (reason_code, code) = action_out
+            .failure
+            .unwrap_or_else(|| ("action_failed".to_string(), MaaCode::DeviceError));
+        if cancel && !dispatch_unknown {
+            return Err(Box::new(fight_cancel_outcome(sink, "stopped")));
+        }
+        let detail = rec
+            .error
+            .clone()
+            .unwrap_or_else(|| "action failed".to_string());
+        let decision = Decision {
+            outcome: "error".to_string(),
+            reason_code: reason_code.clone(),
+            reason: detail.clone(),
+            next: None,
+            candidates: vec![Candidate {
+                index: 0,
+                target: node.to_string(),
+                matched: true,
+                score: obs.result.score,
+                reason: Some(reason_code.clone()),
+            }],
+        };
+        sink.emit(ctx, chain, node, 1, frame_id, obs, decision, Some(rec));
+        if cancel && dispatch_unknown {
+            return Err(Box::new(fight_cancel_outcome(sink, "stopped")));
+        }
+        return Err(Box::new(fight_failed_outcome(
+            sink,
+            &reason_code,
+            MaaError::new(code, detail).data(),
+        )));
+    }
+    let decision = Decision {
+        outcome: "matched".to_string(),
+        reason_code: "matched".to_string(),
+        reason: success_reason,
+        next: next.map(str::to_string),
+        candidates,
+    };
+    sink.emit(
+        ctx,
+        chain,
+        node,
+        1,
+        frame_id,
+        obs,
+        decision,
+        Some(rec.clone()),
+    );
+    Ok(rec)
+}
+
+pub fn run_fight_inspect(
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    run_fight_slice(ctx, "FightInspect", FightMode::Inspect, on_trace)
+}
+
+/// M2 vertical slice: starts one battle from an operator-positioned level detail screen using
+/// only explicitly human-granted `fight:start` taps. It stops immediately once StartButton1 is
+/// observed again after `ClickCorner`, so a start button is never clicked twice.
+pub fn run_fight_start(ctx: &EngineContext<'_>, on_trace: &mut dyn FnMut(NodeTrace)) -> RunOutcome {
+    run_fight_slice(ctx, "FightStart", FightMode::Start, on_trace)
+}
+
+fn run_fight_slice(
+    ctx: &EngineContext<'_>,
+    chain: &str,
+    mode: FightMode,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let started = Instant::now();
+    let resolver = TaskResolver::new(ctx.resources);
+    let mut sink = TraceSink::new(on_trace);
+    if let Err((node, detail)) = fight_validate_resource(&resolver) {
+        let obs = fight_unknown_obs(detail.clone());
+        let decision = Decision {
+            outcome: "error".to_string(),
+            reason_code: "resource_incomplete".to_string(),
+            reason: detail.clone(),
+            next: None,
+            candidates: vec![],
+        };
+        sink.emit(ctx, chain, &node, 1, "", obs, decision, None);
+        return fight_failed_outcome(
+            &sink,
+            "resource_incomplete",
+            MaaError::new(MaaCode::ResourceError, detail).data(),
+        );
+    }
+    if let Some(reason) = check_boundary_and_cancel(ctx) {
+        return fight_cancel_outcome(&sink, reason);
+    }
+    match mode {
+        FightMode::Inspect => run_fight_inspect_body(ctx, &resolver, chain, &mut sink),
+        FightMode::Start => run_fight_start_body(ctx, &resolver, chain, &mut sink, started),
+    }
+}
+
+fn run_fight_inspect_body(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+) -> RunOutcome {
+    let frame = match fight_capture_frame(ctx, sink, chain, "StartButton1") {
+        Ok(f) => f,
+        Err(out) => return *out,
+    };
+    let frame_id = frame.id.clone();
+    match fight_watch_popups(ctx, resolver, &frame) {
+        FightWatch::Matched(node, obs) => {
+            return fight_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                &node,
+                &frame_id,
+                obs,
+                format!("dangerous popup `{node}` matched during read-only FightInspect; zero action dispatched"),
+            );
+        }
+        FightWatch::Fatal(node, obs, msg) => {
+            return fight_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                &node,
+                &frame_id,
+                obs,
+                format!("dangerous watch node `{node}` observation failed: {msg}"),
+            );
+        }
+        FightWatch::Clear => {}
+    }
+    let start_task = match resolver.resolve("StartButton1") {
+        Ok(t) => t,
+        Err(e) => {
+            let detail = format!("node `StartButton1` unavailable: {}", e);
+            let obs = fight_unknown_obs(detail.clone());
+            return fight_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "StartButton1",
+                &frame_id,
+                obs,
+                "resource_incomplete",
+                detail,
+                MaaCode::ResourceError,
+                "resource_incomplete",
+            );
+        }
+    };
+    let (start_obs, start_fatal) = fight_observe(ctx, "StartButton1", &start_task, &frame);
+    if let Some(f) = start_fatal {
+        return fight_error_outcome(
+            ctx,
+            sink,
+            chain,
+            "StartButton1",
+            &frame_id,
+            start_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        );
+    }
+    if !start_obs.result.matched {
+        let detail = format!(
+            "unknown_surface: expected level detail StartButton1; {}; {}",
+            summarize_obs(&start_obs),
+            unmatched_reason(&start_obs).1
+        );
+        return fight_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            start_obs,
+            detail,
+        );
+    }
+    let start_summary = summarize_obs(&start_obs);
+    let start_candidates = fight_candidates("StartButton1", &start_obs);
+    fight_emit_matched(
+        ctx,
+        sink,
+        chain,
+        "StartButton1",
+        &frame_id,
+        start_obs,
+        format!("fight_detail_ready: {start_summary}"),
+        Some("UsePrtsSuccessCheck"),
+        start_candidates,
+    );
+    let prts_task = match resolver.resolve("UsePrtsSuccessCheck") {
+        Ok(t) => t,
+        Err(e) => {
+            let detail = format!("node `UsePrtsSuccessCheck` unavailable: {}", e);
+            let obs = fight_unknown_obs(detail.clone());
+            return fight_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "UsePrtsSuccessCheck",
+                &frame_id,
+                obs,
+                "resource_incomplete",
+                detail,
+                MaaCode::ResourceError,
+                "resource_incomplete",
+            );
+        }
+    };
+    let (prts_obs, prts_fatal) = fight_observe(ctx, "UsePrtsSuccessCheck", &prts_task, &frame);
+    if let Some(f) = prts_fatal {
+        return fight_error_outcome(
+            ctx,
+            sink,
+            chain,
+            "UsePrtsSuccessCheck",
+            &frame_id,
+            prts_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        );
+    }
+    if !prts_obs.result.matched {
+        let reason = format!(
+            "agent_not_ready: proxy disabled or unavailable; {}; {}",
+            summarize_obs(&prts_obs),
+            unmatched_reason(&prts_obs).1
+        );
+        return fight_error_outcome(
+            ctx,
+            sink,
+            chain,
+            "UsePrtsSuccessCheck",
+            &frame_id,
+            prts_obs,
+            "agent_not_ready",
+            reason,
+            MaaCode::InvalidState,
+            "agent_not_ready",
+        );
+    }
+    let prts_summary = summarize_obs(&prts_obs);
+    let prts_candidates = fight_candidates("UsePrtsSuccessCheck", &prts_obs);
+    fight_emit_matched(
+        ctx,
+        sink,
+        chain,
+        "UsePrtsSuccessCheck",
+        &frame_id,
+        prts_obs,
+        format!("agent_ready: {prts_summary}"),
+        None,
+        prts_candidates,
+    );
+    fight_completed_outcome(sink, "fight_ready")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FightStage {
+    Detail,
+    AwaitStartButton2,
+    AwaitBattle,
+    Battle,
+    ReturnToDetail,
+}
+
+fn run_fight_start_body(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+    started: Instant,
+) -> RunOutcome {
+    let mut stage = FightStage::Detail;
+    let mut start2_started: Option<Instant> = None;
+    let mut battle_started: Option<Instant> = None;
+    let mut check_level_up_count: u32 = 0;
+    let mut click_corner_count: u32 = 0;
+    let mut corner_after_prts_count: u32 = 0;
+
+    loop {
+        if let Some(reason) = check_boundary_and_cancel(ctx) {
+            return fight_cancel_outcome(sink, reason);
+        }
+        if let Some(out) = limit_failure(ctx, sink, started) {
+            return out;
+        }
+        let stage_node = match stage {
+            FightStage::Detail => "StartButton1",
+            FightStage::AwaitStartButton2 => "StartButton2",
+            FightStage::AwaitBattle => "PRTS1",
+            FightStage::Battle => "EndOfAction",
+            FightStage::ReturnToDetail => "ClickCorner",
+        };
+        let frame = match fight_capture_frame(ctx, sink, chain, stage_node) {
+            Ok(f) => f,
+            Err(out) => return *out,
+        };
+        let frame_id = frame.id.clone();
+        let frame_size = (frame.width as i32, frame.height as i32);
+        match fight_watch_popups(ctx, resolver, &frame) {
+            FightWatch::Matched(node, obs) => {
+                return fight_blocked_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    &node,
+                    &frame_id,
+                    obs,
+                    format!("dangerous/popup node `{node}` matched during FightStart; zero action dispatched"),
+                );
+            }
+            FightWatch::Fatal(node, obs, msg) => {
+                return fight_blocked_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    &node,
+                    &frame_id,
+                    obs,
+                    format!("dangerous watch node `{node}` observation failed: {msg}"),
+                );
+            }
+            FightWatch::Clear => {}
+        }
+
+        match stage {
+            FightStage::Detail => {
+                let start_task = match resolver.resolve("StartButton1") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let detail = format!("node `StartButton1` unavailable: {}", e);
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "StartButton1",
+                            &frame_id,
+                            obs,
+                            "resource_incomplete",
+                            detail,
+                            MaaCode::ResourceError,
+                            "resource_incomplete",
+                        );
+                    }
+                };
+                let (start_obs, start_fatal) =
+                    fight_observe(ctx, "StartButton1", &start_task, &frame);
+                if let Some(f) = start_fatal {
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "StartButton1",
+                        &frame_id,
+                        start_obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if !start_obs.result.matched {
+                    let detail = format!(
+                        "unknown_surface: expected level detail StartButton1; {}; {}",
+                        summarize_obs(&start_obs),
+                        unmatched_reason(&start_obs).1
+                    );
+                    return fight_blocked_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "UnknownSurface",
+                        &frame_id,
+                        start_obs,
+                        detail,
+                    );
+                }
+                let prts_task = match resolver.resolve("UsePrtsSuccessCheck") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let detail = format!("node `UsePrtsSuccessCheck` unavailable: {}", e);
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "UsePrtsSuccessCheck",
+                            &frame_id,
+                            obs,
+                            "resource_incomplete",
+                            detail,
+                            MaaCode::ResourceError,
+                            "resource_incomplete",
+                        );
+                    }
+                };
+                let (prts_obs, prts_fatal) =
+                    fight_observe(ctx, "UsePrtsSuccessCheck", &prts_task, &frame);
+                if let Some(f) = prts_fatal {
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "UsePrtsSuccessCheck",
+                        &frame_id,
+                        prts_obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if !prts_obs.result.matched {
+                    let reason = format!(
+                        "agent_not_ready: proxy disabled or unavailable; {}; {}",
+                        summarize_obs(&prts_obs),
+                        unmatched_reason(&prts_obs).1
+                    );
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "UsePrtsSuccessCheck",
+                        &frame_id,
+                        prts_obs,
+                        "agent_not_ready",
+                        reason,
+                        MaaCode::InvalidState,
+                        "agent_not_ready",
+                    );
+                }
+                if !fight_validate_exec_node("StartButton1", &start_task) {
+                    let detail = format!(
+                        "node `StartButton1` action `{}` is not the strict allowed ClickSelf action",
+                        start_task.action
+                    );
+                    return fight_blocked_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "StartButton1",
+                        &frame_id,
+                        start_obs,
+                        detail,
+                    );
+                }
+                let prts_summary = summarize_obs(&prts_obs);
+                let start_candidates = fight_candidates("StartButton1", &start_obs);
+                let next_id = frame_id.clone();
+                let exec = fight_execute_action(
+                    ctx,
+                    sink,
+                    chain,
+                    "StartButton1",
+                    &next_id,
+                    start_obs,
+                    &start_task,
+                    frame_size,
+                    format!("agent_ready ({prts_summary}); click level-detail start"),
+                    Some("StartButton2"),
+                    start_candidates,
+                );
+                if let Err(out) = exec {
+                    return *out;
+                }
+                stage = FightStage::AwaitStartButton2;
+                start2_started = Some(Instant::now());
+            }
+            FightStage::AwaitStartButton2 => {
+                let task = match resolver.resolve("StartButton2") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let detail = format!("node `StartButton2` unavailable: {}", e);
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "StartButton2",
+                            &frame_id,
+                            obs,
+                            "resource_incomplete",
+                            detail,
+                            MaaCode::ResourceError,
+                            "resource_incomplete",
+                        );
+                    }
+                };
+                let (obs, fatal) = fight_observe(ctx, "StartButton2", &task, &frame);
+                if let Some(f) = fatal {
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "StartButton2",
+                        &frame_id,
+                        obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if obs.result.matched {
+                    if !fight_validate_exec_node("StartButton2", &task) {
+                        let detail = format!(
+                            "node `StartButton2` action `{}` is not the strict allowed ClickSelf action",
+                            task.action
+                        );
+                        return fight_blocked_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "StartButton2",
+                            &frame_id,
+                            obs,
+                            detail,
+                        );
+                    }
+                    if task.pre_delay > 0 {
+                        if let Err(reason) = sleep_interruptible(ctx, task.pre_delay) {
+                            let _ = reason;
+                            return fight_cancel_outcome(sink, "stopped");
+                        }
+                    }
+                    let summary = summarize_obs(&obs);
+                    let candidates = fight_candidates("StartButton2", &obs);
+                    let pre_delay = task.pre_delay;
+                    let exec = fight_execute_action(
+                        ctx,
+                        sink,
+                        chain,
+                        "StartButton2",
+                        &frame_id,
+                        obs,
+                        &task,
+                        frame_size,
+                        format!("squad start matched ({summary}); preDelay {pre_delay}ms"),
+                        Some("PRTS1"),
+                        candidates,
+                    );
+                    if let Err(out) = exec {
+                        return *out;
+                    }
+                    stage = FightStage::AwaitBattle;
+                    battle_started = Some(Instant::now());
+                } else {
+                    let elapsed = start2_started.map(|t| t.elapsed()).unwrap_or_default();
+                    if elapsed.as_millis() as u64 >= FIGHT_START2_MAX_WAIT_MS {
+                        let detail = format!(
+                            "start_button2_timeout: StartButton2 not observed for {}ms; {}; {}",
+                            elapsed.as_millis(),
+                            summarize_obs(&obs),
+                            unmatched_reason(&obs).1
+                        );
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "StartButton2",
+                            &frame_id,
+                            obs,
+                            "timeout_no_next",
+                            detail,
+                            MaaCode::Timeout,
+                            "start_button2_timeout",
+                        );
+                    }
+                    if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
+                        let _ = reason;
+                        return fight_cancel_outcome(sink, "stopped");
+                    }
+                }
+            }
+            FightStage::AwaitBattle => {
+                let task = match resolver.resolve("PRTS1") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let detail = format!("node `PRTS1` unavailable: {}", e);
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "PRTS1",
+                            &frame_id,
+                            obs,
+                            "resource_incomplete",
+                            detail,
+                            MaaCode::ResourceError,
+                            "resource_incomplete",
+                        );
+                    }
+                };
+                let (obs, fatal) = fight_observe(ctx, "PRTS1", &task, &frame);
+                if let Some(f) = fatal {
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "PRTS1",
+                        &frame_id,
+                        obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if obs.result.matched {
+                    let summary = summarize_obs(&obs);
+                    let candidates = fight_candidates("PRTS1", &obs);
+                    fight_emit_matched(
+                        ctx,
+                        sink,
+                        chain,
+                        "PRTS1",
+                        &frame_id,
+                        obs,
+                        format!("battle officially began ({summary})"),
+                        Some("Battle"),
+                        candidates,
+                    );
+                    stage = FightStage::Battle;
+                    if battle_started.is_none() {
+                        battle_started = Some(Instant::now());
+                    }
+                } else {
+                    let elapsed = battle_started.map(|t| t.elapsed()).unwrap_or_default();
+                    if fight_battle_timed_out(elapsed) {
+                        let detail = format!(
+                            "single_battle_timeout: PRTS1 not observed for {}ms; {}; {}",
+                            elapsed.as_millis(),
+                            summarize_obs(&obs),
+                            unmatched_reason(&obs).1
+                        );
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "PRTS1",
+                            &frame_id,
+                            obs,
+                            "timeout_no_next",
+                            detail,
+                            MaaCode::Timeout,
+                            "single_battle_timeout",
+                        );
+                    }
+                    if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
+                        let _ = reason;
+                        return fight_cancel_outcome(sink, "stopped");
+                    }
+                }
+            }
+            FightStage::Battle => {
+                let end_task = match resolver.resolve("EndOfAction") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let detail = format!("node `EndOfAction` unavailable: {}", e);
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "EndOfAction",
+                            &frame_id,
+                            obs,
+                            "resource_incomplete",
+                            detail,
+                            MaaCode::ResourceError,
+                            "resource_incomplete",
+                        );
+                    }
+                };
+                let (end_obs, end_fatal) = fight_observe(ctx, "EndOfAction", &end_task, &frame);
+                if let Some(f) = end_fatal {
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "EndOfAction",
+                        &frame_id,
+                        end_obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if end_obs.result.matched {
+                    let summary = summarize_obs(&end_obs);
+                    let candidates = fight_candidates("EndOfAction", &end_obs);
+                    fight_emit_matched(
+                        ctx,
+                        sink,
+                        chain,
+                        "EndOfAction",
+                        &frame_id,
+                        end_obs,
+                        format!("battle finished ({summary})"),
+                        Some("ReturnToDetail"),
+                        candidates,
+                    );
+                    stage = FightStage::ReturnToDetail;
+                    continue;
+                }
+                let elapsed = battle_started.map(|t| t.elapsed()).unwrap_or_default();
+                if fight_battle_timed_out(elapsed) {
+                    let detail = format!(
+                        "single_battle_timeout: EndOfAction not observed for {}ms; {}; {}",
+                        elapsed.as_millis(),
+                        summarize_obs(&end_obs),
+                        unmatched_reason(&end_obs).1
+                    );
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "EndOfAction",
+                        &frame_id,
+                        end_obs,
+                        "timeout_no_next",
+                        detail,
+                        MaaCode::Timeout,
+                        "single_battle_timeout",
+                    );
+                }
+                let loading_task = match resolver.resolve("PrtsStillLoading") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let detail = format!("node `PrtsStillLoading` unavailable: {}", e);
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "PrtsStillLoading",
+                            &frame_id,
+                            obs,
+                            "resource_incomplete",
+                            detail,
+                            MaaCode::ResourceError,
+                            "resource_incomplete",
+                        );
+                    }
+                };
+                let (load_obs, load_fatal) =
+                    fight_observe(ctx, "PrtsStillLoading", &loading_task, &frame);
+                if let Some(f) = load_fatal {
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "PrtsStillLoading",
+                        &frame_id,
+                        load_obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if load_obs.result.matched {
+                    let click_task = match resolver.resolve("ClickCornerAfterPRTS") {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let detail = format!("node `ClickCornerAfterPRTS` unavailable: {}", e);
+                            let obs = fight_unknown_obs(detail.clone());
+                            return fight_error_outcome(
+                                ctx,
+                                sink,
+                                chain,
+                                "ClickCornerAfterPRTS",
+                                &frame_id,
+                                obs,
+                                "resource_incomplete",
+                                detail,
+                                MaaCode::ResourceError,
+                                "resource_incomplete",
+                            );
+                        }
+                    };
+                    if !fight_validate_exec_node("ClickCornerAfterPRTS", &click_task) {
+                        let detail = format!(
+                            "node `ClickCornerAfterPRTS` action `{}` is not the strict allowed ClickRect action",
+                            click_task.action
+                        );
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_blocked_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "ClickCornerAfterPRTS",
+                            &frame_id,
+                            obs,
+                            detail,
+                        );
+                    }
+                    let (click_obs, click_fatal) =
+                        fight_observe(ctx, "ClickCornerAfterPRTS", &click_task, &frame);
+                    if let Some(f) = click_fatal {
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "ClickCornerAfterPRTS",
+                            &frame_id,
+                            click_obs,
+                            &f.reason_code,
+                            f.message,
+                            f.code,
+                            &f.reason_code,
+                        );
+                    }
+                    if corner_after_prts_count >= FIGHT_CORNER_AFTER_PRTS_MAX {
+                        return fight_blocked_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "ClickCornerAfterPRTS",
+                            &frame_id,
+                            click_obs,
+                            format!(
+                                "click_corner_after_prts_limit reached ({}/{})",
+                                corner_after_prts_count, FIGHT_CORNER_AFTER_PRTS_MAX
+                            ),
+                        );
+                    }
+                    corner_after_prts_count += 1;
+                    let loading_score = load_obs.result.score;
+                    let candidates = vec![Candidate {
+                        index: 0,
+                        target: "PrtsStillLoading".to_string(),
+                        matched: true,
+                        score: loading_score,
+                        reason: Some("PrtsStillLoading".to_string()),
+                    }];
+                    let exec = fight_execute_action(
+                        ctx,
+                        sink,
+                        chain,
+                        "ClickCornerAfterPRTS",
+                        &frame_id,
+                        click_obs,
+                        &click_task,
+                        frame_size,
+                        format!(
+                            "PrtsStillLoading matched; bounded ClickCornerAfterPRTS {}/{}",
+                            corner_after_prts_count, FIGHT_CORNER_AFTER_PRTS_MAX
+                        ),
+                        Some("EndOfAction"),
+                        candidates,
+                    );
+                    if let Err(out) = exec {
+                        return *out;
+                    }
+                    if let Err(reason) = sleep_interruptible(ctx, FIGHT_CORNER_AFTER_PRTS_DELAY_MS)
+                    {
+                        let _ = reason;
+                        return fight_cancel_outcome(sink, "stopped");
+                    }
+                } else if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
+                    let _ = reason;
+                    return fight_cancel_outcome(sink, "stopped");
+                }
+            }
+            FightStage::ReturnToDetail => {
+                let start_task = match resolver.resolve("StartButton1") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let detail = format!("node `StartButton1` unavailable: {}", e);
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "StartButton1",
+                            &frame_id,
+                            obs,
+                            "resource_incomplete",
+                            detail,
+                            MaaCode::ResourceError,
+                            "resource_incomplete",
+                        );
+                    }
+                };
+                let (start_obs, start_fatal) =
+                    fight_observe(ctx, "StartButton1", &start_task, &frame);
+                if let Some(f) = start_fatal {
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "StartButton1",
+                        &frame_id,
+                        start_obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if start_obs.result.matched {
+                    let summary = summarize_obs(&start_obs);
+                    let candidates = fight_candidates("StartButton1", &start_obs);
+                    fight_emit_matched(
+                        ctx,
+                        sink,
+                        chain,
+                        "StartButton1",
+                        &frame_id,
+                        start_obs,
+                        format!(
+                            "returned_to_detail ({summary}); completed without a second start click"
+                        ),
+                        None,
+                        candidates,
+                    );
+                    return fight_completed_outcome(sink, "fight_completed");
+                }
+                let level_task = match resolver.resolve("CheckLevelUp") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let detail = format!("node `CheckLevelUp` unavailable: {}", e);
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "CheckLevelUp",
+                            &frame_id,
+                            obs,
+                            "resource_incomplete",
+                            detail,
+                            MaaCode::ResourceError,
+                            "resource_incomplete",
+                        );
+                    }
+                };
+                if !fight_check_level_up_strict(&level_task) {
+                    let detail = format!(
+                        "CheckLevelUp must be a strict MatchTemplate(CheckLevelUp.png)/ClickSelf node, got algorithm={} action={} templates={:?}",
+                        level_task.algorithm, level_task.action, level_task.templates
+                    );
+                    let obs = fight_unknown_obs(detail.clone());
+                    return fight_blocked_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "CheckLevelUp",
+                        &frame_id,
+                        obs,
+                        detail,
+                    );
+                }
+                let (level_obs, level_fatal) =
+                    fight_observe(ctx, "CheckLevelUp", &level_task, &frame);
+                if let Some(f) = level_fatal {
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "CheckLevelUp",
+                        &frame_id,
+                        level_obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if level_obs.result.matched {
+                    if check_level_up_count >= FIGHT_CHECK_LEVEL_UP_MAX {
+                        return fight_blocked_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "CheckLevelUp",
+                            &frame_id,
+                            level_obs,
+                            format!(
+                                "check_levelup_limit reached ({}/{})",
+                                check_level_up_count, FIGHT_CHECK_LEVEL_UP_MAX
+                            ),
+                        );
+                    }
+                    if !fight_validate_exec_node("CheckLevelUp", &level_task) {
+                        let detail = format!(
+                            "node `CheckLevelUp` action `{}` is not the strict allowed ClickSelf action",
+                            level_task.action
+                        );
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_blocked_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "CheckLevelUp",
+                            &frame_id,
+                            obs,
+                            detail,
+                        );
+                    }
+                    check_level_up_count += 1;
+                    let summary = summarize_obs(&level_obs);
+                    let candidates = fight_candidates("CheckLevelUp", &level_obs);
+                    let exec = fight_execute_action(
+                        ctx,
+                        sink,
+                        chain,
+                        "CheckLevelUp",
+                        &frame_id,
+                        level_obs,
+                        &level_task,
+                        frame_size,
+                        format!(
+                            "CheckLevelUp strict template matched ({summary}); click {}/{}",
+                            check_level_up_count, FIGHT_CHECK_LEVEL_UP_MAX
+                        ),
+                        Some("StartButton1"),
+                        candidates,
+                    );
+                    if let Err(out) = exec {
+                        return *out;
+                    }
+                    if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
+                        let _ = reason;
+                        return fight_cancel_outcome(sink, "stopped");
+                    }
+                    continue;
+                }
+                let corner_task = match resolver.resolve("ClickCorner") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let detail = format!("node `ClickCorner` unavailable: {}", e);
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "ClickCorner",
+                            &frame_id,
+                            obs,
+                            "resource_incomplete",
+                            detail,
+                            MaaCode::ResourceError,
+                            "resource_incomplete",
+                        );
+                    }
+                };
+                if !fight_validate_exec_node("ClickCorner", &corner_task) {
+                    let detail = format!(
+                        "node `ClickCorner` action `{}` is not the strict allowed ClickRect action",
+                        corner_task.action
+                    );
+                    let obs = fight_unknown_obs(detail.clone());
+                    return fight_blocked_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "ClickCorner",
+                        &frame_id,
+                        obs,
+                        detail,
+                    );
+                }
+                let (corner_obs, corner_fatal) =
+                    fight_observe(ctx, "ClickCorner", &corner_task, &frame);
+                if let Some(f) = corner_fatal {
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "ClickCorner",
+                        &frame_id,
+                        corner_obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if click_corner_count >= FIGHT_CLICK_CORNER_MAX {
+                    return fight_blocked_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "ClickCorner",
+                        &frame_id,
+                        corner_obs,
+                        format!(
+                            "click_corner_limit reached ({}/{})",
+                            click_corner_count, FIGHT_CLICK_CORNER_MAX
+                        ),
+                    );
+                }
+                click_corner_count += 1;
+                let candidates = fight_candidates("ClickCorner", &corner_obs);
+                let exec = fight_execute_action(
+                    ctx,
+                    sink,
+                    chain,
+                    "ClickCorner",
+                    &frame_id,
+                    corner_obs,
+                    &corner_task,
+                    frame_size,
+                    format!(
+                        "awaiting level detail return; ClickCorner {}/{}",
+                        click_corner_count, FIGHT_CLICK_CORNER_MAX
+                    ),
+                    Some("StartButton1"),
+                    candidates,
+                );
+                if let Err(out) = exec {
+                    return *out;
+                }
+                if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
+                    let _ = reason;
+                    return fight_cancel_outcome(sink, "stopped");
+                }
+            }
+        }
+    }
+}
+
 /// Runs an upstream-style candidate-list ProcessTask with the supplied initial list/options.
 pub fn run_task_list(
     ctx: &EngineContext<'_>,
@@ -2564,5 +4132,132 @@ mod tests {
             mail_input_capability(MailMode::Inspect, "ReceiveMail"),
             "mail:inspect"
         );
+    }
+
+    #[test]
+    fn fight_allowlist_is_strict_and_dangerous_nodes_fail_closed() {
+        let dangerous = [
+            "UseMedicine",
+            "UseMedicine@Stop",
+            "MedicineConfirm",
+            "MedicineNotConfirmed",
+            "MedicineConfirmed",
+            "UseStone",
+            "NoStone",
+            "StoneConfirm",
+            "StoneConfirmWait",
+            "CloseStonePage",
+            "CloseStonePageExceeded",
+            "AbandonAction",
+            "PrtsErrorConfirm",
+            "FightMissionFailed",
+            "FightMissionFailedAndStop",
+            "OfflineConfirm",
+            "OfflineConfirmAfterBattle",
+            "AnnihilationConfirm",
+            "StartButton1TryAgain",
+            "StartButton2TryAgain",
+        ];
+        for mode in [FightMode::Inspect, FightMode::Start] {
+            for name in dangerous {
+                assert_eq!(
+                    fight_classify_name(mode, name),
+                    FightNameClass::BlockedDangerous,
+                    "{name} must be blocked dangerous in {mode:?}"
+                );
+                assert!(!fight_allowed_base(mode, name));
+            }
+            for stop in ["Stop", "PRTS1@Stop", "StartButton1@Stop"] {
+                assert_ne!(
+                    fight_classify_name(mode, stop),
+                    FightNameClass::Allowed,
+                    "{stop} must never route to generic Stop"
+                );
+            }
+            assert_eq!(
+                fight_classify_name(mode, "UseMedicine@LoadingText"),
+                FightNameClass::BlockedDangerous
+            );
+            assert_eq!(
+                fight_classify_name(mode, "DailyTask"),
+                FightNameClass::BlockedUnknown
+            );
+        }
+        for allowed in ["StartButton1", "UsePrtsSuccessCheck", "UnableToAgent2"] {
+            assert_eq!(
+                fight_classify_name(FightMode::Inspect, allowed),
+                FightNameClass::Allowed,
+                "{allowed} should be observable in Inspect"
+            );
+        }
+        assert_eq!(
+            fight_classify_name(FightMode::Inspect, "StartButton1@x"),
+            FightNameClass::BlockedUnknown,
+            "unexpected node variants stay fail-closed"
+        );
+        for allowed in [
+            "StartButton2",
+            "PRTS1",
+            "EndOfAction",
+            "PrtsStillLoading",
+            "CheckLevelUp",
+            "ClickCorner",
+            "ClickCornerAfterPRTS",
+        ] {
+            assert_eq!(
+                fight_classify_name(FightMode::Start, allowed),
+                FightNameClass::Allowed,
+                "{allowed} should be allowed in Start"
+            );
+            assert_eq!(
+                fight_classify_name(FightMode::Inspect, allowed),
+                FightNameClass::BlockedUnknown,
+                "{allowed} must not be traversed by Inspect"
+            );
+        }
+        for action in ["Stop", "Input", "Swipe"] {
+            assert!(
+                !fight_action_safe(action),
+                "{action} must not be a Fight action"
+            );
+        }
+        for action in ["ClickSelf", "ClickRect", "DoNothing"] {
+            assert!(fight_action_safe(action), "{action} should be safe");
+        }
+        assert_eq!(
+            fight_input_capability(FightMode::Start, "StartButton1"),
+            Some("fight:start")
+        );
+        assert_eq!(
+            fight_input_capability(FightMode::Start, "CheckLevelUp"),
+            Some("fight:start")
+        );
+        assert_eq!(
+            fight_input_capability(FightMode::Start, "ClickCornerAfterPRTS"),
+            Some("fight:start")
+        );
+        assert_eq!(
+            fight_input_capability(FightMode::Inspect, "StartButton1"),
+            None
+        );
+        assert_eq!(
+            fight_input_capability(FightMode::Start, "UseMedicine"),
+            None
+        );
+    }
+
+    #[test]
+    fn fight_single_battle_timeout_boundary_is_fail_closed() {
+        assert!(!fight_battle_timed_out(Duration::from_millis(0)));
+        assert!(!fight_battle_timed_out(Duration::from_millis(
+            FIGHT_BATTLE_MAX_WAIT_MS - 1
+        )));
+        assert!(fight_battle_timed_out(Duration::from_millis(
+            FIGHT_BATTLE_MAX_WAIT_MS
+        )));
+        assert!(fight_battle_timed_out(Duration::from_millis(
+            FIGHT_BATTLE_MAX_WAIT_MS + 1
+        )));
+        assert_eq!(FIGHT_BATTLE_MAX_WAIT_MS, 300_000);
     }
 }

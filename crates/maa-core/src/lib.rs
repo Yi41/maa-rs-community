@@ -281,6 +281,19 @@ impl FrameSource for RecordingSurface {
             task_type: Some(self.task_type.clone()),
             ..PolicyRequest::default()
         })?;
+        if self.task_type == "FightInspect" {
+            // FightInspect is read-only, but its capture loop is still bounded by a
+            // per-run builtin budget. Count exactly one fight:inspect unit per capture.
+            self.policy.enforce(&PolicyRequest {
+                capability: "fight:inspect".into(),
+                actor: self.actor.clone(),
+                source: "task_engine".into(),
+                run_id: Some(self.run_id.clone()),
+                task_id: Some(self.task_id),
+                task_type: Some(self.task_type.clone()),
+                ..PolicyRequest::default()
+            })?;
+        }
         let started = Instant::now();
         let mut frame = self.inner.capture()?;
         let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1850,7 +1863,7 @@ impl CoreService {
             MaaError::new(MaaCode::InvalidParams, "task params must be an object")
         })?;
         match task_type {
-            "Award" | "MailInspect" | "MailClaim" => {
+            "Award" | "MailInspect" | "MailClaim" | "FightInspect" | "FightStart" => {
                 if !obj.is_empty() {
                     return Err(MaaError::new(
                         MaaCode::InvalidParams,
@@ -1881,7 +1894,7 @@ impl CoreService {
             _ => {
                 return Err(MaaError::new(
                     MaaCode::InvalidParams,
-                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim)"),
+                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart)"),
                 )
                 .context(json!({"reason_code": "unsupported_capability", "task_type": task_type})));
             }
@@ -2456,6 +2469,8 @@ impl CoreService {
             "Award" => maa_task::run_award(&ctx, &mut on_trace),
             "MailInspect" => maa_task::run_mail_inspect(&ctx, &mut on_trace),
             "MailClaim" => maa_task::run_mail_claim(&ctx, &mut on_trace),
+            "FightInspect" => maa_task::run_fight_inspect(&ctx, &mut on_trace),
+            "FightStart" => maa_task::run_fight_start(&ctx, &mut on_trace),
             _ => maa_task::run_startup(&ctx, &mut on_trace),
         };
         surface.clear_cancel();

@@ -158,6 +158,10 @@ pub const HARD_REDLINE_MARKERS: &[&str] = &[
     "pull",
     "headhunt",
     "orundum",
+    "sanity",
+    "medicine",
+    "stone",
+    "originium",
     "shatter",
     "shopping",
     "mall",
@@ -193,7 +197,11 @@ pub fn is_hard_redline_request(request: &PolicyRequest) -> bool {
         return true;
     }
     if request.task_type.as_deref().is_some_and(|v| {
-        hard_redline_marker(v) && !matches!(v, "StartUp" | "Award" | "MailInspect" | "MailClaim")
+        hard_redline_marker(v)
+            && !matches!(
+                v,
+                "StartUp" | "Award" | "MailInspect" | "MailClaim" | "FightInspect" | "FightStart"
+            )
     }) {
         return true;
     }
@@ -305,6 +313,8 @@ pub const CAPABILITIES: &[&str] = &[
     "input:swipe",
     "mail:inspect",
     "mail:claim",
+    "fight:inspect",
+    "fight:start",
     "task:start",
     "task:pause",
     "task:resume",

@@ -1,6 +1,6 @@
 # M2：单关 Fight 最小垂直切片（B2）
 
-> 状态：**离线实现、离线异常压测、全量离线门禁与 Win11 真机 1-7 单关单次验证（1-7 安全链路）PASS**。日期 2026-12-21。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
+> 状态：**B2（2026-12-21）离线实现、离线异常压测、全量离线门禁与 Win11 真机 1-7 单关单次验证 PASS**；**B6（2026-12-22）追加固定 1-7 自动安全导航 + 理智 ≤30 单次真机 PASS**，见第 4 节与 [`m2-fight-coverage.md`](m2-fight-coverage.md)。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
 
 ## 1. 范围与权限拆分
 
@@ -56,3 +56,13 @@ cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15
 - `PrtsErrorConfirm` / 未知弹窗、代理未就绪、`task.stop` 命中战斗内 in-flight 点击的 Unknown 路径：本次正常低理智战斗未触发，仍由第 2 节离线压测与回放覆盖。
 - `CheckLevelUp`：本次 1-7 代理录像无升级弹窗，严格模板与最多 3 次限制由代码和第 2 节正向/单测覆盖。
 - 上游通用 `Fight`（跨章节/活动选关导航、失败/撤退/代理失效额外 OCR、`Swipe specialParams`、理智药/碎石自动策略）仍未实现；理智药/碎石等硬红线继续保持 fail-closed，永不 `auto_allow`。
+
+## 4. B6 追加：固定 1-7 自动安全导航与单次 / 理智 ≤30（PASS）
+
+完整覆盖扫描、离线矩阵与资源记录见 [`m2-fight-coverage.md`](m2-fight-coverage.md)。要点：
+
+- 仅 `FightStart` 可在 `fight:start` 授权下自动安全导航 `CloseAnno → TerminalDefault → GoLastBattle`，每节点最多 3 次尝试，点击后等待 1800ms 再抓帧确认；`FightInspect` 仍只读、零点击。
+- 固定关卡 `1-7` 与理智硬上限 30：`FightStageTitle` / `FightSanityGuard` / `LastBattleStageGuard` 只读守卫不通过即 `blocked_node`、零点击，即使有 grant 也不解锁；非空参数、通用 `Fight`、选关/换队/吃药/碎石/连续代理保持 `unsupported` / fail-closed。
+- 离线：`fight_slice.rs` 7 tests（新增导航正向、未授权/重试上限/重复执行、fixed-stage/sanity hard block）、`fight_matrix.rs` 1 test、`maa-task` Fight 单测 3 tests 全 PASS；修复 `observe_ux` 并发测试 fixture 竞争，全量 workspace 测试 PASS。
+- 真机 `run-1797884544886-01`：从大厅自动导航至 1-7 单次开战，`Completed / fight_completed`，14 条 trace，末条 `StartButton1` 只读终止；`grant used_count=8/16` 后立即 `policy.revoke`（有效 `grants=0`），`dispatched_total=8`、`in_flight_unknown=0`；理智 `60→54`（-6），合成玉/源石/LMD 不变；`trace.jsonl` 与 `trace.query` 14 行结构逐行一致（f64 末位精度差）；脱敏诊断包 `redacted=true`、11 文件、0 PNG、token/write_key 零命中；daemon 已 `kill_switch` + `shutdown` 清理。只读复验 `run-1797884821282-02`（2 条 trace、`fight_ready`、零点击）。
+- 过程记录：未授权 `run-1797883913694-01` 在 `CloseAnno` 前 Ask 拒绝零点击；首次 `run-1797883961864-02` 因 0.5s 转场渐变帧 `UnknownSurface` 零消耗，已加 1800ms 稳定等待修复；`run-1797884108267-01` 期间 Windows 异常重启导致中断（无消耗，恢复后同一账号大厅）。真机未触发失败/撤退/未知弹窗/`task.stop` Unknown，由离线测试覆盖。

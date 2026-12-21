@@ -11,7 +11,7 @@
 | M0 | 工程骨架 + 资源 / 识别底座 | 已关闭（[`acceptance/m0-report.md`](acceptance/m0-report.md)） |
 | M1-A | 核心引擎 + `StartUp` 真机闭环 | 已关闭（[`acceptance/m1-a-report.md`](acceptance/m1-a-report.md)） |
 | M1-B | 最小 GUI 真机验证 | 已关闭（[`acceptance/m1-b-report.md`](acceptance/m1-b-report.md)） |
-| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award` 已 PASS（[`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md)），`Mail` 无红点早退已 PASS（[`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)），`FightInspect` / `FightStart` 单关单次最小切片已真机 PASS（[`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)），`RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)），`MallInspect` / `MallBuyCredit` 信用商店最小切片已真机 PASS（[`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)），`InfrastInspect` 基建概览只读切片已真机 PASS（[`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)）；通用 `Fight` / 通用 `Recruit` / 通用 `Mall` / 通用 `Infrast`（含 `InfrastShift`）完整闭包及其余日常任务未开始 |
+| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award` 已 PASS（[`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md)），`Mail` 无红点早退已 PASS（[`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)），`FightInspect` / `FightStart` 固定 1-7 自动安全导航 + 单关单次最小切片已真机 PASS（[`acceptance/m2-fight-coverage.md`](acceptance/m2-fight-coverage.md) / [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)），`RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)），`MallInspect` / `MallBuyCredit` 信用商店最小切片已真机 PASS（[`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)），`InfrastInspect` 基建概览只读切片已真机 PASS（[`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)）；通用 `Fight` / 通用 `Recruit` / 通用 `Mall` / 通用 `Infrast`（含 `InfrastShift`）完整闭包及其余日常任务未开始 |
 | P0-SEC | 写一致性与安全边界 | 已完成（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)） |
 | P1 | MCP 网关 + Policy | 主体已完成；loopback HTTP/SSE 与部分真机项未做 |
 | P2 | 工程化 / 可复现构建 / 合规 | 主体已完成；真机 OCR 黄金样例已固化并接入 `xtask replay --ocr` / `xtask ocr-golden`（真实 `StartUp` 139 条 trace 回放 `identical=true`），macOS、打包未做 |
@@ -20,10 +20,10 @@
 
 ### 1.1 `Fight`（上游通用闭包）
 
-- **已完成**：`FightInspect`（`fight:inspect`）与 `FightStart`（`fight:start`）**单关单次最小切片**已真机 1-7 PASS（人工停在目标关卡详情页、代理已启用；见 [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)）：`FightStart` 默认 Ask、人工 session 授权，返回详情页后 `StartButton1` 只读终止，无二次开始点击；理智不足/吃药/碎石/未知弹窗等硬红线保持 fail-closed。
-- **剩余目标**：上游通用 `Fight` 仍**未实现**（`task.catalog` 显式 `unsupported` / `task:consuming`）；需补齐跨章节/活动选关导航、完整 `Fight` 闭包、失败/撤退/代理失效判定与失败重试。
-- **前置条件**：`Fight` 完整闭包资源扫描（`needs_m2_impl` 清单，见 [`acceptance/m2-coverage.md`](acceptance/m2-coverage.md)）；`Swipe` 在上游的 `specialParams` 变体核对；作战失败/撤退/代理失效判定所需的额外 OCR 字段。理智药/碎石继续维持硬红线，永不 `auto_allow`；若未来支持自动用药/碎石策略需单独安全评审。
-- **验收**：单关真机 PASS 已由 `acceptance/m2-fight-slice.md` 记录；通用闭包还需真机补验失败/撤退/代理失效与选关路径落到明确 `reason_code`，并维持异常弹窗拦截与 `task.catalog` 口径一致。
+- **已完成**：`FightInspect`（`fight:inspect`）与 `FightStart`（`fight:start`）**固定 1-7 自动安全导航 + 单关单次最小切片**已真机 PASS（B2 人工停在详情页单次；B6 自动导航 `CloseAnno → TerminalDefault → GoLastBattle`，每节点最多 3 次尝试，固定 1-7 与理智费用 `≤30` 硬守卫，单次执行后只读终止；见 [`acceptance/m2-fight-coverage.md`](acceptance/m2-fight-coverage.md) 与 [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)）：`FightStart` 默认 Ask、人工 session 授权，运行结束立即 `policy.revoke`；理智 `60→54`、合成玉/源石/LMD 不变；失败/未知弹窗/吃药/碎石/换队/连续代理均 fail-closed。
+- **剩余目标**：上游通用 `Fight` 仍**未实现**（`task.catalog` 显式 `unsupported` / `task:consuming`）；需补齐跨章节/活动选关导航、完整 `Fight` 闭包、换队、失败/撤退/代理失效判定与受控失败重试。
+- **前置条件**：`Fight` 完整闭包资源扫描（见 [`acceptance/m2-fight-coverage.md`](acceptance/m2-fight-coverage.md)）；`Swipe` 在上游的 `specialParams` 变体核对；失败/撤退/代理失效所需的额外 OCR 守卫样本与状态机。理智药/碎石、自动换队与连续代理继续维持硬红线，永不 `auto_allow`；若未来支持自动用药/碎石策略需单独安全评审。
+- **验收**：固定 1-7 自动导航单次真机 PASS 已由 `acceptance/m2-fight-coverage.md` 记录；通用闭包还需真机补验失败/撤退/代理失效与选关路径落到明确 `reason_code`，并维持异常弹窗拦截与 `task.catalog` 口径一致。
 - **风险**：战斗内识别对帧率与动画时序敏感，可能需要「等待 / 重试」语义扩展。
 
 ### 1.2 `Recruit`（公开招募）

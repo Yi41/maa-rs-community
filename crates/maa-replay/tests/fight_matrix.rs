@@ -44,9 +44,29 @@ fn frame(vendor: &Path, id: &str, start_text: bool, templates: &[(&str, u32, u32
     let w = 1280u32;
     let mut rgba = base_rgba();
     if start_text {
-        let text = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../testdata/fight_start_button1_roi.png");
-        paste_rgb(&mut rgba, w, &text, 1010, 625);
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        paste_rgb(
+            &mut rgba,
+            w,
+            &base.join("fight_start_button1_roi.png"),
+            1010,
+            625,
+        );
+        paste_rgb(
+            &mut rgba,
+            w,
+            &base.join("fight_stage_title_roi.png"),
+            890,
+            65,
+        );
+        paste_rgb(&mut rgba, w, &base.join("fight_sanity_roi.png"), 1080, 15);
+        paste_rgb(
+            &mut rgba,
+            w,
+            &base.join("fight_sanity_cost_roi.png"),
+            1180,
+            675,
+        );
     }
     for (rel, x, y) in templates {
         paste_rgb(&mut rgba, w, &vendor.join("template").join(rel), *x, *y);

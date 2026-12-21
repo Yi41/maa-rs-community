@@ -66,10 +66,11 @@
 | [`acceptance/m1-b-suite-a.md`](acceptance/m1-b-suite-a.md) | Suite A：识别链路 + 预启动不重启 daemon + GUI 不关 | PASS |
 | [`acceptance/m1-b-suite-b.md`](acceptance/m1-b-suite-b.md) | Suite B：关闭 GUI 不中断任务、进程与降级 | PASS |
 | [`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md) | M2 日常任务覆盖扫描 + `Award` 最小垂直切片 | 扫描完成；切片 Win11 真机 PASS（CLI 43 trace + GUI） |
-| [`acceptance/m2-matrix.md`](acceptance/m2-matrix.md) | 任务静态语义矩阵（Verified / Implemented / Mapped / Unsupported）与测试对齐 | 通用 `Fight` / `Recruit` / `Mall` / `Infrast` Unsupported；`Mission`→`Award`；B1–B5 切片分别记录 |
+| [`acceptance/m2-matrix.md`](acceptance/m2-matrix.md) | 任务静态语义矩阵（Verified / Implemented / Mapped / Unsupported）与测试对齐 | 通用 `Fight` / `Recruit` / `Mall` / `Infrast` Unsupported；`Mission`→`Award`；B1–B6 切片分别记录 |
 | [`acceptance/m2-mail-coverage.md`](acceptance/m2-mail-coverage.md) | Mail B0 覆盖扫描与最小计划（归档） | 历史扫描归档；当前实现与真机结论见 `m2-mail-slice.md` |
 | [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) | Mail B1 最小切片（`MailInspect` / `MailClaim`） | 离线/回放 PASS；无红点大厅早退真机 PASS；带红点 Ask / 单次领取待补验（2026-12-22 复核仍无红点） |
-| [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md) | Fight B2 单关最小切片（`FightInspect` / `FightStart`） | 离线/回放 PASS；1-7 真机 PASS（人工停在详情页、单关单次） |
+| [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md) | Fight B2/B6 最小切片（`FightInspect` / `FightStart`） | 离线/回放 PASS；1-7 真机 PASS（B2 人工停在详情页单关单次；B6 自动安全导航至固定 1-7、单次、理智 `60→54` ≤30） |
+| [`acceptance/m2-fight-coverage.md`](acceptance/m2-fight-coverage.md) | Fight 覆盖扫描 + B6 固定 1-7 最小自治切片 | 扫描 87 节点 / 718 边 / 0 未解析；离线/回放/门禁 PASS；真机 `run-1797884544886-01` PASS（14 trace，理智 `60→54`，grant 已撤销） |
 | [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md) | Recruit B3 单槽位最小切片（`RecruitInspect` / `RecruitStart`） | 离线/回放 PASS；真机 PASS（许可 `47→46`） |
 | [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md) | Mall B4 信用商店最小切片（`MallInspect` / `MallBuyCredit`） | 离线/回放 PASS；真机 PASS（信用点 `679→629`） |
 | [`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md) | Infrast B5 概览只读切片（`InfrastInspect`） | 离线/回放 + 真机只读 PASS；`InfrastShift` / 通用 `Infrast` 未实现 |
@@ -100,7 +101,7 @@
 ### 已知风险与未验证项（汇总，详见 [`STATUS.md`](STATUS.md) 与根 [`README.md`](../README.md) §5）
 
 1. **真机覆盖窄**：只有 Windows 11 + MuMu（1280×720）真机；Linux 为 Mock / fixture，macOS 未验证。
-2. **任务覆盖窄**：已实现 `StartUp`、`Award` 与 B1–B5 切片（`MailInspect` / `MailClaim`、`FightInspect` / `FightStart`、`RecruitInspect` / `RecruitStart`、`MallInspect` / `MallBuyCredit`、`InfrastInspect`）；通用 `Fight` / `Recruit` / `Mall` / `Infrast`、肉鸽 / Copilot / SSS 未实现，接口显式 `unsupported`；带红点 `MailClaim` 待补验。
+2. **任务覆盖窄**：已实现 `StartUp`、`Award` 与 B1–B6 切片（`MailInspect` / `MailClaim`、`FightInspect` / `FightStart`、`RecruitInspect` / `RecruitStart`、`MallInspect` / `MallBuyCredit`、`InfrastInspect`）；通用 `Fight` / `Recruit` / `Mall` / `Infrast`、肉鸽 / Copilot / SSS 未实现，接口显式 `unsupported`；带红点 `MailClaim` 待补验。
 3. **PC Window Surface 未落地**：仅 `feature/pc-surface-poc`（`9b7a545`）PoC，未合 `main`，未装驱动，未使用 `SendInput`；VideoSurface 仅预留。
 4. **固定分辨率**：1280×720 基线，其它分辨率归一化未做。
 5. **OCR / 视觉栈冻结**：只支持 `MatchTemplate` + `OcrDetect`（PP-OCRv6）；不新增算法、不调参、不支持 `PaddleCharOCR` 与 `resource/onnx/*.onnx`。

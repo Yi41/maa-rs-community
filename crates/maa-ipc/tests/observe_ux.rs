@@ -664,15 +664,23 @@ fn m2_matrix_agrees_with_task_append() {
 fn concurrent_readers_and_a_single_writer() {
     let (core, _ctrl, _res, _state) = connected_core();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let barrier = Arc::new(std::sync::Barrier::new(5));
     let mut readers = Vec::new();
     for _ in 0..4 {
         let core = core.clone();
         let stop = stop.clone();
-        let progress = progress.clone();
+        let barrier = barrier.clone();
         readers.push(std::thread::spawn(move || {
             let mut sess = ConnSession::default();
             let mut ok = 0usize;
+            // Every reader performs at least one read batch before the writer starts.
+            for m in ["core.status", "trace.runs", "task.list", "trace.query"] {
+                dispatch(&core, &mut sess, m, json!({}))
+                    .0
+                    .unwrap_or_else(|e| panic!("{m}: {e:?}"));
+                ok += 1;
+            }
+            barrier.wait();
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 // Pure readers (no admission lock): never blocked by, and never block, the writer.
                 for m in ["core.status", "trace.runs", "task.list", "trace.query"] {
@@ -681,19 +689,11 @@ fn concurrent_readers_and_a_single_writer() {
                         .unwrap_or_else(|e| panic!("{m}: {e:?}"));
                     ok += 1;
                 }
-                progress.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             ok
         }));
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while progress.load(std::sync::atomic::Ordering::SeqCst) < 4 {
-        assert!(
-            Instant::now() < deadline,
-            "readers did not start before writer"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    barrier.wait();
     let mut sess = ConnSession::default();
     for i in 0..10 {
         write(

@@ -1722,6 +1722,15 @@ const FIGHT_START2_MAX_WAIT_MS: u64 = 15_000;
 const FIGHT_CHECK_LEVEL_UP_MAX: u32 = 3;
 const FIGHT_CLICK_CORNER_MAX: u32 = 10;
 const FIGHT_CORNER_AFTER_PRTS_MAX: u32 = 10;
+/// B6 narrowed autonomy keeps one fixed, pre-verified stage and a hard sanity ceiling.
+const FIGHT_FIXED_STAGE: &str = "1-7";
+const FIGHT_MAX_SANITY_COST: u64 = 30;
+const FIGHT_NAV_MAX_ATTEMPTS: u32 = 3;
+const FIGHT_NAV_SETTLE_MS: u64 = 1_800;
+const FIGHT_STAGE_TITLE_ROI: [i32; 4] = [890, 65, 110, 45];
+const FIGHT_SANITY_ROI: [i32; 4] = [1080, 15, 190, 55];
+const FIGHT_SANITY_COST_ROI: [i32; 4] = [1180, 675, 95, 42];
+const FIGHT_LAST_BATTLE_STAGE_ROI: [i32; 4] = [1180, 550, 90, 75];
 
 /// Runtime watch list for dangerous dialogs. Only unique templates that cannot collide with
 /// normal safe screens are included: `MedicineConfirmed` shares StartButton1 OCR and
@@ -1743,6 +1752,9 @@ const FIGHT_WATCH_OCR_NODES: &[&str] = &["FightMissionFailed"];
 /// All nodes that must resolve before a Fight slice starts; a missing watch/execution node
 /// fails closed instead of silently skipping a dangerous popup detector.
 const FIGHT_REQUIRED_NODES: &[&str] = &[
+    "CloseAnno",
+    "TerminalDefault",
+    "GoLastBattle",
     "StartButton1",
     "UsePrtsSuccessCheck",
     "StartButton2",
@@ -1803,7 +1815,10 @@ fn fight_allowed_base(mode: FightMode, base: &str) -> bool {
         | "PrtsStillLoading"
         | "CheckLevelUp"
         | "ClickCorner"
-        | "ClickCornerAfterPRTS" => mode == FightMode::Start,
+        | "ClickCornerAfterPRTS"
+        | "CloseAnno"
+        | "TerminalDefault"
+        | "GoLastBattle" => mode == FightMode::Start,
         _ => false,
     }
 }
@@ -1832,7 +1847,8 @@ fn fight_action_safe(action: &str) -> bool {
 
 fn fight_expected_action(node: &str) -> Option<&'static str> {
     match node {
-        "StartButton1" | "StartButton2" | "CheckLevelUp" => Some("ClickSelf"),
+        "StartButton1" | "StartButton2" | "CheckLevelUp" | "CloseAnno" | "TerminalDefault"
+        | "GoLastBattle" => Some("ClickSelf"),
         "ClickCorner" | "ClickCornerAfterPRTS" => Some("ClickRect"),
         _ => None,
     }
@@ -1851,9 +1867,467 @@ fn fight_battle_timed_out(elapsed: Duration) -> bool {
 }
 
 fn fight_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
-    fight_classify_name(FightMode::Start, node) == FightNameClass::Allowed
-        && fight_expected_action(node) == Some(task.action.as_str())
-        && fight_action_safe(&task.action)
+    if fight_classify_name(FightMode::Start, node) != FightNameClass::Allowed
+        || fight_expected_action(node) != Some(task.action.as_str())
+        || !fight_action_safe(&task.action)
+    {
+        return false;
+    }
+    match node {
+        "CloseAnno" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "CloseAnno.png")
+                && task.roi == Some([1100, 0, 180, 200])
+        }
+        "TerminalDefault" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "Default/Terminal.png")
+                && task.roi == Some([844, 58, 268, 272])
+        }
+        "GoLastBattle" => {
+            task.algorithm == "OcrDetect"
+                && task.text.iter().any(|t| t == "前往上一次作战")
+                && task.roi == Some([916, 479, 249, 127])
+        }
+        _ => true,
+    }
+}
+
+fn fight_roi_from_array(a: [i32; 4]) -> Rect {
+    Rect::new(a[0], a[1], a[2], a[3])
+}
+
+/// Read-only OCR probe with explicit observation output. It deliberately never invents a
+/// match when no expected text was supplied; callers apply their focused guard predicate.
+fn fight_ocr_read(
+    ctx: &EngineContext<'_>,
+    expected: &[&str],
+    roi: Rect,
+    frame: &Frame,
+) -> (Observation, Option<FatalObservation>) {
+    let started = Instant::now();
+    let mut params = serde_json::Map::new();
+    params.insert("text".to_string(), json!(expected));
+    params.insert("region".to_string(), json!(roi.to_array()));
+    let mut result = ObserveResult {
+        matched: false,
+        score: None,
+        threshold: None,
+        rect: None,
+        ocr: None,
+        alternatives: vec![],
+        error: None,
+    };
+    let mut fatal: Option<FatalObservation> = None;
+    if let Some(ocr) = ctx.ocr {
+        match ocr.ocr_region(frame, roi) {
+            Ok(full) => {
+                let regions: Vec<OcrRegion> = full
+                    .lines
+                    .iter()
+                    .map(|l| OcrRegion {
+                        text: l.text.clone(),
+                        score: l.score,
+                        rect: l.rect,
+                    })
+                    .collect();
+                params.insert("detectedLines".to_string(), json!(regions.len()));
+                let joined: String = full
+                    .lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let confidence = if full.lines.is_empty() {
+                    None
+                } else {
+                    Some(full.lines.iter().map(|l| l.score).sum::<f64>() / full.lines.len() as f64)
+                };
+                params.insert("ocrText".to_string(), json!(joined));
+                result.ocr = Some(OcrObservation {
+                    text: joined,
+                    confidence,
+                    regions,
+                });
+                let mut hit: Option<(String, f64, Rect)> = None;
+                for exp in expected {
+                    let mut cand_matched = false;
+                    let mut cand_score = 0.0f64;
+                    for l in &full.lines {
+                        if ocr_text_matches(&l.text, exp, false) {
+                            cand_matched = true;
+                            cand_score = l.score;
+                            if hit.as_ref().map(|h| l.score > h.1).unwrap_or(true) {
+                                hit = Some((l.text.clone(), l.score, l.rect));
+                            }
+                            break;
+                        }
+                    }
+                    result.alternatives.push(Alternative {
+                        name: (*exp).to_string(),
+                        score: cand_score,
+                        matched: cand_matched,
+                    });
+                }
+                if let Some((txt, score, rect)) = hit {
+                    result.matched = true;
+                    result.score = Some(score);
+                    result.rect = Some(rect);
+                    params.insert("matchedText".to_string(), json!(txt));
+                }
+            }
+            Err(e) => {
+                let msg = format!("ocr error: {}", e.message);
+                result.error = Some(msg.clone());
+                fatal = Some(FatalObservation {
+                    code: MaaCode::OcrError,
+                    reason_code: "recognition_error".to_string(),
+                    message: msg,
+                });
+            }
+        }
+    } else {
+        let msg = "OCR engine not loaded".to_string();
+        result.error = Some(msg.clone());
+        fatal = Some(FatalObservation {
+            code: MaaCode::OcrError,
+            reason_code: "ocr_unavailable".to_string(),
+            message: msg,
+        });
+    }
+    let observation = Observation {
+        algorithm: "OcrDetect".to_string(),
+        roi: Some(roi),
+        params: Value::Object(params),
+        result,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    };
+    (observation, fatal)
+}
+
+fn fight_text_is_fixed_stage(text: &str) -> bool {
+    let norm: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if norm == FIGHT_FIXED_STAGE {
+        return true;
+    }
+    if let Some(pos) = norm.rfind(FIGHT_FIXED_STAGE) {
+        return pos + FIGHT_FIXED_STAGE.len() == norm.len()
+            && (pos == 0 || !norm.as_bytes()[pos - 1].is_ascii_digit());
+    }
+    false
+}
+
+fn fight_stage_match_line(obs: &Observation) -> Option<(String, f64, Rect)> {
+    let ocr = obs.result.ocr.as_ref()?;
+    ocr.regions
+        .iter()
+        .find(|r| fight_text_is_fixed_stage(&r.text))
+        .map(|r| (r.text.clone(), r.score, r.rect))
+}
+
+fn fight_parse_sanity_pair(lines: &[OcrRegion]) -> Option<(u64, u64)> {
+    for line in lines {
+        let compact: String = line.text.chars().filter(|c| !c.is_whitespace()).collect();
+        let Some((a, b)) = compact.split_once('/') else {
+            continue;
+        };
+        let cur: String = a.chars().filter(|c| c.is_ascii_digit()).collect();
+        let max: String = b.chars().filter(|c| c.is_ascii_digit()).collect();
+        if let (Ok(cur), Ok(max)) = (cur.parse::<u64>(), max.parse::<u64>()) {
+            return Some((cur, max));
+        }
+    }
+    None
+}
+
+fn fight_parse_cost(lines: &[OcrRegion]) -> Option<u64> {
+    for line in lines {
+        let compact: String = line.text.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains('-') || compact.contains('−') {
+            let digits: String = compact.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn fight_evaluate_sanity_guard(current: u64, cost: u64) -> Result<(), &'static str> {
+    if cost > FIGHT_MAX_SANITY_COST {
+        return Err("sanity_cost_exceeds_cap");
+    }
+    if current < cost {
+        return Err("insufficient_sanity");
+    }
+    Ok(())
+}
+
+type FightSanityGuardObservation = (
+    Observation,
+    Option<(u64, u64)>,
+    Option<u64>,
+    Option<FatalObservation>,
+);
+
+fn fight_observe_sanity_guard(
+    ctx: &EngineContext<'_>,
+    frame: &Frame,
+) -> FightSanityGuardObservation {
+    let started = Instant::now();
+    let sanity_roi = fight_roi_from_array(FIGHT_SANITY_ROI);
+    let cost_roi = fight_roi_from_array(FIGHT_SANITY_COST_ROI);
+    let mut params = serde_json::Map::new();
+    params.insert(
+        "regions".to_string(),
+        json!([sanity_roi.to_array(), cost_roi.to_array()]),
+    );
+    params.insert("maxAllowedCost".to_string(), json!(FIGHT_MAX_SANITY_COST));
+    let mut result = ObserveResult {
+        matched: false,
+        score: None,
+        threshold: None,
+        rect: None,
+        ocr: None,
+        alternatives: vec![],
+        error: None,
+    };
+    let Some(ocr) = ctx.ocr else {
+        let msg = "OCR engine not loaded".to_string();
+        result.error = Some(msg.clone());
+        let obs = Observation {
+            algorithm: "OcrDetect".to_string(),
+            roi: Some(sanity_roi),
+            params: Value::Object(params),
+            result,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+        return (
+            obs,
+            None,
+            None,
+            Some(FatalObservation {
+                code: MaaCode::OcrError,
+                reason_code: "ocr_unavailable".to_string(),
+                message: msg,
+            }),
+        );
+    };
+    let mut regions: Vec<OcrRegion> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut scores: Vec<f64> = Vec::new();
+    let mut sanity_lines: Vec<OcrRegion> = Vec::new();
+    let mut cost_lines: Vec<OcrRegion> = Vec::new();
+    for (is_sanity, region) in [(true, sanity_roi), (false, cost_roi)] {
+        match ocr.ocr_region(frame, region) {
+            Ok(full) => {
+                for l in &full.lines {
+                    let r = OcrRegion {
+                        text: l.text.clone(),
+                        score: l.score,
+                        rect: l.rect,
+                    };
+                    if is_sanity {
+                        sanity_lines.push(r.clone());
+                    } else {
+                        cost_lines.push(r.clone());
+                    }
+                    texts.push(l.text.clone());
+                    scores.push(l.score);
+                    regions.push(r);
+                }
+            }
+            Err(e) => {
+                let msg = format!("ocr error: {}", e.message);
+                result.error = Some(msg.clone());
+                let obs = Observation {
+                    algorithm: "OcrDetect".to_string(),
+                    roi: Some(sanity_roi),
+                    params: Value::Object(params),
+                    result,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                };
+                return (
+                    obs,
+                    None,
+                    None,
+                    Some(FatalObservation {
+                        code: MaaCode::OcrError,
+                        reason_code: "recognition_error".to_string(),
+                        message: msg,
+                    }),
+                );
+            }
+        }
+    }
+    let sanity_pair = fight_parse_sanity_pair(&sanity_lines);
+    let cost = fight_parse_cost(&cost_lines);
+    params.insert(
+        "sanityText".to_string(),
+        json!(texts.first().cloned().unwrap_or_default()),
+    );
+    if let Some((cur, max)) = sanity_pair {
+        params.insert("currentSanity".to_string(), json!(cur));
+        params.insert("maxSanity".to_string(), json!(max));
+    }
+    if let Some(cost) = cost {
+        params.insert("sanityCost".to_string(), json!(cost));
+    }
+    let joined = texts.join(" | ");
+    let confidence = if scores.is_empty() {
+        None
+    } else {
+        Some(scores.iter().sum::<f64>() / scores.len() as f64)
+    };
+    result.score = confidence;
+    result.ocr = Some(OcrObservation {
+        text: joined,
+        confidence,
+        regions,
+    });
+    let obs = Observation {
+        algorithm: "OcrDetect".to_string(),
+        roi: Some(sanity_roi),
+        params: Value::Object(params),
+        result,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    };
+    (obs, sanity_pair, cost, None)
+}
+
+fn fight_guard_fixed_stage(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    frame: &Frame,
+) -> Result<(), Box<RunOutcome>> {
+    let frame_id = frame.id.clone();
+    let roi = fight_roi_from_array(FIGHT_STAGE_TITLE_ROI);
+    let (mut stage_obs, stage_fatal) = fight_ocr_read(ctx, &[FIGHT_FIXED_STAGE], roi, frame);
+    if let Some(f) = stage_fatal {
+        return Err(Box::new(fight_error_outcome(
+            ctx,
+            sink,
+            chain,
+            "FightStageTitle",
+            &frame_id,
+            stage_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+    let Some((matched_text, score, rect)) = fight_stage_match_line(&stage_obs) else {
+        let detail = format!(
+            "fixed_stage_mismatch: expected stage `{FIGHT_FIXED_STAGE}`; {}",
+            summarize_obs(&stage_obs)
+        );
+        return Err(Box::new(fight_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "FightStageTitle",
+            &frame_id,
+            stage_obs,
+            detail,
+        )));
+    };
+    stage_obs.result.matched = true;
+    stage_obs.result.score = Some(score);
+    stage_obs.result.rect = Some(rect);
+    if let Some(p) = stage_obs.params.as_object_mut() {
+        p.insert("matchedText".to_string(), json!(matched_text));
+    }
+    let candidates = fight_candidates("FightStageTitle", &stage_obs);
+    fight_emit_matched(
+        ctx,
+        sink,
+        chain,
+        "FightStageTitle",
+        &frame_id,
+        stage_obs,
+        format!("fixed_stage_ok: {FIGHT_FIXED_STAGE}"),
+        Some("FightSanityGuard"),
+        candidates,
+    );
+
+    let (mut sanity_obs, sanity_pair, cost, sanity_fatal) = fight_observe_sanity_guard(ctx, frame);
+    if let Some(f) = sanity_fatal {
+        return Err(Box::new(fight_error_outcome(
+            ctx,
+            sink,
+            chain,
+            "FightSanityGuard",
+            &frame_id,
+            sanity_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+    let Some((current, max)) = sanity_pair else {
+        let detail = format!(
+            "sanity_unreadable: current sanity OCR missing; {}",
+            summarize_obs(&sanity_obs)
+        );
+        return Err(Box::new(fight_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "FightSanityGuard",
+            &frame_id,
+            sanity_obs,
+            detail,
+        )));
+    };
+    let Some(cost) = cost else {
+        let detail = format!(
+            "sanity_unreadable: stage sanity cost OCR missing; {}",
+            summarize_obs(&sanity_obs)
+        );
+        return Err(Box::new(fight_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "FightSanityGuard",
+            &frame_id,
+            sanity_obs,
+            detail,
+        )));
+    };
+    if let Err(reason) = fight_evaluate_sanity_guard(current, cost) {
+        let detail = match reason {
+            "sanity_cost_exceeds_cap" => format!(
+                "sanity_cost_exceeds_cap: stage cost {cost} exceeds cap {FIGHT_MAX_SANITY_COST}"
+            ),
+            _ => format!("insufficient_sanity: current {current}/{max} < stage cost {cost}"),
+        };
+        return Err(Box::new(fight_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "FightSanityGuard",
+            &frame_id,
+            sanity_obs,
+            detail,
+        )));
+    }
+    sanity_obs.result.matched = true;
+    let candidates = fight_candidates("FightSanityGuard", &sanity_obs);
+    fight_emit_matched(
+        ctx,
+        sink,
+        chain,
+        "FightSanityGuard",
+        &frame_id,
+        sanity_obs,
+        format!("sanity_guard_ok: current={current}/{max}, cost={cost} <= {FIGHT_MAX_SANITY_COST}"),
+        Some("StartButton1"),
+        candidates,
+    );
+    Ok(())
 }
 
 fn fight_check_level_up_strict(task: &ResolvedTask) -> bool {
@@ -2397,6 +2871,269 @@ enum FightStage {
     ReturnToDetail,
 }
 
+enum FightNavProbe {
+    NotMatched,
+    Matched(Box<ResolvedTask>, Observation),
+    Failed(Observation, String),
+}
+
+/// The upstream `Default/Terminal.png` basename is ambiguous in the merged resource tree
+/// (`QuickSwitch/Terminal.png` also matches), so the bounded navigation probe resolves the
+/// UI-theme template explicitly while preserving the same node contract (ROI + maskRange).
+fn fight_observe_terminal_entry(
+    ctx: &EngineContext<'_>,
+    frame: &Frame,
+) -> (Observation, Option<FatalObservation>) {
+    let started = Instant::now();
+    let roi = Rect::new(844, 58, 268, 272);
+    let mut params = serde_json::Map::new();
+    params.insert(
+        "templates".to_string(),
+        json!([
+            "UiTheme/Default/Terminal.png",
+            "UiTheme/Default/Terminal-90.png"
+        ]),
+    );
+    params.insert("method".to_string(), json!("Ccoeff"));
+    params.insert("thresholds".to_string(), json!([0.8, 0.8]));
+    params.insert("maskRange".to_string(), json!([1, 255]));
+    let mut result = ObserveResult {
+        matched: false,
+        score: None,
+        threshold: Some(0.8),
+        rect: None,
+        ocr: None,
+        alternatives: vec![],
+        error: None,
+    };
+    let mut fatal = None;
+    let mut best_any: Option<(f64, Rect)> = None;
+    let mut best_matched: Option<(f64, Rect, String)> = None;
+    for rel in [
+        "UiTheme/Default/Terminal.png",
+        "UiTheme/Default/Terminal-90.png",
+    ] {
+        let path = ctx.resources.root.join("template").join(rel);
+        let key = path.to_string_lossy().to_string();
+        match ctx.templates.get_or_load(&key, &path) {
+            Ok(tpl) => {
+                let opts = TemplateMatchOptions {
+                    method: MatchMethod::Ccoeff,
+                    mask_range: Some((1, 255)),
+                    color_scales: Vec::new(),
+                    color_with_close: true,
+                    pure_color: false,
+                };
+                match match_template_ex(frame, Some(roi), &tpl, 0.8, &opts) {
+                    Ok(m) => {
+                        result.alternatives.push(Alternative {
+                            name: rel.to_string(),
+                            score: m.score,
+                            matched: m.matched,
+                        });
+                        let rect = m.rect.unwrap_or(Rect::new(0, 0, 0, 0));
+                        if best_any.map(|b| m.score > b.0).unwrap_or(true) {
+                            best_any = Some((m.score, rect));
+                        }
+                        if m.matched && best_matched.as_ref().map(|b| m.score > b.0).unwrap_or(true)
+                        {
+                            best_matched = Some((m.score, rect, rel.to_string()));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("vision error: {}", e.message);
+                        result.error = Some(msg.clone());
+                        fatal = Some(FatalObservation {
+                            code: MaaCode::VisionError,
+                            reason_code: "recognition_error".to_string(),
+                            message: msg,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("template load error: {}", e.message);
+                result.error = Some(msg.clone());
+                fatal = Some(FatalObservation {
+                    code: MaaCode::VisionError,
+                    reason_code: "recognition_error".to_string(),
+                    message: msg,
+                });
+            }
+        }
+    }
+    if let Some((score, rect, name)) = best_matched {
+        result.matched = true;
+        result.score = Some(score);
+        result.rect = Some(rect);
+        params.insert("bestTemplate".to_string(), json!(name));
+    } else if let Some((score, rect)) = best_any {
+        result.score = Some(score);
+        if rect.w > 0 && rect.h > 0 {
+            result.rect = Some(rect);
+        }
+    }
+    (
+        Observation {
+            algorithm: "MatchTemplate".to_string(),
+            roi: Some(roi),
+            params: Value::Object(params),
+            result,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        },
+        fatal,
+    )
+}
+
+fn fight_probe_nav(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    node: &str,
+    frame: &Frame,
+) -> FightNavProbe {
+    let task = match resolver.resolve(node) {
+        Ok(t) => t,
+        Err(e) => {
+            let detail = format!("node `{node}` unavailable: {e}");
+            return FightNavProbe::Failed(fight_unknown_obs(detail.clone()), detail);
+        }
+    };
+    let (obs, fatal) = if node == "TerminalDefault" {
+        fight_observe_terminal_entry(ctx, frame)
+    } else {
+        fight_observe(ctx, node, &task, frame)
+    };
+    if let Some(f) = fatal {
+        return FightNavProbe::Failed(obs, f.message);
+    }
+    if let Some(error) = obs.result.error.clone() {
+        let detail = format!("node `{node}` observation failed: {error}");
+        return FightNavProbe::Failed(obs, detail);
+    }
+    if obs.result.matched {
+        FightNavProbe::Matched(Box::new(task), obs)
+    } else {
+        FightNavProbe::NotMatched
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fight_nav_execute(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    task: &ResolvedTask,
+    frame_size: (i32, i32),
+    nav_attempts: &mut HashMap<String, u32>,
+) -> Result<(), Box<RunOutcome>> {
+    if !fight_validate_exec_node(node, task) {
+        let detail = format!(
+            "navigation node `{node}` failed strict template/ROI/action validation (action `{}`)",
+            task.action
+        );
+        return Err(Box::new(fight_blocked_outcome(
+            ctx, sink, chain, node, frame_id, obs, detail,
+        )));
+    }
+    let attempts = nav_attempts.entry(node.to_string()).or_insert(0);
+    if *attempts >= FIGHT_NAV_MAX_ATTEMPTS {
+        let detail = format!(
+            "navigation_retry_limit: `{node}` already clicked {} times without reaching the next safe page",
+            *attempts
+        );
+        return Err(Box::new(fight_blocked_outcome(
+            ctx, sink, chain, node, frame_id, obs, detail,
+        )));
+    }
+    *attempts += 1;
+    let candidates = fight_candidates(node, &obs);
+    let summary = summarize_obs(&obs);
+    let reason = format!(
+        "safe_navigation {}/{}: {node} matched ({summary})",
+        *attempts, FIGHT_NAV_MAX_ATTEMPTS
+    );
+    let exec = fight_execute_action(
+        ctx,
+        sink,
+        chain,
+        node,
+        frame_id,
+        obs,
+        task,
+        frame_size,
+        reason,
+        Some("Locate"),
+        candidates,
+    );
+    exec?;
+    if sleep_interruptible(ctx, FIGHT_NAV_SETTLE_MS).is_err() {
+        return Err(Box::new(fight_cancel_outcome(sink, "stopped")));
+    }
+    Ok(())
+}
+
+fn fight_guard_last_battle_stage(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    frame: &Frame,
+) -> Result<(), Box<RunOutcome>> {
+    let frame_id = frame.id.clone();
+    let roi = fight_roi_from_array(FIGHT_LAST_BATTLE_STAGE_ROI);
+    let (mut obs, fatal) = fight_ocr_read(ctx, &[FIGHT_FIXED_STAGE], roi, frame);
+    if let Some(f) = fatal {
+        return Err(Box::new(fight_error_outcome(
+            ctx,
+            sink,
+            chain,
+            "LastBattleStageGuard",
+            &frame_id,
+            obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+    let Some((matched_text, score, rect)) = fight_stage_match_line(&obs) else {
+        let detail = format!(
+            "fixed_stage_mismatch: last-battle card is not `{FIGHT_FIXED_STAGE}`; {}",
+            summarize_obs(&obs)
+        );
+        return Err(Box::new(fight_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "LastBattleStageGuard",
+            &frame_id,
+            obs,
+            detail,
+        )));
+    };
+    obs.result.matched = true;
+    obs.result.score = Some(score);
+    obs.result.rect = Some(rect);
+    if let Some(p) = obs.params.as_object_mut() {
+        p.insert("matchedText".to_string(), json!(matched_text));
+    }
+    let candidates = fight_candidates("LastBattleStageGuard", &obs);
+    fight_emit_matched(
+        ctx,
+        sink,
+        chain,
+        "LastBattleStageGuard",
+        &frame_id,
+        obs,
+        format!("last_battle_stage_ok: {FIGHT_FIXED_STAGE}"),
+        Some("GoLastBattle"),
+        candidates,
+    );
+    Ok(())
+}
+
 fn run_fight_start_body(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
@@ -2410,6 +3147,7 @@ fn run_fight_start_body(
     let mut check_level_up_count: u32 = 0;
     let mut click_corner_count: u32 = 0;
     let mut corner_after_prts_count: u32 = 0;
+    let mut nav_attempts: HashMap<String, u32> = HashMap::new();
 
     loop {
         if let Some(reason) = check_boundary_and_cancel(ctx) {
@@ -2495,8 +3233,106 @@ fn run_fight_start_body(
                     );
                 }
                 if !start_obs.result.matched {
+                    // B6 bounded navigation: only close a known announcement X, enter the
+                    // lobby Terminal panel, or open the last-battle card when it already
+                    // displays fixed stage 1-7. No swiping, stage browsing or team changes.
+                    match fight_probe_nav(ctx, resolver, "CloseAnno", &frame) {
+                        FightNavProbe::Matched(task, obs) => {
+                            if let Err(out) = fight_nav_execute(
+                                ctx,
+                                sink,
+                                chain,
+                                "CloseAnno",
+                                &frame_id,
+                                obs,
+                                &task,
+                                frame_size,
+                                &mut nav_attempts,
+                            ) {
+                                return *out;
+                            }
+                            continue;
+                        }
+                        FightNavProbe::Failed(obs, detail) => {
+                            return fight_blocked_outcome(
+                                ctx,
+                                sink,
+                                chain,
+                                "CloseAnno",
+                                &frame_id,
+                                obs,
+                                format!("safe popup-close probe failed: {detail}"),
+                            );
+                        }
+                        FightNavProbe::NotMatched => {}
+                    }
+                    match fight_probe_nav(ctx, resolver, "TerminalDefault", &frame) {
+                        FightNavProbe::Matched(task, obs) => {
+                            if let Err(out) = fight_nav_execute(
+                                ctx,
+                                sink,
+                                chain,
+                                "TerminalDefault",
+                                &frame_id,
+                                obs,
+                                &task,
+                                frame_size,
+                                &mut nav_attempts,
+                            ) {
+                                return *out;
+                            }
+                            continue;
+                        }
+                        FightNavProbe::Failed(obs, detail) => {
+                            return fight_blocked_outcome(
+                                ctx,
+                                sink,
+                                chain,
+                                "TerminalDefault",
+                                &frame_id,
+                                obs,
+                                format!("terminal entry probe failed: {detail}"),
+                            );
+                        }
+                        FightNavProbe::NotMatched => {}
+                    }
+                    match fight_probe_nav(ctx, resolver, "GoLastBattle", &frame) {
+                        FightNavProbe::Matched(task, obs) => {
+                            if let Err(out) =
+                                fight_guard_last_battle_stage(ctx, sink, chain, &frame)
+                            {
+                                return *out;
+                            }
+                            if let Err(out) = fight_nav_execute(
+                                ctx,
+                                sink,
+                                chain,
+                                "GoLastBattle",
+                                &frame_id,
+                                obs,
+                                &task,
+                                frame_size,
+                                &mut nav_attempts,
+                            ) {
+                                return *out;
+                            }
+                            continue;
+                        }
+                        FightNavProbe::Failed(obs, detail) => {
+                            return fight_blocked_outcome(
+                                ctx,
+                                sink,
+                                chain,
+                                "GoLastBattle",
+                                &frame_id,
+                                obs,
+                                format!("last-battle entry probe failed: {detail}"),
+                            );
+                        }
+                        FightNavProbe::NotMatched => {}
+                    }
                     let detail = format!(
-                        "unknown_surface: expected level detail StartButton1; {}; {}",
+                        "unknown_surface: expected level detail StartButton1 or a known safe navigation surface; {}; {}",
                         summarize_obs(&start_obs),
                         unmatched_reason(&start_obs).1
                     );
@@ -2563,6 +3399,9 @@ fn run_fight_start_body(
                         MaaCode::InvalidState,
                         "agent_not_ready",
                     );
+                }
+                if let Err(out) = fight_guard_fixed_stage(ctx, sink, chain, &frame) {
+                    return *out;
                 }
                 if !fight_validate_exec_node("StartButton1", &start_task) {
                     let detail = format!(
@@ -6719,6 +7558,9 @@ mod tests {
             "CheckLevelUp",
             "ClickCorner",
             "ClickCornerAfterPRTS",
+            "CloseAnno",
+            "TerminalDefault",
+            "GoLastBattle",
         ] {
             assert_eq!(
                 fight_classify_name(FightMode::Start, allowed),
@@ -6760,6 +7602,29 @@ mod tests {
             fight_input_capability(FightMode::Start, "UseMedicine"),
             None
         );
+    }
+
+    #[test]
+    fn fight_b6_fixed_stage_and_sanity_guard_are_strict() {
+        assert!(fight_text_is_fixed_stage("1-7"));
+        assert!(fight_text_is_fixed_stage("ATION1-7"));
+        assert!(fight_text_is_fixed_stage("OPERATION 1-7"));
+        assert!(!fight_text_is_fixed_stage("11-7"));
+        assert!(!fight_text_is_fixed_stage("1-8"));
+        assert!(!fight_text_is_fixed_stage("1-17"));
+        assert!(!fight_text_is_fixed_stage(""));
+        assert_eq!(fight_evaluate_sanity_guard(55, 6), Ok(()));
+        assert_eq!(fight_evaluate_sanity_guard(30, 30), Ok(()));
+        assert_eq!(
+            fight_evaluate_sanity_guard(100, 31),
+            Err("sanity_cost_exceeds_cap")
+        );
+        assert_eq!(
+            fight_evaluate_sanity_guard(5, 6),
+            Err("insufficient_sanity")
+        );
+        assert_eq!(FIGHT_MAX_SANITY_COST, 30);
+        assert_eq!(FIGHT_NAV_MAX_ATTEMPTS, 3);
     }
 
     #[test]

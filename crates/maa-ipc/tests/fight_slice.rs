@@ -738,6 +738,7 @@ fn fight_popup_agent_and_unknown_surface_fail_closed_with_redacted_bundle() {
     let ctrl3 = Arc::new(MockController::new(vec![
         detail_frame(&vendor, "f0"),
         start2_frame(&vendor, "f1"),
+        start2_frame(&vendor, "f1b"),
         prts1_frame(&vendor, "f2"),
         popup_frame(
             &vendor,
@@ -803,8 +804,10 @@ fn fight_start_completes_after_click_corner_without_second_start_click() {
     let ctrl = Arc::new(MockController::new(vec![
         detail_frame(&vendor, "c0"),
         start2_frame(&vendor, "c1"),
+        start2_frame(&vendor, "c1b"),
         prts1_frame(&vendor, "c2"),
         end_action_frame(&vendor, "c3"),
+        end_action_frame(&vendor, "c3b"),
         check_level_up_frame(&vendor, "c4"),
         blank_frame(&vendor, "c5"),
         detail_frame(&vendor, "c6"),
@@ -830,8 +833,9 @@ fn fight_start_completes_after_click_corner_without_second_start_click() {
             "StartButton2",
             "PRTS1",
             "EndOfAction",
-            "CheckLevelUp",
+            "EndOfAction",
             "ClickCorner",
+            "CheckLevelUp",
             "StartButton1"
         ]
     );
@@ -873,11 +877,10 @@ fn long_battle_stop_produces_unknown_trace_and_matches_query() {
     let inner = Arc::new(MockController::new(vec![
         detail_frame(&vendor, "s0"),
         start2_frame(&vendor, "s1"),
+        start2_frame(&vendor, "s1b"),
         prts1_frame(&vendor, "s2"),
-        blank_frame(&vendor, "s_wait0"),
-        blank_frame(&vendor, "s_wait1"),
-        loading_frame(&vendor, "s3"),
-        loading_frame(&vendor, "s4"),
+        end_action_frame(&vendor, "s3"),
+        end_action_frame(&vendor, "s4"),
     ]));
     let blocking = Arc::new(BlockingFightClickController::new(inner.clone(), 2));
     let Some((core, _state, mut sess)) = connected(blocking.clone()) else {
@@ -893,7 +896,7 @@ fn long_battle_stop_produces_unknown_trace_and_matches_query() {
     let run_id = start_task(&core, &mut sess, "FightStart");
     assert!(
         blocking.wait_entered(Duration::from_secs(20)),
-        "in-battle ClickCornerAfterPRTS never reached blocking controller"
+        "in-battle ClickCorner never reached blocking controller"
     );
     let stopped = write_ok(&core, &mut sess, "task.stop", json!({}));
     assert_eq!(stopped["stopped"], true, "{stopped}");
@@ -907,7 +910,7 @@ fn long_battle_stop_produces_unknown_trace_and_matches_query() {
     assert_eq!(
         inner.clicks().len(),
         2,
-        "ClickCornerAfterPRTS click was blocked, not recorded"
+        "blocked ClickCorner click was not recorded"
     );
 
     let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
@@ -930,9 +933,11 @@ fn long_battle_stop_produces_unknown_trace_and_matches_query() {
             "StartButton1",
             "StartButton2",
             "PRTS1",
-            "ClickCornerAfterPRTS"
+            "EndOfAction",
+            "EndOfAction",
+            "ClickCorner"
         ],
-        "quiet battle polls must stay throttled out of trace"
+        "quiet battle/return polls must stay throttled out of trace"
     );
     let last = rows.last().unwrap();
     assert_eq!(last["decision"]["outcome"], "error");
@@ -970,10 +975,13 @@ fn fight_b6_navigates_popup_lobby_terminal_and_starts_fixed_stage_once() {
         terminal_frame(&vendor, "n2"),
         detail_frame(&vendor, "n3"),
         start2_frame(&vendor, "n4"),
+        start2_frame(&vendor, "n4b"),
         prts1_frame(&vendor, "n5"),
         end_action_frame(&vendor, "n6"),
+        end_action_frame(&vendor, "n6b"),
         blank_frame(&vendor, "n7"),
         detail_frame(&vendor, "n8"),
+        detail_frame(&vendor, "n9"),
     ]));
     let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
         return;
@@ -1005,6 +1013,7 @@ fn fight_b6_navigates_popup_lobby_terminal_and_starts_fixed_stage_once() {
             "StartButton1",
             "StartButton2",
             "PRTS1",
+            "EndOfAction",
             "EndOfAction",
             "ClickCorner",
             "StartButton1"
@@ -1110,10 +1119,13 @@ fn fight_b6_unauthorized_navigation_retry_limit_and_repeat_are_fail_closed() {
     let ctrl3 = Arc::new(MockController::new(vec![
         detail_frame(&vendor, "d0"),
         start2_frame(&vendor, "d1"),
+        start2_frame(&vendor, "d1b"),
         prts1_frame(&vendor, "d2"),
         end_action_frame(&vendor, "d3"),
+        end_action_frame(&vendor, "d3b"),
         blank_frame(&vendor, "d4"),
         detail_frame(&vendor, "d5"),
+        detail_frame(&vendor, "d6"),
     ]));
     let Some((core3, _state3, mut sess3)) = connected(ctrl3.clone()) else {
         return;
@@ -1219,4 +1231,391 @@ fn fight_b6_fixed_stage_and_sanity_guards_block_even_with_grant() {
         ctrl3.clicks().is_empty(),
         "must not click card on wrong stage"
     );
+}
+
+#[test]
+fn fight_hardening_black_loading_and_return_unknown_popup_never_click() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    // 1) Black loading frames (PrtsStillLoading) are poll-only: they must never trigger
+    // ClickCornerAfterPRTS; only a positive EndOfAction settlement allows one ClickCorner,
+    // and subsequent blank/loading frames are polled until StartButton1 returns.
+    let ctrl = Arc::new(MockController::new(vec![
+        detail_frame(&vendor, "h0"),
+        start2_frame(&vendor, "h1"),
+        start2_frame(&vendor, "h1b"),
+        prts1_frame(&vendor, "h2"),
+        loading_frame(&vendor, "h3"),
+        loading_frame(&vendor, "h4"),
+        end_action_frame(&vendor, "h5"),
+        end_action_frame(&vendor, "h6"),
+        blank_frame(&vendor, "h7"),
+        detail_frame(&vendor, "h8"),
+    ]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    grant_fight_start(&core, &mut sess, 10);
+    let run_id = start_task(&core, &mut sess, "FightStart");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    assert_eq!(q["run_summary"]["reason"], "fight_completed", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(
+        nodes,
+        vec![
+            "FightStageTitle",
+            "FightSanityGuard",
+            "StartButton1",
+            "StartButton2",
+            "PRTS1",
+            "EndOfAction",
+            "EndOfAction",
+            "ClickCorner",
+            "StartButton1"
+        ],
+        "black loading frames are not traced as clicks; settlement confirmation precedes ClickCorner"
+    );
+    assert!(
+        rows.iter().all(|r| r["node"] != "ClickCornerAfterPRTS"),
+        "ClickCornerAfterPRTS must not be dispatched from black loading alone"
+    );
+    assert_eq!(
+        ctrl.clicks().len(),
+        3,
+        "Start1 + Start2 + one ClickCorner only"
+    );
+    let corner_rows: Vec<_> = rows.iter().filter(|r| r["node"] == "ClickCorner").collect();
+    assert_eq!(corner_rows.len(), 1);
+
+    // 2) Return phase unknown popup / blank frame: zero ClickCorner clicks, timeout blocked.
+    let ctrl2 = Arc::new(MockController::new(vec![
+        detail_frame(&vendor, "r0"),
+        start2_frame(&vendor, "r1"),
+        start2_frame(&vendor, "r1b"),
+        prts1_frame(&vendor, "r2"),
+        end_action_frame(&vendor, "r3"),
+        blank_frame(&vendor, "r_unknown"),
+    ]));
+    let Some((core2, _state2, mut sess2)) = connected(ctrl2.clone()) else {
+        return;
+    };
+    grant_fight_start(&core2, &mut sess2, 10);
+    let run_id2 = start_task(&core2, &mut sess2, "FightStart");
+    assert!(core2.wait_for_run_finish(&run_id2, Duration::from_secs(25)));
+    let q2 = read(
+        &core2,
+        &mut sess2,
+        "trace.query",
+        json!({"run_id": run_id2}),
+    )
+    .unwrap();
+    assert_eq!(q2["run_summary"]["status"], "failed", "{q2}");
+    assert_eq!(
+        q2["failure"]["category"], "popup_or_unknown_surface",
+        "{q2}"
+    );
+    let rows2 = assert_trace_rows_equal(&q2);
+    let last2 = rows2.last().unwrap();
+    assert_eq!(last2["node"], "ClickCorner");
+    assert_eq!(last2["decision"]["reason_code"], "blocked_node");
+    assert!(
+        last2["decision"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("return_fail_closed"),
+        "{last2}"
+    );
+    assert!(last2.get("action").is_none() || last2["action"].is_null());
+    let corner_actions = rows2
+        .iter()
+        .filter(|r| r["node"] == "ClickCorner" && r["action"].is_object())
+        .count();
+    assert_eq!(
+        corner_actions, 0,
+        "unknown popup/blank must produce zero ClickCorner"
+    );
+    assert_eq!(
+        ctrl2.clicks().len(),
+        2,
+        "only Start1 + Start2 clicks before return timeout"
+    );
+}
+
+#[test]
+fn fight_hardening_close_anno_single_click_and_start2_predelay_recapture() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    // 1) CloseAnno may be clicked at most once per run; a second appearance blocks zero-click.
+    let ctrl = Arc::new(MockController::new(vec![announcement_frame(&vendor, "a0")]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    let grant = grant_fight_start(&core, &mut sess, 10);
+    let grant_id = grant["id"].as_str().unwrap().to_string();
+    let run_id = start_task(&core, &mut sess, "FightStart");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(15)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "failed", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let close_rows: Vec<_> = rows.iter().filter(|r| r["node"] == "CloseAnno").collect();
+    assert_eq!(
+        close_rows.len(),
+        2,
+        "first CloseAnno click then blocked second attempt"
+    );
+    assert_eq!(close_rows[0]["action"]["kind"], "ClickSelf");
+    assert!(close_rows[1].get("action").is_none() || close_rows[1]["action"].is_null());
+    assert!(
+        close_rows[1]["decision"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("close_anno_limit"),
+        "{}",
+        close_rows[1]
+    );
+    assert_eq!(ctrl.clicks().len(), 1, "CloseAnno clicked at most once");
+    let g = core
+        .policy()
+        .status(100)
+        .grants
+        .iter()
+        .find(|g| g.id == grant_id)
+        .unwrap()
+        .clone();
+    assert_eq!(g.used_count, 1);
+
+    // 2) StartButton2 preDelay: after sleeping, the runner must re-capture and re-check
+    // popups/button; a popup appearing during preDelay blocks before StartButton2 is clicked.
+    let ctrl2 = Arc::new(MockController::new(vec![
+        detail_frame(&vendor, "p0"),
+        start2_frame(&vendor, "p1"),
+        popup_frame(
+            &vendor,
+            "p2",
+            "Battle/BattleFlag/PrtsErrorConfirm.png",
+            0,
+            120,
+        ),
+    ]));
+    let Some((core2, _state2, mut sess2)) = connected(ctrl2.clone()) else {
+        return;
+    };
+    grant_fight_start(&core2, &mut sess2, 10);
+    let run_id2 = start_task(&core2, &mut sess2, "FightStart");
+    assert!(core2.wait_for_run_finish(&run_id2, Duration::from_secs(15)));
+    let q2 = read(
+        &core2,
+        &mut sess2,
+        "trace.query",
+        json!({"run_id": run_id2}),
+    )
+    .unwrap();
+    assert_eq!(q2["run_summary"]["status"], "failed", "{q2}");
+    assert_eq!(
+        q2["failure"]["category"], "popup_or_unknown_surface",
+        "{q2}"
+    );
+    let rows2 = assert_trace_rows_equal(&q2);
+    let last2 = rows2.last().unwrap();
+    assert_eq!(last2["node"], "PrtsErrorConfirm");
+    assert_eq!(last2["decision"]["reason_code"], "blocked_node");
+    assert!(last2.get("action").is_none() || last2["action"].is_null());
+    assert_eq!(
+        ctrl2.clicks().len(),
+        1,
+        "only StartButton1 clicked; stale StartButton2 frame never used after preDelay"
+    );
+    assert!(
+        rows2
+            .iter()
+            .all(|r| !(r["node"] == "StartButton2" && r["action"].is_object())),
+        "StartButton2 must not be dispatched from the stale frame"
+    );
+}
+
+#[test]
+fn fight_hardening_params_max_runs_huge_budget_and_lease_rotation() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![
+        detail_frame(&vendor, "m0"),
+        start2_frame(&vendor, "m1"),
+        start2_frame(&vendor, "m1b"),
+        prts1_frame(&vendor, "m2"),
+        end_action_frame(&vendor, "m3"),
+        end_action_frame(&vendor, "m3b"),
+        detail_frame(&vendor, "m4"),
+        detail_frame(&vendor, "m5"),
+        detail_frame(&vendor, "m6"),
+    ]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    let catalog = read(&core, &mut sess, "task.catalog", json!({})).unwrap();
+    let start = catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "FightStart")
+        .unwrap();
+    assert_eq!(
+        start["params_schema"]["properties"]["max_runs"]["enum"][0],
+        1
+    );
+
+    // Only {} or {"max_runs":1} is supported; larger max_runs / other params are explicit
+    // unsupported_capability.
+    for bad_params in [
+        json!({"max_runs": 2}),
+        json!({"max_runs": 0}),
+        json!({"max_runs": 1, "x": 1}),
+    ] {
+        let err = write(
+            &core,
+            &mut sess,
+            "task.append",
+            json!({"type": "FightStart", "params": bad_params}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err["data"]["reason_code"], "unsupported_capability",
+            "{err}"
+        );
+    }
+    let entry = write_ok(
+        &core,
+        &mut sess,
+        "task.append",
+        json!({"type": "FightStart", "params": {"max_runs": 1}}),
+    );
+    assert_eq!(entry["task_type"], "FightStart");
+
+    // Consuming grant restrictions through the JSON-RPC path.
+    for (params, needle) in [
+        (
+            json!({"capability":"fight:start","subject":"any","scope":"session","budget":{"count":10}}),
+            "subject=any",
+        ),
+        (
+            json!({"capability":"fight:start","subject":"gui","scope":"persistent","budget":{"count":10}}),
+            "persistent",
+        ),
+    ] {
+        let err = write(&core, &mut sess, "policy.grant", params).unwrap_err();
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains(needle)
+                || err["data"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(needle)
+                || err["message"].as_str().unwrap_or("").contains(needle)
+                || err.to_string().contains(needle),
+            "expected {needle} rejection, got {err}"
+        );
+    }
+
+    // Huge click budget but max_runs=1: one StartButton1 dispatch, one battle, then complete;
+    // extra detail frames do not cause a second start click.
+    let grant = grant_fight_start(&core, &mut sess, 1000);
+    let grant_id = grant["id"].as_str().unwrap().to_string();
+    let started = write_ok(&core, &mut sess, "task.start", json!({}));
+    let run1 = started["run_id"].as_str().unwrap().to_string();
+    assert!(core.wait_for_run_finish(&run1, Duration::from_secs(20)));
+    let q1 = read(&core, &mut sess, "trace.query", json!({"run_id": run1})).unwrap();
+    assert_eq!(q1["run_summary"]["status"], "completed", "{q1}");
+    let rows1 = assert_trace_rows_equal(&q1);
+    assert_eq!(
+        rows1
+            .iter()
+            .filter(|r| r["node"] == "StartButton1" && r["action"].is_object())
+            .count(),
+        1,
+        "max_runs=1: exactly one StartButton1 dispatch despite budget=1000"
+    );
+    assert_eq!(ctrl.clicks().len(), 3, "Start1 + Start2 + ClickCorner");
+    let g1 = core
+        .policy()
+        .status(100)
+        .grants
+        .iter()
+        .find(|g| g.id == grant_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        g1.used_count, 3,
+        "only the single run's clicks consumed budget"
+    );
+    assert_eq!(g1.budget.count, Some(1000));
+
+    // Lease rotation (epoch 1 -> 2, owner gui -> cli) invalidates the old epoch-bound grant:
+    // a new FightStart run is rejected by policy with zero additional clicks.
+    let cli = read(
+        &core,
+        &mut ConnSession::default(),
+        "control.acquire",
+        json!({"owner":"cli","write_key":TEST_KEY,"expected_epoch":1}),
+    )
+    .unwrap();
+    assert_eq!(cli["epoch"], 2);
+    let mut sess_cli = ConnSession::default();
+    let append_proof = json!({
+        "lease_id": cli["lease_id"],
+        "epoch": cli["epoch"],
+        "command_id": "fight-hardening-rotate-append"
+    });
+    dispatch(
+        &core,
+        &mut sess_cli,
+        "task.append",
+        json!({"type":"FightStart","params":{},"_control":append_proof}),
+    )
+    .0
+    .unwrap();
+    let start_proof = json!({
+        "lease_id": cli["lease_id"],
+        "epoch": cli["epoch"],
+        "command_id": "fight-hardening-rotate-start"
+    });
+    let started2 = dispatch(
+        &core,
+        &mut sess_cli,
+        "task.start",
+        json!({"_control": start_proof}),
+    )
+    .0
+    .unwrap();
+    let run2 = started2["run_id"].as_str().unwrap().to_string();
+    assert!(core.wait_for_run_finish(&run2, Duration::from_secs(20)));
+    let q2 = read(&core, &mut sess_cli, "trace.query", json!({"run_id": run2})).unwrap();
+    assert_eq!(q2["run_summary"]["status"], "failed", "{q2}");
+    assert_eq!(q2["failure"]["category"], "permission_or_policy", "{q2}");
+    assert_eq!(
+        ctrl.clicks().len(),
+        3,
+        "old epoch/lease grant must produce zero clicks after rotation"
+    );
+
+    // Kill switch also invalidates consuming grants (even gui-bound ones).
+    let _ = read(&core, &mut sess_cli, "control.kill_switch", json!({})).unwrap();
+    let g2 = core
+        .policy()
+        .status(100)
+        .grants
+        .iter()
+        .find(|g| g.id == grant_id)
+        .unwrap()
+        .clone();
+    assert!(g2.revoked, "kill switch must revoke consuming grant");
 }

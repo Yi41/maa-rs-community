@@ -1,10 +1,10 @@
 # M2：单关 Fight 最小垂直切片（B2）
 
-> 状态：**B2（2026-12-21）离线实现、离线异常压测、全量离线门禁与 Win11 真机 1-7 单关单次验证 PASS**；**B6（2026-12-22）追加固定 1-7 自动安全导航 + 理智 ≤30 单次真机 PASS**，见第 4 节与 [`m2-fight-coverage.md`](m2-fight-coverage.md)。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
+> 状态：**B2（2026-12-21）离线实现、离线异常压测、全量离线门禁与 Win11 真机 1-7 单关单次验证 PASS**；**B6（2026-12-22）追加固定 1-7 自动安全导航 + 理智 ≤30 单次真机 PASS**；**Hardening（2026-12-22）合并两份只读审计修复返回阶段 fail-closed、严格解析/模板、单次限制与 grant 绑定并完成真机复验 PASS**，见第 4、5 节与 [`m2-fight-coverage.md`](m2-fight-coverage.md)。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
 
 ## 1. 范围与权限拆分
 
-仅接受人工已停在目标关卡详情页、且代理已启用的单关单次 Fight；任务参数仅接受 `{}`：
+仅接受固定 `1-7` 单关单次 Fight；任务参数仅接受 `{}` 或 `{"max_runs":1}`（默认/最大 1；`max_runs>1` 或其他参数显式 `unsupported_capability`）：
 
 | 任务 | 主 capability | 默认模式 | 授权与边界 |
 | --- | --- | --- | --- |
@@ -12,12 +12,15 @@
 | `FightStart` | `fight:start` | `Ask` | 仅 `human` / `gui` / `cli` 显式授权，AI / automation 自授返回 `human_approval_required`；所有 Fight 点击走 `fight:start` |
 
 - 上游通用 `Fight` 仍为 `unsupported` / `task:consuming`；`Mission -> Award` 映射未改；JSON-RPC/schema 既有必选字段、OCR/视觉栈、LICENSE/NOTICE、CI 与其他分支均未改。
-- 严格 allowlist：Inspect 仅允许 `StartButton1` / `UsePrtsSuccessCheck` / `UnableToAgent2`；Start 额外允许 `StartButton2` / `PRTS1` / `EndOfAction` / `PrtsStillLoading` / `CheckLevelUp` / `ClickCorner` / `ClickCornerAfterPRTS`，且仅允许 `ClickSelf` / `ClickRect` / `DoNothing`。
-- 硬红线纵深防御：`UseMedicine` / `MedicineConfirm` / `UseStone` / `NoStone` / `StoneConfirm*` / `CloseStonePage*` / `AbandonAction` / `PrtsErrorConfirm` / `FightMissionFailed*` / `OfflineConfirm*` / `AnnihilationConfirm` 及未知弹窗/`Stop` 全部 fail-closed（`blocked_node`、零点击、grant 不可解锁也不消耗）；`is_hard_redline_request` 已补 `sanity` / `medicine` / `stone` / `originium` 标记，即使 grant 存在也直接 `ERR_POLICY_DENY_HARD_REDLINE`。
-- 截断上游 `next`：`ClickCorner` 后回到关卡详情页检测到 `StartButton1` 立即作为 `Completed` / `fight_completed` 终止，严禁二次点击开始行动；`CheckLevelUp` 仅严格命中 `CheckLevelUp.png` + `ClickSelf` 且最多 3 次；`ClickCorner` 最多 10 次；`ClickCornerAfterPRTS` 最多 10 次。
+- 严格 allowlist：Inspect 仅允许 `StartButton1` / `UsePrtsSuccessCheck` / `UnableToAgent2`；Start 允许白名单内的 `CloseAnno`、`TerminalDefault`、`GoLastBattle`、`StartButton1`、`StartButton2`、`PRTS1`、`EndOfAction`、`CheckLevelUp`、`ClickCorner`、`PrtsStillLoading`，动作仅允许 `ClickSelf` / `ClickRect` / `DoNothing`；`ClickCornerAfterPRTS` 仅保留 allowlist/严格校验兼容旧 replay，运行时不派发；每个执行节点严格校验精确模板集合、ROI 与 algorithm/action，不接受任意 `any` 匹配。
+- 硬红线纵深防御：`UseMedicine` / `MedicineConfirm` / `UseStone` / `NoStone` / `StoneConfirm*` / `CloseStonePage*` / `AbandonAction` / `PrtsErrorConfirm` / `FightMissionFailed*` / `OfflineConfirm*` / `AnnihilationConfirm` 及 `Stop`/`Swipe` 命中即 fail-closed（`blocked_node`、零点击、grant 不可解锁也不消耗）；未知弹窗/空白帧/黑加载帧同样**零点击**，但在导航/战斗/返回阶段仅轮询（500ms），超时后 fail-closed `blocked_node`（返回阶段 `FIGHT_RETURN_MAX_WAIT_MS=10000`）；`is_hard_redline_request` 已补 `sanity` / `medicine` / `stone` / `originium` 标记，即使 grant 存在也直接 `ERR_POLICY_DENY_HARD_REDLINE`。
+- 截断上游 `next` 与返回门禁：返回阶段只有**正向确认** `EndOfAction` 专用模板（分数 ≥0.80）才允许 `ClickCorner`（最多 10 次）；`ClickCornerAfterPRTS` 仅靠黑色 `PageLoading-Black` 不再放行；`CloseAnno` 单 run 最多 1 次；其余导航节点最多 3 次；`StartButton2` 首次匹配后 sleep `preDelay` 并重新抓帧复查弹窗/按钮后再点击；`CheckLevelUp` 仅严格命中 `CheckLevelUp.png` + `ClickSelf` 且最多 3 次，点击后重置返回确认；回到详情页检测到 `StartButton1` 立即 `Completed / fight_completed` 只读终止（`action=None`），严禁二次点击开始行动。
+- 消耗类 grant 绑定：`fight:start`（及 `mail:claim` / `recruit:start` / `mall:buy_credit`）禁止 `subject=any`、禁止 `persistent`，绑定当前 `lease_holder` + `epoch`；换租约、重启或 kill switch 后旧 grant 失效；Fight 默认仍 Ask，只有本轮显式单次授权才可执行并立即 revoke。
 - 长战斗底座边界：战斗等待期轮询 500ms 且无状态变化不刷 trace；单局最大等待 300s 超时 fail-closed（零重试）；自动战斗途中 `task.stop` 若命中点击 in-flight，先落 `dispatch_status=unknown` error trace 再返回 `Cancelled`/`stopped`，`failure.category=action_unknown`、`in_flight_unknown` 递增、不自动重试、不吞 trace。
 
-## 2. 离线实现与测试结果（全部 PASS）
+## 2. 离线实现与测试结果（B2 当轮历史记录，全部 PASS）
+
+> 以下 B2 表格为当轮历史记录；hardening 后测试数量、严格行为与真机复验以第 5 节及 [`m2-fight-coverage.md`](m2-fight-coverage.md) 为准。
 
 实现涉及：`maa-types`（policy/task 元数据）、`maa-core`（Policy 默认/授权/预算与 `FightInspect` 单次计数、任务分派）、`maa-task`（Fight allowlist/runner、轮询节流、单局超时、Unknown+cancel）、`maa-ipc`（`task.catalog` 与发现描述）、`maa-replay`（Fight 路由与 recorded Unknown 回放）、测试夹具 `testdata/fight_start_button1_roi.png`。
 
@@ -65,4 +68,15 @@ cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15
 - 固定关卡 `1-7` 与理智硬上限 30：`FightStageTitle` / `FightSanityGuard` / `LastBattleStageGuard` 只读守卫不通过即 `blocked_node`、零点击，即使有 grant 也不解锁；非空参数、通用 `Fight`、选关/换队/吃药/碎石/连续代理保持 `unsupported` / fail-closed。
 - 离线：`fight_slice.rs` 7 tests（新增导航正向、未授权/重试上限/重复执行、fixed-stage/sanity hard block）、`fight_matrix.rs` 1 test、`maa-task` Fight 单测 3 tests 全 PASS；修复 `observe_ux` 并发测试 fixture 竞争，全量 workspace 测试 PASS。
 - 真机 `run-1797884544886-01`：从大厅自动导航至 1-7 单次开战，`Completed / fight_completed`，14 条 trace，末条 `StartButton1` 只读终止；`grant used_count=8/16` 后立即 `policy.revoke`（有效 `grants=0`），`dispatched_total=8`、`in_flight_unknown=0`；理智 `60→54`（-6），合成玉/源石/LMD 不变；`trace.jsonl` 与 `trace.query` 14 行结构逐行一致（f64 末位精度差）；脱敏诊断包 `redacted=true`、11 文件、0 PNG、token/write_key 零命中；daemon 已 `kill_switch` + `shutdown` 清理。只读复验 `run-1797884821282-02`（2 条 trace、`fight_ready`、零点击）。
-- 过程记录：未授权 `run-1797883913694-01` 在 `CloseAnno` 前 Ask 拒绝零点击；首次 `run-1797883961864-02` 因 0.5s 转场渐变帧 `UnknownSurface` 零消耗，已加 1800ms 稳定等待修复；`run-1797884108267-01` 期间 Windows 异常重启导致中断（无消耗，恢复后同一账号大厅）。真机未触发失败/撤退/未知弹窗/`task.stop` Unknown，由离线测试覆盖。
+- 过程记录：未授权 `run-1797883913694-01` 在 `CloseAnno` 前 Ask 拒绝零点击；首次 `run-1797883961864-02` 因 0.5s 转场渐变帧 `UnknownSurface` 零消耗，已加 1800ms 稳定等待修复（**过渡方案**，后续应以状态确认轮询替代）；`run-1797884108267-01` 期间 Windows 异常重启导致中断（无消耗，恢复后同一账号大厅）。真机未触发失败/撤退/未知弹窗/`task.stop` Unknown，由离线测试覆盖。
+
+## 5. Hardening：合并两份只读审计的修复与真机复验（PASS）
+
+完整细节、五处旁路核实、资源前后表与后续 TODO 见 [`m2-fight-coverage.md`](m2-fight-coverage.md) §3–§7。摘要：
+
+- **返回阶段 fail-closed**：`EndOfAction` 正向确认（score ≥0.80）才允许 `ClickCorner`；`ClickCornerAfterPRTS` 不再因 `PageLoading-Black` 黑加载图标派发；未知弹窗/空白帧只轮询，返回超时 10s 后 `blocked_node`、零点击。
+- **解析与守卫严格化**：费用整串严格 `^[-−][1-9][0-9]*$`、范围 `1..=30` 且固定 1-7 必须恰好 6；理智对恰好一个 `/`、两侧 ASCII 数字、`max>0` 且保留 `cur>max`；关卡标题白名单 `1-7` / `OPERATION` 合法尾缀；OCR 分数 <0.80 拒绝；`CloseAnno` 单 run 最多 1 次；`fight_validate_exec_node` 精确模板集合不接受任意 `any`；`StartButton2` preDelay 后重抓帧并复查弹窗/按钮；`StartButton1` 按局扣 1 次且 `max_runs=1`。
+- **消耗类 grant**：绑定当前 lease/epoch，禁止 `subject=any` / `persistent`，换租约/重启/kill switch 后失效；Fight 默认仍 Ask；IPC `policy.grant` 绑定 owner/epoch。
+- **测试**：`maa-task` 纯函数单测 3 tests；`maa-ipc/fight_slice.rs` 整帧集成 10 tests（新增黑加载/返回未知超时、`CloseAnno` 重复/preDelay 弹窗、大预算 `max_runs=1`/切租约/kill switch 3 tests）；Policy 测试 20 passed（含 consuming 绑定）；`maa-replay/fight_matrix.rs` 1 test 更新通过；ADB 取消新单测通过。
+- **真机复验 `run-1797895561201-01`**：从大厅自动导航，`Completed / fight_completed`、14 条 trace、6 次 accepted 点击（`TerminalDefault`→`GoLastBattle`→`StartButton1`→`StartButton2`→`ClickCorner×2`），返回阶段仅 `EndOfAction` 分数 1.0 帧（`adb-73`/`adb-74`）后点击 `ClickCorner`，黑加载/空白帧零点击；`FightSanityGuard` 读取 `84/201` 与 `-6`；grant 运行结束立即 revoke（`used_count=6/16`、有效 `grants=0`），随后 `kill_switch` + `shutdown`。资源实测：理智 `84/201 → 79/201`（战斗消耗 6，自然回复 +1）；源石 `1192→1192`、合成玉 `30990→30990`、加急许可 `1→1`、招募许可 `52→52`、信用点 `59/300→59/300` 均不变；LMD `1890746→1890818`（+72 为战斗掉落）。截图/帧/trace/脱敏诊断位于 gitignored `artifacts/windows-m2-fight-hardening/`（诊断 `redacted=true`、11 文件、0 PNG、无 token/write_key 泄漏）。
+- **后置/未验证**：Unknown 持久化、ROI 缩放、`GoLastBattle` 文案、Policy 红线节点分类记 TODO；1800ms 标为过渡方案；真机未触发失败/撤退/未知弹窗/租约轮换 grant 失效等由离线测试覆盖；不扩失败/撤退/受控重试/M3/PC/Video。

@@ -1716,16 +1716,20 @@ enum FightWatch {
 
 const FIGHT_INPUT_CAPABILITY: &str = "fight:start";
 const FIGHT_POLL_MS: u64 = 500;
-const FIGHT_CORNER_AFTER_PRTS_DELAY_MS: u64 = 3_000;
 const FIGHT_BATTLE_MAX_WAIT_MS: u64 = 300_000;
 const FIGHT_START2_MAX_WAIT_MS: u64 = 15_000;
+const FIGHT_RETURN_MAX_WAIT_MS: u64 = 10_000;
 const FIGHT_CHECK_LEVEL_UP_MAX: u32 = 3;
 const FIGHT_CLICK_CORNER_MAX: u32 = 10;
-const FIGHT_CORNER_AFTER_PRTS_MAX: u32 = 10;
 /// B6 narrowed autonomy keeps one fixed, pre-verified stage and a hard sanity ceiling.
 const FIGHT_FIXED_STAGE: &str = "1-7";
 const FIGHT_MAX_SANITY_COST: u64 = 30;
+const FIGHT_FIXED_SANITY_COST: u64 = 6;
+const FIGHT_MAX_RUNS: u32 = 1;
+const FIGHT_OCR_MIN_SCORE: f64 = 0.80;
+const FIGHT_STAGE_OCR_PREFIXES: &[&str] = &["OPERATION", "PERATION", "ERATION", "RATION", "ATION"];
 const FIGHT_NAV_MAX_ATTEMPTS: u32 = 3;
+const FIGHT_CLOSE_ANNO_MAX_ATTEMPTS: u32 = 1;
 const FIGHT_NAV_SETTLE_MS: u64 = 1_800;
 const FIGHT_STAGE_TITLE_ROI: [i32; 4] = [890, 65, 110, 45];
 const FIGHT_SANITY_ROI: [i32; 4] = [1080, 15, 190, 55];
@@ -1866,6 +1870,20 @@ fn fight_battle_timed_out(elapsed: Duration) -> bool {
     elapsed.as_millis() as u64 >= FIGHT_BATTLE_MAX_WAIT_MS
 }
 
+fn fight_return_timed_out(elapsed: Duration) -> bool {
+    elapsed.as_millis() as u64 >= FIGHT_RETURN_MAX_WAIT_MS
+}
+
+fn fight_str_set_eq(actual: &[String], expected: &[&str]) -> bool {
+    actual.len() == expected.len()
+        && expected
+            .iter()
+            .all(|want| actual.iter().any(|got| got == want))
+        && actual
+            .iter()
+            .all(|got| expected.iter().any(|want| got == want))
+}
+
 fn fight_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
     if fight_classify_name(FightMode::Start, node) != FightNameClass::Allowed
         || fight_expected_action(node) != Some(task.action.as_str())
@@ -1876,20 +1894,69 @@ fn fight_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
     match node {
         "CloseAnno" => {
             task.algorithm == "MatchTemplate"
-                && task.templates.iter().any(|t| t == "CloseAnno.png")
+                && fight_str_set_eq(&task.templates, &["CloseAnno.png"])
                 && task.roi == Some([1100, 0, 180, 200])
         }
         "TerminalDefault" => {
             task.algorithm == "MatchTemplate"
-                && task.templates.iter().any(|t| t == "Default/Terminal.png")
+                && fight_str_set_eq(
+                    &task.templates,
+                    &["Default/Terminal.png", "Default/Terminal-90.png"],
+                )
                 && task.roi == Some([844, 58, 268, 272])
         }
         "GoLastBattle" => {
             task.algorithm == "OcrDetect"
-                && task.text.iter().any(|t| t == "前往上一次作战")
+                && fight_str_set_eq(&task.text, &["前往上一次作战", "作战"])
                 && task.roi == Some([916, 479, 249, 127])
         }
-        _ => true,
+        "StartButton1" => {
+            task.algorithm == "OcrDetect"
+                && fight_str_set_eq(&task.text, &["开始行动", "开始作战", "开始推演"])
+                && task.roi == Some([1010, 625, 260, 61])
+        }
+        "StartButton2" => {
+            task.algorithm == "MatchTemplate"
+                && fight_str_set_eq(
+                    &task.templates,
+                    &["StartButton2.png", "StartButton2Adverse.png"],
+                )
+                && task.roi == Some([1000, 350, 220, 340])
+        }
+        "PRTS1" => {
+            task.algorithm == "MatchTemplate"
+                && fight_str_set_eq(&task.templates, &["BattleOfficiallyBegin.png"])
+                && task.roi == Some([1165, 20, 75, 65])
+                && task.action == "DoNothing"
+        }
+        "EndOfAction" => {
+            task.algorithm == "MatchTemplate"
+                && fight_str_set_eq(&task.templates, &["EndOfAction.png"])
+                && task.roi == Some([0, 290, 70, 60])
+                && task.action == "DoNothing"
+        }
+        "PrtsStillLoading" => {
+            task.algorithm == "MatchTemplate"
+                && fight_str_set_eq(&task.templates, &["PageLoading-Black.png"])
+                && task.roi == Some([1155, 0, 125, 100])
+                && task.action == "DoNothing"
+        }
+        "CheckLevelUp" => {
+            task.algorithm == "MatchTemplate"
+                && fight_str_set_eq(&task.templates, &["CheckLevelUp.png"])
+                && task.roi == Some([1000, 250, 270, 200])
+        }
+        "ClickCorner" => {
+            task.algorithm == "JustReturn"
+                && task.templates.is_empty()
+                && task.specific_rect == Some([1000, 20, 270, 50])
+        }
+        "ClickCornerAfterPRTS" => {
+            task.algorithm == "JustReturn"
+                && task.templates.is_empty()
+                && task.specific_rect == Some([1260, 100, 10, 10])
+        }
+        _ => false,
     }
 }
 
@@ -2005,62 +2072,113 @@ fn fight_ocr_read(
     (observation, fatal)
 }
 
+fn fight_line_score_ok(line: &OcrRegion) -> bool {
+    line.score.is_finite() && line.score >= FIGHT_OCR_MIN_SCORE
+}
+
 fn fight_text_is_fixed_stage(text: &str) -> bool {
     let norm: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     if norm == FIGHT_FIXED_STAGE {
         return true;
     }
-    if let Some(pos) = norm.rfind(FIGHT_FIXED_STAGE) {
-        return pos + FIGHT_FIXED_STAGE.len() == norm.len()
-            && (pos == 0 || !norm.as_bytes()[pos - 1].is_ascii_digit());
+    match norm.strip_suffix(FIGHT_FIXED_STAGE) {
+        Some(prefix) => FIGHT_STAGE_OCR_PREFIXES.contains(&prefix),
+        None => false,
     }
-    false
 }
 
 fn fight_stage_match_line(obs: &Observation) -> Option<(String, f64, Rect)> {
     let ocr = obs.result.ocr.as_ref()?;
     ocr.regions
         .iter()
-        .find(|r| fight_text_is_fixed_stage(&r.text))
+        .find(|r| fight_line_score_ok(r) && fight_text_is_fixed_stage(&r.text))
         .map(|r| (r.text.clone(), r.score, r.rect))
 }
 
 fn fight_parse_sanity_pair(lines: &[OcrRegion]) -> Option<(u64, u64)> {
     for line in lines {
+        if !fight_line_score_ok(line) {
+            continue;
+        }
         let compact: String = line.text.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.matches('/').count() != 1 {
+            continue;
+        }
         let Some((a, b)) = compact.split_once('/') else {
             continue;
         };
-        let cur: String = a.chars().filter(|c| c.is_ascii_digit()).collect();
-        let max: String = b.chars().filter(|c| c.is_ascii_digit()).collect();
-        if let (Ok(cur), Ok(max)) = (cur.parse::<u64>(), max.parse::<u64>()) {
-            return Some((cur, max));
+        if a.is_empty()
+            || b.is_empty()
+            || !a.chars().all(|c| c.is_ascii_digit())
+            || !b.chars().all(|c| c.is_ascii_digit())
+        {
+            continue;
         }
+        let (Ok(cur), Ok(max)) = (a.parse::<u64>(), b.parse::<u64>()) else {
+            continue;
+        };
+        if max == 0 {
+            continue;
+        }
+        return Some((cur, max));
     }
     None
+}
+
+fn fight_parse_cost_line(compact: &str) -> Option<u64> {
+    let mut chars = compact.chars();
+    let sign = chars.next()?;
+    if sign != '-' && sign != '−' {
+        return None;
+    }
+    let digits: String = chars.collect();
+    if digits.is_empty() || digits.starts_with('0') || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
 }
 
 fn fight_parse_cost(lines: &[OcrRegion]) -> Option<u64> {
+    let mut found: Option<u64> = None;
     for line in lines {
+        if !fight_line_score_ok(line) {
+            continue;
+        }
         let compact: String = line.text.chars().filter(|c| !c.is_whitespace()).collect();
         if compact.contains('-') || compact.contains('−') {
-            let digits: String = compact.chars().filter(|c| c.is_ascii_digit()).collect();
-            if let Ok(n) = digits.parse::<u64>() {
-                return Some(n);
+            let Some(cost) = fight_parse_cost_line(&compact) else {
+                // A line that looks like a cost but does not match the whole-string grammar
+                // is a misread: fail closed instead of scraping digits from it.
+                return None;
+            };
+            if let Some(previous) = found {
+                if previous != cost {
+                    return None;
+                }
             }
+            found = Some(cost);
         }
     }
-    None
+    found
 }
 
 fn fight_evaluate_sanity_guard(current: u64, cost: u64) -> Result<(), &'static str> {
-    if cost > FIGHT_MAX_SANITY_COST {
-        return Err("sanity_cost_exceeds_cap");
+    if cost == 0 || cost > FIGHT_MAX_SANITY_COST {
+        return Err("sanity_cost_out_of_range");
+    }
+    if cost != FIGHT_FIXED_SANITY_COST {
+        return Err("fixed_stage_cost_mismatch");
     }
     if current < cost {
         return Err("insufficient_sanity");
     }
     Ok(())
+}
+
+fn fight_obs_confident(obs: &Observation) -> bool {
+    obs.result
+        .score
+        .is_some_and(|score| score.is_finite() && score >= FIGHT_OCR_MIN_SCORE)
 }
 
 type FightSanityGuardObservation = (
@@ -2083,6 +2201,11 @@ fn fight_observe_sanity_guard(
         json!([sanity_roi.to_array(), cost_roi.to_array()]),
     );
     params.insert("maxAllowedCost".to_string(), json!(FIGHT_MAX_SANITY_COST));
+    params.insert(
+        "requiredStageCost".to_string(),
+        json!(FIGHT_FIXED_SANITY_COST),
+    );
+    params.insert("minOcrScore".to_string(), json!(FIGHT_OCR_MIN_SCORE));
     let mut result = ObserveResult {
         matched: false,
         score: None,
@@ -2299,8 +2422,11 @@ fn fight_guard_fixed_stage(
     };
     if let Err(reason) = fight_evaluate_sanity_guard(current, cost) {
         let detail = match reason {
-            "sanity_cost_exceeds_cap" => format!(
-                "sanity_cost_exceeds_cap: stage cost {cost} exceeds cap {FIGHT_MAX_SANITY_COST}"
+            "sanity_cost_out_of_range" => format!(
+                "sanity_cost_out_of_range: stage cost {cost} is not in 1..={FIGHT_MAX_SANITY_COST}"
+            ),
+            "fixed_stage_cost_mismatch" => format!(
+                "fixed_stage_cost_mismatch: stage cost {cost} != required {FIGHT_FIXED_SANITY_COST} for fixed stage {FIGHT_FIXED_STAGE}"
             ),
             _ => format!("insufficient_sanity: current {current}/{max} < stage cost {cost}"),
         };
@@ -2323,7 +2449,9 @@ fn fight_guard_fixed_stage(
         "FightSanityGuard",
         &frame_id,
         sanity_obs,
-        format!("sanity_guard_ok: current={current}/{max}, cost={cost} <= {FIGHT_MAX_SANITY_COST}"),
+        format!(
+            "sanity_guard_ok: current={current}/{max}, cost={cost} == {FIGHT_FIXED_SANITY_COST} (fixed {FIGHT_FIXED_STAGE}, cap {FIGHT_MAX_SANITY_COST})"
+        ),
         Some("StartButton1"),
         candidates,
     );
@@ -2331,10 +2459,7 @@ fn fight_guard_fixed_stage(
 }
 
 fn fight_check_level_up_strict(task: &ResolvedTask) -> bool {
-    task.algorithm == "MatchTemplate"
-        && task.templates.iter().any(|t| t == "CheckLevelUp.png")
-        && task.action == "ClickSelf"
-        && fight_action_safe(&task.action)
+    fight_validate_exec_node("CheckLevelUp", task)
 }
 
 fn fight_validate_resource(resolver: &TaskResolver) -> Result<(), (String, String)> {
@@ -3011,6 +3136,9 @@ fn fight_probe_nav(
         return FightNavProbe::Failed(obs, detail);
     }
     if obs.result.matched {
+        if task.algorithm == "OcrDetect" && !fight_obs_confident(&obs) {
+            return FightNavProbe::NotMatched;
+        }
         FightNavProbe::Matched(Box::new(task), obs)
     } else {
         FightNavProbe::NotMatched
@@ -3039,11 +3167,23 @@ fn fight_nav_execute(
         )));
     }
     let attempts = nav_attempts.entry(node.to_string()).or_insert(0);
-    if *attempts >= FIGHT_NAV_MAX_ATTEMPTS {
-        let detail = format!(
-            "navigation_retry_limit: `{node}` already clicked {} times without reaching the next safe page",
-            *attempts
-        );
+    let max_attempts = if node == "CloseAnno" {
+        FIGHT_CLOSE_ANNO_MAX_ATTEMPTS
+    } else {
+        FIGHT_NAV_MAX_ATTEMPTS
+    };
+    if *attempts >= max_attempts {
+        let detail = if node == "CloseAnno" {
+            format!(
+                "close_anno_limit: `CloseAnno` already clicked {} time(s) in this run; zero further click",
+                *attempts
+            )
+        } else {
+            format!(
+                "navigation_retry_limit: `{node}` already clicked {} times without reaching the next safe page",
+                *attempts
+            )
+        };
         return Err(Box::new(fight_blocked_outcome(
             ctx, sink, chain, node, frame_id, obs, detail,
         )));
@@ -3053,7 +3193,7 @@ fn fight_nav_execute(
     let summary = summarize_obs(&obs);
     let reason = format!(
         "safe_navigation {}/{}: {node} matched ({summary})",
-        *attempts, FIGHT_NAV_MAX_ATTEMPTS
+        *attempts, max_attempts
     );
     let exec = fight_execute_action(
         ctx,
@@ -3144,9 +3284,11 @@ fn run_fight_start_body(
     let mut stage = FightStage::Detail;
     let mut start2_started: Option<Instant> = None;
     let mut battle_started: Option<Instant> = None;
+    let mut return_started: Option<Instant> = None;
+    let mut start2_pre_delay_elapsed = false;
     let mut check_level_up_count: u32 = 0;
     let mut click_corner_count: u32 = 0;
-    let mut corner_after_prts_count: u32 = 0;
+    let mut runs_dispatched: u32 = 0;
     let mut nav_attempts: HashMap<String, u32> = HashMap::new();
 
     loop {
@@ -3232,7 +3374,7 @@ fn run_fight_start_body(
                         &f.reason_code,
                     );
                 }
-                if !start_obs.result.matched {
+                if !start_obs.result.matched || !fight_obs_confident(&start_obs) {
                     // B6 bounded navigation: only close a known announcement X, enter the
                     // lobby Terminal panel, or open the last-battle card when it already
                     // displays fixed stage 1-7. No swiping, stage browsing or team changes.
@@ -3418,6 +3560,21 @@ fn run_fight_start_body(
                         detail,
                     );
                 }
+                if runs_dispatched >= FIGHT_MAX_RUNS {
+                    let detail = format!(
+                        "max_runs_limit: StartButton1 dispatch budget reached ({}/{}); zero further click",
+                        runs_dispatched, FIGHT_MAX_RUNS
+                    );
+                    return fight_blocked_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "StartButton1",
+                        &frame_id,
+                        start_obs,
+                        detail,
+                    );
+                }
                 let prts_summary = summarize_obs(&prts_obs);
                 let start_candidates = fight_candidates("StartButton1", &start_obs);
                 let next_id = frame_id.clone();
@@ -3437,6 +3594,10 @@ fn run_fight_start_body(
                 if let Err(out) = exec {
                     return *out;
                 }
+                // Each StartButton1 dispatch is one run/battle and consumes one run from the
+                // default max_runs=1 budget. A later StartButton1 in this run is zero-click.
+                runs_dispatched += 1;
+                start2_pre_delay_elapsed = false;
                 stage = FightStage::AwaitStartButton2;
                 start2_started = Some(Instant::now());
             }
@@ -3491,11 +3652,18 @@ fn run_fight_start_body(
                             detail,
                         );
                     }
-                    if task.pre_delay > 0 {
-                        if let Err(reason) = sleep_interruptible(ctx, task.pre_delay) {
-                            let _ = reason;
-                            return fight_cancel_outcome(sink, "stopped");
+                    if !start2_pre_delay_elapsed {
+                        // Hardening: preDelay may be long enough for popups/layout changes, so
+                        // sleep first, then loop to capture a fresh frame and re-observe popups
+                        // and StartButton2 before using any coordinates from the old frame.
+                        if task.pre_delay > 0 {
+                            if let Err(reason) = sleep_interruptible(ctx, task.pre_delay) {
+                                let _ = reason;
+                                return fight_cancel_outcome(sink, "stopped");
+                            }
                         }
+                        start2_pre_delay_elapsed = true;
+                        continue;
                     }
                     let summary = summarize_obs(&obs);
                     let candidates = fight_candidates("StartButton2", &obs);
@@ -3509,16 +3677,20 @@ fn run_fight_start_body(
                         obs,
                         &task,
                         frame_size,
-                        format!("squad start matched ({summary}); preDelay {pre_delay}ms"),
+                        format!(
+                            "squad start re-confirmed after preDelay {pre_delay}ms on fresh frame ({summary})"
+                        ),
                         Some("PRTS1"),
                         candidates,
                     );
                     if let Err(out) = exec {
                         return *out;
                     }
+                    start2_pre_delay_elapsed = false;
                     stage = FightStage::AwaitBattle;
                     battle_started = Some(Instant::now());
                 } else {
+                    start2_pre_delay_elapsed = false;
                     let elapsed = start2_started.map(|t| t.elapsed()).unwrap_or_default();
                     if elapsed.as_millis() as u64 >= FIGHT_START2_MAX_WAIT_MS {
                         let detail = format!(
@@ -3677,6 +3849,7 @@ fn run_fight_start_body(
                         candidates,
                     );
                     stage = FightStage::ReturnToDetail;
+                    return_started = Some(Instant::now());
                     continue;
                 }
                 let elapsed = battle_started.map(|t| t.elapsed()).unwrap_or_default();
@@ -3700,141 +3873,11 @@ fn run_fight_start_body(
                         "single_battle_timeout",
                     );
                 }
-                let loading_task = match resolver.resolve("PrtsStillLoading") {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let detail = format!("node `PrtsStillLoading` unavailable: {}", e);
-                        let obs = fight_unknown_obs(detail.clone());
-                        return fight_error_outcome(
-                            ctx,
-                            sink,
-                            chain,
-                            "PrtsStillLoading",
-                            &frame_id,
-                            obs,
-                            "resource_incomplete",
-                            detail,
-                            MaaCode::ResourceError,
-                            "resource_incomplete",
-                        );
-                    }
-                };
-                let (load_obs, load_fatal) =
-                    fight_observe(ctx, "PrtsStillLoading", &loading_task, &frame);
-                if let Some(f) = load_fatal {
-                    return fight_error_outcome(
-                        ctx,
-                        sink,
-                        chain,
-                        "PrtsStillLoading",
-                        &frame_id,
-                        load_obs,
-                        &f.reason_code,
-                        f.message,
-                        f.code,
-                        &f.reason_code,
-                    );
-                }
-                if load_obs.result.matched {
-                    let click_task = match resolver.resolve("ClickCornerAfterPRTS") {
-                        Ok(t) => t,
-                        Err(e) => {
-                            let detail = format!("node `ClickCornerAfterPRTS` unavailable: {}", e);
-                            let obs = fight_unknown_obs(detail.clone());
-                            return fight_error_outcome(
-                                ctx,
-                                sink,
-                                chain,
-                                "ClickCornerAfterPRTS",
-                                &frame_id,
-                                obs,
-                                "resource_incomplete",
-                                detail,
-                                MaaCode::ResourceError,
-                                "resource_incomplete",
-                            );
-                        }
-                    };
-                    if !fight_validate_exec_node("ClickCornerAfterPRTS", &click_task) {
-                        let detail = format!(
-                            "node `ClickCornerAfterPRTS` action `{}` is not the strict allowed ClickRect action",
-                            click_task.action
-                        );
-                        let obs = fight_unknown_obs(detail.clone());
-                        return fight_blocked_outcome(
-                            ctx,
-                            sink,
-                            chain,
-                            "ClickCornerAfterPRTS",
-                            &frame_id,
-                            obs,
-                            detail,
-                        );
-                    }
-                    let (click_obs, click_fatal) =
-                        fight_observe(ctx, "ClickCornerAfterPRTS", &click_task, &frame);
-                    if let Some(f) = click_fatal {
-                        return fight_error_outcome(
-                            ctx,
-                            sink,
-                            chain,
-                            "ClickCornerAfterPRTS",
-                            &frame_id,
-                            click_obs,
-                            &f.reason_code,
-                            f.message,
-                            f.code,
-                            &f.reason_code,
-                        );
-                    }
-                    if corner_after_prts_count >= FIGHT_CORNER_AFTER_PRTS_MAX {
-                        return fight_blocked_outcome(
-                            ctx,
-                            sink,
-                            chain,
-                            "ClickCornerAfterPRTS",
-                            &frame_id,
-                            click_obs,
-                            format!(
-                                "click_corner_after_prts_limit reached ({}/{})",
-                                corner_after_prts_count, FIGHT_CORNER_AFTER_PRTS_MAX
-                            ),
-                        );
-                    }
-                    corner_after_prts_count += 1;
-                    let loading_score = load_obs.result.score;
-                    let candidates = vec![Candidate {
-                        index: 0,
-                        target: "PrtsStillLoading".to_string(),
-                        matched: true,
-                        score: loading_score,
-                        reason: Some("PrtsStillLoading".to_string()),
-                    }];
-                    let exec = fight_execute_action(
-                        ctx,
-                        sink,
-                        chain,
-                        "ClickCornerAfterPRTS",
-                        &frame_id,
-                        click_obs,
-                        &click_task,
-                        frame_size,
-                        format!(
-                            "PrtsStillLoading matched; bounded ClickCornerAfterPRTS {}/{}",
-                            corner_after_prts_count, FIGHT_CORNER_AFTER_PRTS_MAX
-                        ),
-                        Some("EndOfAction"),
-                        candidates,
-                    );
-                    if let Err(out) = exec {
-                        return *out;
-                    }
-                    if let Err(reason) = sleep_interruptible(ctx, FIGHT_CORNER_AFTER_PRTS_DELAY_MS)
-                    {
-                        let _ = reason;
-                        return fight_cancel_outcome(sink, "stopped");
-                    }
-                } else if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
+                // Hardening: black loading/blank frames (`PrtsStillLoading`) are never a
+                // positive settlement confirmation and must not authorize ClickCorner or
+                // ClickCornerAfterPRTS. Poll until EndOfAction is positively observed or the
+                // single-battle timeout blocks with zero clicks.
+                if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
                     let _ = reason;
                     return fight_cancel_outcome(sink, "stopped");
                 }
@@ -3875,7 +3918,7 @@ fn run_fight_start_body(
                         &f.reason_code,
                     );
                 }
-                if start_obs.result.matched {
+                if start_obs.result.matched && fight_obs_confident(&start_obs) {
                     let summary = summarize_obs(&start_obs);
                     let candidates = fight_candidates("StartButton1", &start_obs);
                     fight_emit_matched(
@@ -3976,6 +4019,7 @@ fn run_fight_start_body(
                         );
                     }
                     check_level_up_count += 1;
+                    return_started = Some(Instant::now());
                     let summary = summarize_obs(&level_obs);
                     let candidates = fight_candidates("CheckLevelUp", &level_obs);
                     let exec = fight_execute_action(
@@ -4003,6 +4047,83 @@ fn run_fight_start_body(
                     }
                     continue;
                 }
+                let end_task = match resolver.resolve("EndOfAction") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let detail = format!("node `EndOfAction` unavailable: {}", e);
+                        let obs = fight_unknown_obs(detail.clone());
+                        return fight_error_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "EndOfAction",
+                            &frame_id,
+                            obs,
+                            "resource_incomplete",
+                            detail,
+                            MaaCode::ResourceError,
+                            "resource_incomplete",
+                        );
+                    }
+                };
+                let (end_obs, end_fatal) = fight_observe(ctx, "EndOfAction", &end_task, &frame);
+                if let Some(f) = end_fatal {
+                    return fight_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "EndOfAction",
+                        &frame_id,
+                        end_obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if !end_obs.result.matched {
+                    // Hardening: return phase is fail-closed. Unknown popups, blank/loading
+                    // frames or any non-settlement surface only poll here; ClickCorner is
+                    // dispatched only after EndOfAction positively confirms the settlement page.
+                    let elapsed = return_started.map(|t| t.elapsed()).unwrap_or_default();
+                    if fight_return_timed_out(elapsed) {
+                        let detail = format!(
+                            "return_fail_closed: no positive settlement confirmation (EndOfAction) within {}ms; zero ClickCorner dispatched; {}; {}",
+                            elapsed.as_millis(),
+                            summarize_obs(&end_obs),
+                            unmatched_reason(&end_obs).1
+                        );
+                        return fight_blocked_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "ClickCorner",
+                            &frame_id,
+                            end_obs,
+                            detail,
+                        );
+                    }
+                    if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
+                        let _ = reason;
+                        return fight_cancel_outcome(sink, "stopped");
+                    }
+                    continue;
+                }
+                let end_summary = summarize_obs(&end_obs);
+                let end_candidates = fight_candidates("EndOfAction", &end_obs);
+                fight_emit_matched(
+                    ctx,
+                    sink,
+                    chain,
+                    "EndOfAction",
+                    &frame_id,
+                    end_obs,
+                    format!(
+                        "settlement_page_confirmed: positive EndOfAction template; ClickCorner allowed ({end_summary})"
+                    ),
+                    Some("ClickCorner"),
+                    end_candidates,
+                );
                 let corner_task = match resolver.resolve("ClickCorner") {
                     Ok(t) => t,
                     Err(e) => {
@@ -4069,6 +4190,7 @@ fn run_fight_start_body(
                     );
                 }
                 click_corner_count += 1;
+                return_started = Some(Instant::now());
                 let candidates = fight_candidates("ClickCorner", &corner_obs);
                 let exec = fight_execute_action(
                     ctx,
@@ -4080,7 +4202,7 @@ fn run_fight_start_body(
                     &corner_task,
                     frame_size,
                     format!(
-                        "awaiting level detail return; ClickCorner {}/{}",
+                        "settlement_page_confirmed: EndOfAction matched; ClickCorner {}/{}",
                         click_corner_count, FIGHT_CLICK_CORNER_MAX
                     ),
                     Some("StartButton1"),
@@ -7606,24 +7728,103 @@ mod tests {
 
     #[test]
     fn fight_b6_fixed_stage_and_sanity_guard_are_strict() {
-        assert!(fight_text_is_fixed_stage("1-7"));
-        assert!(fight_text_is_fixed_stage("ATION1-7"));
-        assert!(fight_text_is_fixed_stage("OPERATION 1-7"));
-        assert!(!fight_text_is_fixed_stage("11-7"));
-        assert!(!fight_text_is_fixed_stage("1-8"));
-        assert!(!fight_text_is_fixed_stage("1-17"));
-        assert!(!fight_text_is_fixed_stage(""));
-        assert_eq!(fight_evaluate_sanity_guard(55, 6), Ok(()));
-        assert_eq!(fight_evaluate_sanity_guard(30, 30), Ok(()));
+        for ok in [
+            "1-7",
+            "ATION1-7",
+            "OPERATION 1-7",
+            "OPERATION1-7",
+            "RATION1-7",
+        ] {
+            assert!(
+                fight_text_is_fixed_stage(ok),
+                "{ok:?} should be fixed stage"
+            );
+        }
+        for bad in [
+            "S1-7", "H1-7", "EX1-7", "A1-7", "l1-7", "I1-7", "1-1-7", "11-7", "1-8", "1-17", "",
+            "N1-7", "TION1-7",
+        ] {
+            assert!(!fight_text_is_fixed_stage(bad), "{bad:?} must be rejected");
+        }
+        let line = |text: &str, score: f64| OcrRegion {
+            text: text.to_string(),
+            score,
+            rect: Rect::new(0, 0, 10, 10),
+        };
+        // Cost parsing: whole-string grammar only; never scrape digits from a misread.
+        for (ok, want) in [("-6", 6), ("−6", 6), (" - 6 ", 6), ("-30", 30)] {
+            assert_eq!(fight_parse_cost(&[line(ok, 0.99)]), Some(want), "{ok:?}");
+        }
+        for bad in [
+            "1-6", "-0", "--6", "-6abc", "", "-06", "- 0", "+6", "6", "-", "−",
+        ] {
+            assert_eq!(fight_parse_cost(&[line(bad, 0.99)]), None, "{bad:?}");
+        }
         assert_eq!(
-            fight_evaluate_sanity_guard(100, 31),
-            Err("sanity_cost_exceeds_cap")
+            fight_parse_cost(&[line("-6", 0.79)]),
+            None,
+            "low score is unreadable"
+        );
+        assert_eq!(
+            fight_parse_cost(&[line("-6", 0.99), line("-7", 0.99)]),
+            None,
+            "conflicting cost lines fail closed"
+        );
+        // Sanity pair: exactly one slash, both sides pure ASCII digits, max > 0, cur > max allowed.
+        assert_eq!(
+            fight_parse_sanity_pair(&[line("60/201", 0.99)]),
+            Some((60, 201))
+        );
+        assert_eq!(
+            fight_parse_sanity_pair(&[line("60 / 201", 0.99)]),
+            Some((60, 201))
+        );
+        assert_eq!(
+            fight_parse_sanity_pair(&[line("60/9", 0.99)]),
+            Some((60, 9)),
+            "cur > max (medicine overflow) is allowed"
+        );
+        for bad in [
+            "60/0", "60/201/9", "6a0/201", "60/201a", "/201", "60/", "60//201", "60 201", "",
+        ] {
+            assert_eq!(fight_parse_sanity_pair(&[line(bad, 0.99)]), None, "{bad:?}");
+        }
+        assert_eq!(
+            fight_parse_sanity_pair(&[line("60/201", 0.79)]),
+            None,
+            "low score is unreadable"
+        );
+        // Fixed 1-7 cost must be exactly 6, inside the general 1..=30 cap.
+        assert_eq!(fight_evaluate_sanity_guard(55, 6), Ok(()));
+        assert_eq!(
+            fight_evaluate_sanity_guard(0, 6),
+            Err("insufficient_sanity")
         );
         assert_eq!(
             fight_evaluate_sanity_guard(5, 6),
             Err("insufficient_sanity")
         );
+        for bad_cost in [0u64, 12, 30] {
+            assert_eq!(
+                fight_evaluate_sanity_guard(100, bad_cost),
+                Err(if bad_cost == 0 {
+                    "sanity_cost_out_of_range"
+                } else {
+                    "fixed_stage_cost_mismatch"
+                }),
+                "fixed 1-7 cost {bad_cost} must be rejected"
+            );
+        }
+        assert_eq!(
+            fight_evaluate_sanity_guard(100, 31),
+            Err("sanity_cost_out_of_range")
+        );
         assert_eq!(FIGHT_MAX_SANITY_COST, 30);
+        assert_eq!(FIGHT_FIXED_SANITY_COST, 6);
+        assert_eq!(FIGHT_MAX_RUNS, 1);
+        assert_eq!(FIGHT_CLOSE_ANNO_MAX_ATTEMPTS, 1);
+        assert_eq!(FIGHT_RETURN_MAX_WAIT_MS, 10_000);
+        assert_eq!(FIGHT_OCR_MIN_SCORE, 0.80);
         assert_eq!(FIGHT_NAV_MAX_ATTEMPTS, 3);
     }
 
@@ -7640,6 +7841,12 @@ mod tests {
             FIGHT_BATTLE_MAX_WAIT_MS + 1
         )));
         assert_eq!(FIGHT_BATTLE_MAX_WAIT_MS, 300_000);
+        assert!(!fight_return_timed_out(Duration::from_millis(
+            FIGHT_RETURN_MAX_WAIT_MS - 1
+        )));
+        assert!(fight_return_timed_out(Duration::from_millis(
+            FIGHT_RETURN_MAX_WAIT_MS
+        )));
     }
 
     #[test]

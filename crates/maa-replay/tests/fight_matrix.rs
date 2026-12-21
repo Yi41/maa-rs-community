@@ -82,6 +82,13 @@ fn fight_frames(vendor: &Path) -> Vec<Frame> {
             true,
             &[("Battle/UsePrts/UsePrtsSuccess.png", 985, 523)],
         ),
+        // First StartButton2 observation triggers preDelay + re-capture; second is dispatched.
+        frame(
+            vendor,
+            "f_start2_pre",
+            false,
+            &[("Battle/StartButton/StartButton2.png", 1000, 350)],
+        ),
         frame(
             vendor,
             "f_start2",
@@ -94,25 +101,24 @@ fn fight_frames(vendor: &Path) -> Vec<Frame> {
             false,
             &[("Battle/BattleFlag/BattleOfficiallyBegin.png", 1165, 20)],
         ),
-        frame(vendor, "f_wait0", false, &[]),
-        frame(vendor, "f_wait1", false, &[]),
         frame(
             vendor,
-            "f_loading",
+            "f_settle_battle",
             false,
-            &[("Battle/BattleFlag/PageLoading-Black.png", 1155, 0)],
+            &[("Battle/BattleFlag/EndOfAction.png", 0, 290)],
         ),
+        // ReturnToDetail positive settlement confirmation: only this frame allows ClickCorner.
         frame(
             vendor,
-            "f_loading2",
+            "f_settle_return",
             false,
-            &[("Battle/BattleFlag/PageLoading-Black.png", 1155, 0)],
+            &[("Battle/BattleFlag/EndOfAction.png", 0, 290)],
         ),
     ]
 }
 
-/// Accepts the two start clicks, then reports the in-battle ClickCornerAfterPRTS dispatch as
-/// Unknown without recording a click.
+/// Accepts the two start clicks, then reports the ClickCorner dispatch as Unknown without
+/// recording a third click.
 struct UnknownFightClickController {
     inner: MockController,
 }
@@ -172,7 +178,7 @@ fn recorded_unknown_in_battle_replays_without_synthesizing_click() {
     assert_eq!(out.status, RunStatus::Failed, "{:?}", out.reason);
     assert_eq!(out.reason.as_deref(), Some("action_outcome_unknown"));
     let last = recorded.last().expect("unknown trace");
-    assert_eq!(last.node, "ClickCornerAfterPRTS");
+    assert_eq!(last.node, "ClickCorner");
     assert_eq!(last.decision.outcome, "error");
     assert_eq!(last.decision.reason_code, "action_outcome_unknown");
     assert_eq!(
@@ -184,17 +190,8 @@ fn recorded_unknown_in_battle_replays_without_synthesizing_click() {
     assert_eq!(ctrl.inner.clicks().len(), 2, "third click stays unrecorded");
     assert!(lint(&recorded).iter().all(|i| i.severity != "error"));
 
-    // Replay only frames actually referenced by recorded traces (quiet battle polls are omitted).
-    let mut replay_frames = Vec::new();
-    for t in &recorded {
-        if !replay_frames.iter().any(|f: &Frame| f.id == t.frame_id) {
-            let f = fs
-                .iter()
-                .find(|f| f.id == t.frame_id)
-                .unwrap_or_else(|| panic!("missing recorded frame {}", t.frame_id));
-            replay_frames.push(f.clone());
-        }
-    }
+    // Replay the same recorded frame sequence (including the untraced preDelay re-check frame).
+    let replay_frames = fs.clone();
     let result = replay_with_recorded(
         &ReplaySpec {
             resources: &res,
@@ -216,18 +213,18 @@ fn recorded_unknown_in_battle_replays_without_synthesizing_click() {
     assert_eq!(
         result.clicks.len(),
         2,
-        "replay must not synthesize ClickCornerAfterPRTS: {:?}",
+        "replay must not synthesize ClickCorner: {:?}",
         result.clicks
     );
     assert!(
-        result.clicks.iter().all(|(x, _y)| *x < 1200.0),
-        "no click near ClickCorner region: {:?}",
+        result.clicks.iter().all(|(_x, y)| *y > 300.0),
+        "only the two start-button clicks are synthesized (never the top-corner ClickCorner): {:?}",
         result.clicks
     );
     let report = diff(&recorded, &result.traces);
     assert!(report.identical, "{report:?}");
     let replayed_last = result.traces.last().expect("replayed unknown trace");
-    assert_eq!(replayed_last.node, "ClickCornerAfterPRTS");
+    assert_eq!(replayed_last.node, "ClickCorner");
     assert_eq!(
         replayed_last
             .action

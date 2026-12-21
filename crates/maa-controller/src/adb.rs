@@ -308,6 +308,11 @@ impl AdbController {
     }
 
     fn tap_clamped(&self, cx: i64, cy: i64) -> InputDispatchResult {
+        // A cancelled controller must reject new input before touching minitouch or spawning
+        // `adb shell input`; otherwise an in-flight stop/cancel could still reach the device.
+        if self.cancel.is_cancelled() {
+            return InputDispatchResult::dropped("cancelled_before_write");
+        }
         if let Err(e) = self.ensure_touch() {
             return InputDispatchResult::dropped(format!("touch_init_failed_before_write: {e}"));
         }
@@ -378,6 +383,9 @@ impl AdbController {
         y2: i64,
         duration_ms: u64,
     ) -> InputDispatchResult {
+        if self.cancel.is_cancelled() {
+            return InputDispatchResult::dropped("cancelled_before_write");
+        }
         if let Err(e) = self.ensure_touch() {
             return InputDispatchResult::dropped(format!("touch_init_failed_before_write: {e}"));
         }
@@ -2148,5 +2156,35 @@ mod tests {
         let r2 = ctl.dispatch_swipe((0.0, 0.0), (5000.0, 10.0), 10);
         assert_eq!(r2.status, InputDispatchStatus::Dropped);
         assert_eq!(r2.detail.as_deref(), Some("point_out_of_bounds"));
+    }
+
+    #[test]
+    fn cancelled_controller_rejects_input_before_write() {
+        use crate::surface::InputDispatchStatus;
+
+        let ctl = AdbController::new(AdbConfig::new("__definitely_missing_adb_binary_for_test__"));
+        ctl.connected.store(true, Ordering::SeqCst);
+        {
+            let mut st = ctl.touch.lock().unwrap();
+            st.initialized = true;
+            st.backend = TouchBackend::AdbInput;
+        }
+        ctl.cancel_inflight();
+        let tap = ctl.dispatch_tap(100.0, 200.0);
+        assert_eq!(tap.status, InputDispatchStatus::Dropped);
+        assert_eq!(tap.detail.as_deref(), Some("cancelled_before_write"));
+        let swipe = ctl.dispatch_swipe((10.0, 10.0), (50.0, 50.0), 50);
+        assert_eq!(swipe.status, InputDispatchStatus::Dropped);
+        assert_eq!(swipe.detail.as_deref(), Some("cancelled_before_write"));
+        ctl.clear_cancel();
+        // After reset, dispatch reaches adb again and fails at spawn (missing binary), proving
+        // the cancel guard was the only refusal while set.
+        let after = ctl.dispatch_tap(100.0, 200.0);
+        assert_eq!(after.status, InputDispatchStatus::Dropped);
+        assert!(after
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("spawn_failed_before_write"));
     }
 }

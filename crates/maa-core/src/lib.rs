@@ -17,6 +17,7 @@ mod write;
 pub use control::{
     actor_kind_for_owner, policy_actor_for, AdmittedWrite, AI_BASE_ALLOWLIST, DIRECT_INPUT_METHODS,
 };
+pub use policy::GrantLeaseBinding;
 pub use write::{
     status_str, DeviceWriteAction, DeviceWriteExecutor, DeviceWriteRequest, WriteOutcome,
 };
@@ -1872,9 +1873,31 @@ impl CoreService {
             MaaError::new(MaaCode::InvalidParams, "task params must be an object")
         })?;
         match task_type {
-            "Award" | "MailInspect" | "MailClaim" | "FightInspect" | "FightStart"
-            | "RecruitInspect" | "RecruitStart" | "MallInspect" | "MallBuyCredit"
-            | "InfrastInspect" => {
+            "FightStart" => {
+                if !obj.is_empty() {
+                    let only_max_runs = obj.len() == 1
+                        && obj
+                            .get("max_runs")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|v| v == 1);
+                    if !only_max_runs {
+                        return Err(MaaError::new(
+                            MaaCode::InvalidParams,
+                            format!(
+                                "unsupported_capability: FightStart hardening slice accepts only {{}} or {{\"max_runs\":1}} (single fixed 1-7 run); got {params}"
+                            ),
+                        )
+                        .context(json!({
+                            "reason_code": "unsupported_capability",
+                            "task_type": task_type,
+                            "supported_params": {"max_runs": 1},
+                        })));
+                    }
+                }
+                return Ok(());
+            }
+            "Award" | "MailInspect" | "MailClaim" | "FightInspect" | "RecruitInspect"
+            | "RecruitStart" | "MallInspect" | "MallBuyCredit" | "InfrastInspect" => {
                 if !obj.is_empty() {
                     return Err(MaaError::new(
                         MaaCode::InvalidParams,

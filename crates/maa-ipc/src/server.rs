@@ -223,9 +223,16 @@ fn catalog() -> Value {
             "irreversible": fight_start.irreversible,
             "params_schema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "max_runs": {
+                        "type": "integer",
+                        "enum": [1],
+                        "default": 1,
+                        "description": "Hardening slice supports only 1 (one fixed 1-7 battle per run)"
+                    }
+                },
                 "additionalProperties": false,
-                "description": "M2 FightStart slice accepts an empty params object"
+                "description": "M2 FightStart hardening slice accepts {} or {\"max_runs\":1}; values >1 or other params are unsupported_capability"
             },
         },
         {
@@ -698,9 +705,20 @@ fn execute(
                         .and_then(|c| c["owner"].as_str().map(str::to_string))
                 })
                 .unwrap_or_else(|| "human".into());
+            let epoch = ctx
+                .map(|c| c.epoch)
+                .or_else(|| core.control_status().ok().and_then(|c| c["epoch"].as_u64()));
             let grant = core
                 .policy()
-                .grant(request, &owner, active.as_deref())
+                .grant_bound(
+                    request,
+                    &owner,
+                    active.as_deref(),
+                    epoch.map(|epoch| maa_core::GrantLeaseBinding {
+                        lease_holder: owner.clone(),
+                        epoch,
+                    }),
+                )
                 .map_err(|e| maa_error_to_rpc(&e))?;
             Ok(serde_json::to_value(grant).unwrap_or(Value::Null))
         }

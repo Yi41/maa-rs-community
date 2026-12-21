@@ -21,6 +21,26 @@ const MAX_POLICY_FILE: u64 = 64 * 1024;
 const MAX_TTL_SECONDS: u64 = 7 * 24 * 3600;
 const MAX_BUDGET: u64 = 100_000;
 
+/// Human-facing consuming capabilities: grants for these are single-human-authorized, cannot
+/// use `subject=any` or `persistent`, and are bound to the exact lease holder + epoch that
+/// issued them. Rotating the lease, restarting, or engaging the kill switch invalidates them.
+pub const CONSUMING_CAPABILITIES: &[&str] = &[
+    "mail:claim",
+    "fight:start",
+    "recruit:start",
+    "mall:buy_credit",
+];
+
+pub fn is_consuming_capability(capability: &str) -> bool {
+    CONSUMING_CAPABILITIES.contains(&capability)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantLeaseBinding {
+    pub lease_holder: String,
+    pub epoch: u64,
+}
+
 #[derive(Clone)]
 struct Reservation {
     grant_idx: Option<usize>,
@@ -34,6 +54,8 @@ struct Reservation {
 #[derive(Default)]
 struct PolicyInner {
     grants: Vec<AutoGrant>,
+    /// In-memory only: consuming grants die with the process and never round-trip to disk.
+    grant_bindings: HashMap<String, GrantLeaseBinding>,
     audits: VecDeque<PolicyAudit>,
     next_audit: u64,
     builtin_usage: HashMap<String, u64>,
@@ -80,7 +102,11 @@ impl PolicyStore {
                             ) {
                                 grants = saved
                                     .into_iter()
-                                    .filter(|g| g.scope == GrantScope::Persistent && !g.revoked)
+                                    .filter(|g| {
+                                        g.scope == GrantScope::Persistent
+                                            && !g.revoked
+                                            && !is_consuming_capability(&g.capability)
+                                    })
                                     .take(MAX_GRANTS)
                                     .collect();
                             }
@@ -157,6 +183,18 @@ impl PolicyStore {
         authorized_by: &str,
         active_run: Option<&str>,
     ) -> Result<AutoGrant, MaaError> {
+        self.grant_bound(request, authorized_by, active_run, None)
+    }
+
+    /// Grant with an explicit current lease/epoch binding. Consuming capabilities require a
+    /// non-empty binding with `epoch > 0`; non-consuming grants ignore it for compatibility.
+    pub fn grant_bound(
+        &self,
+        request: GrantRequest,
+        authorized_by: &str,
+        active_run: Option<&str>,
+        binding: Option<GrantLeaseBinding>,
+    ) -> Result<AutoGrant, MaaError> {
         if !CAPABILITIES.contains(&request.capability.as_str()) {
             return Err(policy_error("invalid_capability", "unknown capability"));
         }
@@ -182,6 +220,48 @@ impl PolicyStore {
                 ),
             ));
         }
+        let consuming = is_consuming_capability(&request.capability);
+        let consuming_binding = if consuming {
+            if request.subject == "any" {
+                return Err(policy_error(
+                    "invalid_subject",
+                    &format!(
+                        "{} is a consuming capability and cannot use subject=any",
+                        request.capability
+                    ),
+                ));
+            }
+            if request.scope == GrantScope::Persistent {
+                return Err(policy_error(
+                    "invalid_scope",
+                    &format!(
+                        "{} is a consuming capability and cannot be persistent",
+                        request.capability
+                    ),
+                ));
+            }
+            let Some(binding) = binding else {
+                return Err(policy_error(
+                    "lease_binding_required",
+                    &format!(
+                        "{} must bind the current lease holder and epoch",
+                        request.capability
+                    ),
+                ));
+            };
+            if binding.lease_holder.trim().is_empty() || binding.epoch == 0 {
+                return Err(policy_error(
+                    "lease_binding_required",
+                    &format!(
+                        "{} requires a non-empty lease holder and epoch > 0",
+                        request.capability
+                    ),
+                ));
+            }
+            Some(binding)
+        } else {
+            None
+        };
         if !matches!(
             request.subject.as_str(),
             "human" | "gui" | "cli" | "ai" | "client" | "automation" | "any"
@@ -269,6 +349,9 @@ impl PolicyStore {
             revoked: false,
         };
         inner.grants.push(grant.clone());
+        if let Some(binding) = consuming_binding {
+            inner.grant_bindings.insert(grant.id.clone(), binding);
+        }
         inner.policy_version = inner.policy_version.saturating_add(1);
         inner.persist_revision = inner.persist_revision.saturating_add(1);
         drop(inner);
@@ -284,6 +367,7 @@ impl PolicyStore {
             .position(|g| g.id == id && !g.revoked)
             .ok_or_else(|| policy_error("grant_not_found", "active grant not found"))?;
         inner.grants[idx].revoked = true;
+        inner.grant_bindings.remove(id);
         inner.policy_version = inner.policy_version.saturating_add(1);
         inner.persist_revision = inner.persist_revision.saturating_add(1);
         let policy_version = inner.policy_version;
@@ -328,13 +412,16 @@ impl PolicyStore {
     pub fn on_kill_switch(&self) {
         let mut inner = self.inner.lock().unwrap();
         for grant in &mut inner.grants {
-            if matches!(
-                grant.subject.as_str(),
-                "ai" | "client" | "automation" | "any"
-            ) {
+            if is_consuming_capability(&grant.capability)
+                || matches!(
+                    grant.subject.as_str(),
+                    "ai" | "client" | "automation" | "any"
+                )
+            {
                 grant.revoked = true;
             }
         }
+        inner.grant_bindings.clear();
         inner.policy_version = inner.policy_version.saturating_add(1);
         inner.persist_revision = inner.persist_revision.saturating_add(1);
         drop(inner);
@@ -476,6 +563,11 @@ impl PolicyStore {
                         && g.capability == request.capability
                         && (g.subject == "any" || g.subject == request.actor)
                         && scope_matches(g, request, now)
+                        && (!is_consuming_capability(&g.capability)
+                            || inner.grant_bindings.get(&g.id).is_some_and(|b| {
+                                request.lease_holder.as_deref() == Some(b.lease_holder.as_str())
+                                    && request.epoch == Some(b.epoch)
+                            }))
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -1184,7 +1276,7 @@ fn policy_error(code: &str, message: &str) -> MaaError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maa_types::policy::PolicyBudget;
+    use maa_types::policy::{GrantConditions, PolicyBudget};
 
     fn req(actor: &str) -> PolicyRequest {
         PolicyRequest {
@@ -1663,12 +1755,30 @@ mod tests {
         };
         for bad in ["ai", "automation", "system", ""] {
             assert!(
-                p.grant(g.clone(), bad, None).is_err(),
+                p.grant_bound(
+                    g.clone(),
+                    bad,
+                    None,
+                    Some(GrantLeaseBinding {
+                        lease_holder: "gui".into(),
+                        epoch: 1,
+                    })
+                )
+                .is_err(),
                 "authorized_by={bad:?} must be denied"
             );
         }
         for good in ["human", "gui", "cli"] {
-            p.grant(g.clone(), good, None).unwrap();
+            p.grant_bound(
+                g.clone(),
+                good,
+                None,
+                Some(GrantLeaseBinding {
+                    lease_holder: "gui".into(),
+                    epoch: 1,
+                }),
+            )
+            .unwrap();
         }
     }
 
@@ -1688,7 +1798,16 @@ mod tests {
             ..GrantRequest::default()
         };
         g.conditions.allowed_task_types = vec!["FightStart".into()];
-        p.grant(g, "human", None).unwrap();
+        p.grant_bound(
+            g,
+            "human",
+            None,
+            Some(GrantLeaseBinding {
+                lease_holder: "gui".into(),
+                epoch: 1,
+            }),
+        )
+        .unwrap();
         for kind in ["sanity", "medicine", "stone", "originium", "orundum"] {
             let d = p.authorize(&PolicyRequest {
                 capability: "fight:start".into(),
@@ -1724,6 +1843,8 @@ mod tests {
             source: "task_engine".into(),
             task_type: Some("FightStart".into()),
             resource_kind: Some("lmd".into()),
+            lease_holder: Some("gui".into()),
+            epoch: Some(1),
             ..PolicyRequest::default()
         });
         assert!(
@@ -1791,11 +1912,30 @@ mod tests {
         g.conditions.allowed_task_types = vec!["RecruitStart".into()];
         for bad in ["ai", "automation", "system", ""] {
             assert!(
-                p.grant(g.clone(), bad, None).is_err(),
+                p.grant_bound(
+                    g.clone(),
+                    bad,
+                    None,
+                    Some(GrantLeaseBinding {
+                        lease_holder: "gui".into(),
+                        epoch: 1,
+                    })
+                )
+                .is_err(),
                 "authorized_by={bad:?} must be denied"
             );
         }
-        let granted = p.grant(g, "human", None).unwrap();
+        let granted = p
+            .grant_bound(
+                g,
+                "human",
+                None,
+                Some(GrantLeaseBinding {
+                    lease_holder: "gui".into(),
+                    epoch: 1,
+                }),
+            )
+            .unwrap();
         for kind in [
             "expedite",
             "urgency",
@@ -1838,6 +1978,8 @@ mod tests {
             source: "task_engine".into(),
             task_type: Some("RecruitStart".into()),
             resource_kind: Some("permit".into()),
+            lease_holder: Some("gui".into()),
+            epoch: Some(1),
             ..PolicyRequest::default()
         });
         assert!(
@@ -1878,5 +2020,128 @@ mod tests {
         let (used2, rem2) = p.commit_detailed(t2.unwrap()).unwrap();
         assert_eq!(used2, 2);
         assert_eq!(rem2.count, Some(62));
+    }
+
+    #[test]
+    fn consuming_grants_forbid_any_persistent_and_bind_lease_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let binding = |epoch| GrantLeaseBinding {
+            lease_holder: "gui".into(),
+            epoch,
+        };
+        let base = |cap: &str| GrantRequest {
+            capability: cap.into(),
+            subject: "gui".into(),
+            scope: GrantScope::Session,
+            budget: PolicyBudget {
+                count: Some(10),
+                ..PolicyBudget::default()
+            },
+            conditions: GrantConditions {
+                allowed_task_types: vec!["FightStart".into(), "MailClaim".into()],
+                ..GrantConditions::default()
+            },
+            ..GrantRequest::default()
+        };
+        // Consuming grants require an explicit, non-empty lease holder + epoch binding.
+        assert!(p.grant(base("fight:start"), "human", None).is_err());
+        assert!(p
+            .grant_bound(
+                base("fight:start"),
+                "human",
+                None,
+                Some(GrantLeaseBinding {
+                    lease_holder: "".into(),
+                    epoch: 1,
+                })
+            )
+            .is_err());
+        assert!(p
+            .grant_bound(base("fight:start"), "human", None, Some(binding(0)))
+            .is_err());
+        // subject=any and persistent are forbidden for every consuming capability.
+        for cap in CONSUMING_CAPABILITIES {
+            let mut any = base(cap);
+            any.subject = "any".into();
+            let err = p
+                .grant_bound(any, "human", None, Some(binding(1)))
+                .unwrap_err();
+            assert!(
+                err.message.contains("subject=any"),
+                "{cap}: {}",
+                err.message
+            );
+            let mut persistent = base(cap);
+            persistent.scope = GrantScope::Persistent;
+            let err = p
+                .grant_bound(persistent, "human", None, Some(binding(1)))
+                .unwrap_err();
+            assert!(err.message.contains("persistent"), "{cap}: {}", err.message);
+        }
+        let created = p
+            .grant_bound(base("fight:start"), "human", None, Some(binding(1)))
+            .unwrap();
+        let request = |holder: &str, epoch: u64| PolicyRequest {
+            capability: "fight:start".into(),
+            actor: holder.into(),
+            source: "task_engine".into(),
+            task_type: Some("FightStart".into()),
+            lease_holder: Some(holder.into()),
+            epoch: Some(epoch),
+            ..PolicyRequest::default()
+        };
+        for _ in 0..3 {
+            let d = p.authorize(&request("gui", 1));
+            assert!(
+                d.allowed,
+                "bound lease epoch 1 should allow: {}",
+                d.reason_code
+            );
+            assert_eq!(d.grant_id.as_deref(), Some(created.id.as_str()));
+        }
+        // Wrong epoch (lease rotation), wrong holder, or missing lease/epoch never matches.
+        for stale in [
+            request("gui", 2),
+            request("cli", 1),
+            PolicyRequest {
+                capability: "fight:start".into(),
+                actor: "gui".into(),
+                source: "task_engine".into(),
+                task_type: Some("FightStart".into()),
+                ..PolicyRequest::default()
+            },
+        ] {
+            let d = p.authorize(&stale);
+            assert!(
+                !d.allowed,
+                "stale/unbound request must not match consuming grant"
+            );
+            assert_eq!(d.reason_code, "policy_approval_required");
+        }
+        // Restart (reload from disk) drops the session grant and any old lease/epoch binding.
+        let reloaded = PolicyStore::load(dir.path(), true);
+        let restarted = reloaded.authorize(&request("gui", 1));
+        assert!(
+            !restarted.allowed,
+            "session consuming grant must not survive restart"
+        );
+        assert_eq!(restarted.reason_code, "policy_approval_required");
+        // Kill switch invalidates consuming grants even for human/gui subjects.
+        p.on_kill_switch();
+        let after = p.authorize(&request("gui", 1));
+        assert!(!after.allowed);
+        assert_eq!(after.reason_code, "policy_approval_required");
+        let st = p.status(10);
+        let g = st.grants.iter().find(|g| g.id == created.id).unwrap();
+        assert!(g.revoked);
+        // Non-consuming grants keep the old unbound behavior.
+        let tap = GrantRequest {
+            capability: "input:tap".into(),
+            subject: "ai".into(),
+            scope: GrantScope::Once,
+            ..GrantRequest::default()
+        };
+        p.grant(tap, "human", None).unwrap();
     }
 }

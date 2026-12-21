@@ -281,11 +281,16 @@ impl FrameSource for RecordingSurface {
             task_type: Some(self.task_type.clone()),
             ..PolicyRequest::default()
         })?;
-        if self.task_type == "FightInspect" {
-            // FightInspect is read-only, but its capture loop is still bounded by a
-            // per-run builtin budget. Count exactly one fight:inspect unit per capture.
+        if self.task_type == "FightInspect" || self.task_type == "RecruitInspect" {
+            // Read-only inspect tasks are still bounded by a per-run builtin budget.
+            // Count exactly one unit per capture for the matching inspect capability.
+            let capability = if self.task_type == "RecruitInspect" {
+                "recruit:inspect"
+            } else {
+                "fight:inspect"
+            };
             self.policy.enforce(&PolicyRequest {
-                capability: "fight:inspect".into(),
+                capability: capability.into(),
                 actor: self.actor.clone(),
                 source: "task_engine".into(),
                 run_id: Some(self.run_id.clone()),
@@ -1863,7 +1868,8 @@ impl CoreService {
             MaaError::new(MaaCode::InvalidParams, "task params must be an object")
         })?;
         match task_type {
-            "Award" | "MailInspect" | "MailClaim" | "FightInspect" | "FightStart" => {
+            "Award" | "MailInspect" | "MailClaim" | "FightInspect" | "FightStart"
+            | "RecruitInspect" | "RecruitStart" => {
                 if !obj.is_empty() {
                     return Err(MaaError::new(
                         MaaCode::InvalidParams,
@@ -1894,7 +1900,7 @@ impl CoreService {
             _ => {
                 return Err(MaaError::new(
                     MaaCode::InvalidParams,
-                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart)"),
+                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart, RecruitInspect, RecruitStart)"),
                 )
                 .context(json!({"reason_code": "unsupported_capability", "task_type": task_type})));
             }
@@ -2471,6 +2477,8 @@ impl CoreService {
             "MailClaim" => maa_task::run_mail_claim(&ctx, &mut on_trace),
             "FightInspect" => maa_task::run_fight_inspect(&ctx, &mut on_trace),
             "FightStart" => maa_task::run_fight_start(&ctx, &mut on_trace),
+            "RecruitInspect" => maa_task::run_recruit_inspect(&ctx, &mut on_trace),
+            "RecruitStart" => maa_task::run_recruit_start(&ctx, &mut on_trace),
             _ => maa_task::run_startup(&ctx, &mut on_trace),
         };
         surface.clear_cancel();

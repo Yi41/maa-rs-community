@@ -3259,6 +3259,1140 @@ fn run_fight_start_body(
     }
 }
 
+// ---------------------------------------------------------------------------
+// M2 B3 Recruit single-slot vertical slice (read-only inspect + bounded start)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecruitMode {
+    Inspect,
+    Start,
+}
+
+enum RecruitWatch {
+    Clear,
+    Matched(String, Observation),
+    Fatal(String, Observation, String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecruitTagAnalysis {
+    tags: Vec<String>,
+    hard_redline: Vec<String>,
+    rare: Vec<String>,
+    recommended: Vec<String>,
+    manual_review_required: bool,
+}
+
+const RECRUIT_INPUT_CAPABILITY: &str = "recruit:start";
+const RECRUIT_POLL_MS: u64 = 500;
+const RECRUIT_CONFIRM_MAX_WAIT_MS: u64 = 10_000;
+
+/// Exact 30-tag closed set from upstream `resource/recruitment.json`.
+const RECRUIT_KNOWN_TAGS: &[&str] = &[
+    "位移",
+    "元素",
+    "先锋干员",
+    "减速",
+    "削弱",
+    "医疗干员",
+    "召唤",
+    "女性干员",
+    "快速复活",
+    "控场",
+    "支援",
+    "支援机械",
+    "新手",
+    "术师干员",
+    "治疗",
+    "爆发",
+    "特种干员",
+    "狙击干员",
+    "生存",
+    "男性干员",
+    "群攻",
+    "费用回复",
+    "资深干员",
+    "辅助干员",
+    "输出",
+    "近卫干员",
+    "近战位",
+    "远程位",
+    "重装干员",
+    "防护",
+    "高级资深干员",
+];
+
+/// Never auto-start when any of these high-value / rare-guarantee tags are present.
+const RECRUIT_HARD_REDLINE_TAGS: &[&str] = &["高级资深干员", "资深干员"];
+const RECRUIT_RARE_REVIEW_TAGS: &[&str] = &[
+    "支援",
+    "削弱",
+    "快速复活",
+    "控场",
+    "爆发",
+    "召唤",
+    "元素",
+    "支援机械",
+    "新手",
+];
+const RECRUIT_RECOMMEND_PRIORITY: &[&str] = &[
+    "支援",
+    "削弱",
+    "快速复活",
+    "控场",
+    "爆发",
+    "召唤",
+    "元素",
+    "生存",
+    "输出",
+    "防护",
+    "治疗",
+    "群攻",
+    "费用回复",
+    "减速",
+    "位移",
+    "先锋干员",
+    "近卫干员",
+    "狙击干员",
+    "术师干员",
+    "医疗干员",
+    "重装干员",
+    "辅助干员",
+    "特种干员",
+    "近战位",
+    "远程位",
+    "女性干员",
+    "男性干员",
+];
+
+/// Watch only unique dialogs/terminal states. `RecruitRefresh` is intentionally NOT watched:
+/// it is the normal blue "refresh tags" button visible on every safe tag page.
+const RECRUIT_WATCH_TEMPLATE_NODES: &[&str] = &[
+    "RecruitNowConfirm",
+    "RecruitRefreshConfirm",
+    "RecruitFinish",
+    "RecruitSkip",
+    "RecruitNoPermit",
+    "RecruitNoRefresh",
+    "OfflineConfirm",
+];
+const RECRUIT_WATCH_OCR_NODES: &[&str] = &["RecruitNow", "RecruitContinue"];
+
+const RECRUIT_REQUIRED_NODES: &[&str] = &[
+    "RecruitFlag",
+    "FromRecruitTagsPage",
+    "RecruitTags",
+    "StartRecruit",
+    "RecruitConfirm",
+    "RecruitNow",
+    "RecruitContinue",
+    "RecruitNowConfirm",
+    "RecruitRefreshConfirm",
+    "RecruitFinish",
+    "RecruitSkip",
+    "RecruitNoPermit",
+    "RecruitNoRefresh",
+    "OfflineConfirm",
+];
+
+fn recruit_normalize_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '·' && *c != '：' && *c != ':')
+        .collect()
+}
+
+fn recruit_parse_tags(lines: &[String]) -> Result<RecruitTagAnalysis, String> {
+    let mut tags: Vec<String> = Vec::new();
+    let mut hard_redline: Vec<String> = Vec::new();
+    for raw in lines {
+        let norm = recruit_normalize_line(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        // Narrow task-level handling of upstream `RecruitTags` ocrReplace:
+        // `.*高级.+ -> 高级资深干员`, `^资深.+ -> 资深干员`. Matching anything
+        // containing 高级/资深 as a hard redline is deliberately broader/safer.
+        if norm.contains("高级") || norm.contains("资深") {
+            let tag = if norm.contains("高级") {
+                "高级资深干员"
+            } else {
+                "资深干员"
+            };
+            tags.push(tag.to_string());
+            if !hard_redline.iter().any(|t| t == tag) {
+                hard_redline.push(tag.to_string());
+            }
+            continue;
+        }
+        if let Some(known) = RECRUIT_KNOWN_TAGS.iter().find(|t| **t == norm) {
+            tags.push((*known).to_string());
+        } else {
+            return Err(format!(
+                "unknown_tag: OCR line `{raw}` is not in the 30-tag recruitment whitelist"
+            ));
+        }
+    }
+    if tags.len() != 5 {
+        return Err(format!(
+            "expected_tag_count: expected 5 recruitment tags, got {}",
+            tags.len()
+        ));
+    }
+    let mut unique = tags.clone();
+    unique.sort();
+    unique.dedup();
+    if unique.len() != tags.len() {
+        return Err("duplicate_tag: duplicate recruitment tag in OCR result".to_string());
+    }
+    let rare: Vec<String> = tags
+        .iter()
+        .filter(|t| !RECRUIT_HARD_REDLINE_TAGS.contains(&t.as_str()))
+        .filter(|t| RECRUIT_RARE_REVIEW_TAGS.contains(&t.as_str()))
+        .cloned()
+        .collect();
+    let manual_review_required = !hard_redline.is_empty() || !rare.is_empty();
+    let mut recommended: Vec<String> = RECRUIT_RECOMMEND_PRIORITY
+        .iter()
+        .filter(|t| tags.iter().any(|x| x == *t))
+        .map(|t| (*t).to_string())
+        .collect();
+    recommended.truncate(3);
+    if manual_review_required {
+        recommended.clear();
+    }
+    Ok(RecruitTagAnalysis {
+        tags,
+        hard_redline,
+        rare,
+        recommended,
+        manual_review_required,
+    })
+}
+
+fn recruit_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
+    match node {
+        "RecruitFlag" => {
+            task.algorithm == "OcrDetect"
+                && task.text.iter().any(|t| t == "公开招募")
+                && task.action == "Stop"
+        }
+        "FromRecruitTagsPage" => {
+            task.algorithm == "OcrDetect"
+                && task.text.iter().any(|t| t == "招募时限")
+                && task.action == "DoNothing"
+        }
+        "RecruitTags" => {
+            task.algorithm == "OcrDetect"
+                && task.roi.is_some()
+                && task.ocr_replace
+                    == vec![
+                        (".*高级.+".to_string(), "高级资深干员".to_string()),
+                        ("^资深.+".to_string(), "资深干员".to_string()),
+                    ]
+        }
+        "StartRecruit" => {
+            task.algorithm == "OcrDetect"
+                && task.text.iter().any(|t| t == "开始招")
+                && task.action == "ClickSelf"
+        }
+        "RecruitConfirm" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "RecruitConfirm.png")
+                && task.action == "ClickSelf"
+        }
+        _ => false,
+    }
+}
+
+fn recruit_validate_resource(resolver: &TaskResolver) -> Result<(), (String, String)> {
+    for name in RECRUIT_REQUIRED_NODES {
+        match resolver.resolve(name) {
+            Ok(task) => {
+                if matches!(
+                    *name,
+                    "RecruitFlag"
+                        | "FromRecruitTagsPage"
+                        | "RecruitTags"
+                        | "StartRecruit"
+                        | "RecruitConfirm"
+                ) && !recruit_validate_exec_node(name, &task)
+                {
+                    return Err((
+                        (*name).to_string(),
+                        format!("unsupported_feature/structural mismatch: node `{name}` no longer matches the Recruit slice safety contract"),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err((
+                    (*name).to_string(),
+                    format!("resource node `{name}` unavailable: {}", e),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recruit_unknown_obs(reason: String) -> Observation {
+    Observation {
+        algorithm: "Unknown".to_string(),
+        roi: None,
+        params: Value::Null,
+        result: ObserveResult {
+            matched: false,
+            score: None,
+            threshold: None,
+            rect: None,
+            ocr: None,
+            alternatives: vec![],
+            error: Some(reason),
+        },
+        elapsed_ms: 0.0,
+    }
+}
+
+fn recruit_candidates(node: &str, obs: &Observation) -> Vec<Candidate> {
+    vec![Candidate {
+        index: 0,
+        target: node.to_string(),
+        matched: obs.result.matched,
+        score: obs.result.score,
+        reason: None,
+    }]
+}
+
+fn recruit_cancel_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
+    RunOutcome {
+        status: RunStatus::Cancelled,
+        last_node: sink.last_node.clone(),
+        steps: sink.steps,
+        traces: sink.traces,
+        error: None,
+        reason: Some(reason.to_string()),
+    }
+}
+
+fn recruit_failed_outcome(sink: &TraceSink<'_>, reason: &str, error: MaaErrorData) -> RunOutcome {
+    RunOutcome {
+        status: RunStatus::Failed,
+        last_node: sink.last_node.clone(),
+        steps: sink.steps,
+        traces: sink.traces,
+        error: Some(error),
+        reason: Some(reason.to_string()),
+    }
+}
+
+fn recruit_completed_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
+    RunOutcome {
+        status: RunStatus::Completed,
+        last_node: sink.last_node.clone(),
+        steps: sink.steps,
+        traces: sink.traces,
+        error: None,
+        reason: Some(reason.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recruit_error_outcome(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    reason_code: &str,
+    reason: String,
+    code: MaaCode,
+    run_reason: &str,
+) -> RunOutcome {
+    let decision = Decision {
+        outcome: "error".to_string(),
+        reason_code: reason_code.to_string(),
+        reason: reason.clone(),
+        next: None,
+        candidates: vec![Candidate {
+            index: 0,
+            target: node.to_string(),
+            matched: obs.result.matched,
+            score: obs.result.score,
+            reason: Some(reason_code.to_string()),
+        }],
+    };
+    sink.emit(ctx, chain, node, 1, frame_id, obs, decision, None);
+    recruit_failed_outcome(sink, run_reason, MaaError::new(code, reason).data())
+}
+
+fn recruit_blocked_outcome(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    detail: String,
+) -> RunOutcome {
+    recruit_error_outcome(
+        ctx,
+        sink,
+        chain,
+        node,
+        frame_id,
+        obs,
+        "blocked_node",
+        format!("blocked_node: {detail}"),
+        MaaCode::InvalidState,
+        "blocked_node",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recruit_emit_matched(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    reason: String,
+    next: Option<&str>,
+    candidates: Vec<Candidate>,
+) {
+    let decision = Decision {
+        outcome: "matched".to_string(),
+        reason_code: "matched".to_string(),
+        reason,
+        next: next.map(str::to_string),
+        candidates,
+    };
+    sink.emit(ctx, chain, node, 1, frame_id, obs, decision, None);
+}
+
+fn recruit_observe(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    task: &ResolvedTask,
+    frame: &Frame,
+) -> (Observation, Option<FatalObservation>) {
+    let mut no_cache: Option<&mut OcrCacheMap> = None;
+    observe_resolved(ctx, name, task, frame, &mut no_cache)
+}
+
+fn recruit_watch_popups(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+) -> RecruitWatch {
+    for name in RECRUIT_WATCH_TEMPLATE_NODES {
+        let task = match resolver.resolve(name) {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("watch node `{name}` unavailable: {}", e);
+                return RecruitWatch::Fatal(
+                    (*name).to_string(),
+                    recruit_unknown_obs(msg.clone()),
+                    msg,
+                );
+            }
+        };
+        let (obs, fatal) = recruit_observe(ctx, name, &task, frame);
+        if let Some(f) = fatal {
+            return RecruitWatch::Fatal((*name).to_string(), obs, f.message);
+        }
+        if obs.result.matched {
+            return RecruitWatch::Matched((*name).to_string(), obs);
+        }
+    }
+    if ctx.ocr.is_some() {
+        for name in RECRUIT_WATCH_OCR_NODES {
+            let task = match resolver.resolve(name) {
+                Ok(t) => t,
+                Err(e) => {
+                    let msg = format!("watch node `{name}` unavailable: {}", e);
+                    return RecruitWatch::Fatal(
+                        (*name).to_string(),
+                        recruit_unknown_obs(msg.clone()),
+                        msg,
+                    );
+                }
+            };
+            let (obs, fatal) = recruit_observe(ctx, name, &task, frame);
+            if let Some(f) = fatal {
+                return RecruitWatch::Fatal((*name).to_string(), obs, f.message);
+            }
+            if obs.result.matched {
+                return RecruitWatch::Matched((*name).to_string(), obs);
+            }
+        }
+    }
+    RecruitWatch::Clear
+}
+
+fn recruit_capture_frame(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+) -> Result<Frame, Box<RunOutcome>> {
+    match ctx.surface.capture() {
+        Ok(frame) => Ok(frame),
+        Err(e) => {
+            if check_boundary_and_cancel(ctx).is_some() {
+                return Err(Box::new(recruit_cancel_outcome(sink, "stopped")));
+            }
+            let msg = format!("device capture failed: {}", e.message);
+            let obs = recruit_unknown_obs(msg.clone());
+            let decision = Decision {
+                outcome: "error".to_string(),
+                reason_code: "capture_failed".to_string(),
+                reason: msg,
+                next: None,
+                candidates: vec![],
+            };
+            sink.emit(ctx, chain, node, 1, "", obs, decision, None);
+            Err(Box::new(recruit_failed_outcome(
+                sink,
+                "capture_failed",
+                e.data(),
+            )))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recruit_execute_action(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    task: &ResolvedTask,
+    frame_size: (i32, i32),
+    success_reason: String,
+    next: Option<&str>,
+    candidates: Vec<Candidate>,
+) -> Result<ActionRecord, Box<RunOutcome>> {
+    let action_out =
+        execute_action_resolved(ctx, task, &obs, frame_size, Some(RECRUIT_INPUT_CAPABILITY));
+    let rec = action_out.record;
+    let cancel = ctx.cancel.load(Ordering::SeqCst);
+    if !rec.ok {
+        let dispatch_unknown = rec.dispatch_status.as_deref() == Some("unknown");
+        let (reason_code, code) = action_out
+            .failure
+            .unwrap_or_else(|| ("action_failed".to_string(), MaaCode::DeviceError));
+        if cancel && !dispatch_unknown {
+            return Err(Box::new(recruit_cancel_outcome(sink, "stopped")));
+        }
+        let detail = rec
+            .error
+            .clone()
+            .unwrap_or_else(|| "action failed".to_string());
+        let decision = Decision {
+            outcome: "error".to_string(),
+            reason_code: reason_code.clone(),
+            reason: detail.clone(),
+            next: None,
+            candidates: vec![Candidate {
+                index: 0,
+                target: node.to_string(),
+                matched: true,
+                score: obs.result.score,
+                reason: Some(reason_code.clone()),
+            }],
+        };
+        sink.emit(ctx, chain, node, 1, frame_id, obs, decision, Some(rec));
+        if cancel && dispatch_unknown {
+            return Err(Box::new(recruit_cancel_outcome(sink, "stopped")));
+        }
+        return Err(Box::new(recruit_failed_outcome(
+            sink,
+            &reason_code,
+            MaaError::new(code, detail).data(),
+        )));
+    }
+    let decision = Decision {
+        outcome: "matched".to_string(),
+        reason_code: "matched".to_string(),
+        reason: success_reason,
+        next: next.map(str::to_string),
+        candidates,
+    };
+    sink.emit(
+        ctx,
+        chain,
+        node,
+        1,
+        frame_id,
+        obs,
+        decision,
+        Some(rec.clone()),
+    );
+    Ok(rec)
+}
+
+pub fn run_recruit_inspect(
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    run_recruit_slice(ctx, "RecruitInspect", RecruitMode::Inspect, on_trace)
+}
+
+/// M2 vertical slice: one ordinary-tag recruitment on one operator-positioned slot.
+/// The human must already be on the tag selection page with ordinary tags selected.
+/// Hard-redline tags, expedite dialogs, unknown surfaces, and timeouts all fail closed.
+pub fn run_recruit_start(
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    run_recruit_slice(ctx, "RecruitStart", RecruitMode::Start, on_trace)
+}
+
+fn run_recruit_slice(
+    ctx: &EngineContext<'_>,
+    chain: &str,
+    mode: RecruitMode,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let resolver = TaskResolver::new(ctx.resources);
+    let mut sink = TraceSink::new(on_trace);
+    if let Err((node, detail)) = recruit_validate_resource(&resolver) {
+        let obs = recruit_unknown_obs(detail.clone());
+        let decision = Decision {
+            outcome: "error".to_string(),
+            reason_code: "resource_incomplete".to_string(),
+            reason: detail.clone(),
+            next: None,
+            candidates: vec![],
+        };
+        sink.emit(ctx, chain, &node, 1, "", obs, decision, None);
+        return recruit_failed_outcome(
+            &sink,
+            "resource_incomplete",
+            MaaError::new(MaaCode::ResourceError, detail).data(),
+        );
+    }
+    if let Some(reason) = check_boundary_and_cancel(ctx) {
+        return recruit_cancel_outcome(&sink, reason);
+    }
+    match mode {
+        RecruitMode::Inspect => run_recruit_inspect_body(ctx, &resolver, chain, &mut sink),
+        RecruitMode::Start => run_recruit_start_body(ctx, &resolver, chain, &mut sink),
+    }
+}
+
+fn recruit_observe_flag_and_page(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+) -> Result<(Frame, String), Box<RunOutcome>> {
+    let frame = recruit_capture_frame(ctx, sink, chain, "RecruitFlag")?;
+    let frame_id = frame.id.clone();
+    match recruit_watch_popups(ctx, resolver, &frame) {
+        RecruitWatch::Matched(node, obs) => {
+            let detail = if node == "RecruitNow" || node == "RecruitNowConfirm" {
+                format!(
+                    "expedite_detected: dangerous node `{node}` matched; zero action dispatched"
+                )
+            } else {
+                format!("dangerous popup `{node}` matched; zero action dispatched")
+            };
+            return Err(Box::new(recruit_blocked_outcome(
+                ctx, sink, chain, &node, &frame_id, obs, detail,
+            )));
+        }
+        RecruitWatch::Fatal(node, obs, msg) => {
+            return Err(Box::new(recruit_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                &node,
+                &frame_id,
+                obs,
+                format!("dangerous watch node `{node}` observation failed: {msg}"),
+            )));
+        }
+        RecruitWatch::Clear => {}
+    }
+    for node in ["RecruitFlag", "FromRecruitTagsPage"] {
+        let task = match resolver.resolve(node) {
+            Ok(t) => t,
+            Err(e) => {
+                let detail = format!("node `{node}` unavailable: {}", e);
+                let obs = recruit_unknown_obs(detail.clone());
+                return Err(Box::new(recruit_error_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    node,
+                    &frame_id,
+                    obs,
+                    "resource_incomplete",
+                    detail,
+                    MaaCode::ResourceError,
+                    "resource_incomplete",
+                )));
+            }
+        };
+        let (obs, fatal) = recruit_observe(ctx, node, &task, &frame);
+        if let Some(f) = fatal {
+            return Err(Box::new(recruit_error_outcome(
+                ctx,
+                sink,
+                chain,
+                node,
+                &frame_id,
+                obs,
+                &f.reason_code,
+                f.message,
+                f.code,
+                &f.reason_code,
+            )));
+        }
+        if !obs.result.matched {
+            let detail = format!(
+                "unknown_surface: expected recruitment `{node}`; {}; {}",
+                summarize_obs(&obs),
+                unmatched_reason(&obs).1
+            );
+            return Err(Box::new(recruit_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                "UnknownSurface",
+                &frame_id,
+                obs,
+                detail,
+            )));
+        }
+        let summary = summarize_obs(&obs);
+        let candidates = recruit_candidates(node, &obs);
+        let next = if node == "RecruitFlag" {
+            Some("FromRecruitTagsPage")
+        } else {
+            Some("RecruitTags")
+        };
+        recruit_emit_matched(
+            ctx,
+            sink,
+            chain,
+            node,
+            &frame_id,
+            obs,
+            format!("recruitment_page_ready: {node} ({summary})"),
+            next,
+            candidates,
+        );
+    }
+    Ok((frame, frame_id))
+}
+
+fn recruit_observe_and_parse_tags(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+    frame: &Frame,
+    frame_id: &str,
+    mode: RecruitMode,
+) -> Result<(Observation, RecruitTagAnalysis), Box<RunOutcome>> {
+    let mut tags_task = match resolver.resolve("RecruitTags") {
+        Ok(t) => t,
+        Err(e) => {
+            let detail = format!("node `RecruitTags` unavailable: {}", e);
+            let obs = recruit_unknown_obs(detail.clone());
+            return Err(Box::new(recruit_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "RecruitTags",
+                frame_id,
+                obs,
+                "resource_incomplete",
+                detail,
+                MaaCode::ResourceError,
+                "resource_incomplete",
+            )));
+        }
+    };
+    // `RecruitTags` upstream carries `ocrReplace` (unsupported by the frozen generic OCR
+    // engine). Clear it only on this narrow cloned task, OCR the 30 known tags, then apply
+    // explicit task-level normalization below; any unparsed line fails closed.
+    tags_task.ocr_replace.clear();
+    tags_task.replace_full = false;
+    tags_task.full_match = true;
+    tags_task.text = RECRUIT_KNOWN_TAGS
+        .iter()
+        .map(|t| (*t).to_string())
+        .collect();
+    let (mut obs, fatal) = recruit_observe(ctx, "RecruitTags", &tags_task, frame);
+    if let Some(f) = fatal {
+        return Err(Box::new(recruit_error_outcome(
+            ctx,
+            sink,
+            chain,
+            "RecruitTags",
+            frame_id,
+            obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+    let raw_lines: Vec<String> = obs
+        .result
+        .ocr
+        .as_ref()
+        .map(|ocr| ocr.regions.iter().map(|r| r.text.clone()).collect())
+        .unwrap_or_default();
+    let analysis = match recruit_parse_tags(&raw_lines) {
+        Ok(a) => a,
+        Err(detail) => {
+            obs.result.matched = false;
+            obs.result.error = Some(detail.clone());
+            return Err(Box::new(recruit_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                "RecruitTags",
+                frame_id,
+                obs,
+                format!("tag_parse_failed: {detail}"),
+            )));
+        }
+    };
+    let avg_score = obs
+        .result
+        .ocr
+        .as_ref()
+        .map(|ocr| {
+            if ocr.regions.is_empty() {
+                0.0
+            } else {
+                ocr.regions.iter().map(|r| r.score).sum::<f64>() / ocr.regions.len() as f64
+            }
+        })
+        .unwrap_or(0.0);
+    obs.result.matched = true;
+    obs.result.error = None;
+    obs.result.score = Some(avg_score);
+    obs.result.rect = None;
+    obs.result.alternatives = analysis
+        .tags
+        .iter()
+        .map(|t| Alternative {
+            name: t.clone(),
+            score: avg_score,
+            matched: true,
+        })
+        .collect();
+    if let Value::Object(map) = &mut obs.params {
+        map.insert("tags".to_string(), json!(analysis.tags));
+        map.insert("hardRedlineTags".to_string(), json!(analysis.hard_redline));
+        map.insert("rareTags".to_string(), json!(analysis.rare));
+        map.insert(
+            "manualReviewRequired".to_string(),
+            json!(analysis.manual_review_required),
+        );
+        map.insert("recommendedTags".to_string(), json!(analysis.recommended));
+        map.insert("slot".to_string(), json!("current"));
+        map.insert(
+            "tagNormalization".to_string(),
+            json!("task_level_narrow_upstream_ocrReplace"),
+        );
+        map.insert("unsupportedFeaturePolicy".to_string(), json!("fail_closed"));
+    }
+    let summary = format!(
+        "tags={:?} hardRedlineTags={:?} rareTags={:?} manualReviewRequired={} recommendedTags={:?}",
+        analysis.tags,
+        analysis.hard_redline,
+        analysis.rare,
+        analysis.manual_review_required,
+        analysis.recommended
+    );
+    let next = if mode == RecruitMode::Inspect {
+        None
+    } else {
+        Some("StartRecruit")
+    };
+    let candidates = recruit_candidates("RecruitTags", &obs);
+    recruit_emit_matched(
+        ctx,
+        sink,
+        chain,
+        "RecruitTags",
+        frame_id,
+        obs.clone(),
+        format!("recruit_tags_parsed: {summary}"),
+        next,
+        candidates,
+    );
+    Ok((obs, analysis))
+}
+
+fn run_recruit_inspect_body(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+) -> RunOutcome {
+    let (frame, frame_id) = match recruit_observe_flag_and_page(ctx, resolver, chain, sink) {
+        Ok(v) => v,
+        Err(out) => return *out,
+    };
+    match recruit_observe_and_parse_tags(
+        ctx,
+        resolver,
+        chain,
+        sink,
+        &frame,
+        &frame_id,
+        RecruitMode::Inspect,
+    ) {
+        Ok(_) => recruit_completed_outcome(sink, "recruit_inspected"),
+        Err(out) => *out,
+    }
+}
+
+fn run_recruit_start_body(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+) -> RunOutcome {
+    let (frame, frame_id) = match recruit_observe_flag_and_page(ctx, resolver, chain, sink) {
+        Ok(v) => v,
+        Err(out) => return *out,
+    };
+    let (tags_obs, analysis) = match recruit_observe_and_parse_tags(
+        ctx,
+        resolver,
+        chain,
+        sink,
+        &frame,
+        &frame_id,
+        RecruitMode::Start,
+    ) {
+        Ok(v) => v,
+        Err(out) => return *out,
+    };
+    if analysis.manual_review_required {
+        let detail = if !analysis.hard_redline.is_empty() {
+            format!(
+                "hard_redline_tag: {:?} present; manual operator review required; zero action dispatched",
+                analysis.hard_redline
+            )
+        } else {
+            format!(
+                "rare_tag_manual_review: {:?} present; zero action dispatched",
+                analysis.rare
+            )
+        };
+        return recruit_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "RecruitTags",
+            &frame_id,
+            tags_obs,
+            detail,
+        );
+    }
+    let start_task = match resolver.resolve("StartRecruit") {
+        Ok(t) => t,
+        Err(e) => {
+            let detail = format!("node `StartRecruit` unavailable: {}", e);
+            let obs = recruit_unknown_obs(detail.clone());
+            return recruit_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "StartRecruit",
+                &frame_id,
+                obs,
+                "resource_incomplete",
+                detail,
+                MaaCode::ResourceError,
+                "resource_incomplete",
+            );
+        }
+    };
+    let (start_obs, start_fatal) = recruit_observe(ctx, "StartRecruit", &start_task, &frame);
+    if let Some(f) = start_fatal {
+        return recruit_error_outcome(
+            ctx,
+            sink,
+            chain,
+            "StartRecruit",
+            &frame_id,
+            start_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        );
+    }
+    if !start_obs.result.matched {
+        let detail = format!(
+            "unknown_surface: expected StartRecruit button; {}; {}",
+            summarize_obs(&start_obs),
+            unmatched_reason(&start_obs).1
+        );
+        return recruit_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            start_obs,
+            detail,
+        );
+    }
+    let frame_size = (frame.width as i32, frame.height as i32);
+    let start_summary = summarize_obs(&start_obs);
+    let start_candidates = recruit_candidates("StartRecruit", &start_obs);
+    if let Err(out) = recruit_execute_action(
+        ctx,
+        sink,
+        chain,
+        "StartRecruit",
+        &frame_id,
+        start_obs,
+        &start_task,
+        frame_size,
+        format!("start_recruit_clicked: {start_summary}; awaiting RecruitConfirm"),
+        Some("RecruitConfirm"),
+        start_candidates,
+    ) {
+        return *out;
+    }
+    let confirm_task = match resolver.resolve("RecruitConfirm") {
+        Ok(t) => t,
+        Err(e) => {
+            let detail = format!("node `RecruitConfirm` unavailable: {}", e);
+            let obs = recruit_unknown_obs(detail.clone());
+            return recruit_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "RecruitConfirm",
+                "",
+                obs,
+                "resource_incomplete",
+                detail,
+                MaaCode::ResourceError,
+                "resource_incomplete",
+            );
+        }
+    };
+    let confirm_started = Instant::now();
+    loop {
+        if let Some(reason) = check_boundary_and_cancel(ctx) {
+            let _ = reason;
+            return recruit_cancel_outcome(sink, "stopped");
+        }
+        let confirm_frame = match recruit_capture_frame(ctx, sink, chain, "RecruitConfirm") {
+            Ok(f) => f,
+            Err(out) => return *out,
+        };
+        let confirm_frame_id = confirm_frame.id.clone();
+        match recruit_watch_popups(ctx, resolver, &confirm_frame) {
+            RecruitWatch::Matched(node, obs) => {
+                let detail = if matches!(node.as_str(), "RecruitNowConfirm" | "RecruitNow") {
+                    format!("expedite_detected: dangerous node `{node}` matched while awaiting RecruitConfirm; zero additional click")
+                } else {
+                    format!("dangerous popup `{node}` matched while awaiting RecruitConfirm; zero additional click")
+                };
+                return recruit_blocked_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    &node,
+                    &confirm_frame_id,
+                    obs,
+                    detail,
+                );
+            }
+            RecruitWatch::Fatal(node, obs, msg) => {
+                return recruit_blocked_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    &node,
+                    &confirm_frame_id,
+                    obs,
+                    format!("dangerous watch node `{node}` observation failed: {msg}"),
+                );
+            }
+            RecruitWatch::Clear => {}
+        }
+        let (confirm_obs, confirm_fatal) =
+            recruit_observe(ctx, "RecruitConfirm", &confirm_task, &confirm_frame);
+        if let Some(f) = confirm_fatal {
+            return recruit_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "RecruitConfirm",
+                &confirm_frame_id,
+                confirm_obs,
+                &f.reason_code,
+                f.message,
+                f.code,
+                &f.reason_code,
+            );
+        }
+        if confirm_obs.result.matched {
+            let confirm_summary = summarize_obs(&confirm_obs);
+            let confirm_candidates = recruit_candidates("RecruitConfirm", &confirm_obs);
+            if let Err(out) = recruit_execute_action(
+                ctx,
+                sink,
+                chain,
+                "RecruitConfirm",
+                &confirm_frame_id,
+                confirm_obs,
+                &confirm_task,
+                frame_size,
+                format!("recruit_started: single slot confirmed ({confirm_summary})"),
+                None,
+                confirm_candidates,
+            ) {
+                return *out;
+            }
+            return recruit_completed_outcome(sink, "recruit_started");
+        }
+        if confirm_started.elapsed().as_millis() as u64 >= RECRUIT_CONFIRM_MAX_WAIT_MS {
+            let detail = format!(
+                "confirm_timeout: RecruitConfirm not observed within {} ms after StartRecruit click; fail-closed with zero retry",
+                RECRUIT_CONFIRM_MAX_WAIT_MS
+            );
+            return recruit_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "RecruitConfirm",
+                &confirm_frame_id,
+                confirm_obs,
+                "timeout",
+                detail,
+                MaaCode::Timeout,
+                "confirm_timeout",
+            );
+        }
+        // Polling throttle: no trace emitted for repeated unmatched polls.
+        if sleep_interruptible(ctx, RECRUIT_POLL_MS).is_err() {
+            return recruit_cancel_outcome(sink, "stopped");
+        }
+    }
+}
+
 /// Runs an upstream-style candidate-list ProcessTask with the supplied initial list/options.
 pub fn run_task_list(
     ctx: &EngineContext<'_>,
@@ -4259,5 +5393,88 @@ mod tests {
             FIGHT_BATTLE_MAX_WAIT_MS + 1
         )));
         assert_eq!(FIGHT_BATTLE_MAX_WAIT_MS, 300_000);
+    }
+
+    #[test]
+    fn recruit_tag_parser_accepts_ordinary_and_blocks_redline_or_rare() {
+        let ordinary = vec![
+            "近战位".to_string(),
+            "先锋干员".to_string(),
+            "治疗".to_string(),
+            "输出".to_string(),
+            "防护".to_string(),
+        ];
+        let a = recruit_parse_tags(&ordinary).expect("ordinary tags");
+        assert_eq!(a.tags.len(), 5);
+        assert!(a.hard_redline.is_empty());
+        assert!(a.rare.is_empty());
+        assert!(!a.manual_review_required);
+        assert!(!a.recommended.is_empty());
+
+        let redline = vec![
+            "高级资深干员".to_string(),
+            "资深干员".to_string(),
+            "近战位".to_string(),
+            "输出".to_string(),
+            "治疗".to_string(),
+        ];
+        let r = recruit_parse_tags(&redline).expect("redline tags parse");
+        assert_eq!(r.hard_redline, vec!["高级资深干员", "资深干员"]);
+        assert!(r.manual_review_required);
+        assert!(r.recommended.is_empty());
+
+        let rare = vec![
+            "支援".to_string(),
+            "削弱".to_string(),
+            "快速复活".to_string(),
+            "控场".to_string(),
+            "爆发".to_string(),
+        ];
+        let x = recruit_parse_tags(&rare).expect("rare tags parse");
+        assert!(x.hard_redline.is_empty());
+        assert_eq!(x.rare.len(), 5);
+        assert!(x.manual_review_required);
+        assert!(x.recommended.is_empty());
+
+        // Upstream ocrReplace narrow normalization also catches abbreviated OCR lines.
+        let abbrev = vec![
+            "高级资".to_string(),
+            "资深".to_string(),
+            "近战位".to_string(),
+            "输出".to_string(),
+            "治疗".to_string(),
+        ];
+        let b = recruit_parse_tags(&abbrev).expect("abbrev redline parse");
+        assert_eq!(b.hard_redline.len(), 2);
+
+        // Unknown tag, wrong count, and duplicates all fail closed.
+        assert!(recruit_parse_tags(&[
+            "近战位".to_string(),
+            "输出".to_string(),
+            "治疗".to_string(),
+            "防护".to_string(),
+            "未知标签".to_string(),
+        ])
+        .is_err());
+        assert!(recruit_parse_tags(&["近战位".to_string()]).is_err());
+        assert!(recruit_parse_tags(&[
+            "近战位".to_string(),
+            "近战位".to_string(),
+            "治疗".to_string(),
+            "输出".to_string(),
+            "防护".to_string(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn recruit_required_nodes_do_not_include_normal_refresh_button() {
+        assert!(!RECRUIT_WATCH_TEMPLATE_NODES.contains(&"RecruitRefresh"));
+        assert!(RECRUIT_WATCH_TEMPLATE_NODES.contains(&"RecruitNowConfirm"));
+        assert!(RECRUIT_WATCH_TEMPLATE_NODES.contains(&"RecruitNoRefresh"));
+        assert!(RECRUIT_WATCH_OCR_NODES.contains(&"RecruitNow"));
+        assert!(RECRUIT_REQUIRED_NODES.contains(&"RecruitConfirm"));
+        assert_eq!(RECRUIT_INPUT_CAPABILITY, "recruit:start");
+        assert!(!RECRUIT_KNOWN_TAGS.contains(&"公开招募"));
     }
 }

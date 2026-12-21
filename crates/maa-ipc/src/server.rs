@@ -143,6 +143,8 @@ fn catalog() -> Value {
     let mail_claim = maa_types::task::task_policy_metadata("MailClaim").unwrap();
     let fight_inspect = maa_types::task::task_policy_metadata("FightInspect").unwrap();
     let fight_start = maa_types::task::task_policy_metadata("FightStart").unwrap();
+    let recruit_inspect = maa_types::task::task_policy_metadata("RecruitInspect").unwrap();
+    let recruit_start = maa_types::task::task_policy_metadata("RecruitStart").unwrap();
     json!([
         {
             "type": "StartUp",
@@ -222,6 +224,34 @@ fn catalog() -> Value {
                 "additionalProperties": false,
                 "description": "M2 FightStart slice accepts an empty params object"
             },
+        },
+        {
+            "type": "RecruitInspect",
+            "display_name": "公开招募识别 / RecruitInspect（只读识别槽位与标签，零点击零消耗）",
+            "implemented": true,
+            "policy_capability": recruit_inspect.capability,
+            "consuming": recruit_inspect.consuming,
+            "irreversible": recruit_inspect.irreversible,
+            "params_schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+                "description": "M2 RecruitInspect slice accepts an empty params object"
+            },
+        },
+        {
+            "type": "RecruitStart",
+            "display_name": "单槽位招募 / RecruitStart（仅人工显式授权 recruit:start 后执行普通标签单次确认）",
+            "implemented": true,
+            "policy_capability": recruit_start.capability,
+            "consuming": recruit_start.consuming,
+            "irreversible": recruit_start.irreversible,
+            "params_schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+                "description": "M2 RecruitStart slice accepts an empty params object"
+            },
         }
     ])
 }
@@ -248,7 +278,7 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name": "core.connect", "introduced": "M1-A2", "description": "连接设备（ADB 或测试注入 Mock）；参数 {adb_path?, address?|serial?, touch_mode?, minitouch_root?}"},
         {"name": "core.disconnect", "introduced": "M1-A2", "description": "断开设备（运行中先 stop 再断开），回到 idle"},
         {"name": "core.screenshot", "introduced": "M1-A2", "description": "抓取一帧并落盘，返回 FrameInfo（frame_id/width/height/path/metadata_path）"},
-        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（M2 切片：StartUp / Award / MailInspect / MailClaim / FightInspect / FightStart；拒绝 start_game_enabled=true、账号切换、Mission→请用 Award；通用 Fight 仍 unsupported）"},
+        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（M2 切片：StartUp / Award / MailInspect / MailClaim / FightInspect / FightStart / RecruitInspect / RecruitStart；拒绝 start_game_enabled=true、账号切换、Mission→请用 Award；通用 Fight 与通用 Recruit 仍 unsupported）"},
         {"name": "task.update", "introduced": "M1-A2", "description": "更新 pending 任务参数 {task_id, params}"},
         {"name": "task.remove", "introduced": "M1-A2", "description": "移除 pending 任务 {task_id}"},
         {"name": "task.list", "introduced": "M1-A2", "description": "查看任务队列"},

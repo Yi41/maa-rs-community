@@ -18,7 +18,7 @@ use maa_controller::{Controller, SurfaceRef};
 use maa_resource::ResourceSet;
 use maa_task::{
     run_award, run_chain, run_fight_inspect, run_fight_start, run_mail_claim, run_mail_inspect,
-    run_startup, EngineContext, RunOutcome,
+    run_recruit_inspect, run_recruit_start, run_startup, EngineContext, RunOutcome,
 };
 use maa_types::error::{MaaCode, MaaError};
 use maa_types::frame::Frame;
@@ -223,6 +223,8 @@ pub fn replay_with_recorded(
         "MailClaim" => run_mail_claim(&ctx, &mut |t| traces.push(t)),
         "FightInspect" => run_fight_inspect(&ctx, &mut |t| traces.push(t)),
         "FightStart" => run_fight_start(&ctx, &mut |t| traces.push(t)),
+        "RecruitInspect" => run_recruit_inspect(&ctx, &mut |t| traces.push(t)),
+        "RecruitStart" => run_recruit_start(&ctx, &mut |t| traces.push(t)),
         _ => run_chain(&ctx, spec.chain, &mut |t| traces.push(t)),
     };
     ReplayRun {

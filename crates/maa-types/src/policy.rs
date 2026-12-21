@@ -200,7 +200,14 @@ pub fn is_hard_redline_request(request: &PolicyRequest) -> bool {
         hard_redline_marker(v)
             && !matches!(
                 v,
-                "StartUp" | "Award" | "MailInspect" | "MailClaim" | "FightInspect" | "FightStart"
+                "StartUp"
+                    | "Award"
+                    | "MailInspect"
+                    | "MailClaim"
+                    | "FightInspect"
+                    | "FightStart"
+                    | "RecruitInspect"
+                    | "RecruitStart"
             )
     }) {
         return true;
@@ -315,6 +322,8 @@ pub const CAPABILITIES: &[&str] = &[
     "mail:claim",
     "fight:inspect",
     "fight:start",
+    "recruit:inspect",
+    "recruit:start",
     "task:start",
     "task:pause",
     "task:resume",

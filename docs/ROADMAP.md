@@ -11,7 +11,7 @@
 | M0 | 工程骨架 + 资源 / 识别底座 | 已关闭（[`acceptance/m0-report.md`](acceptance/m0-report.md)） |
 | M1-A | 核心引擎 + `StartUp` 真机闭环 | 已关闭（[`acceptance/m1-a-report.md`](acceptance/m1-a-report.md)） |
 | M1-B | 最小 GUI 真机验证 | 已关闭（[`acceptance/m1-b-report.md`](acceptance/m1-b-report.md)） |
-| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award` 已 PASS（[`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md)），`Mail` 无红点早退已 PASS（[`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)），`FightInspect` / `FightStart` 单关单次最小切片已真机 PASS（[`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)）；通用 `Fight` 完整闭包及其余日常任务未开始 |
+| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award` 已 PASS（[`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md)），`Mail` 无红点早退已 PASS（[`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)），`FightInspect` / `FightStart` 单关单次最小切片已真机 PASS（[`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)），`RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)）；通用 `Fight` / 通用 `Recruit` 完整闭包及其余日常任务未开始 |
 | P0-SEC | 写一致性与安全边界 | 已完成（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)） |
 | P1 | MCP 网关 + Policy | 主体已完成；loopback HTTP/SSE 与部分真机项未做 |
 | P2 | 工程化 / 可复现构建 / 合规 | 主体已完成；vendor trace 回放的 OCR 黄金样例、macOS、打包未做 |
@@ -28,10 +28,11 @@
 
 ### 1.2 `Recruit`（公开招募）
 
-- **目标**：识别招募标签组合，按策略选标签并确认。
-- **前置条件**：标签 OCR 字段与 combo 规则；消耗型动作策略（招募许可属于消耗型，默认拒绝，需要显式 Policy 授权）。
-- **验收**：真机能完成一次招募并记录 tags；消耗型动作在未授权时返回 `consuming_action_disabled`。
-- **风险**：消耗型动作的「自动允许」边界需要再次评审，不能默认打开。
+- **已完成**：`RecruitInspect`（`recruit:inspect`）与 `RecruitStart`（`recruit:start`）**单槽位最小切片**已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)）：标签选择页只读识别 5 个普通标签与推荐组合，`RecruitStart` 默认 Ask、人工 session 授权后仅点击 `RecruitConfirm` 蓝勾 1 次完成单槽位确认；高资/资深/稀有标签、加急、刷新确认/耗尽、未知弹窗与付费/消耗红线均 fail-closed。
+- **剩余目标**：上游通用 `Recruit` 仍**未实现**（`task.append` 显式 `unsupported_capability` / `task:consuming`）；需补齐多槽位循环、自动选标签与组合策略、计时调节、刷新策略、加急/停止招募与招募完成领取流程。
+- **前置条件**：标签 combo 规则表与稀有标签二次保护；许可/加急/刷新等消耗边界单独评审；OCR 对上游 `ocrReplace`、计时/许可数量字段的受控支持评估（冻结 OCR 视觉栈不随任务改动）。
+- **验收**：单槽位真机 PASS 已由 `acceptance/m2-recruit-slice.md` 记录；通用闭包还需真机覆盖多槽位选择、标签组合与计时、候选耗尽/加急拦截落到明确 `reason_code`，并维持硬红线永不 `auto_allow`。
+- **风险**：自动选标签与刷新策略会消耗稀缺刷新/许可资源，必须保持默认 Ask 与人工显式授权边界。
 
 ### 1.3 `Infrast`（基建）
 

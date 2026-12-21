@@ -277,6 +277,19 @@ fn recruit_confirm_frame(vendor: &Path, id: &str) -> Frame {
     Frame::new(id, w, 720, rgba)
 }
 
+fn recruit_direct_confirm_frame(vendor: &Path, id: &str, tags_fixture: &str) -> Frame {
+    let w = 1280u32;
+    let mut rgba = recruit_page_rgba(vendor, tags_fixture);
+    paste_rgb(
+        &mut rgba,
+        w,
+        &vendor.join("template/Recruit/RecruitConfirm.png"),
+        860,
+        540,
+    );
+    Frame::new(id, w, 720, rgba)
+}
+
 fn recruit_expedite_frame(vendor: &Path, id: &str) -> Frame {
     let w = 1280u32;
     let mut rgba = recruit_page_rgba(vendor, "recruit_tags_normal_roi.png");
@@ -508,10 +521,7 @@ fn recruit_catalog_inspect_budget_and_hard_redlines_with_grant() {
     assert_eq!(q["run_summary"]["reason"], "recruit_inspected", "{q}");
     let rows = assert_trace_rows_equal(&q);
     let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
-    assert_eq!(
-        nodes,
-        vec!["RecruitFlag", "FromRecruitTagsPage", "RecruitTags"]
-    );
+    assert_eq!(nodes, vec!["FromRecruitTagsPage", "RecruitTags"]);
     assert!(rows
         .iter()
         .all(|r| r.get("action").is_none() || r["action"].is_null()));
@@ -776,7 +786,6 @@ fn recruit_start_completes_single_slot_with_two_clicks() {
     assert_eq!(
         nodes,
         vec![
-            "RecruitFlag",
             "FromRecruitTagsPage",
             "RecruitTags",
             "StartRecruit",
@@ -827,6 +836,52 @@ fn recruit_start_completes_single_slot_with_two_clicks() {
         "two accepted clicks consume two grant units"
     );
     assert!(!g.revoked);
+}
+
+#[test]
+fn recruit_start_prefers_direct_confirm_checkmark_single_click() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![recruit_direct_confirm_frame(
+        &vendor,
+        "d0",
+        "recruit_tags_normal_roi.png",
+    )]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    let grant = grant_recruit_start(&core, &mut sess, 10);
+    let grant_id = grant["id"].as_str().unwrap().to_string();
+    let run_id = start_task(&core, &mut sess, "RecruitStart");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    assert_eq!(q["run_summary"]["reason"], "recruit_started", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(
+        nodes,
+        vec!["FromRecruitTagsPage", "RecruitTags", "RecruitConfirm"]
+    );
+    let last = rows.last().unwrap();
+    assert_eq!(last["decision"]["outcome"], "matched", "{last}");
+    assert_eq!(last["action"]["kind"], "ClickSelf", "{last}");
+    assert_eq!(last["action"]["dispatch_status"], "accepted", "{last}");
+    let clicks = ctrl.clicks();
+    assert_eq!(clicks.len(), 1, "single direct checkmark click: {clicks:?}");
+    assert!(
+        clicks[0].0 >= 860.0 && clicks[0].1 >= 540.0,
+        "direct confirm click should hit RecruitConfirm: {clicks:?}"
+    );
+    let policy = core.policy().status(500);
+    let g = policy
+        .grants
+        .iter()
+        .find(|g| g.id == grant_id)
+        .expect("grant visible");
+    assert_eq!(g.used_count, 1, "direct confirm consumes exactly one unit");
 }
 
 #[test]
@@ -884,12 +939,7 @@ fn recruit_start_stop_produces_unknown_trace_and_matches_query() {
     let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
     assert_eq!(
         nodes,
-        vec![
-            "RecruitFlag",
-            "FromRecruitTagsPage",
-            "RecruitTags",
-            "StartRecruit"
-        ]
+        vec!["FromRecruitTagsPage", "RecruitTags", "StartRecruit"]
     );
     let last = rows.last().unwrap();
     assert_eq!(last["decision"]["outcome"], "error");

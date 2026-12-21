@@ -3891,7 +3891,7 @@ fn recruit_observe_flag_and_page(
     chain: &str,
     sink: &mut TraceSink<'_>,
 ) -> Result<(Frame, String), Box<RunOutcome>> {
-    let frame = recruit_capture_frame(ctx, sink, chain, "RecruitFlag")?;
+    let frame = recruit_capture_frame(ctx, sink, chain, "FromRecruitTagsPage")?;
     let frame_id = frame.id.clone();
     match recruit_watch_popups(ctx, resolver, &frame) {
         RecruitWatch::Matched(node, obs) => {
@@ -3919,28 +3919,15 @@ fn recruit_observe_flag_and_page(
         }
         RecruitWatch::Clear => {}
     }
-    for node in ["RecruitFlag", "FromRecruitTagsPage"] {
-        let task = match resolver.resolve(node) {
-            Ok(t) => t,
-            Err(e) => {
-                let detail = format!("node `{node}` unavailable: {}", e);
-                let obs = recruit_unknown_obs(detail.clone());
-                return Err(Box::new(recruit_error_outcome(
-                    ctx,
-                    sink,
-                    chain,
-                    node,
-                    &frame_id,
-                    obs,
-                    "resource_incomplete",
-                    detail,
-                    MaaCode::ResourceError,
-                    "resource_incomplete",
-                )));
-            }
-        };
-        let (obs, fatal) = recruit_observe(ctx, node, &task, &frame);
-        if let Some(f) = fatal {
+    // Real CN tag-selection pages do not carry the overview-only `公开招募`
+    // header; `招募时限` is the actual page fingerprint. Requiring both made
+    // the synthetic fixture pass while rejecting every real tag page.
+    let node = "FromRecruitTagsPage";
+    let task = match resolver.resolve(node) {
+        Ok(t) => t,
+        Err(e) => {
+            let detail = format!("node `{node}` unavailable: {}", e);
+            let obs = recruit_unknown_obs(detail.clone());
             return Err(Box::new(recruit_error_outcome(
                 ctx,
                 sink,
@@ -3948,47 +3935,57 @@ fn recruit_observe_flag_and_page(
                 node,
                 &frame_id,
                 obs,
-                &f.reason_code,
-                f.message,
-                f.code,
-                &f.reason_code,
-            )));
-        }
-        if !obs.result.matched {
-            let detail = format!(
-                "unknown_surface: expected recruitment `{node}`; {}; {}",
-                summarize_obs(&obs),
-                unmatched_reason(&obs).1
-            );
-            return Err(Box::new(recruit_blocked_outcome(
-                ctx,
-                sink,
-                chain,
-                "UnknownSurface",
-                &frame_id,
-                obs,
+                "resource_incomplete",
                 detail,
+                MaaCode::ResourceError,
+                "resource_incomplete",
             )));
         }
-        let summary = summarize_obs(&obs);
-        let candidates = recruit_candidates(node, &obs);
-        let next = if node == "RecruitFlag" {
-            Some("FromRecruitTagsPage")
-        } else {
-            Some("RecruitTags")
-        };
-        recruit_emit_matched(
+    };
+    let (obs, fatal) = recruit_observe(ctx, node, &task, &frame);
+    if let Some(f) = fatal {
+        return Err(Box::new(recruit_error_outcome(
             ctx,
             sink,
             chain,
             node,
             &frame_id,
             obs,
-            format!("recruitment_page_ready: {node} ({summary})"),
-            next,
-            candidates,
-        );
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
     }
+    if !obs.result.matched {
+        let detail = format!(
+            "unknown_surface: expected recruitment `{node}`; {}; {}",
+            summarize_obs(&obs),
+            unmatched_reason(&obs).1
+        );
+        return Err(Box::new(recruit_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            obs,
+            detail,
+        )));
+    }
+    let summary = summarize_obs(&obs);
+    let candidates = recruit_candidates(node, &obs);
+    recruit_emit_matched(
+        ctx,
+        sink,
+        chain,
+        node,
+        &frame_id,
+        obs,
+        format!("recruitment_page_ready: {node} ({summary})"),
+        Some("RecruitTags"),
+        candidates,
+    );
     Ok((frame, frame_id))
 }
 
@@ -4204,6 +4201,66 @@ fn run_recruit_start_body(
             detail,
         );
     }
+    let confirm_task = match resolver.resolve("RecruitConfirm") {
+        Ok(t) => t,
+        Err(e) => {
+            let detail = format!("node `RecruitConfirm` unavailable: {}", e);
+            let obs = recruit_unknown_obs(detail.clone());
+            return recruit_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "RecruitConfirm",
+                &frame_id,
+                obs,
+                "resource_incomplete",
+                detail,
+                MaaCode::ResourceError,
+                "resource_incomplete",
+            );
+        }
+    };
+    let frame_size = (frame.width as i32, frame.height as i32);
+    // Current CN tag-selection pages expose the blue checkmark directly as the
+    // single slot-confirm button (no `开始招募` OCR text on this page). Prefer
+    // that exact template; only fall back to the legacy StartRecruit OCR step
+    // when the checkmark is not already visible on the entry frame.
+    let (direct_confirm_obs, direct_confirm_fatal) =
+        recruit_observe(ctx, "RecruitConfirm", &confirm_task, &frame);
+    if let Some(f) = direct_confirm_fatal {
+        return recruit_error_outcome(
+            ctx,
+            sink,
+            chain,
+            "RecruitConfirm",
+            &frame_id,
+            direct_confirm_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        );
+    }
+    if direct_confirm_obs.result.matched {
+        let confirm_summary = summarize_obs(&direct_confirm_obs);
+        let confirm_candidates = recruit_candidates("RecruitConfirm", &direct_confirm_obs);
+        if let Err(out) = recruit_execute_action(
+            ctx,
+            sink,
+            chain,
+            "RecruitConfirm",
+            &frame_id,
+            direct_confirm_obs,
+            &confirm_task,
+            frame_size,
+            format!("recruit_started: single slot confirmed ({confirm_summary})"),
+            None,
+            confirm_candidates,
+        ) {
+            return *out;
+        }
+        return recruit_completed_outcome(sink, "recruit_started");
+    }
     let start_task = match resolver.resolve("StartRecruit") {
         Ok(t) => t,
         Err(e) => {
@@ -4254,7 +4311,6 @@ fn run_recruit_start_body(
             detail,
         );
     }
-    let frame_size = (frame.width as i32, frame.height as i32);
     let start_summary = summarize_obs(&start_obs);
     let start_candidates = recruit_candidates("StartRecruit", &start_obs);
     if let Err(out) = recruit_execute_action(
@@ -4272,25 +4328,6 @@ fn run_recruit_start_body(
     ) {
         return *out;
     }
-    let confirm_task = match resolver.resolve("RecruitConfirm") {
-        Ok(t) => t,
-        Err(e) => {
-            let detail = format!("node `RecruitConfirm` unavailable: {}", e);
-            let obs = recruit_unknown_obs(detail.clone());
-            return recruit_error_outcome(
-                ctx,
-                sink,
-                chain,
-                "RecruitConfirm",
-                "",
-                obs,
-                "resource_incomplete",
-                detail,
-                MaaCode::ResourceError,
-                "resource_incomplete",
-            );
-        }
-    };
     let confirm_started = Instant::now();
     loop {
         if let Some(reason) = check_boundary_and_cancel(ctx) {

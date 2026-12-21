@@ -147,6 +147,7 @@ fn catalog() -> Value {
     let recruit_start = maa_types::task::task_policy_metadata("RecruitStart").unwrap();
     let mall_inspect = maa_types::task::task_policy_metadata("MallInspect").unwrap();
     let mall_buy = maa_types::task::task_policy_metadata("MallBuyCredit").unwrap();
+    let infrast_inspect = maa_types::task::task_policy_metadata("InfrastInspect").unwrap();
     json!([
         {
             "type": "StartUp",
@@ -282,6 +283,20 @@ fn catalog() -> Value {
                 "additionalProperties": false,
                 "description": "M2 MallBuyCredit slice accepts an empty params object"
             },
+        },
+        {
+            "type": "InfrastInspect",
+            "display_name": "基建概览识别 / InfrastInspect（只读识别房间与状态，零换班零点击）",
+            "implemented": true,
+            "policy_capability": infrast_inspect.capability,
+            "consuming": infrast_inspect.consuming,
+            "irreversible": infrast_inspect.irreversible,
+            "params_schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+                "description": "M2 InfrastInspect slice accepts an empty params object"
+            },
         }
     ])
 }
@@ -308,7 +323,7 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name": "core.connect", "introduced": "M1-A2", "description": "连接设备（ADB 或测试注入 Mock）；参数 {adb_path?, address?|serial?, touch_mode?, minitouch_root?}"},
         {"name": "core.disconnect", "introduced": "M1-A2", "description": "断开设备（运行中先 stop 再断开），回到 idle"},
         {"name": "core.screenshot", "introduced": "M1-A2", "description": "抓取一帧并落盘，返回 FrameInfo（frame_id/width/height/path/metadata_path）"},
-        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（M2 切片：StartUp / Award / MailInspect / MailClaim / FightInspect / FightStart / RecruitInspect / RecruitStart / MallInspect / MallBuyCredit；拒绝 start_game_enabled=true、账号切换、Mission→请用 Award；通用 Fight / 通用 Recruit / 通用 Mall 仍 unsupported）"},
+        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（M2 切片：StartUp / Award / MailInspect / MailClaim / FightInspect / FightStart / RecruitInspect / RecruitStart / MallInspect / MallBuyCredit / InfrastInspect；拒绝 start_game_enabled=true、账号切换、Mission→请用 Award；通用 Fight / 通用 Recruit / 通用 Mall / 通用 Infrast 仍 unsupported）"},
         {"name": "task.update", "introduced": "M1-A2", "description": "更新 pending 任务参数 {task_id, params}"},
         {"name": "task.remove", "introduced": "M1-A2", "description": "移除 pending 任务 {task_id}"},
         {"name": "task.list", "introduced": "M1-A2", "description": "查看任务队列"},

@@ -11,7 +11,7 @@
 | M0 | 工程骨架 + 资源 / 识别底座 | 已关闭（[`acceptance/m0-report.md`](acceptance/m0-report.md)） |
 | M1-A | 核心引擎 + `StartUp` 真机闭环 | 已关闭（[`acceptance/m1-a-report.md`](acceptance/m1-a-report.md)） |
 | M1-B | 最小 GUI 真机验证 | 已关闭（[`acceptance/m1-b-report.md`](acceptance/m1-b-report.md)） |
-| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award` 已 PASS（[`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md)），`Mail` 无红点早退已 PASS（[`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)），`FightInspect` / `FightStart` 单关单次最小切片已真机 PASS（[`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)），`RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)），`MallInspect` / `MallBuyCredit` 信用商店最小切片已真机 PASS（[`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)）；通用 `Fight` / 通用 `Recruit` / 通用 `Mall` 完整闭包及其余日常任务未开始 |
+| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award` 已 PASS（[`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md)），`Mail` 无红点早退已 PASS（[`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)），`FightInspect` / `FightStart` 单关单次最小切片已真机 PASS（[`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)），`RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)），`MallInspect` / `MallBuyCredit` 信用商店最小切片已真机 PASS（[`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)），`InfrastInspect` 基建概览只读切片已真机 PASS（[`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)）；通用 `Fight` / 通用 `Recruit` / 通用 `Mall` / 通用 `Infrast`（含 `InfrastShift`）完整闭包及其余日常任务未开始 |
 | P0-SEC | 写一致性与安全边界 | 已完成（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)） |
 | P1 | MCP 网关 + Policy | 主体已完成；loopback HTTP/SSE 与部分真机项未做 |
 | P2 | 工程化 / 可复现构建 / 合规 | 主体已完成；vendor trace 回放的 OCR 黄金样例、macOS、打包未做 |
@@ -36,10 +36,11 @@
 
 ### 1.3 `Infrast`（基建）
 
-- **目标**：换班。
-- **前置条件**：基建布局与干员卡片识别；上游 `custom_infrast` 明确不支持，只做默认布局方案。
-- **验收**：真机完成一次换班；排班文件解析失败时显式 `unsupported`。
-- **风险**：干员名 OCR 依赖字体渲染一致性，可能需要固化黄金样例。
+- **已完成**：`InfrastInspect`（`infrast:inspect`）**基建概览只读切片**已真机 PASS（[`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)）：只读匹配 `InfrastEnteredFlag` 并识别 `dorm` / `office` / `reception` / `processing` 等房间模板，零点击/零换班、`infrast:inspect` 单次预算计数；危险弹窗与未知页面 fail-closed。
+- **剩余目标**：`InfrastShift`（`infrast:shift`）与上游通用 `Infrast` 仍**未实现**（`task.append` 显式 `unsupported_capability` / `task:consuming`）；`custom_infrast` 明确不支持；制造站/贸易站/发电站纯色多目标识别、干员与状态识别、单房间/多房间换班、`InfrastNotification`/`InfrastReward` 一键收获链均未实现。
+- **前置条件**：真机固化房间入口与干员列表筛选/选择/确认稳定节点集，确认无费/无误撤换班路径；`RGBCount` 多目标或等价识别评估；`custom_infrast` 排班文件解析失败时显式 `unsupported`。
+- **验收**：`InfrastInspect` 真机 PASS 已由 `acceptance/m2-infrast-slice.md` 记录；`InfrastShift` 需在节点稳定且无风险时另行实现，默认 Ask、单次授权并在结束后立即 `policy.revoke`；后续换班真机需覆盖确认无异常干员撤换与资源变动。
+- **风险**：干员名 OCR 依赖字体渲染一致性，可能需要固化黄金样例；误触换班/收获链会影响基建产出与心情，必须保持零点击 fail-closed。
 
 ### 1.4 `Mall`（信用商店）
 

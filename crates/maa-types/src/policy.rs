@@ -214,6 +214,7 @@ pub fn is_hard_redline_request(request: &PolicyRequest) -> bool {
                     | "RecruitStart"
                     | "MallInspect"
                     | "MallBuyCredit"
+                    | "InfrastInspect"
             )
     }) {
         return true;
@@ -332,6 +333,7 @@ pub const CAPABILITIES: &[&str] = &[
     "recruit:start",
     "mall:inspect",
     "mall:buy_credit",
+    "infrast:inspect",
     "task:start",
     "task:pause",
     "task:resume",

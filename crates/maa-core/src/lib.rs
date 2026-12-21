@@ -283,13 +283,14 @@ impl FrameSource for RecordingSurface {
         })?;
         if matches!(
             self.task_type.as_str(),
-            "FightInspect" | "RecruitInspect" | "MallInspect"
+            "FightInspect" | "RecruitInspect" | "MallInspect" | "InfrastInspect"
         ) {
             // Read-only inspect tasks are still bounded by a per-run builtin budget.
             // Count exactly one unit per capture for the matching inspect capability.
             let capability = match self.task_type.as_str() {
                 "RecruitInspect" => "recruit:inspect",
                 "MallInspect" => "mall:inspect",
+                "InfrastInspect" => "infrast:inspect",
                 _ => "fight:inspect",
             };
             self.policy.enforce(&PolicyRequest {
@@ -1872,7 +1873,8 @@ impl CoreService {
         })?;
         match task_type {
             "Award" | "MailInspect" | "MailClaim" | "FightInspect" | "FightStart"
-            | "RecruitInspect" | "RecruitStart" | "MallInspect" | "MallBuyCredit" => {
+            | "RecruitInspect" | "RecruitStart" | "MallInspect" | "MallBuyCredit"
+            | "InfrastInspect" => {
                 if !obj.is_empty() {
                     return Err(MaaError::new(
                         MaaCode::InvalidParams,
@@ -1903,7 +1905,7 @@ impl CoreService {
             _ => {
                 return Err(MaaError::new(
                     MaaCode::InvalidParams,
-                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart, RecruitInspect, RecruitStart, MallInspect, MallBuyCredit)"),
+                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart, RecruitInspect, RecruitStart, MallInspect, MallBuyCredit, InfrastInspect)"),
                 )
                 .context(json!({"reason_code": "unsupported_capability", "task_type": task_type})));
             }
@@ -2484,6 +2486,7 @@ impl CoreService {
             "RecruitStart" => maa_task::run_recruit_start(&ctx, &mut on_trace),
             "MallInspect" => maa_task::run_mall_inspect(&ctx, &mut on_trace),
             "MallBuyCredit" => maa_task::run_mall_buy_credit(&ctx, &mut on_trace),
+            "InfrastInspect" => maa_task::run_infrast_inspect(&ctx, &mut on_trace),
             _ => maa_task::run_startup(&ctx, &mut on_trace),
         };
         surface.clear_cancel();

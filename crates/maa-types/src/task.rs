@@ -82,6 +82,12 @@ pub const TASK_POLICY_METADATA: &[TaskPolicyMetadata] = &[
         consuming: true,
         irreversible: true,
     },
+    TaskPolicyMetadata {
+        task_type: "InfrastInspect",
+        capability: "infrast:inspect",
+        consuming: false,
+        irreversible: false,
+    },
 ];
 
 pub fn task_policy_metadata(task_type: &str) -> Option<&'static TaskPolicyMetadata> {

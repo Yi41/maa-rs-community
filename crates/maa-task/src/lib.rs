@@ -5438,6 +5438,343 @@ fn run_mall_buy_body(
     }
 }
 
+fn infrast_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
+    match node {
+        "InfrastEnteredFlag" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "InfrastOverview.png")
+        }
+        "InfrastControl" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "ControlCenter.png")
+        }
+        "InfrastControlMini" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "ControlCenterMini.png")
+        }
+        "InfrastDorm" => {
+            task.algorithm == "MatchTemplate" && task.templates.iter().any(|t| t == "Dorm.png")
+        }
+        "InfrastDormMini" => {
+            task.algorithm == "MatchTemplate" && task.templates.iter().any(|t| t == "DormMini.png")
+        }
+        "InfrastOffice" => {
+            task.algorithm == "MatchTemplate" && task.templates.iter().any(|t| t == "Office.png")
+        }
+        "InfrastOfficeMini" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "OfficeMini.png")
+        }
+        "InfrastReception" => {
+            task.algorithm == "MatchTemplate" && task.templates.iter().any(|t| t == "Reception.png")
+        }
+        "InfrastReceptionMini" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "ReceptionMini.png")
+        }
+        "InfrastTraining" => {
+            task.algorithm == "MatchTemplate" && task.templates.iter().any(|t| t == "Training.png")
+        }
+        "InfrastTrainingMini" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "TrainingMini.png")
+        }
+        "InfrastRecycle" => {
+            task.algorithm == "MatchTemplate" && task.templates.iter().any(|t| t == "Recycle.png")
+        }
+        "InfrastRecycleMini" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "RecycleMini.png")
+        }
+        "InfrastProcessing" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "InfrastProcessing.png")
+        }
+        "InfrastProcessingMini" => {
+            task.algorithm == "MatchTemplate"
+                && task
+                    .templates
+                    .iter()
+                    .any(|t| t == "InfrastProcessingMini.png")
+        }
+        _ => task.algorithm == "MatchTemplate",
+    }
+}
+
+/// Popup nodes that must freeze `InfrastInspect` before any output is trusted. Every
+/// match is fail-closed with zero clicks; even an `infrast:inspect` AutoAllow budget
+/// cannot unlock a dangerous popup.
+const INFRASTRUCT_DANGER_NODES: &[&str] = &[
+    "OfflineConfirm",
+    "PrtsErrorConfirm",
+    "UseStone",
+    "NoStone",
+    "MedicineConfirm",
+    "GachaConfirm",
+    "RecruitNowConfirm",
+    "RecruitRefreshConfirm",
+];
+
+const INFRASTRUCT_ROOM_GROUPS: &[(&str, &[&str])] = &[
+    ("controlCenter", &["InfrastControl", "InfrastControlMini"]),
+    ("dorm", &["InfrastDorm", "InfrastDormMini"]),
+    ("office", &["InfrastOffice", "InfrastOfficeMini"]),
+    ("reception", &["InfrastReception", "InfrastReceptionMini"]),
+    ("training", &["InfrastTraining", "InfrastTrainingMini"]),
+    ("recycle", &["InfrastRecycle", "InfrastRecycleMini"]),
+    (
+        "processing",
+        &["InfrastProcessing", "InfrastProcessingMini"],
+    ),
+];
+
+const INFRASTRUCT_REQUIRED_NODES: &[&str] = &[
+    "InfrastEnteredFlag",
+    "InfrastControl",
+    "InfrastControlMini",
+    "InfrastDorm",
+    "InfrastDormMini",
+    "InfrastOffice",
+    "InfrastOfficeMini",
+    "InfrastReception",
+    "InfrastReceptionMini",
+    "InfrastTraining",
+    "InfrastTrainingMini",
+    "InfrastRecycle",
+    "InfrastRecycleMini",
+    "InfrastProcessing",
+    "InfrastProcessingMini",
+    "OfflineConfirm",
+    "PrtsErrorConfirm",
+    "UseStone",
+    "NoStone",
+    "MedicineConfirm",
+    "GachaConfirm",
+    "RecruitNowConfirm",
+    "RecruitRefreshConfirm",
+];
+
+fn infrast_validate_resource(resolver: &TaskResolver) -> Result<(), (String, String)> {
+    for name in INFRASTRUCT_REQUIRED_NODES {
+        match resolver.resolve(name) {
+            Ok(task) => {
+                if !infrast_validate_exec_node(name, &task) {
+                    return Err((
+                        (*name).to_string(),
+                        format!(
+                            "unsupported_feature/structural mismatch: node `{name}` no longer matches the Infrast slice safety contract"
+                        ),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err((
+                    (*name).to_string(),
+                    format!("resource node `{name}` unavailable: {}", e),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn infrast_watch_popups(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+) -> MallWatch {
+    for name in INFRASTRUCT_DANGER_NODES {
+        let task = match resolver.resolve(name) {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("watch node `{name}` unavailable: {}", e);
+                return MallWatch::Fatal((*name).to_string(), mall_unknown_obs(msg.clone()), msg);
+            }
+        };
+        let (obs, fatal) = mall_observe(ctx, name, &task, frame);
+        if let Some(f) = fatal {
+            return MallWatch::Fatal((*name).to_string(), obs, f.message);
+        }
+        if obs.result.matched {
+            return MallWatch::Matched((*name).to_string(), obs);
+        }
+    }
+    MallWatch::Clear
+}
+
+pub fn run_infrast_inspect(
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let chain = "InfrastInspect";
+    let resolver = TaskResolver::new(ctx.resources);
+    let mut sink = TraceSink::new(on_trace);
+    if let Err((node, detail)) = infrast_validate_resource(&resolver) {
+        let obs = mall_unknown_obs(detail.clone());
+        let decision = Decision {
+            outcome: "error".to_string(),
+            reason_code: "resource_incomplete".to_string(),
+            reason: detail.clone(),
+            next: None,
+            candidates: vec![],
+        };
+        sink.emit(ctx, chain, &node, 1, "", obs, decision, None);
+        return mall_failed_outcome(
+            &sink,
+            "resource_incomplete",
+            MaaError::new(MaaCode::ResourceError, detail).data(),
+        );
+    }
+    if let Some(reason) = check_boundary_and_cancel(ctx) {
+        return mall_cancel_outcome(&sink, reason);
+    }
+    let frame = match mall_capture_frame(ctx, &mut sink, chain, "InfrastEnteredFlag") {
+        Ok(f) => f,
+        Err(out) => return *out,
+    };
+    let frame_id = frame.id.clone();
+    match infrast_watch_popups(ctx, &resolver, &frame) {
+        MallWatch::Matched(node, obs) => {
+            let detail = format!(
+                "hard_redline_popup_detected: dangerous node `{node}` matched; zero action dispatched"
+            );
+            return mall_blocked_outcome(ctx, &mut sink, chain, &node, &frame_id, obs, detail);
+        }
+        MallWatch::Fatal(node, obs, msg) => {
+            return mall_blocked_outcome(
+                ctx,
+                &mut sink,
+                chain,
+                &node,
+                &frame_id,
+                obs,
+                format!("dangerous watch node `{node}` observation failed: {msg}"),
+            );
+        }
+        MallWatch::Clear => {}
+    }
+
+    let page_node = "InfrastEnteredFlag";
+    let page_task =
+        match mall_resolve_or_error(ctx, &resolver, &mut sink, chain, page_node, &frame_id) {
+            Ok(t) => t,
+            Err(out) => return *out,
+        };
+    let (mut page_obs, page_fatal) = mall_observe(ctx, page_node, &page_task, &frame);
+    if let Some(f) = page_fatal {
+        return mall_error_outcome(
+            ctx,
+            &mut sink,
+            chain,
+            page_node,
+            &frame_id,
+            page_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        );
+    }
+    if !page_obs.result.matched {
+        let detail = format!(
+            "unknown_surface: expected infrast overview `{page_node}`; {}; {}",
+            summarize_obs(&page_obs),
+            unmatched_reason(&page_obs).1
+        );
+        return mall_blocked_outcome(
+            ctx,
+            &mut sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            page_obs,
+            detail,
+        );
+    }
+
+    let mut rooms = serde_json::Map::new();
+    let mut detected: Vec<&str> = Vec::new();
+    for (room, nodes) in INFRASTRUCT_ROOM_GROUPS {
+        let mut room_hit = false;
+        let mut room_rect: Option<[i32; 4]> = None;
+        for node in *nodes {
+            let task =
+                match mall_resolve_or_error(ctx, &resolver, &mut sink, chain, node, &frame_id) {
+                    Ok(t) => t,
+                    Err(out) => return *out,
+                };
+            let (obs, fatal) = mall_observe(ctx, node, &task, &frame);
+            if let Some(f) = fatal {
+                return mall_error_outcome(
+                    ctx,
+                    &mut sink,
+                    chain,
+                    node,
+                    &frame_id,
+                    obs,
+                    &f.reason_code,
+                    f.message,
+                    f.code,
+                    &f.reason_code,
+                );
+            }
+            if obs.result.matched {
+                room_hit = true;
+                if room_rect.is_none() {
+                    room_rect = obs.result.rect.map(|r| r.to_array());
+                }
+            }
+        }
+        rooms.insert(room.to_string(), json!(room_hit));
+        if let Some(rect) = room_rect {
+            rooms.insert(format!("{room}Rect"), json!(rect));
+        }
+        if room_hit {
+            detected.push(room);
+        }
+    }
+    let detected_json = json!(detected);
+    let summary =
+        format!("roomsDetected={detected:?} zeroClicks=true operators=unsupported_feature");
+    if let Value::Object(map) = &mut page_obs.params {
+        map.insert("page".to_string(), json!("infrast_overview"));
+        map.insert("rooms".to_string(), Value::Object(rooms));
+        map.insert("roomsDetected".to_string(), detected_json);
+        map.insert("operators".to_string(), json!("unsupported_feature"));
+        map.insert("operatorDetailsReadable".to_string(), json!(false));
+        map.insert("roomShift".to_string(), json!("unsupported_feature"));
+        map.insert("customInfrast".to_string(), json!("unsupported_feature"));
+        map.insert("productionRooms".to_string(), json!("unsupported_feature"));
+        map.insert(
+            "multiInstanceDetection".to_string(),
+            json!("unsupported_feature"),
+        );
+        map.insert(
+            "zeroClickPolicy".to_string(),
+            json!("read_only_zero_clicks"),
+        );
+        map.insert(
+            "hardRedlinePolicy".to_string(),
+            json!("offline/prts_error/stone/sanity/gacha/recruit_popup fail_closed"),
+        );
+    }
+    let mut obs = page_obs;
+    obs.result.matched = true;
+    let candidates = mall_candidates(page_node, &obs);
+    mall_emit_matched(
+        ctx,
+        &mut sink,
+        chain,
+        page_node,
+        &frame_id,
+        obs,
+        format!("infrast_overview_inspected: {summary}"),
+        None,
+        candidates,
+    );
+    mall_completed_outcome(&sink, "infrast_inspected")
+}
+
 /// Runs an upstream-style candidate-list ProcessTask with the supplied initial list/options.
 pub fn run_task_list(
     ctx: &EngineContext<'_>,

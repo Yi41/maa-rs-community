@@ -1113,6 +1113,7 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
         "fight:inspect" => 64,
         "recruit:inspect" => 64,
         "mall:inspect" => 64,
+        "infrast:inspect" => 64,
         "device:connect" => 1_000,
         "task:start" => 256,
         "task:pause" | "task:resume" | "task:stop" => 10_000,
@@ -1124,7 +1125,8 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
             || request.capability == "mail:inspect"
             || request.capability == "fight:inspect"
             || request.capability == "recruit:inspect"
-            || request.capability == "mall:inspect")
+            || request.capability == "mall:inspect"
+            || request.capability == "infrast:inspect")
             && request.source == "task_engine")
     {
         request.run_id.as_deref().unwrap_or("queue")

@@ -1,6 +1,6 @@
 # M2：Mail 最小垂直切片（B1）
 
-> 状态：**离线实现与全量离线门禁 PASS；真机 MailInspect / MailClaim 尚未执行（待确认后验证）**。日期 2026-12-21。本记录只包含脱敏测试结果，不含任何凭据、截图或账号信息。
+> 状态：**离线实现与全量离线门禁 PASS；真机无红点大厅场景第 1 阶段 PASS；带红点可领邮件的单次 MailClaim / Ask 拒绝待有可领邮件时补验**。日期 2026-12-21。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
 
 ## 1. 范围与权限拆分
 
@@ -42,19 +42,27 @@ cargo test --workspace --locked --no-fail-fast           # PASS（全 workspace�
 cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15 files）
 ```
 
-## 4. 真机待验项（尚未执行）
+## 4. 真机验证：无红点大厅安全早退（PASS）
 
-本次不执行真机 MailClaim 点击；以下项目待在 1280×720 国服 ADB 真机确认：
+环境：Win11 + MuMu 12，ADB `127.0.0.1:16384`，国服 1280×720，安全主界面大厅（信封图标无红点）。隔离 daemon（state-dir `artifacts\windows-m2-mail\state`），`owner=cli` 租约，`mail:inspect=auto_allow`、`mail:claim=ask`，运行前后 `grants=0`、无任何 `policy.grant`。
 
-- 真机识别 `MailBegin` / `MailReturnToHome` / `Mail` / `ReturnButton` / `ReceiveMail` / `ReceivedAllMail` 的命中情况与误识别率（含真实上游资源模板与 OCR）。
-- `MailInspect`：空邮箱与有邮件两种状态均 `Completed`（reason `mailbox_empty`/`mail_present`），后者零领取点击。
-- `MailClaim`：默认 Ask 在未授权时拒绝且只完成导航；人工授权后仅领取一次，不重复领取。
-- 真机 `task.stop` 与 Unknown 场景的 `trace.jsonl == trace.query`、`in_flight_unknown`、failure 摘要与脱敏诊断包。
-- 真机 `maa-replay` 可读取 Unknown 记录且不合成点击。
+| 运行 | 场景与结果 |
+| --- | --- |
+| `MailInspect`（`run-1797860991545-01`） | `run_summary.status=completed`、`reason=completed`、`steps=4`；trace：`MailBegin` matched → `MailReturnToHome` matched → `Mail` unmatched（`Mail.png` 得分 0.6026 < 0.8）→ `MailWithoutAward` matched（得分 0.9536 ≥ 0.9，`next=[]`，DoNothing）。全程零点击、零 `mail:claim` 请求、零 `ReceiveMail` 点击、零越权，`dispatched_total=0`。 |
+| 未授权 `MailClaim`（`run-1797861086663-02`） | 未授予 `mail:claim`。同一无红点大厅下同样经 `MailWithoutAward` 早退为 `completed`，全程零点击、零 `input:tap`、`dispatched_total=0`、策略审计 0、零越权；因未进入邮箱，未触发领奖前 Ask 拒绝路径（符合上游 `MailWithoutAward` 无 `next` 的早退语义，判定不改其收敛行为）。 |
 
-## 5. 真机最小操作步骤（待确认后执行）
+- 两轮均核对磁盘 `trace.jsonl` 与 `trace.query`：各 4 行，`seq/node/reason_code/outcome` 逐行一致。
+- 测试用隔离 daemon 已 `control.kill_switch` + `daemon.shutdown`，无 `maad` 残留进程，无 discovery 文件，无残留 grant；`docs/acceptance/m2-mail-coverage.md` 保持未跟踪、未提交。
 
-前置：MuMu 12 / `127.0.0.1:16384` / 1280×720，游戏停在安全的主界面大厅；按 `docs/QUICKSTART.md` 启动 daemon 并连接设备、获取租约。
+### 待有可领邮件时补验
+
+- 带红点可领邮件下的真机 `MailClaim`：未授权时在领奖前被 Ask 拒绝（`permission_or_policy`、零领奖点击）；人工显式授权后仅领取一次（授权绑定当前实际 subject，`scope="once"`，结束后确认 grant 已消费或显式撤销，不留残留）。
+- 带红点时的 `Mail` / `ReturnButton` / `ReceiveMail` / `ReceivedAllMail` 真机命中与退出 reason（`mailbox_empty` / `mail_present`）。
+- 以上路径的离线与回放已由第 3 节测试覆盖；真机 `task.stop` 产生 Unknown、failure 摘要与脱敏诊断包仍为后续真机待验项。
+
+## 5. 真机最小操作步骤（带红点邮件补验时参考）
+
+前置：MuMu 12 / `127.0.0.1:16384` / 1280×720，游戏停在安全的主界面大厅；按 `docs/QUICKSTART.md` 启动隔离 daemon 并连接设备、获取租约。
 
 ```powershell
 # 1) 确认任务目录包含 MailInspect / MailClaim
@@ -65,15 +73,16 @@ cargo run -p maa-cli -- task append --type MailInspect --params "{}"
 cargo run -p maa-cli -- task start
 cargo run -p maa-cli -- trace last --limit 50
 
-# 3) 领取：先不授权运行 MailClaim，确认 Ask 拒绝（只导航、零领取点击）
+# 3) 领取：先不授权运行 MailClaim，确认 Ask 拒绝（零领取点击）
 cargo run -p maa-cli -- task append --type MailClaim --params "{}"
 cargo run -p maa-cli -- task start
 cargo run -p maa-cli -- task list
 
-# 4) 人工显式授权后（本人 CLI/GUI，非 AI 自动授予），再运行仅一次领取
-cargo run -p maa-cli -- policy grant '{"capability":"mail:claim","subject":"any","scope":"once"}'
+# 4) 人工显式授权当前实际 subject 且 scope=once（非 AI 自动授予），再运行仅一次领取
+cargo run -p maa-cli -- policy grant '{"capability":"mail:claim","subject":"<当前实际subject>","scope":"once"}'
 cargo run -p maa-cli -- task start
 cargo run -p maa-cli -- trace last --limit 50
+cargo run -p maa-cli -- policy status   # 确认 grant 已消费或显式撤销
 ```
 
 每次运行后核对 `trace.query` 与磁盘 `trace.jsonl` 按 `run_id` 逐行一致；如出现任何危险弹窗/非白名单节点应立即停止并保留脱敏诊断包。

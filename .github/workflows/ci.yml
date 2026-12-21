@@ -135,6 +135,10 @@ jobs:
       # Full-parallel cargo builds can crash rustc with 0xc0000005 on Windows (read-after-link);
       # verified locally on Win11 with -j 4. See docs/acceptance/windows-m0-checklist.md.
       CARGO_BUILD_JOBS: "4"
+      # windows-latest now ships MSVC 14.52 STL headers, which assert Clang >= 22 when parsed by
+      # libclang 20 during opencv-binding-generator. The actual C++ wrapper is built by MSVC,
+      # so allow libclang to parse newer STL headers for binding generation.
+      OPENCV_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
     steps:
       - uses: actions/checkout@v4
 

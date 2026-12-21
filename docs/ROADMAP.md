@@ -11,7 +11,7 @@
 | M0 | 工程骨架 + 资源 / 识别底座 | 已关闭（[`acceptance/m0-report.md`](acceptance/m0-report.md)） |
 | M1-A | 核心引擎 + `StartUp` 真机闭环 | 已关闭（[`acceptance/m1-a-report.md`](acceptance/m1-a-report.md)） |
 | M1-B | 最小 GUI 真机验证 | 已关闭（[`acceptance/m1-b-report.md`](acceptance/m1-b-report.md)） |
-| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award` 已 PASS（[`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md)），其余日常任务未开始 |
+| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award` 已 PASS（[`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md)），`Mail` 无红点早退已 PASS（[`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)），其余日常任务未开始 |
 | P0-SEC | 写一致性与安全边界 | 已完成（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)） |
 | P1 | MCP 网关 + Policy | 主体已完成；loopback HTTP/SSE 与部分真机项未做 |
 | P2 | 工程化 / 可复现构建 / 合规 | 主体已完成；vendor trace 回放的 OCR 黄金样例、macOS、打包未做 |
@@ -48,19 +48,17 @@
 
 ### 1.5 `Mail`（邮件）
 
-- **目标**：一键领取邮件奖励。
-- **前置条件**：邮件列表滚动与「全部领取」按钮定位。
-- **验收**：真机领取一次。
-- **备注**：`docs/acceptance/m2-mail-coverage.md` 是当前工作树中的**未跟踪草稿**，尚未纳入 `main`，勿当作既有验收结论引用。
+- **待补验**：带红点可领邮件下的真机 `MailClaim`——未授权时在领奖前被 Ask 拒绝（`permission_or_policy`、零领奖点击），以及绑定当前实际 subject、`scope="once"` 的单次领取；离线与回放已覆盖，无红点大厅早退已真机 PASS（`5a293d6`，见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)）。
+- **验收**：有可领邮件时真机补验并回写 `docs/acceptance/m2-mail-slice.md`；结束后确认 grant 已消费或显式撤销、无残留。
 
 ## 2. Runtime Surface 与跨平台
 
 ### 2.1 PC Window Surface（合入 `main`）
 
-- **现状**：仅 `feature/pc-surface-poc`（`9b7a545`）PoC；未装输入驱动；未使用 `SendInput`。
-- **前置条件**：确定输入注入方式（`SendInput` 或驱动）；窗口矩形 / DPI 缩放与 1280×720 基线的映射规则；反作弊与合规评审。
+- **现状**：仅 `feature/pc-surface-poc`（`29146e5`）PoC；登录标题帧 WGC 10–11ms，需要 PC Resource Overlay，单次前台 SendInput 稳定响应但会移动光标；仍未合入 `main`，缺已登录大厅帧，未装驱动。
+- **前置条件**：补采已登录大厅帧验证 Award 兼容度与 PC Resource Overlay；确定输入注入方式（显式前台通道或免驱动后台方案）；窗口矩形 / DPI 缩放与 1280×720 基线的映射规则；反作弊与合规评审。
 - **验收**：真机在 PC 窗口上完成 `StartUp`；`core.connect` 的 `surface` 只读字段稳定；ADR-006 增补记录。
-- **风险**：这是**合规风险最高**的一项，若评审不通过就保持不合并。
+- **风险**：这是**合规风险最高**的一项；前台 SendInput 依赖窗口焦点并移动系统光标，若评审不通过就保持不合并。
 
 ### 2.2 VideoSurface（仅预留接口）
 

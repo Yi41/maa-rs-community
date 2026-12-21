@@ -39,7 +39,9 @@
 | `StartUp` | 已实现 | **真机 PASS** | 闭包含 `StartWithSanity` 等；92 条 trace / 21 unique 节点 / `unsupported=0`；连续 3 次重置后重跑 PASS；GUI 侧 122 条 trace 磁盘与内存一致 |
 | `Award`（默认领奖） | 已实现 | **真机 PASS** | CLI 43 条 trace；GUI 勾选 / 运行 / 停止 PASS；只接受空参数 `{}`，非空参数显式 `unsupported` |
 | `Mission`（接口层任务类型） | 已映射 | **真机 PASS** | 接口层映射到 `Award` 默认领奖路径，不改上游资源 |
-| `Fight` / `Recruit` / `Mall` / `Infrast` / `Mail` | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中标为 `unsupported`；`task.append` 显式拒绝，不静默降级 |
+| `Fight` / `Recruit` / `Mall` / `Infrast` | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中标为 `unsupported`；`task.append` 显式拒绝，不静默降级 |
+| `MailInspect`（`mail:inspect`） | 已实现 | **真机 PASS**（无红点大厅） | 无红点大厅安全早退 `completed`，零点击、零 `mail:claim` 请求、`dispatched_total=0`；`trace.jsonl` 与 `trace.query` 4 行一致（`run-1797860991545-01`，`5a293d6`） |
+| `MailClaim`（`mail:claim`） | 已实现 | **真机 PASS**（无红点早退）；带红点仅 **离线 PASS**，真机待补验 | 无红点大厅早退 `completed`、零点击、零越权（`run-1797861086663-02`，`5a293d6`）；带红点可领邮件下的 Ask 拒绝与绑定 subject 单次 `scope=once` 领取尚未真机验证，见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) |
 | 肉鸽（Roguelike）/ Copilot / SSS | 未实现 | — | 上游对应语义（`copilot/`、`roguelike/`、`stronghold_protocol/`）不解析、不执行 |
 | `StartUp` 冷启动（`start_game_enabled=true`） | 未验证 | — | 需要模拟器侧启动 App 权限与冷启动路径 |
 | 切换账号 / 多账号 | 未实现 | — | — |
@@ -108,7 +110,7 @@
 | Surface 抽象（`RuntimeProvider` / `FrameSource` / `InputSink` / `Supervisor`） | 已实现（阶段 1） | **真机 PASS**（ADB） | 默认 provider 仍为 `adb`；`core.connect` 只新增可选 `provider` 与只读 `surface` 字段 |
 | ADB + MuMu 内部迁入 | 已实现 | **真机 PASS** | 行为与迁移前一致 |
 | Mock provider | 已实现 | **离线 PASS** | 云侧与测试用 |
-| PC Window Surface | PoC only | 未合入 `main` | 仅 `feature/pc-surface-poc`（`9b7a545`）；未安装输入驱动；未使用 `SendInput`；不能视为可用能力 |
+| PC Window Surface | PoC only | 未合入 `main` | 仅 `feature/pc-surface-poc`（`29146e5`）：登录标题帧 WGC 10–11ms、需要 PC Resource Overlay、单次前台 SendInput 稳定响应但会移动光标；仍未合入 `main`，缺大厅帧，未装驱动，不能视为可用能力 |
 | VideoSurface | 仅预留接口 | — | 无实现 |
 | 多分辨率归一化 | 未实现 | — | 固定 1280×720 基线 |
 

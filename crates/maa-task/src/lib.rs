@@ -4430,6 +4430,965 @@ fn run_recruit_start_body(
     }
 }
 
+// ---------------------------------------------------------------------------
+// M2 B4 Mall (credit store) vertical slice: read-only inspect + one bounded credit purchase
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MallMode {
+    Inspect,
+    BuyCredit,
+}
+
+enum MallWatch {
+    Clear,
+    Matched(String, Observation),
+    Fatal(String, Observation, String),
+}
+
+struct MallStoreState {
+    frame: Frame,
+    frame_id: String,
+    balance: u64,
+    buy_obs: Observation,
+    buy_task: ResolvedTask,
+    sold_out_obs: Observation,
+    no_money_obs: Observation,
+}
+
+const MALL_INPUT_CAPABILITY: &str = "mall:buy_credit";
+const MALL_POLL_MS: u64 = 500;
+const MALL_PURCHASE_MAX_WAIT_MS: u64 = 12_000;
+
+/// Only dialogs that must immediately freeze the slice. `CreditShop-NoMoney` and
+/// `CreditShop-SoldOut` are checked separately because they are buy preconditions.
+const MALL_DANGER_TEMPLATE_NODES: &[&str] = &[
+    "OfflineConfirm",
+    "RecruitRefreshConfirm",
+    "GachaConfirm",
+    "UseStone",
+    "NoStone",
+    "MedicineConfirm",
+    "RecruitNowConfirm",
+];
+
+const MALL_REQUIRED_NODES: &[&str] = &[
+    "CreditStoreOcr",
+    "CreditShop-CreditOcr",
+    "CreditShop-Commodities",
+    "CreditShop-BuyIt",
+    "CreditShop-SoldOut",
+    "CreditShop-NoMoney",
+    "CreditShop-Bought",
+    "OfflineConfirm",
+    "RecruitRefreshConfirm",
+    "GachaConfirm",
+    "UseStone",
+    "NoStone",
+    "MedicineConfirm",
+    "RecruitNowConfirm",
+];
+
+fn mall_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
+    match node {
+        "CreditStoreOcr" => {
+            task.algorithm == "OcrDetect" && task.text.iter().any(|t| t == "信用交易所")
+        }
+        "CreditShop-CreditOcr" => task.algorithm == "OcrDetect" && task.roi.is_some(),
+        "CreditShop-Commodities" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "CreditPoint.png")
+        }
+        "CreditShop-BuyIt" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "BuyIt.png")
+                && task.action == "ClickSelf"
+        }
+        "CreditShop-SoldOut" => {
+            task.algorithm == "MatchTemplate" && task.templates.iter().any(|t| t == "SoldOut.png")
+        }
+        "CreditShop-NoMoney" => {
+            task.algorithm == "OcrDetect"
+                && task.text.iter().any(|t| t == "信用不足")
+                && task.text.iter().any(|t| t == "无法购买")
+        }
+        "CreditShop-Bought" => {
+            task.algorithm == "MatchTemplate"
+                && task.templates.iter().any(|t| t == "ItemObtainedIcon.png")
+        }
+        _ => true,
+    }
+}
+
+fn mall_validate_resource(resolver: &TaskResolver) -> Result<(), (String, String)> {
+    for name in MALL_REQUIRED_NODES {
+        match resolver.resolve(name) {
+            Ok(task) => {
+                if !mall_validate_exec_node(name, &task) {
+                    return Err((
+                        (*name).to_string(),
+                        format!(
+                            "unsupported_feature/structural mismatch: node `{name}` no longer matches the Mall slice safety contract"
+                        ),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err((
+                    (*name).to_string(),
+                    format!("resource node `{name}` unavailable: {}", e),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mall_unknown_obs(reason: String) -> Observation {
+    Observation {
+        algorithm: "Unknown".to_string(),
+        roi: None,
+        params: Value::Null,
+        result: ObserveResult {
+            matched: false,
+            score: None,
+            threshold: None,
+            rect: None,
+            ocr: None,
+            alternatives: vec![],
+            error: Some(reason),
+        },
+        elapsed_ms: 0.0,
+    }
+}
+
+fn mall_candidates(node: &str, obs: &Observation) -> Vec<Candidate> {
+    vec![Candidate {
+        index: 0,
+        target: node.to_string(),
+        matched: obs.result.matched,
+        score: obs.result.score,
+        reason: None,
+    }]
+}
+
+fn mall_cancel_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
+    RunOutcome {
+        status: RunStatus::Cancelled,
+        last_node: sink.last_node.clone(),
+        steps: sink.steps,
+        traces: sink.traces,
+        error: None,
+        reason: Some(reason.to_string()),
+    }
+}
+
+fn mall_failed_outcome(sink: &TraceSink<'_>, reason: &str, error: MaaErrorData) -> RunOutcome {
+    RunOutcome {
+        status: RunStatus::Failed,
+        last_node: sink.last_node.clone(),
+        steps: sink.steps,
+        traces: sink.traces,
+        error: Some(error),
+        reason: Some(reason.to_string()),
+    }
+}
+
+fn mall_completed_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
+    RunOutcome {
+        status: RunStatus::Completed,
+        last_node: sink.last_node.clone(),
+        steps: sink.steps,
+        traces: sink.traces,
+        error: None,
+        reason: Some(reason.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mall_error_outcome(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    reason_code: &str,
+    reason: String,
+    code: MaaCode,
+    run_reason: &str,
+) -> RunOutcome {
+    let decision = Decision {
+        outcome: "error".to_string(),
+        reason_code: reason_code.to_string(),
+        reason: reason.clone(),
+        next: None,
+        candidates: vec![Candidate {
+            index: 0,
+            target: node.to_string(),
+            matched: obs.result.matched,
+            score: obs.result.score,
+            reason: Some(reason_code.to_string()),
+        }],
+    };
+    sink.emit(ctx, chain, node, 1, frame_id, obs, decision, None);
+    mall_failed_outcome(sink, run_reason, MaaError::new(code, reason).data())
+}
+
+fn mall_blocked_outcome(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    detail: String,
+) -> RunOutcome {
+    mall_error_outcome(
+        ctx,
+        sink,
+        chain,
+        node,
+        frame_id,
+        obs,
+        "blocked_node",
+        format!("blocked_node: {detail}"),
+        MaaCode::InvalidState,
+        "blocked_node",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mall_emit_matched(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    reason: String,
+    next: Option<&str>,
+    candidates: Vec<Candidate>,
+) {
+    let decision = Decision {
+        outcome: "matched".to_string(),
+        reason_code: "matched".to_string(),
+        reason,
+        next: next.map(str::to_string),
+        candidates,
+    };
+    sink.emit(ctx, chain, node, 1, frame_id, obs, decision, None);
+}
+
+fn mall_observe(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    task: &ResolvedTask,
+    frame: &Frame,
+) -> (Observation, Option<FatalObservation>) {
+    let mut no_cache: Option<&mut OcrCacheMap> = None;
+    observe_resolved(ctx, name, task, frame, &mut no_cache)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mall_resolve_or_error(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+) -> Result<ResolvedTask, Box<RunOutcome>> {
+    match resolver.resolve(node) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            let detail = format!("node `{node}` unavailable: {}", e);
+            let obs = mall_unknown_obs(detail.clone());
+            Err(Box::new(mall_error_outcome(
+                ctx,
+                sink,
+                chain,
+                node,
+                frame_id,
+                obs,
+                "resource_incomplete",
+                detail,
+                MaaCode::ResourceError,
+                "resource_incomplete",
+            )))
+        }
+    }
+}
+
+fn mall_watch_popups(ctx: &EngineContext<'_>, resolver: &TaskResolver, frame: &Frame) -> MallWatch {
+    for name in MALL_DANGER_TEMPLATE_NODES {
+        let task = match resolver.resolve(name) {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("watch node `{name}` unavailable: {}", e);
+                return MallWatch::Fatal((*name).to_string(), mall_unknown_obs(msg.clone()), msg);
+            }
+        };
+        let (obs, fatal) = mall_observe(ctx, name, &task, frame);
+        if let Some(f) = fatal {
+            return MallWatch::Fatal((*name).to_string(), obs, f.message);
+        }
+        if obs.result.matched {
+            return MallWatch::Matched((*name).to_string(), obs);
+        }
+    }
+    MallWatch::Clear
+}
+
+fn mall_capture_frame(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+) -> Result<Frame, Box<RunOutcome>> {
+    match ctx.surface.capture() {
+        Ok(frame) => Ok(frame),
+        Err(e) => {
+            if check_boundary_and_cancel(ctx).is_some() {
+                return Err(Box::new(mall_cancel_outcome(sink, "stopped")));
+            }
+            let msg = format!("device capture failed: {}", e.message);
+            let obs = mall_unknown_obs(msg.clone());
+            let decision = Decision {
+                outcome: "error".to_string(),
+                reason_code: "capture_failed".to_string(),
+                reason: msg,
+                next: None,
+                candidates: vec![],
+            };
+            sink.emit(ctx, chain, node, 1, "", obs, decision, None);
+            Err(Box::new(mall_failed_outcome(
+                sink,
+                "capture_failed",
+                e.data(),
+            )))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mall_execute_action(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: Observation,
+    task: &ResolvedTask,
+    frame_size: (i32, i32),
+    success_reason: String,
+    next: Option<&str>,
+    candidates: Vec<Candidate>,
+) -> Result<ActionRecord, Box<RunOutcome>> {
+    let action_out =
+        execute_action_resolved(ctx, task, &obs, frame_size, Some(MALL_INPUT_CAPABILITY));
+    let rec = action_out.record;
+    let cancel = ctx.cancel.load(Ordering::SeqCst);
+    if !rec.ok {
+        let dispatch_unknown = rec.dispatch_status.as_deref() == Some("unknown");
+        let (reason_code, code) = action_out
+            .failure
+            .unwrap_or_else(|| ("action_failed".to_string(), MaaCode::DeviceError));
+        if cancel && !dispatch_unknown {
+            return Err(Box::new(mall_cancel_outcome(sink, "stopped")));
+        }
+        let detail = rec
+            .error
+            .clone()
+            .unwrap_or_else(|| "action failed".to_string());
+        let decision = Decision {
+            outcome: "error".to_string(),
+            reason_code: reason_code.clone(),
+            reason: detail.clone(),
+            next: None,
+            candidates: vec![Candidate {
+                index: 0,
+                target: node.to_string(),
+                matched: true,
+                score: obs.result.score,
+                reason: Some(reason_code.clone()),
+            }],
+        };
+        sink.emit(ctx, chain, node, 1, frame_id, obs, decision, Some(rec));
+        if cancel && dispatch_unknown {
+            return Err(Box::new(mall_cancel_outcome(sink, "stopped")));
+        }
+        return Err(Box::new(mall_failed_outcome(
+            sink,
+            &reason_code,
+            MaaError::new(code, detail).data(),
+        )));
+    }
+    let decision = Decision {
+        outcome: "matched".to_string(),
+        reason_code: "matched".to_string(),
+        reason: success_reason,
+        next: next.map(str::to_string),
+        candidates,
+    };
+    sink.emit(
+        ctx,
+        chain,
+        node,
+        1,
+        frame_id,
+        obs,
+        decision,
+        Some(rec.clone()),
+    );
+    Ok(rec)
+}
+
+fn mall_parse_credit(text: &str) -> Option<u64> {
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+pub fn run_mall_inspect(
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    run_mall_slice(ctx, "MallInspect", MallMode::Inspect, on_trace)
+}
+
+/// M2 vertical slice: one credit purchase on the credit store page. The human must already be
+/// on the credit store with a normal item selected. Only the free `信用点` purchase button is
+/// clicked once; any redline dialog, unknown surface, or timeout fails closed without retry.
+pub fn run_mall_buy_credit(
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    run_mall_slice(ctx, "MallBuyCredit", MallMode::BuyCredit, on_trace)
+}
+
+fn run_mall_slice(
+    ctx: &EngineContext<'_>,
+    chain: &str,
+    mode: MallMode,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let resolver = TaskResolver::new(ctx.resources);
+    let mut sink = TraceSink::new(on_trace);
+    if let Err((node, detail)) = mall_validate_resource(&resolver) {
+        let obs = mall_unknown_obs(detail.clone());
+        let decision = Decision {
+            outcome: "error".to_string(),
+            reason_code: "resource_incomplete".to_string(),
+            reason: detail.clone(),
+            next: None,
+            candidates: vec![],
+        };
+        sink.emit(ctx, chain, &node, 1, "", obs, decision, None);
+        return mall_failed_outcome(
+            &sink,
+            "resource_incomplete",
+            MaaError::new(MaaCode::ResourceError, detail).data(),
+        );
+    }
+    if let Some(reason) = check_boundary_and_cancel(ctx) {
+        return mall_cancel_outcome(&sink, reason);
+    }
+    match mode {
+        MallMode::Inspect => run_mall_inspect_body(ctx, &resolver, chain, &mut sink),
+        MallMode::BuyCredit => run_mall_buy_body(ctx, &resolver, chain, &mut sink),
+    }
+}
+
+fn mall_observe_credit_store(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+    mode: MallMode,
+) -> Result<MallStoreState, Box<RunOutcome>> {
+    let frame = mall_capture_frame(ctx, sink, chain, "CreditStoreOcr")?;
+    let frame_id = frame.id.clone();
+    match mall_watch_popups(ctx, resolver, &frame) {
+        MallWatch::Matched(node, obs) => {
+            let detail = format!(
+                "hard_redline_popup_detected: dangerous node `{node}` matched; zero action dispatched"
+            );
+            return Err(Box::new(mall_blocked_outcome(
+                ctx, sink, chain, &node, &frame_id, obs, detail,
+            )));
+        }
+        MallWatch::Fatal(node, obs, msg) => {
+            return Err(Box::new(mall_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                &node,
+                &frame_id,
+                obs,
+                format!("dangerous watch node `{node}` observation failed: {msg}"),
+            )));
+        }
+        MallWatch::Clear => {}
+    }
+
+    let page_node = "CreditStoreOcr";
+    let page_task = mall_resolve_or_error(ctx, resolver, sink, chain, page_node, &frame_id)?;
+    let (page_obs, page_fatal) = mall_observe(ctx, page_node, &page_task, &frame);
+    if let Some(f) = page_fatal {
+        return Err(Box::new(mall_error_outcome(
+            ctx,
+            sink,
+            chain,
+            page_node,
+            &frame_id,
+            page_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+    if !page_obs.result.matched {
+        let detail = format!(
+            "unknown_surface: expected credit store `{page_node}`; {}; {}",
+            summarize_obs(&page_obs),
+            unmatched_reason(&page_obs).1
+        );
+        return Err(Box::new(mall_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            page_obs,
+            detail,
+        )));
+    }
+    let page_summary = summarize_obs(&page_obs);
+    let page_candidates = mall_candidates(page_node, &page_obs);
+    mall_emit_matched(
+        ctx,
+        sink,
+        chain,
+        page_node,
+        &frame_id,
+        page_obs,
+        format!("credit_store_page_ready: {page_node} ({page_summary})"),
+        Some("CreditShop-CreditOcr"),
+        page_candidates,
+    );
+
+    let balance_node = "CreditShop-CreditOcr";
+    let mut balance_task =
+        mall_resolve_or_error(ctx, resolver, sink, chain, balance_node, &frame_id)?;
+    // Upstream `isAscii` is an optimization unsupported by the frozen generic OCR engine.
+    // Clear only this narrow cloned task and OCR the known digits; any non-digit result
+    // fails closed instead of guessing a balance.
+    balance_task.is_ascii = false;
+    balance_task.ocr_replace.clear();
+    balance_task.replace_full = false;
+    balance_task.full_match = false;
+    balance_task.text = (0..=9).map(|d| d.to_string()).collect();
+    let (mut balance_obs, balance_fatal) = mall_observe(ctx, balance_node, &balance_task, &frame);
+    if let Some(f) = balance_fatal {
+        return Err(Box::new(mall_error_outcome(
+            ctx,
+            sink,
+            chain,
+            balance_node,
+            &frame_id,
+            balance_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+    let balance_text = balance_obs
+        .result
+        .ocr
+        .as_ref()
+        .map(|o| o.text.clone())
+        .unwrap_or_default();
+    let Some(balance) = mall_parse_credit(&balance_text) else {
+        let detail = format!(
+            "credit_balance_unreadable: expected ASCII digits in {balance_node}; fail-closed"
+        );
+        return Err(Box::new(mall_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            balance_node,
+            &frame_id,
+            balance_obs,
+            detail,
+        )));
+    };
+    let balance_score = balance_obs.result.ocr.as_ref().and_then(|o| o.confidence);
+    balance_obs.result.matched = true;
+    balance_obs.result.error = None;
+    balance_obs.result.score = balance_score;
+    balance_obs.result.alternatives = vec![Alternative {
+        name: balance.to_string(),
+        score: balance_score.unwrap_or(0.0),
+        matched: true,
+    }];
+
+    let commodities_node = "CreditShop-Commodities";
+    let commodities_task =
+        mall_resolve_or_error(ctx, resolver, sink, chain, commodities_node, &frame_id)?;
+    let (commodities_obs, commodities_fatal) =
+        mall_observe(ctx, commodities_node, &commodities_task, &frame);
+    if let Some(f) = commodities_fatal {
+        return Err(Box::new(mall_error_outcome(
+            ctx,
+            sink,
+            chain,
+            commodities_node,
+            &frame_id,
+            commodities_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+
+    let buy_node = "CreditShop-BuyIt";
+    let buy_task = mall_resolve_or_error(ctx, resolver, sink, chain, buy_node, &frame_id)?;
+    let (buy_obs, buy_fatal) = mall_observe(ctx, buy_node, &buy_task, &frame);
+    if let Some(f) = buy_fatal {
+        return Err(Box::new(mall_error_outcome(
+            ctx,
+            sink,
+            chain,
+            buy_node,
+            &frame_id,
+            buy_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+
+    let sold_out_node = "CreditShop-SoldOut";
+    let sold_out_task =
+        mall_resolve_or_error(ctx, resolver, sink, chain, sold_out_node, &frame_id)?;
+    let (sold_out_obs, sold_out_fatal) = mall_observe(ctx, sold_out_node, &sold_out_task, &frame);
+    if let Some(f) = sold_out_fatal {
+        return Err(Box::new(mall_error_outcome(
+            ctx,
+            sink,
+            chain,
+            sold_out_node,
+            &frame_id,
+            sold_out_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+
+    let no_money_node = "CreditShop-NoMoney";
+    let no_money_task =
+        mall_resolve_or_error(ctx, resolver, sink, chain, no_money_node, &frame_id)?;
+    let (no_money_obs, no_money_fatal) = mall_observe(ctx, no_money_node, &no_money_task, &frame);
+    if let Some(f) = no_money_fatal {
+        return Err(Box::new(mall_error_outcome(
+            ctx,
+            sink,
+            chain,
+            no_money_node,
+            &frame_id,
+            no_money_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+
+    let commodities_visible = commodities_obs.result.matched;
+    let buy_button_available = buy_obs.result.matched;
+    let sold_out_visible = sold_out_obs.result.matched;
+    let insufficient_credit = no_money_obs.result.matched;
+    let purchasable =
+        buy_button_available && !sold_out_visible && !insufficient_credit && balance > 0;
+    if let Value::Object(map) = &mut balance_obs.params {
+        map.insert("page".to_string(), json!("credit_store"));
+        map.insert("currency".to_string(), json!("credit"));
+        map.insert("creditBalance".to_string(), json!(balance));
+        map.insert("commoditiesVisible".to_string(), json!(commodities_visible));
+        map.insert(
+            "buyButtonAvailable".to_string(),
+            json!(buy_button_available),
+        );
+        map.insert("soldOutVisible".to_string(), json!(sold_out_visible));
+        map.insert("insufficientCredit".to_string(), json!(insufficient_credit));
+        map.insert("purchasable".to_string(), json!(purchasable));
+        map.insert(
+            "nonCreditPolicy".to_string(),
+            json!("originium/orundum/voucher/paid/expedite/refresh fail_closed"),
+        );
+    }
+    let summary = format!(
+        "creditBalance={balance} commoditiesVisible={commodities_visible} buyButtonAvailable={buy_button_available} soldOutVisible={sold_out_visible} insufficientCredit={insufficient_credit} purchasable={purchasable}"
+    );
+    let balance_candidates = mall_candidates(balance_node, &balance_obs);
+    let next = match mode {
+        MallMode::Inspect => None,
+        MallMode::BuyCredit => Some("CreditShop-BuyIt"),
+    };
+    mall_emit_matched(
+        ctx,
+        sink,
+        chain,
+        balance_node,
+        &frame_id,
+        balance_obs,
+        format!("credit_store_inspected: {summary}"),
+        next,
+        balance_candidates,
+    );
+
+    Ok(MallStoreState {
+        frame,
+        frame_id,
+        balance,
+        buy_obs,
+        buy_task,
+        sold_out_obs,
+        no_money_obs,
+    })
+}
+
+fn run_mall_inspect_body(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+) -> RunOutcome {
+    match mall_observe_credit_store(ctx, resolver, chain, sink, MallMode::Inspect) {
+        Ok(_) => mall_completed_outcome(sink, "mall_inspected"),
+        Err(out) => *out,
+    }
+}
+
+fn run_mall_buy_body(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+) -> RunOutcome {
+    let state = match mall_observe_credit_store(ctx, resolver, chain, sink, MallMode::BuyCredit) {
+        Ok(s) => s,
+        Err(out) => return *out,
+    };
+    if state.sold_out_obs.result.matched {
+        return mall_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "CreditShop-SoldOut",
+            &state.frame_id,
+            state.sold_out_obs,
+            "sold_out_item: zero action dispatched".to_string(),
+        );
+    }
+    if state.no_money_obs.result.matched || state.balance == 0 {
+        return mall_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "CreditShop-NoMoney",
+            &state.frame_id,
+            state.no_money_obs,
+            format!(
+                "insufficient_credit: balance={} or no-money prompt present; zero action dispatched",
+                state.balance
+            ),
+        );
+    }
+    if !state.buy_obs.result.matched {
+        return mall_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "CreditShop-BuyIt",
+            &state.frame_id,
+            state.buy_obs,
+            "no_credit_buy_button: expected CreditShop-BuyIt; zero action dispatched".to_string(),
+        );
+    }
+    let frame_size = (state.frame.width as i32, state.frame.height as i32);
+    let buy_summary = summarize_obs(&state.buy_obs);
+    let buy_candidates = mall_candidates("CreditShop-BuyIt", &state.buy_obs);
+    if let Err(out) = mall_execute_action(
+        ctx,
+        sink,
+        chain,
+        "CreditShop-BuyIt",
+        &state.frame_id,
+        state.buy_obs,
+        &state.buy_task,
+        frame_size,
+        format!("credit_purchase_clicked: {buy_summary}; awaiting CreditShop-Bought"),
+        Some("CreditShop-Bought"),
+        buy_candidates,
+    ) {
+        return *out;
+    }
+
+    let purchase_started = Instant::now();
+    loop {
+        if let Some(reason) = check_boundary_and_cancel(ctx) {
+            let _ = reason;
+            return mall_cancel_outcome(sink, "stopped");
+        }
+        let bought_frame = match mall_capture_frame(ctx, sink, chain, "CreditShop-Bought") {
+            Ok(f) => f,
+            Err(out) => return *out,
+        };
+        let bought_frame_id = bought_frame.id.clone();
+        match mall_watch_popups(ctx, resolver, &bought_frame) {
+            MallWatch::Matched(node, obs) => {
+                return mall_blocked_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    &node,
+                    &bought_frame_id,
+                    obs,
+                    format!(
+                        "hard_redline_popup_detected: dangerous node `{node}` matched after buy click; zero additional click"
+                    ),
+                );
+            }
+            MallWatch::Fatal(node, obs, msg) => {
+                return mall_blocked_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    &node,
+                    &bought_frame_id,
+                    obs,
+                    format!("dangerous watch node `{node}` observation failed: {msg}"),
+                );
+            }
+            MallWatch::Clear => {}
+        }
+        let bought_task = match mall_resolve_or_error(
+            ctx,
+            resolver,
+            sink,
+            chain,
+            "CreditShop-Bought",
+            &bought_frame_id,
+        ) {
+            Ok(t) => t,
+            Err(out) => return *out,
+        };
+        let (bought_obs, bought_fatal) =
+            mall_observe(ctx, "CreditShop-Bought", &bought_task, &bought_frame);
+        if let Some(f) = bought_fatal {
+            return mall_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "CreditShop-Bought",
+                &bought_frame_id,
+                bought_obs,
+                &f.reason_code,
+                f.message,
+                f.code,
+                &f.reason_code,
+            );
+        }
+        if bought_obs.result.matched {
+            let summary = summarize_obs(&bought_obs);
+            let candidates = mall_candidates("CreditShop-Bought", &bought_obs);
+            mall_emit_matched(
+                ctx,
+                sink,
+                chain,
+                "CreditShop-Bought",
+                &bought_frame_id,
+                bought_obs,
+                format!("mall_purchased: credit purchase confirmed ({summary}); no dismiss click"),
+                None,
+                candidates,
+            );
+            return mall_completed_outcome(sink, "mall_purchased");
+        }
+        let no_money_task = match mall_resolve_or_error(
+            ctx,
+            resolver,
+            sink,
+            chain,
+            "CreditShop-NoMoney",
+            &bought_frame_id,
+        ) {
+            Ok(t) => t,
+            Err(out) => return *out,
+        };
+        let (no_money_obs, no_money_fatal) =
+            mall_observe(ctx, "CreditShop-NoMoney", &no_money_task, &bought_frame);
+        if let Some(f) = no_money_fatal {
+            return mall_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "CreditShop-NoMoney",
+                &bought_frame_id,
+                no_money_obs,
+                &f.reason_code,
+                f.message,
+                f.code,
+                &f.reason_code,
+            );
+        }
+        if no_money_obs.result.matched {
+            return mall_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                "CreditShop-NoMoney",
+                &bought_frame_id,
+                no_money_obs,
+                "insufficient_credit_after_buy_attempt: zero additional click".to_string(),
+            );
+        }
+        if purchase_started.elapsed().as_millis() as u64 >= MALL_PURCHASE_MAX_WAIT_MS {
+            let detail = format!(
+                "purchase_timeout: CreditShop-Bought not observed within {} ms after buy click; fail-closed with zero retry",
+                MALL_PURCHASE_MAX_WAIT_MS
+            );
+            return mall_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "CreditShop-Bought",
+                &bought_frame_id,
+                bought_obs,
+                "timeout",
+                detail,
+                MaaCode::Timeout,
+                "purchase_timeout",
+            );
+        }
+        // Polling throttle: unmatched polls emit no trace, avoiding trace spam while waiting.
+        if sleep_interruptible(ctx, MALL_POLL_MS).is_err() {
+            return mall_cancel_outcome(sink, "stopped");
+        }
+    }
+}
+
 /// Runs an upstream-style candidate-list ProcessTask with the supplied initial list/options.
 pub fn run_task_list(
     ctx: &EngineContext<'_>,

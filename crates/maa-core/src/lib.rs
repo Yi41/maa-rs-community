@@ -281,13 +281,16 @@ impl FrameSource for RecordingSurface {
             task_type: Some(self.task_type.clone()),
             ..PolicyRequest::default()
         })?;
-        if self.task_type == "FightInspect" || self.task_type == "RecruitInspect" {
+        if matches!(
+            self.task_type.as_str(),
+            "FightInspect" | "RecruitInspect" | "MallInspect"
+        ) {
             // Read-only inspect tasks are still bounded by a per-run builtin budget.
             // Count exactly one unit per capture for the matching inspect capability.
-            let capability = if self.task_type == "RecruitInspect" {
-                "recruit:inspect"
-            } else {
-                "fight:inspect"
+            let capability = match self.task_type.as_str() {
+                "RecruitInspect" => "recruit:inspect",
+                "MallInspect" => "mall:inspect",
+                _ => "fight:inspect",
             };
             self.policy.enforce(&PolicyRequest {
                 capability: capability.into(),
@@ -1869,7 +1872,7 @@ impl CoreService {
         })?;
         match task_type {
             "Award" | "MailInspect" | "MailClaim" | "FightInspect" | "FightStart"
-            | "RecruitInspect" | "RecruitStart" => {
+            | "RecruitInspect" | "RecruitStart" | "MallInspect" | "MallBuyCredit" => {
                 if !obj.is_empty() {
                     return Err(MaaError::new(
                         MaaCode::InvalidParams,
@@ -1900,7 +1903,7 @@ impl CoreService {
             _ => {
                 return Err(MaaError::new(
                     MaaCode::InvalidParams,
-                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart, RecruitInspect, RecruitStart)"),
+                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart, RecruitInspect, RecruitStart, MallInspect, MallBuyCredit)"),
                 )
                 .context(json!({"reason_code": "unsupported_capability", "task_type": task_type})));
             }
@@ -2479,6 +2482,8 @@ impl CoreService {
             "FightStart" => maa_task::run_fight_start(&ctx, &mut on_trace),
             "RecruitInspect" => maa_task::run_recruit_inspect(&ctx, &mut on_trace),
             "RecruitStart" => maa_task::run_recruit_start(&ctx, &mut on_trace),
+            "MallInspect" => maa_task::run_mall_inspect(&ctx, &mut on_trace),
+            "MallBuyCredit" => maa_task::run_mall_buy_credit(&ctx, &mut on_trace),
             _ => maa_task::run_startup(&ctx, &mut on_trace),
         };
         surface.clear_cancel();

@@ -70,6 +70,18 @@ pub const TASK_POLICY_METADATA: &[TaskPolicyMetadata] = &[
         consuming: true,
         irreversible: true,
     },
+    TaskPolicyMetadata {
+        task_type: "MallInspect",
+        capability: "mall:inspect",
+        consuming: false,
+        irreversible: false,
+    },
+    TaskPolicyMetadata {
+        task_type: "MallBuyCredit",
+        capability: "mall:buy_credit",
+        consuming: true,
+        irreversible: true,
+    },
 ];
 
 pub fn task_policy_metadata(task_type: &str) -> Option<&'static TaskPolicyMetadata> {

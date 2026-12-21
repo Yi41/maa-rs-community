@@ -168,6 +168,10 @@ pub const HARD_REDLINE_MARKERS: &[&str] = &[
     "store",
     "purchase",
     "topup",
+    "voucher",
+    "certificate",
+    "paid",
+    "refresh",
     "recruit",
     "expedite",
     "urgency",
@@ -208,6 +212,8 @@ pub fn is_hard_redline_request(request: &PolicyRequest) -> bool {
                     | "FightStart"
                     | "RecruitInspect"
                     | "RecruitStart"
+                    | "MallInspect"
+                    | "MallBuyCredit"
             )
     }) {
         return true;
@@ -324,6 +330,8 @@ pub const CAPABILITIES: &[&str] = &[
     "fight:start",
     "recruit:inspect",
     "recruit:start",
+    "mall:inspect",
+    "mall:buy_credit",
     "task:start",
     "task:pause",
     "task:resume",

@@ -110,9 +110,8 @@ impl PolicyStore {
         for cap in CAPABILITIES {
             let mode = match *cap {
                 "input:tap" | "input:swipe" | "task:consuming" | "config:write"
-                | "device:reconnect" | "mail:claim" | "fight:start" | "recruit:start" => {
-                    PolicyMode::Ask
-                }
+                | "device:reconnect" | "mail:claim" | "fight:start" | "recruit:start"
+                | "mall:buy_credit" => PolicyMode::Ask,
                 _ => PolicyMode::AutoAllow,
             };
             out.insert((*cap).to_string(), mode);
@@ -172,7 +171,7 @@ impl PolicyStore {
         // self-authorize.
         if matches!(
             request.capability.as_str(),
-            "mail:claim" | "fight:start" | "recruit:start"
+            "mail:claim" | "fight:start" | "recruit:start" | "mall:buy_credit"
         ) && !matches!(authorized_by, "human" | "gui" | "cli")
         {
             return Err(policy_error(
@@ -1113,6 +1112,7 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
         "mail:inspect" => 64,
         "fight:inspect" => 64,
         "recruit:inspect" => 64,
+        "mall:inspect" => 64,
         "device:connect" => 1_000,
         "task:start" => 256,
         "task:pause" | "task:resume" | "task:stop" => 10_000,
@@ -1123,7 +1123,8 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
             || request.capability == "input:swipe"
             || request.capability == "mail:inspect"
             || request.capability == "fight:inspect"
-            || request.capability == "recruit:inspect")
+            || request.capability == "recruit:inspect"
+            || request.capability == "mall:inspect")
             && request.source == "task_engine")
     {
         request.run_id.as_deref().unwrap_or("queue")

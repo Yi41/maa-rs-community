@@ -1,9 +1,8 @@
-# CI definition for maa-rs (M0).
+# CI for maa-rs (M0/P0).
 #
-# STATUS: definition only — written by the assistant but NOT executed on GitHub Actions in this
-# environment. Treat every job below as "expected to pass, pending first run".
-# NOTE (2026-12-18): Windows was verified on the user's local Win11 machine instead (verify-m0.ps1
-# PASS twice + Tauri 2 GUI acceptance passed); GitHub Actions itself still has no run records.
+# STATUS: executed on GitHub Actions via push / pull_request / workflow_dispatch.
+# Real-device checks (MuMu / ADB / GUI) are NOT part of hosted CI; they remain manual
+# verification documented in docs/acceptance/.
 #
 # Notes on ONNX Runtime (`ort = =2.0.0-rc.15`, default features incl. `download-binaries`):
 #   * The default `ort-sys` build downloads prebuilt ONNX Runtime 1.31.0 archives from
@@ -11,23 +10,12 @@
 #     `libonnxruntime.a`). `ort` also copies the runtime dylib next to test binaries.
 #   * Static archives from ort-sys 2.0.0-rc.15 require glibc >= 2.38 / GCC 13 on Linux, so the
 #     Linux job uses `ubuntu-24.04` (glibc 2.39) instead of 22.04. No ORT_LIB_LOCATION override.
-#   * Do NOT copy `config/ort-linux-glibc235.toml` into `.cargo/config.toml` in CI: that file is
-#     only for local Ubuntu 22.04 development machines.
-#   * Windows (`windows-latest`, MSVC) is expected to link the downloaded static lib out of the
-#     box; `cargo run -p xtask -- ocr-eval` then verifies ONNX Runtime actually executes.
-#   * Windows `ort-sys` copies `DirectML.dll` / `onnxruntime*.dll` next to build/test binaries.
-#     Concurrent readers can cause copy `os error 32` (file in use). On Win11 the fix is enabling
-#     Windows Developer Mode (`AllowDevelopmentWithoutDevLicense=1`), which makes `ort-sys`
-#     v2.0.0-rc.15 use `symlink_file` for the copied DLLs; however on Win11 subsequent builds can
-#     then hit `remove_file(&out_path).unwrap()` `OS error 5` on those symlinks. The stable
-#     workaround (Win11 verified) is to remove the two symlinks `target/debug/DirectML.dll` and
-#     `target/debug/examples/DirectML.dll` and pre-place real DirectML.dll copies (18,527,776
-#     bytes from `%LOCALAPPDATA%\ort.pyke.io\dfbin\...`); `scripts/windows/ort-directml-guard.ps1`
-#     does this before every verify script build. If a runner cannot do that, set
-#     `CARGO_BUILD_JOBS=1` for the Windows job or delete only `target/debug/build/ort-sys` and
-#     retry once. Keep `CARGO_BUILD_JOBS=4` for normal builds, and never delete the whole target.
-#     See docs/acceptance/windows-m0-checklist.md §1.1/§4.
-#   * Expected download hosts: crates.io/static.crates.io and cdn.pyke.io must be reachable.
+#   * Do NOT copy `config/ort-linux-glibc235.toml` into `.cargo/config.toml` in CI.
+#   * Windows `ort-sys` may create DirectML.dll symlinks/copies in target/debug. The guard
+#     script converts reparse points to real file copies before build/test to avoid
+#     copy `os error 32` / symlink removal `OS error 5`.
+#   * Expected download hosts: crates.io/static.crates.io, cdn.pyke.io and github.com must be
+#     reachable. Vendor snapshots are fetched shallowly at pinned commits and cached.
 name: ci
 
 on:
@@ -38,15 +26,20 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  MAA_RESOURCE_COMMIT: bf524a20b2c1028940f9fa00aeb46e11de65bde9
+  MAA_TESTSET_COMMIT: dfb2238c3882a396026d9963e0b5c6fcc6c858c4
+  MAA_REC_KEYS_SHA256: b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d
 
 jobs:
   linux:
     name: linux (ubuntu-24.04, ort default static)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - name: Install system dependencies (OpenCV, libclang)
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y libopencv-dev libclang-dev clang
@@ -57,16 +50,58 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Restore pinned upstream snapshot cache
+        id: vendor-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            vendor/MaaAssistantArknights
+            vendor/MaaTestSet
+          key: vendor-${{ runner.os }}-bf524a20-dfb2238c-lf-v1
+
       - name: Prepare environment and pinned upstream snapshots
+        if: steps.vendor-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
         run: |
+          set -euo pipefail
           git config --global core.autocrlf false
-          echo "ORT_LIB_LOCATION=${ORT_LIB_LOCATION:-<unset>} ORT_PREFER_DYNAMIC_LINK=${ORT_PREFER_DYNAMIC_LINK:-<unset>}"
-          mkdir -p vendor
-          git clone --filter=blob:none --no-checkout https://github.com/MaaAssistantArknights/MaaAssistantArknights vendor/MaaAssistantArknights
-          git -C vendor/MaaAssistantArknights checkout bf524a20b2c1028940f9fa00aeb46e11de65bde9 -- resource
-          git clone https://github.com/MaaAssistantArknights/MaaTestSet vendor/MaaTestSet
-          git -C vendor/MaaTestSet checkout dfb2238c3882a396026d9963e0b5c6fcc6c858c4
+          mkdir -p vendor/MaaAssistantArknights vendor/MaaTestSet
+
+          git -C vendor/MaaAssistantArknights init -q
+          git -C vendor/MaaAssistantArknights remote add origin https://github.com/MaaAssistantArknights/MaaAssistantArknights
+          git -C vendor/MaaAssistantArknights config core.autocrlf false
+          git -C vendor/MaaAssistantArknights config core.eol lf
+          git -C vendor/MaaAssistantArknights config extensions.partialClone origin
+          git -C vendor/MaaAssistantArknights sparse-checkout init --cone
+          git -C vendor/MaaAssistantArknights sparse-checkout set resource
+          git -C vendor/MaaAssistantArknights fetch --depth 1 --filter=blob:none origin "$MAA_RESOURCE_COMMIT"
+          git -C vendor/MaaAssistantArknights -c advice.detachedHead=false checkout -q FETCH_HEAD
+
+          git -C vendor/MaaTestSet init -q
+          git -C vendor/MaaTestSet remote add origin https://github.com/MaaAssistantArknights/MaaTestSet
+          git -C vendor/MaaTestSet config core.autocrlf false
+          git -C vendor/MaaTestSet config core.eol lf
+          git -C vendor/MaaTestSet fetch --depth 1 origin "$MAA_TESTSET_COMMIT"
+          git -C vendor/MaaTestSet -c advice.detachedHead=false checkout -q FETCH_HEAD
+
+      - name: Validate pinned upstream snapshots
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
           test -f vendor/MaaAssistantArknights/resource/PaddleOCR/rec/inference.onnx
+          test -f vendor/MaaAssistantArknights/resource/PaddleOCR/rec/keys.txt
+          test -f vendor/MaaTestSet/drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png
+          echo "$MAA_REC_KEYS_SHA256  vendor/MaaAssistantArknights/resource/PaddleOCR/rec/keys.txt" | sha256sum -c -
+          rm -rf vendor/MaaAssistantArknights/.git vendor/MaaTestSet/.git
+
+      - name: Save pinned upstream snapshot cache
+        if: steps.vendor-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            vendor/MaaAssistantArknights
+            vendor/MaaTestSet
+          key: ${{ steps.vendor-cache.outputs.cache-primary-key }}
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -75,32 +110,30 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build
-        run: cargo build --workspace
+        run: cargo build --workspace --locked
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=1
 
       - name: Schemas in sync
-        run: cargo run -p xtask -- schemas --check
+        run: cargo run -q -p xtask -- schemas --check
 
       - name: Resource validation
-        run: cargo run -p xtask -- validate-resource --json > validation-report.json
+        run: cargo run -q -p xtask -- validate-resource --json > validation-report.json
 
       - name: OCR evaluation (PP-OCRv6, >= 98%)
-        run: cargo run -p xtask -- ocr-eval
+        run: cargo run -q -p xtask -- ocr-eval
 
   windows:
     name: windows (windows-latest, ort default static)
     runs-on: windows-latest
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
     env:
       # Full-parallel cargo builds can crash rustc with 0xc0000005 on Windows (read-after-link);
       # verified locally on Win11 with -j 4. See docs/acceptance/windows-m0-checklist.md.
-      # If ort-sys hits DirectML copy os error 32 or symlink remove OS error 5, pre-place real
-      # DirectML.dll copies (ort-directml-guard.ps1) or enable Developer Mode; fallback lower this
-      # to "1" for the Windows job; never delete the whole target directory.
       CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@v4
@@ -110,35 +143,107 @@ jobs:
           components: rustfmt, clippy
 
       - name: Install LLVM and OpenCV (bindgen needs libclang; maa-vision links opencv_world)
+        timeout-minutes: 10
         run: |
           choco install -y llvm opencv
-          $opencv = "C:\tools\opencv\build"
-          if (-not (Test-Path $opencv)) { throw "opencv not found at $opencv after choco install" }
-          $lib = Get-ChildItem (Join-Path $opencv "x64\vc16\lib") -Filter "opencv_world*.lib" | Select-Object -First 1
-          if (-not $lib) { throw "opencv_world*.lib not found under $opencv\x64\vc16\lib" }
+          $opencvRoots = New-Object System.Collections.Generic.List[string]
+          foreach ($candidate in @(
+              "C:\tools\opencv\build",
+              "C:\opencv\build",
+              (Join-Path $env:ChocolateyInstall "lib\opencv\tools\opencv\build")
+            )) {
+            if (Test-Path -LiteralPath $candidate) { $opencvRoots.Add((Resolve-Path -LiteralPath $candidate).Path) }
+          }
+          if (Test-Path -LiteralPath "C:\tools") {
+            Get-ChildItem -LiteralPath "C:\tools" -Directory -Filter "opencv*" -ErrorAction SilentlyContinue |
+              ForEach-Object { $root = Join-Path $_.FullName "build"; if (Test-Path -LiteralPath $root) { $opencvRoots.Add($root) } }
+          }
+          $opencvRoots = @($opencvRoots | Select-Object -Unique)
+          if ($opencvRoots.Count -eq 0) { throw "opencv installation directory not found after choco install" }
+
+          $lib = $null; $linkDir = $null; $binDir = $null; $includeDir = $null
+          foreach ($root in $opencvRoots) {
+            $inc = Join-Path $root "include"
+            foreach ($vc in @("vc17", "vc16")) {
+              $ldir = Join-Path $root "x64\$vc\lib"
+              if (-not (Test-Path -LiteralPath $ldir)) { continue }
+              $candidates = @(Get-ChildItem -LiteralPath $ldir -Filter "opencv_world*.lib" -ErrorAction SilentlyContinue | Sort-Object Name)
+              if ($candidates.Count -eq 0) { continue }
+              $lib = $candidates | Where-Object { $_.Name -notmatch "d\.lib$" } | Select-Object -First 1
+              if (-not $lib) { $lib = $candidates | Select-Object -First 1 }
+              $linkDir = $ldir
+              $binDir = Join-Path $root "x64\$vc\bin"
+              $includeDir = $inc
+              break
+            }
+            if ($lib) { break }
+          }
+          if (-not $lib) { throw "opencv_world*.lib not found under vc17/vc16 lib directories in: $($opencvRoots -join ', ')" }
+          if (-not (Test-Path -LiteralPath $binDir)) { throw "opencv bin directory not found: $binDir" }
+
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "OPENCV_INCLUDE_PATHS=$opencv\include" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "OPENCV_LINK_PATHS=$opencv\x64\vc16\lib" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "OPENCV_INCLUDE_PATHS=$includeDir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "OPENCV_LINK_PATHS=$linkDir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "OPENCV_LINK_LIBS=$($lib.BaseName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "$opencv\x64\vc16\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          Write-Host "using $($lib.BaseName) from $opencv"
+          "$binDir" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          Write-Host "using $($lib.BaseName) from $linkDir (OpenCV root $opencvRoots)"
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Restore pinned upstream snapshot cache
+        id: vendor-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            vendor/MaaAssistantArknights
+            vendor/MaaTestSet
+          key: vendor-${{ runner.os }}-bf524a20-dfb2238c-lf-v1
+
       - name: Prepare environment and pinned upstream snapshots
+        if: steps.vendor-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
         run: |
           git config --global core.autocrlf false
           git config --global core.longpaths true
           if ($env:ORT_LIB_LOCATION) { Write-Host "unexpected ORT_LIB_LOCATION=$env:ORT_LIB_LOCATION" }
           if (Test-Path .cargo/config.toml) { throw ".cargo/config.toml must not be committed (Linux 22.04 local workaround only)" }
-          New-Item -ItemType Directory -Force -Path vendor | Out-Null
-          git clone --filter=blob:none --no-checkout https://github.com/MaaAssistantArknights/MaaAssistantArknights vendor/MaaAssistantArknights
-          git -C vendor/MaaAssistantArknights checkout bf524a20b2c1028940f9fa00aeb46e11de65bde9 -- resource
-          git clone https://github.com/MaaAssistantArknights/MaaTestSet vendor/MaaTestSet
-          git -C vendor/MaaTestSet checkout dfb2238c3882a396026d9963e0b5c6fcc6c858c4
-          if (-not (Test-Path vendor/MaaAssistantArknights/resource/PaddleOCR/rec/inference.onnx)) { throw "resource snapshot missing" }
+          New-Item -ItemType Directory -Force -Path vendor/MaaAssistantArknights, vendor/MaaTestSet | Out-Null
+
+          git -C vendor/MaaAssistantArknights init -q
+          git -C vendor/MaaAssistantArknights remote add origin https://github.com/MaaAssistantArknights/MaaAssistantArknights
+          git -C vendor/MaaAssistantArknights config core.autocrlf false
+          git -C vendor/MaaAssistantArknights config core.eol lf
+          git -C vendor/MaaAssistantArknights config extensions.partialClone origin
+          git -C vendor/MaaAssistantArknights sparse-checkout init --cone
+          git -C vendor/MaaAssistantArknights sparse-checkout set resource
+          git -C vendor/MaaAssistantArknights fetch --depth 1 --filter=blob:none origin $env:MAA_RESOURCE_COMMIT
+          git -C vendor/MaaAssistantArknights -c advice.detachedHead=false checkout -q FETCH_HEAD
+
+          git -C vendor/MaaTestSet init -q
+          git -C vendor/MaaTestSet remote add origin https://github.com/MaaAssistantArknights/MaaTestSet
+          git -C vendor/MaaTestSet config core.autocrlf false
+          git -C vendor/MaaTestSet config core.eol lf
+          git -C vendor/MaaTestSet fetch --depth 1 origin $env:MAA_TESTSET_COMMIT
+          git -C vendor/MaaTestSet -c advice.detachedHead=false checkout -q FETCH_HEAD
+
+      - name: Validate pinned upstream snapshots
+        timeout-minutes: 5
+        run: |
+          if (-not (Test-Path vendor/MaaAssistantArknights/resource/PaddleOCR/rec/inference.onnx)) { throw "resource snapshot missing inference.onnx" }
+          if (-not (Test-Path vendor/MaaAssistantArknights/resource/PaddleOCR/rec/keys.txt)) { throw "resource snapshot missing keys.txt" }
+          if (-not (Test-Path vendor/MaaTestSet/drops/screenshots/zh_cn/2022-07-24_23-20-01.733_raw.png)) { throw "testset snapshot missing anchor screenshot" }
           $keysHash = (Get-FileHash vendor/MaaAssistantArknights/resource/PaddleOCR/rec/keys.txt -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($keysHash -ne "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d") { throw "keys.txt SHA-256 mismatch ($keysHash): CRLF pollution or wrong snapshot" }
+          if ($keysHash -ne $env:MAA_REC_KEYS_SHA256) { throw "keys.txt SHA-256 mismatch ($keysHash): CRLF pollution or wrong snapshot" }
+          Remove-Item -Recurse -Force vendor/MaaAssistantArknights/.git, vendor/MaaTestSet/.git -ErrorAction SilentlyContinue
+
+      - name: Save pinned upstream snapshot cache
+        if: steps.vendor-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            vendor/MaaAssistantArknights
+            vendor/MaaTestSet
+          key: ${{ steps.vendor-cache.outputs.cache-primary-key }}
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -146,29 +251,39 @@ jobs:
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Harden DirectML.dll copies (ort-sys symlink workaround)
+        run: |
+          . .\scripts\windows\ort-directml-guard.ps1
+          Invoke-OrtDirectmlGuard -Root (Get-Location).Path
+
       - name: Build (downloads + statically links ONNX Runtime 1.31.0 via ort-sys)
-        run: cargo build --workspace
+        run: cargo build --workspace --locked
+
+      - name: Harden DirectML.dll copies before tests
+        run: |
+          . .\scripts\windows\ort-directml-guard.ps1
+          Invoke-OrtDirectmlGuard -Root (Get-Location).Path
 
       - name: Test (includes maa-desktop-core discovery/token/ping/reconnect tests)
-        run: cargo test --workspace
+        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=1
 
       - name: Schemas in sync
-        run: cargo run -p xtask -- schemas --check
+        run: cargo run -q -p xtask -- schemas --check
 
       - name: Resource validation
         run: |
-          cargo run -p xtask -- validate-resource --json > validation-report.json
+          cargo run -q -p xtask -- validate-resource --json > validation-report.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: OCR evaluation (proves ONNX Runtime executes on Windows)
-        run: cargo run -p xtask -- ocr-eval
+        run: cargo run -q -p xtask -- ocr-eval
 
       # P2-G additions (definition only; not yet executed on GitHub Actions)
       - name: Hash manifest in sync (lockfiles, schemas, golden data)
-        run: cargo run -p xtask -- hash-manifest --check
+        run: cargo run -q -p xtask -- hash-manifest --check
 
       - name: Trace lint on frozen fault fixture (no frames, no device)
-        run: cargo run -p xtask -- replay --trace testdata/fault_runs/startup_fail_trace.json --lint-only
+        run: cargo run -q -p xtask -- replay --trace testdata/fault_runs/startup_fail_trace.json --lint-only
 
       - name: MCP gateway and offline replay tests
         run: |
@@ -178,6 +293,7 @@ jobs:
   desktop-windows:
     name: desktop shell (windows-latest, Tauri 2 + WebView2 compile)
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh

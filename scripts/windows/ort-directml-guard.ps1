@@ -12,13 +12,13 @@
       `fs::remove_file(&out_path).unwrap()` (e.g. after enabling Developer Mode).
 
   The stable workaround (verified on Win11, M1-A3) is to keep *real file copies* of
-  DirectML.dll at both target paths. When a real file already exists, ort-sys sees
+  DirectML.dll at target root/examples/deps paths. When a real file already exists, ort-sys sees
   `!out_path.exists()` as false and neither deletes nor copies anything.
 
   This helper:
-    1. removes the two paths if either is a reparse point / symlink;
+    1. removes each path if it is a reparse point / symlink;
     2. copies a real DirectML.dll from another target path, ORT_DIRECTML_SOURCE, or
-       the ort.pyke.io cache (%LOCALAPPDATA%\ort.pyke.io\dfbin\...) to both paths;
+       the ort.pyke.io cache (%LOCALAPPDATA%\ort.pyke.io\dfbin\...) to all target paths;
     3. leaves existing real files untouched and never deletes any other target file.
 
   Dot-source this file and call `Invoke-OrtDirectmlGuard -Root <repo>` before cargo
@@ -43,7 +43,8 @@ function Invoke-OrtDirectmlGuard {
 
     $targetDir = Join-Path $Root ("target\" + $TargetProfile)
     $examplesDir = Join-Path $targetDir "examples"
-    $paths = @((Join-Path $targetDir "DirectML.dll"), (Join-Path $examplesDir "DirectML.dll"))
+    $depsDir = Join-Path $targetDir "deps"
+    $paths = @((Join-Path $targetDir "DirectML.dll"), (Join-Path $examplesDir "DirectML.dll"), (Join-Path $depsDir "DirectML.dll"))
 
     $realSources = New-Object System.Collections.Generic.List[string]
     $needsCopy = New-Object System.Collections.Generic.List[string]

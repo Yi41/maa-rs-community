@@ -1,6 +1,6 @@
 # M2：单关 Fight 最小垂直切片（B2）
 
-> 状态：**离线实现、离线异常压测与全量离线门禁 PASS；真机 1-7 单次验证待用户确认后执行（本步未跑真机、未消耗理智）**。日期 2026-12-21。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
+> 状态：**离线实现、离线异常压测、全量离线门禁与 Win11 真机 1-7 单关单次验证（1-7 安全链路）PASS**。日期 2026-12-21。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
 
 ## 1. 范围与权限拆分
 
@@ -37,14 +37,22 @@ cargo test --workspace --locked --no-fail-fast           # PASS（全 workspace�
 cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15 files）
 ```
 
-## 3. 真机验证待验项与最小安全步骤（1-7）
+## 3. 真机验证：1-7 单关单次（PASS）
 
-前置与红线：Win11 + MuMu 12 / `127.0.0.1:16384` / 1280×720；游戏人工停在目标关卡详情页且**代理已启用**、理智充足、无消耗性弹窗；使用隔离 daemon 与人工租约；任何未知弹窗/非白名单节点/非预期界面立即停止并仅保存脱敏诊断包，禁止强行重试；不得由 AI 自授。
+环境：Win11 + MuMu 12，ADB `127.0.0.1:16384`，国服 1280×720；游戏人工停在 **1-7「暴君」关卡详情页**，**代理指挥已启用**，无消耗性弹窗，执行前截图理智 `85/201`。隔离 daemon（`state-dir artifacts\windows-m2-fight\state`，独立 `MAA_RS_DAEMON` discovery），`owner=cli`、`epoch=1`；使用当前 HEAD 重建后的 `maad` / `maa`。开始前只读截图核查为非预期标题页时曾熔断未启动 daemon；人工切到 1-7 详情页并再次截图确认后才开始。
 
-1. 启动隔离 daemon，完成 `core.connect`、`control.acquire`，`policy.status` 确认 `fight:inspect=auto_allow`、`fight:start=ask`、无残留 grant。
-2. `task.catalog` 确认 `FightInspect` / `FightStart` 为 `implemented`（空参数），并确认通用 `Fight` 仍未 implemented；记录当前理智/源石/合成玉/公招加急基线。
-3. 只读 `FightInspect`（`params={}`）：确认 `Completed` / `fight_ready`、零点击、`dispatched_total=0`、零 `fight:start` 请求/审计、`fight:inspect` 仅单次计数；核对 `trace.jsonl` 与 `trace.query` 逐行一致（预期 `StartButton1` + `UsePrtsSuccessCheck` 两行无 action）。
-4. 不授权直接运行一次 `FightStart`：确认在点击前被 Ask 拒绝（`permission_or_policy`、零点击、grant 0）。
-5. 人工显式授权并绑定**当前实际 subject**：`scope="session"` + 小额预算（建议 `budget.count<=16`、`cooldown_ms=0`；因单局至少 2 次开始确认 + 1 次收尾点击，`scope="once"` 不足以完成一局，必须结束后立即 `policy.revoke`）；再次 `policy.status` 确认 grant 生效且额度受限。
-6. 运行仅 1 次 `FightStart`（不重试）：确认进入战斗并正常结算回到关卡详情页后 `Completed` / `fight_completed`；核对 trace 顺序为 `StartButton1 -> StartButton2 -> PRTS1 -> (可选 ClickCornerAfterPRTS/CheckLevelUp/ClickCorner) -> StartButton1`，最后一条 `StartButton1` 为只读终止（action=None）、绝无第二次开始点击；战斗中如出现 `PrtsErrorConfirm` 等弹窗立即停止。
-7. 收尾核对：立即 `policy.revoke` 并 `policy.status` 确认无残留 grant；核对 `trace.jsonl` 与 `trace.query` 按 `run_id` 逐行一致；`diagnosis.export` 确认脱敏且无凭据/像素；人工核对理智仅正常关卡消耗，源石/合成玉/公招加急未发生意外消耗。当前仅完成离线验证，真机上述 1-7 待用户确认后再执行。
+| 步骤 | 实测结果 |
+| --- | --- |
+| 1. 快速核查 | `testdata/fight_start_button1_roi.png` 为 `260×61` 按钮局部 OCR 夹具（`4b9f8fd8…`），不含账号/UID；`core.connect` 成功、`control.acquire` 得到 `owner=cli`；`policy.status` 默认 `fight:inspect=auto_allow`、`fight:start=ask`、`grants=0`；`task.catalog` 中 `FightInspect`（`fight:inspect`，不消耗）与 `FightStart`（`fight:start`，消耗、不可逆）均 `implemented` 且空参数 schema（`additionalProperties=false`、无 properties）；通用 `Fight` 仍 `unsupported_capability` / `task:consuming`，append 被拒且队列不残留 |
+| 2. 只读 `FightInspect`（`run-1797869888593-01`） | `run_summary.status=completed`、`reason=fight_ready`、`steps=2`；trace：`StartButton1` matched（得分 `0.9997565895318984`，`action=None`）→ `UsePrtsSuccessCheck` matched（得分 `0.9980063438415528`，`action=None`）；`dispatched_total=0`、零点击、无 `fight:start` 审计；`fight:inspect` 审计 1 次 allowed（`used_count=0`、`remaining=63`）；`trace.jsonl` 与 `trace.query` 2 行逐行一致 |
+| 3. 未授权 `FightStart`（`run-1797869904486-02`） | 未创建任何 grant；结果 `status=failed`、`reason=action_failed`、`failed_node=StartButton1`，failure 摘要 `category=permission_or_policy`（`policy_approval_required`）；trace 1 行 error 且无 action；`dispatched_total=0`、`rejected_total=1`、零点击、零理智消耗；审计 `fight:start` ask（`policy_approval_required`）；该失败按状态机进入 `core.state=error`，随后 `core.connect` 恢复后仅启动已排队待执行的授权任务（未重试失败动作） |
+| 4. 人工显式授权 | `policy.grant`：`capability=fight:start`、`subject=cli`（绑定当前实际租约主体，非 `any`）、`scope=session`、`budget={count:16, cooldown_ms:0}`、`authorized_by=cli`（`source=human_rpc`）；`policy.status` 确认仅 1 条未撤销 grant、`used_count=0` |
+| 5. 授权单次 `FightStart`（`run-1797869976104-03`） | 仅运行 1 次、不重试：`status=completed`、`reason=fight_completed`、`steps=9`（9 条 trace）；节点顺序：`StartButton1`（ClickSelf accepted）→ `StartButton2`（ClickSelf accepted）→ `PRTS1`（无 action）→ `ClickCornerAfterPRTS`（ClickRect accepted）→ `EndOfAction`（无 action）→ `ClickCorner` ×3（ClickRect accepted）→ `StartButton1` matched（**`action=None`，只读终止，无二次开始点击**）；共 6 次 accepted 点击，`in_flight_unknown=0`，无 `CheckLevelUp`，无吃药/碎石/抽卡/商城/公招节点 |
+| 6. 撤销与一致性/脱敏核对 | 运行结束立即 `policy.revoke`：`effective_immediately=true`、`revoked=true`、`used_count=6/16`；`policy.status` 中有效 grant 数为 0（列表保留 1 条 `revoked=true` 审计记录），daemon 优雅关闭并持久化后 `policy.json` 的 `grants` 为 0；三次运行（含未授权 Run）`trace.jsonl` 与 `trace.query` 按 `run_id` 逐行一致；`diagnosis.export`：`redacted=true`、`screenshot_pixels_included=false`、11 个文件、0 个 PNG、扫描无 token/write_key/测试密钥泄漏 |
+| 7. 收尾与清理 | `policy` 审计（`audit_limit=200`）显示 `fight:start` 6 次 allowed（`used_count 0→5`、`remaining 15→10`）、1 次 ask、1 次 revoked；`control.kill_switch` → `kill_switch=true`，`daemon.shutdown` → `ok=true`；`maad` 残留进程 0、`daemon*.json`/`*.write.json` 残留 0；运行后截图确认回到 1-7 详情页、界面理智 `80/201`；仅执行 1 次正常 1-7 关卡，无其他消耗性动作（源石/合成玉/公招加急未发生任何点击，需人工按资源界面复核） |
+
+### 真机未触发的分支（离线与回放已覆盖）
+
+- `PrtsErrorConfirm` / 未知弹窗、代理未就绪、`task.stop` 命中战斗内 in-flight 点击的 Unknown 路径：本次正常低理智战斗未触发，仍由第 2 节离线压测与回放覆盖。
+- `CheckLevelUp`：本次 1-7 代理录像无升级弹窗，严格模板与最多 3 次限制由代码和第 2 节正向/单测覆盖。
+- 上游通用 `Fight`（跨章节/活动选关导航、失败/撤退/代理失效额外 OCR、`Swipe specialParams`、理智药/碎石自动策略）仍未实现；理智药/碎石等硬红线继续保持 fail-closed，永不 `auto_allow`。

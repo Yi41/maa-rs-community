@@ -39,14 +39,17 @@
 | `StartUp` | 已实现 | **真机 PASS** | 闭包含 `StartWithSanity` 等；92 条 trace / 21 unique 节点 / `unsupported=0`；连续 3 次重置后重跑 PASS；GUI 侧 122 条 trace 磁盘与内存一致 |
 | `Award`（默认领奖） | 已实现 | **真机 PASS** | CLI 43 条 trace；GUI 勾选 / 运行 / 停止 PASS；只接受空参数 `{}`，非空参数显式 `unsupported` |
 | `Mission`（接口层任务类型） | 已映射 | **真机 PASS** | 接口层映射到 `Award` 默认领奖路径，不改上游资源 |
-| `Fight` / `Recruit` / `Mall` / `Infrast` | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中标为 `unsupported`；`task.append` 显式拒绝，不静默降级 |
+| `Fight`（上游通用/多关闭包） | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中未实现，`task.append` 显式拒绝 `unsupported_capability` / `task:consuming`，不静默降级；单关最小切片见下方 `FightInspect` / `FightStart` |
+| `FightInspect`（`fight:inspect`） | 已实现 | **真机 PASS**（1-7 详情页） | 只读 `Completed / fight_ready`，2 条 trace（`StartButton1`、`UsePrtsSuccessCheck` 均为 `action=None`），零点击、`dispatched_total=0`、`fight:inspect` 单次预算审计 `used_count=0` / `remaining=63`；`trace.jsonl` 与 `trace.query` 2 行逐行一致（`run-1797869888593-01`，`3d05d2f`） |
+| `FightStart`（`fight:start`） | 已实现 | **真机 PASS**（1-7 单关单次） | 未授权 `FightStart` 在点击前 Ask 拒绝（`permission_or_policy`、零点击、零理智）；人工绑定 `subject=cli` 的 `scope=session`、`budget.count=16` 授权后单次运行 `Completed / fight_completed`（9 条 trace，末条 `StartButton1` 只读终止 `action=None`、无二次开始点击，6 次 accepted 点击），结束后立即 `policy.revoke` 无残留有效 grant；`run-1797869904486-02` / `run-1797869976104-03`，见 [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md) |
+| `Recruit` / `Mall` / `Infrast` | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中标为 `unsupported`；`task.append` 显式拒绝，不静默降级 |
 | `MailInspect`（`mail:inspect`） | 已实现 | **真机 PASS**（无红点大厅） | 无红点大厅安全早退 `completed`，零点击、零 `mail:claim` 请求、`dispatched_total=0`；`trace.jsonl` 与 `trace.query` 4 行一致（`run-1797860991545-01`，`5a293d6`） |
 | `MailClaim`（`mail:claim`） | 已实现 | **真机 PASS**（无红点早退）；带红点仅 **离线 PASS**，真机待补验 | 无红点大厅早退 `completed`、零点击、零越权（`run-1797861086663-02`，`5a293d6`）；带红点可领邮件下的 Ask 拒绝与绑定 subject 单次 `scope=once` 领取尚未真机验证，见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) |
 | 肉鸽（Roguelike）/ Copilot / SSS | 未实现 | — | 上游对应语义（`copilot/`、`roguelike/`、`stronghold_protocol/`）不解析、不执行 |
 | `StartUp` 冷启动（`start_game_enabled=true`） | 未验证 | — | 需要模拟器侧启动 App 权限与冷启动路径 |
 | 切换账号 / 多账号 | 未实现 | — | — |
 
-任务矩阵与覆盖扫描：`docs/acceptance/m2-matrix.md`、`docs/acceptance/m2-coverage.md`、`docs/acceptance/startup-coverage.md`（后两者为生成文档，`--check` 保一致）。
+任务矩阵与覆盖扫描：`docs/acceptance/m2-matrix.md`、`docs/acceptance/m2-coverage.md`、`docs/acceptance/startup-coverage.md`（后两者为生成文档，`--check` 保一致）；Fight 单关切片真机记录见 [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)。
 
 ## 3. 控制与恢复
 

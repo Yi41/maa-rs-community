@@ -1,0 +1,151 @@
+# ROADMAP：未做清单与前置条件
+
+本页只写**还没做完的事**。已完成与已验证的内容不在本页，见 [`STATUS.md`](STATUS.md)。
+
+**说明**：本页不承诺时间表。条目按「不做会卡住什么」排序，不按工作量排序。每条都写清**前置条件**与**验收方式**——没有验收方式的条目不进本页，避免变成 wishlist。
+
+## 0. 里程碑坐标
+
+| 里程碑 | 范围 | 状态 |
+| --- | --- | --- |
+| M0 | 工程骨架 + 资源 / 识别底座 | 已关闭（[`acceptance/m0-report.md`](acceptance/m0-report.md)） |
+| M1-A | 核心引擎 + `StartUp` 真机闭环 | 已关闭（[`acceptance/m1-a-report.md`](acceptance/m1-a-report.md)） |
+| M1-B | 最小 GUI 真机验证 | 已关闭（[`acceptance/m1-b-report.md`](acceptance/m1-b-report.md)） |
+| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award` 已 PASS（[`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md)），其余日常任务未开始 |
+| P0-SEC | 写一致性与安全边界 | 已完成（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)） |
+| P1 | MCP 网关 + Policy | 主体已完成；loopback HTTP/SSE 与部分真机项未做 |
+| P2 | 工程化 / 可复现构建 / 合规 | 主体已完成；vendor trace 回放的 OCR 黄金样例、macOS、打包未做 |
+
+## 1. 任务覆盖（M2 之后的最大缺口）
+
+### 1.1 `Fight`（作战）
+
+- **目标**：支持上游 `Fight` 闭包，至少覆盖指定关卡 + 理智药策略 + 失败重试。
+- **前置条件**：`Fight` 闭包资源扫描（`needs_m2_impl` 清单，见 [`acceptance/m2-coverage.md`](acceptance/m2-coverage.md)）；`Swipe` 在上游的 `specialParams` 变体核对；作战失败判定所需的额外 OCR 字段。
+- **验收**：真机跑通指定关卡一次并产出 trace；失败场景能落到 `reason_code`；`task.catalog` 标为 `implemented`。
+- **风险**：战斗内识别对帧率与动画时序敏感，可能需要「等待 / 重试」语义扩展。
+
+### 1.2 `Recruit`（公开招募）
+
+- **目标**：识别招募标签组合，按策略选标签并确认。
+- **前置条件**：标签 OCR 字段与 combo 规则；消耗型动作策略（招募许可属于消耗型，默认拒绝，需要显式 Policy 授权）。
+- **验收**：真机能完成一次招募并记录 tags；消耗型动作在未授权时返回 `consuming_action_disabled`。
+- **风险**：消耗型动作的「自动允许」边界需要再次评审，不能默认打开。
+
+### 1.3 `Infrast`（基建）
+
+- **目标**：换班。
+- **前置条件**：基建布局与干员卡片识别；上游 `custom_infrast` 明确不支持，只做默认布局方案。
+- **验收**：真机完成一次换班；排班文件解析失败时显式 `unsupported`。
+- **风险**：干员名 OCR 依赖字体渲染一致性，可能需要固化黄金样例。
+
+### 1.4 `Mall`（信用商店）
+
+- **目标**：按优先级购买。
+- **前置条件**：商店物品识别与价格 / 折扣字段。
+- **验收**：真机完成一次购买并输出购买清单 trace。
+- **风险**：消耗型动作，需要 Policy 明确授权路径。
+
+### 1.5 `Mail`（邮件）
+
+- **目标**：一键领取邮件奖励。
+- **前置条件**：邮件列表滚动与「全部领取」按钮定位。
+- **验收**：真机领取一次。
+- **备注**：`docs/acceptance/m2-mail-coverage.md` 是当前工作树中的**未跟踪草稿**，尚未纳入 `main`，勿当作既有验收结论引用。
+
+## 2. Runtime Surface 与跨平台
+
+### 2.1 PC Window Surface（合入 `main`）
+
+- **现状**：仅 `feature/pc-surface-poc`（`9b7a545`）PoC；未装输入驱动；未使用 `SendInput`。
+- **前置条件**：确定输入注入方式（`SendInput` 或驱动）；窗口矩形 / DPI 缩放与 1280×720 基线的映射规则；反作弊与合规评审。
+- **验收**：真机在 PC 窗口上完成 `StartUp`；`core.connect` 的 `surface` 只读字段稳定；ADR-006 增补记录。
+- **风险**：这是**合规风险最高**的一项，若评审不通过就保持不合并。
+
+### 2.2 VideoSurface（仅预留接口）
+
+- **目标**：从视频 / 投屏帧源驱动识别与动作回放。
+- **前置条件**：`FrameSource` 时间戳与去重语义；无输入通道时的「只观测」模式。
+- **验收**：离线视频跑通一次完整回放并输出 trace。
+
+### 2.3 多分辨率归一化
+
+- **现状**：固定 1280×720 基线。
+- **前置条件**：ROI 缩放规则统一（当前已有 1280×720 基线缩放逻辑，需扩展到任意分辨率）；模板缩放误差阈值重新标定。
+- **验收**：至少 1600×900 与 1920×1080 各跑通一次 `StartUp`，识别分数不低于 720p 基线。
+
+### 2.4 macOS / Linux 真机
+
+- **前置条件**：macOS 上 OpenCV / ORT 链接与 Tauri 打包；Linux 上的模拟器连接方案（当前只有 Mock）。
+- **验收**：macOS 至少构建 + Mock 跑通；Linux 有真实设备路径或明确「仅 Mock」结论写入 `STATUS.md`。
+
+## 3. 识别与可复现
+
+### 3.1 OCR 黄金样例固化
+
+- **现状**：真实 `StartUp` trace（123 条）在 `ocr=None` 下第 5 条分叉（`ocr_mismatch` → `ocr_unavailable`），回放提前结束。
+- **前置条件**：真机录像帧 + 冻结的 OCR 输出作为 golden；`testdata/` 体积评估（当前仓库只放小尺寸 fixture）。
+- **验收**：`replay` 在 `ocr=Some` 下连续跑完一段真实 `StartUp` trace 且无分叉；golden 文件纳入 `hash-manifest`。
+- **注意**：视觉栈处于**冻结**状态，此项只固化数据，不改算法。
+
+### 3.2 更多上游算法 / 动作
+
+- **未实现**：`PaddleCharOCR`、`resource/onnx/*.onnx`、`highResolutionSwipeFix=true` 的完整语义、`specialParams` 额外值。
+- **前置条件**：逐个评估能否在不改视觉栈的前提下用现有能力近似（`unsupported_feature` → 支持）。
+- **验收**：每项都要有离线 fixture + 真机一次。
+
+## 4. 协议与 AI 接入
+
+### 4.1 loopback HTTP / SSE 传输
+
+- **前置条件**：MCP 客户端对 HTTP 的实际需求；鉴权与 CSRF 边界；ADR-003 后置项。
+- **验收**：同一方法表在 HTTP 与 WS 下行为一致；安全评审记录。
+
+### 4.2 Policy / 无人值守真机收尾
+
+- **现状**：Policy 的 P0-SEC 真机验证已在 Win11 通过（人类 lease 拒直写、CoopGrant、硬红线、预算、审计、kill switch，见 [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)）；无人值守自动化仍仅离线 2 + 2 例通过，默认全部关闭，真机未验证。
+- **前置条件**：干净端口环境；确认是否需要真机验证定时 / 通知 / ADB 自愈。
+- **验收**：在真机跑完无人值守自动化相关项并补入验收文档。
+
+### 4.3 子串 / 正则式任务参数
+
+- **现状**：`Award` 只接受空参数 `{}`；`StartUp` 冷启动与切号未验证。
+- **前置条件**：参数校验与 schema 扩展；未知参数的显式 `unsupported` 语义保持。
+- **验收**：非空参数任务真机跑通，未知参数仍被拒绝。
+
+## 5. 交付与分发
+
+### 5.1 打包与签名
+
+- **现状**：`scripts\windows\build-desktop.ps1` 可出包；无发布流程、无签名、无自动更新。
+- **前置条件**：确定分发范围（是否随仓库发布二进制）；法律与许可复审（AGPL-3.0-only 下的分发义务）。
+- **验收**：一次完整发布演练：`release-check.ps1 -Bundle` → 产物校验 → 哈希清单一致。
+
+### 5.2 文档站 / 在线索引
+
+- **现状**：只有仓库内 Markdown。
+- **前置条件**：确认是否需要站点；避免与 AGPL 分发义务冲突。
+- **验收**：文档站链接全部可达，且与仓库内文档同源。
+
+## 6. 明确不做（Non-goals）
+
+写在这里是为了避免反复讨论：
+
+1. **不做与原版 MAA 的功能等价替代**：覆盖范围永远跟随实际实现，不做「1:1 复刻」承诺。
+2. **不做绕过反作弊 / 规避服务条款的能力**：不注入游戏进程、不改客户端、不做内存读写。
+3. **不重新实现识别算法**：视觉栈冻结在 `MatchTemplate` + `OcrDetect`（PP-OCRv6），不训模型、不调参。
+4. **不分发上游资源**：`vendor/` 与完整 `resource/` 不入库；仓库只保留必要的离线测试夹具。
+5. **不为了跑通而静默降级**：不认识的节点 / 算法 / 参数 / 动作一律显式 `unsupported_*`。
+6. **不在 hosted CI 里跑真机**：MuMu / ADB / GUI 交互 / PC 窗口不进 GitHub Actions。
+7. **不做 AI 接管人类的能力**：AI 永远不能抢占人类租约、不能运行时提权；kill switch 保持无需租约且幂等。
+
+## 7. 怎么加条目
+
+新增一条需要同时给出四件事，否则不进本页：
+
+1. **目标**：做完之后能做什么（可观察的行为）。
+2. **前置条件**：缺什么就做不了（资源 / 协议 / 环境 / 评审）。
+3. **验收方式**：用什么命令、在什么环境、看什么输出。
+4. **风险**：合规、稳定性或维护成本上的已知代价。
+
+状态变化后回写 [`STATUS.md`](STATUS.md)，本页删除对应条目。

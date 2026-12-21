@@ -2,8 +2,8 @@
 
 - 版本：v0.3（2026-12-17，补充 M0 启动前六项确认，见 §0.1）
 - 依据：`MaaAssistantArknights/MaaAssistantArknights` `dev-v2` 分支快照
-- 状态：待评审；本轮只定方案，不写业务代码
-- 暂定仓库名：`maa-rs`
+- 状态：历史计划文档（本文件成文于 M0 前，文中"待评审 / 只定方案"均为当时的写作状态；实际进度见 [`STATUS.md`](STATUS.md)、[`ROADMAP.md`](ROADMAP.md)）
+- 仓库名：`maa-rs`（公开仓库 `Yi41/maa-rs-community`，默认分支 `main`）
 
 ## 0. 已确认的目标与边界
 
@@ -75,7 +75,7 @@
 ### E. CV / 推理依赖与并发（对应确认 5）
 
 - **版本锁定**：`opencv = "=0.102.0"`（`default-features = false`，M0 只启 `imgproc`，`core` 为必需基础模块；crate MSRV 1.88，支持 OpenCV 3.4/4/5 分支）；`ort = "=2.0.0-rc.15"`（workspace 用默认 features：`api-31`、`download-binaries`、`copy-dylibs`、`ndarray`；crate MSRV 1.92；内置 ONNX Runtime 1.31.0）。workspace `rust-version = "1.92"`，CI 同时跑 MSRV 1.92 与最新 stable；`ort` 为预发布版本，升级必须重跑全部视觉 golden。
-- **本地（Ubuntu 22.04 / glibc 2.35）链接实测**：`ort-sys` 默认下载的静态库要求 glibc ≥ 2.38 / GCC 13，本机链接报 `__isoc23_strtoull`、`_M_replace_cold` 未定义。M0 采用**动态链接**绕过：把 Python wheel 的 `libonnxruntime.so.1.31.1` + `libonnxruntime_providers_shared.so` 放到 `maa-rs/vendor/onnxruntime/lib/` 并建 `libonnxruntime.so` / `.so.1` 符号链接，设置 `ORT_LIB_LOCATION`（相对路径）、`ORT_PREFER_DYNAMIC_LINK=1`、`LD_LIBRARY_PATH`。该配置**不随仓库提交**（仓库只保存模板 `maa-rs/config/ort-linux-glibc235.toml`，`.cargo/` 已 gitignore；需要时 `cp config/ort-linux-glibc235.toml .cargo/config.toml`），以免 Windows 构建继承 Linux 动态链接环境。Windows 上直接用默认 `download-binaries` 静态链接（预期：`ort-sys` 从官方 CDN 下载 ONNX Runtime 1.31.0 Windows 预编译包并静态链接，`copy-dylibs` 把运行时 DLL 复制到测试/可执行产物旁；**尚未在 Windows 实跑，待 CI 或本地脚本验证**）；该 vendor 目录已 gitignore。
+- **本地（Ubuntu 22.04 / glibc 2.35）链接实测**：`ort-sys` 默认下载的静态库要求 glibc ≥ 2.38 / GCC 13，本机链接报 `__isoc23_strtoull`、`_M_replace_cold` 未定义。M0 采用**动态链接**绕过：把 Python wheel 的 `libonnxruntime.so.1.31.1` + `libonnxruntime_providers_shared.so` 放到 `maa-rs/vendor/onnxruntime/lib/` 并建 `libonnxruntime.so` / `.so.1` 符号链接，设置 `ORT_LIB_LOCATION`（相对路径）、`ORT_PREFER_DYNAMIC_LINK=1`、`LD_LIBRARY_PATH`。该配置**不随仓库提交**（仓库只保存模板 `maa-rs/config/ort-linux-glibc235.toml`，`.cargo/` 已 gitignore；需要时 `cp config/ort-linux-glibc235.toml .cargo/config.toml`），以免 Windows 构建继承 Linux 动态链接环境。Windows 上直接用默认 `download-binaries` 静态链接（预期：`ort-sys` 从官方 CDN 下载 ONNX Runtime 1.31.0 Windows 预编译包并静态链接，`copy-dylibs` 把运行时 DLL 复制到测试/可执行产物旁；**该链路已在 Windows 本机与 GitHub Actions CI 实测通过，见 [`STATUS.md`](STATUS.md)**）；该 vendor 目录已 gitignore。
 - **OpenCV 库版本**：目标与 oracle 统一为 4.11.x（本机 `cv2` oracle 为 4.11.0；Windows 发布包固定 4.11.x DLL）。开发虚拟机 apt 提供 4.5.4，落在 opencv crate 支持的 4.x 分支内；跨小版本模板匹配分数差按 ≤ 1e-3 容差验收，命中矩形要求完全一致。
 - **并发 session 设计**：
   - ORT 环境进程内只初始化一次（`OnceLock`）；`OcrEngine` 持有 det/rec 两个 `Session` 与字典，创建一次、全进程共享（`Arc<OcrEngine>`）。**实测 `ort 2.0.0-rc.15` 的 `Session::run(&mut self)` 需要可变借用**，并非 `&self`：M0 实现为每个模型一个 `Mutex<Session>`（det、rec 各自独立锁，det 与 rec 不互相阻塞），并发度由 `ocr.max_concurrency` 在调用侧（M1 Core）限流；绝不每帧新建 session。
@@ -436,7 +436,7 @@ maa task stop
 5. 控制接口骨架：`maad --stdio` 与 `--ws` 均能响应 `system.ping`、`core.status`、`rpc.discover`；`maa status --json` 输出校验通过；错误 token 被拒；拒绝非回环绑定。
 6. GUI 外壳：Tauri 2 应用在 Windows 启动，状态栏经真实 RPC 显示 daemon 版本与 resource 信息；能附加到外部先启动的 daemon，daemon 重启后自动重连（附运行截图）。**关闭条件**：用户在 Win11 实机执行 `scripts/windows/verify-m0.ps1` 全绿 + `cargo tauri dev` 三张截图/日志回传（见 `docs/acceptance/windows-m0-checklist.md`）；CI 中的 `desktop-windows` job 仅证明编译与 `maa-desktop-core` 握手/重连测试，不替代实机截图。
 
-**M0 状态记录（2026-12-18 关闭）**：计划 §6 M0 六条验收全部为**关闭**——第 1 条（Linux 云主机实测 + Win11 两轮实机自动验证：`verify-m0.ps1` 初轮 PASS、云端同步新包覆写后复跑 PASS，`lifecycle-summary.json` `result=PASS`、11 项 checks 全过，run1 pid 56328 / run2 61068）、第 2–5 条（Linux 实测）、第 6 条（Win11 实机 GUI 验收：A pid 50220 → C pid 63960 自动重连变化 → D pid 63960 重开 GUI 保持附加；B 显示 `daemon 未运行` 未崩溃；4 张截图与终端 1 日志 `D:\maa-rs-m0\maa-rs\artifacts\windows-m0\terminal1-daemon.log` 已回传；方式 B 运行 debug `maa-desktop.exe`，`tauri-cli 2.13.1`、WebView2 159.0.4402.55、rustc 1.100.1；OCR 文案 UI 截断经 RPC 确认实际 `PP-OCRv6_small_rec_infer`；未回传 `daemon-*.json`）。`.github/workflows/ci.yml` 仍为 definition only（未在 GitHub Actions 运行）；Windows 结论来自本机 Win11 实测。证据汇总见 `docs/acceptance/m0-report.md`；M1 启动基线见 `docs/m1-kickoff.md`。
+**M0 状态记录（2026-12-18 关闭）**：计划 §6 M0 六条验收全部为**关闭**——第 1 条（Linux 云主机实测 + Win11 两轮实机自动验证：`verify-m0.ps1` 初轮 PASS、云端同步新包覆写后复跑 PASS，`lifecycle-summary.json` `result=PASS`、11 项 checks 全过，run1 pid 56328 / run2 61068）、第 2–5 条（Linux 实测）、第 6 条（Win11 实机 GUI 验收：A pid 50220 → C pid 63960 自动重连变化 → D pid 63960 重开 GUI 保持附加；B 显示 `daemon 未运行` 未崩溃；4 张截图与终端 1 日志 `D:\maa-rs-m0\maa-rs\artifacts\windows-m0\terminal1-daemon.log` 已回传；方式 B 运行 debug `maa-desktop.exe`，`tauri-cli 2.13.1`、WebView2 159.0.4402.55、rustc 1.100.1；OCR 文案 UI 截断经 RPC 确认实际 `PP-OCRv6_small_rec_infer`；未回传 `daemon-*.json`）。`.github/workflows/ci.yml` 当时尚未在 GitHub Actions 运行（后已于 GitHub Actions 实际执行通过，见 [`STATUS.md`](STATUS.md)）；Windows 结论来自本机 Win11 实测。证据汇总见 `docs/acceptance/m0-report.md`；M1 启动基线见 `docs/m1-kickoff.md`。
 
 ### M1 最小闭环：GUI 跑通 StartUp（预估 2–4 周）
 

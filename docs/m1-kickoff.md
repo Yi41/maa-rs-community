@@ -1,5 +1,7 @@
 # M1 开工门禁与首批任务拆分（M1-A / M1-B）
 
+> **历史文档提示**：本文件记录 M1 开工时的门禁与任务拆分，正文中的状态、日期与命令均保持当时原样，仅对已过期的 CI 表述加注。当前进度请以 [`STATUS.md`](STATUS.md) 与 [`ROADMAP.md`](ROADMAP.md) 为准。
+
 - 日期：2026-12-18（2026-12-19 更新）；状态：M0 已关闭；**M1-A 已通过 Win11 真机门禁（A0–A6：A2/A3/A4/A5 脚本 PASS，A6 连续 3 次 StartUp 3/3 completed、trace unsupported/error=0，见 `docs/acceptance/m1-a-report.md`）；M1-B 已关闭（最小 GUI 方式 B/方式 A 真机 PASS、基础设置 config.get/patch 真机 PASS、Suite A `m1-b-suite-a.md` 与 Suite B `m1-b-suite-b.md` PASS，见 `docs/acceptance/m1-b-report.md`）；M2 已开始：日常任务覆盖扫描完成（`docs/acceptance/m2-coverage.md`），Award 最小垂直切片 CLI 完整运行 + GUI 勾选/运行/停止真机 PASS（`docs/acceptance/m2-award-slice.md`）。**
 - 关联文档：`docs/acceptance/m0-report.md`（M0 关闭证据）、`docs/acceptance/startup-coverage.md`（A0 机器生成报告）、`docs/acceptance/m1-a-report-template.md`（A6 报告模板）、`docs/architecture.md`（计划 v0.3，§0.1-B/C、§4.3、§6 M1）、`docs/acceptance/windows-m0-checklist.md`（Win11 环境与工具链）。
 
@@ -12,7 +14,7 @@
 | M1-A → M1-B（接 GUI） | 1280×720 模拟器/设备 + 国服客户端（停在“开始唤醒”界面）上，**不启动 GUI**、仅用 `maa` CLI/daemon 跑通 StartUp 完整链路：① 连续 3 次到达主界面成功；② 每条 `NodeTrace` 通过 schema 且字段齐全；③ `frame.get` 可取帧与 ROI；④ `trace.query`/`trace.jsonl`/`log.query` 一致；⑤ 暂停/恢复/停止与运行中断开 ADB 等控制语义符合 §0.1-B；⑥ 外部 AI 仅凭一次 `trace.query` JSON 回答三问 3/3；结果写入 `docs/acceptance/m1-a-report.md`（先复制 `m1-a-report-template.md`） | **已满足**（2026-12-19，`docs/acceptance/m1-a-report.md`：3/3 StartUp、A4 20 checks、A5 27 checks、AI 3/3） |
 | M1-B 验收 | Suite A（识别链路，预启动且不重启的 daemon、GUI 不关）与 Suite B（进程与降级，§0.1-B 场景表）分别出报告；GUI 最小闭环见 §3 | **已满足（2026-12-19）**：`docs/acceptance/m1-b-report.md`、`m1-b-suite-a.md`、`m1-b-suite-b.md`；基础设置面板（`config.get/patch` 保存回读与错误可见）已实测，`artifacts\windows-m1-b` 目录名已更正 |
 
-**硬约束**：M1-B 门禁通过前不接 GUI 联调；每次任务链改动不得静默忽略未支持字段（必须 `unsupported_*` 或实现并补测试）；Windows 侧结论一律由用户实机回传日志/截图，CI（`.github/workflows/ci.yml`）仍为 definition only；助手无法访问 Win11 本机，按“用户跑并回传日志/截图 → 助手云端改代码出 zip/补丁”协作。
+**硬约束**：M1-B 门禁通过前不接 GUI 联调；每次任务链改动不得静默忽略未支持字段（必须 `unsupported_*` 或实现并补测试）；Windows 侧结论一律由用户实机回传日志/截图，CI（`.github/workflows/ci.yml`）当时尚未在 GitHub Actions 运行（后已于 GitHub Actions 实际执行通过，见 [`STATUS.md`](STATUS.md)）；助手无法访问 Win11 本机，按“用户跑并回传日志/截图 → 助手云端改代码出 zip/补丁”协作。
 
 ## 2. 用户追加的 M1-A 约束（2026-12-18，全部纳入本文件与验收）
 

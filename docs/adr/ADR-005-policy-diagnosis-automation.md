@@ -1,6 +1,6 @@
 # ADR-005：统一 Policy / Capability Kernel、失败诊断包与默认关闭的安全自动化（P0-A / P0-B / P1）
 
-- 状态：**采纳（离线验证通过；Win11 真机验证进行中，见 §6）**
+- 状态：**采纳（离线验证通过；P0-SEC 写一致性 / CoopGrant / 审计已在 Win11 真机验证，见 §8 与 [`../acceptance/p0-write-consistency.md`](../acceptance/p0-write-consistency.md)；P1 自动化真机未验证）**
 - 非官方社区重写，AGPL-3.0。
 - 基线：`review/p2` @ `e8703e2`（ADR-002 / ADR-003 / ADR-004 之上增量）。
 
@@ -93,7 +93,9 @@
 
 ### 6.2 Win11 真机（MuMu `127.0.0.1:16384`）
 
-- 未完成（环境阻塞）：本轮真机脚本首次运行已验证默认安全态（默认模式、automation 默认关闭、`read_only_status_endpoint = not_implemented`、无授权/审计为空、GUI 人工租约 epoch 1 与设备已连接、`config.patch` 默认 `policy_approval_required`、状态栏 `resource CN · 4076 节点 / 2918 模板`）并产出截图 `artifacts/windows-policy/r00-reset-wake.png`、`r01-gui-default-readonly.png`、`r02-gui-connected-human-lease.png`；随后新建 loopback 连接随机失败（`WSAEADDRINUSE 10048`）。
+> **后续进展（2026-12-21）**：P0-SEC 修复后已在 Win11 真机完成人类 lease 拒直写、CoopGrant、硬红线、预算、审计、停止屏障、kill switch 与 ADB 断线重连回归，见 §8 与 [`../acceptance/p0-write-consistency.md`](../acceptance/p0-write-consistency.md)；P1 自动化定时仍仅离线验证。以下保留当时的环境阻塞与待办记录，不改历史数据。
+
+- 未完成（当时环境阻塞）：本轮真机脚本首次运行已验证默认安全态（默认模式、automation 默认关闭、`read_only_status_endpoint = not_implemented`、无授权/审计为空、GUI 人工租约 epoch 1 与设备已连接、`config.patch` 默认 `policy_approval_required`、状态栏 `resource CN · 4076 节点 / 2918 模板`）并产出截图 `artifacts/windows-policy/r00-reset-wake.png`、`r01-gui-default-readonly.png`、`r02-gui-connected-human-lease.png`；随后新建 loopback 连接随机失败（`WSAEADDRINUSE 10048`）。
 - 根因（已定位，与代码无关）：本机第三方进程 `GHAccelUnified.exe`（`%LOCALAPPDATA%\GHAccel2\`，PID 3804）异常持有约 3.9 万个 loopback 套接字（26,056 ESTABLISHED + 13,049 BOUND，其中 13,006 条 `127.0.0.1:<p> → 127.0.0.1:443`），占满 Windows 动态端口段 1024–15000（13,977 个）；实测 12 次新建 WS 连接 2 成功 / 10 失败。单 daemon（无 GUI）连续 25 s 探测全部成功，确认 daemon 无锁死/accept 停摆。
 - 待用户允许结束该进程（或自行重启加速器）后补完的真机项：GUI 授权/撤销按钮、auto_allow 预算/撤销/审计脱敏、`policy.json` 无凭据、两钥匙先于 Policy、AI 不能自授权、kill switch 撤销 AI/automation 授权且人类租约不受影响、旧 epoch/幂等/停止屏障回归、真实 `StartUp` 后 `failure.category == "none"`、ADB 断开 → 失败摘要 GUI 可见 → `adb connect` 恢复、GUI 一键导出诊断包（11 文件、无 png/secret）、P1 默认关闭与开启后受 Policy 约束、可选第二阶段 `--direct-input` 下 auto_allow 真实点击/预算耗尽/撤销。
 

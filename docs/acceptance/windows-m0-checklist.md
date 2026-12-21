@@ -1,7 +1,7 @@
 # Windows / Win11 实机验证清单（M0 关闭条件）
 
 本清单覆盖 M0 验收第 1 条（Windows 构建/测试/clippy）与第 6 条（Tauri 2 外壳实机运行 + 自动重连）。
-**当前状态（2026-12-18）：M0 已关闭。** 第 1 条 Windows 项（`verify-m0.ps1` 初轮 PASS → 云端同步新包覆写后复跑 PASS）与第 6 条 GUI 实机验收（A/B/C/D 四步 + 4 张截图 + 终端 1 日志）均已通过，详见 `docs/acceptance/m0-report.md`。本清单保留为操作记录与复核手册；Windows CI 仍为 definition only（未在 GitHub Actions 运行），关闭依据是 Win11 本机实测。下一步 M1 见 `docs/m1-kickoff.md`。
+**当前状态（2026-12-18）：M0 已关闭。** 第 1 条 Windows 项（`verify-m0.ps1` 初轮 PASS → 云端同步新包覆写后复跑 PASS）与第 6 条 GUI 实机验收（A/B/C/D 四步 + 4 张截图 + 终端 1 日志）均已通过，详见 `docs/acceptance/m0-report.md`。本清单保留为操作记录与复核手册；截至成文时 Windows CI 尚未在 GitHub Actions 运行（当前三 job 已实际通过，见 [`../STATUS.md`](../STATUS.md)），关闭依据是 Win11 本机实测。下一步 M1 见 `docs/m1-kickoff.md`。
 
 **M1-A 进展（2026-12-19 回传）**：A2 `verify-m1-a2.ps1` Win11 真机 PASS（8 checks 全过，`core_flow` 6 passed、`maa-ipc` 3+3 passed、`schemas --check` 12 files OK、`verify-m0.ps1` PASS / OCR 95/95）；A3 `verify-m1-a3.ps1` Win11 真机 PASS（15 checks 全过，StartUp `run_status=completed`，92 trace / 21 unique nodes，unsupported=0、error 全 null，最终到主界面），详见 `docs/acceptance/m1-a3-report.md` §3.1；A4/A5 云端实现与离线测试完成，待 Win11 用 `verify-m1-a4.ps1` / `verify-m1-a5.ps1` 复核（见 `m1-a4-report.md` / `m1-a5-report.md`）。
 
@@ -148,7 +148,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\verify-m0.ps1
 
 ### 2.1 Windows CI 说明（无需你操作，仅记录）
 
-`.github/workflows/ci.yml` 定义三个 job：`linux`（ubuntu-24.04）、`windows`（windows-latest：choco 安装 LLVM/OpenCV + 环境变量、`CARGO_BUILD_JOBS=4`、fmt/clippy/build/test/schemas/validate/ocr-eval，并校验 keys.txt 哈希）、`desktop-windows`（windows-latest：`cargo test -p maa-desktop-core` + Tauri 外壳 `cargo build` + 上传 `maa-desktop.exe`）。文件头注明 **definition only — NOT executed**。第 1 条已由本地 `verify-m0.ps1` 通过关闭，不依赖 CI。
+`.github/workflows/ci.yml` 定义三个 job：`linux`（ubuntu-24.04）、`windows`（windows-latest：choco 安装 LLVM/OpenCV + 环境变量、`CARGO_BUILD_JOBS=4`、fmt/clippy/build/test/schemas/validate/ocr-eval，并校验 keys.txt 哈希）、`desktop-windows`（windows-latest：`cargo test -p maa-desktop-core` + Tauri 外壳 `cargo build` + 上传 `maa-desktop.exe`）。文件头 `STATUS` 已更新为 **executed on GitHub Actions via push / pull_request / workflow_dispatch**；M0 关闭时该文件尚未在 GitHub Actions 运行，后续 `linux` / `windows` / `desktop-windows` 三个 job 均已实际通过（见 [`../STATUS.md`](../STATUS.md)）。第 1 条已由本地 `verify-m0.ps1` 通过关闭，不依赖 CI。
 
 ## 3. 手动步骤：运行 Tauri 2 外壳 + 自动重连（第 6 条，待执行）
 

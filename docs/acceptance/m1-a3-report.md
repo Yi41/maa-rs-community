@@ -1,7 +1,7 @@
 # M1-A3 验收报告：StartUp 闭包能力（D1–D5 / P0→P1→P2）
 
 - 日期：2026-12-18
-- 状态：**云端 Linux 实现与回归验证完成；Win11 真机验证 PASS（2026-12-19 用户回传，`verify-m1-a3.ps1` 15 项 checks 全过）**（Windows CI 仍为 definition only）
+- 状态：**云端 Linux 实现与回归验证完成；Win11 真机验证 PASS（2026-12-19 用户回传，`verify-m1-a3.ps1` 15 项 checks 全过）**（截至成文时 Windows CI 尚未在 GitHub Actions 运行；当前已通过，见 [`../STATUS.md`](../STATUS.md)）
 - 工具链：rustc 1.100.1 / cargo 1.100.1（云端 Linux，系统 OpenCV 4.5.4，ONNX Runtime 1.31.0 动态链接）
 - 关联：`docs/m1-kickoff.md`、`docs/acceptance/startup-coverage.md`、`docs/acceptance/m1-a2-report.md`、`docs/acceptance/windows-m0-checklist.md`
 

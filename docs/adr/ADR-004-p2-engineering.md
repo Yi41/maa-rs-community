@@ -1,6 +1,6 @@
 # ADR-004：P2 工程化（回放、持久化、可复现构建、M2 矩阵、合规、安全补测）
 
-- 状态：**采纳（未编译验证，等待 Win11 验证）**
+- 状态：**采纳（已编译并完成 Win11 真机验证）**。原成文时的验证状态说明已过期，现状见 [`../STATUS.md`](../STATUS.md)
 - 非官方社区重写，AGPL-3.0。
 
 ## 1. 决策
@@ -11,9 +11,9 @@
 | E 帧顺序规则 | 按帧 ID 首次出现的顺序，合并相邻重复；帧用完报 `replay_frames_exhausted` | 不为没有记录的抓取"补帧" |
 | F 持久化 | `session.json` 记录重启边界（上一会话的 `started_at/pid/last_event_seq/clean_shutdown`）；**明确降级**：租约、epoch 和 command_id 缓存不跨重启保留——旧凭证一律 `stale_or_missing_lease`，所以重试**不可能**重复执行；event_seq 从 0 重新开始，客户端按 `started_at` 判断能否续传 | 不引入数据库；不持久化幂等缓存（旧租约已失效，持久化没有意义还会增加攻击面） |
 | F 诊断包 | `xtask diag-bundle`：输出目录加 `manifest.json`，run.json 和 trace.jsonl 再脱敏一遍，附 schema 摘要和 resource.lock；**不含任何截图像素和凭证文件**，拒绝路径穿越，不覆盖非空目录 | 不打 zip（不新增依赖）；日志需要先用 `maa rpc log.query` 导出再传 `--logs` |
-| G 可复现 | `.gitattributes`、`hash-manifest`（文本先做 CRLF→LF 再哈希）、`release-check.ps1`、CI 追加步骤 | CI 和打包脚本都是 definition only |
+| G 可复现 | `.gitattributes`、`hash-manifest`（文本先做 CRLF→LF 再哈希）、`release-check.ps1`、CI 追加步骤 | CI 和打包脚本当时尚未实际运行（现均已在 GitHub Actions / Win11 实际执行，见 [`../STATUS.md`](../STATUS.md)） |
 | H 矩阵 | `testdata/m2_matrix.json` 是唯一的事实来源，测试要求它和 `task.append` 的实际行为一致；Award 的 Mock 异常矩阵在 `crates/maa-replay/tests/award_matrix.rs` | 不做 Fight / Recruit / Infrast / Mall 真机执行 |
-| I 合规 | 补上 `LICENSE`（AGPL-3.0 官方原文）、`NOTICE`、`docs/compliance/THIRD_PARTY.md`（来源和风险，许可证待 `cargo about` 核对） | 不给出法律结论 |
+| I 合规 | 补上 `LICENSE`（AGPL-3.0 官方原文）、`NOTICE`、`docs/compliance/THIRD_PARTY.md`（来源和风险；维护者已人工核对，不替代 `cargo about` 权威输出） | 不给出法律结论 |
 | J 安全 | 多读单写并发、接管/释放/重开、重启降级、unknown 动作、trace.jsonl 一致性、旧 epoch | —— |
 
 ## 2. M1 / M2 门槛（不变）

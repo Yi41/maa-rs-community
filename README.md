@@ -1,26 +1,101 @@
-# maa-rs — MaaAssistantArknights 的非官方 Rust 重写（StartUp / Award 已真机验证）
+<div align="center">
 
-**MaaAssistantArknights（MAA）核心能力的 Rust 重写**：保留 MAA 的 `resource/` 任务语义与识别规则，用 Rust 重做引擎与协议层（daemon + JSON-RPC），配套新的 Tauri 2 桌面客户端，并面向 **AI 可理解 / 可操控** 设计：强类型 + JSON Schema、结构化 `NodeTrace`、可回放 trace、本地 JSON-RPC 控制接口（`maad`）。
+# maa-rs
+
+**MaaAssistantArknights 的非官方 Rust 重写**
+
+保留 MAA 的 `resource/` 任务语义与识别规则，用 Rust 重做引擎与协议层（daemon + JSON-RPC），配套 Tauri 2 桌面客户端，并面向 **AI 可理解 / 可操控** 设计。
+
+[![CI](https://github.com/Yi41/maa-rs-community/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Yi41/maa-rs-community/actions/workflows/ci.yml)
+![License](https://img.shields.io/badge/license-AGPL--3.0--only-blue)
+![Rust](https://img.shields.io/badge/rust-1.92%2B-orange)
+![Real device](https://img.shields.io/badge/real--device-Windows%2011%20%C2%B7%20MuMu-brightgreen)
+
+已验证：`StartUp` · `Award`（默认领奖） · 暂停 / 恢复 / 停止 · ADB 断线重连 · GUI 关闭后任务继续
+
+未实现：`Fight` / `Recruit` / `Mall` / `Infrast` / `Mail` · 肉鸽 / Copilot / SSS · PC Window Surface（仅 PoC 分支）
+
+</div>
 
 > **非官方社区重写**：本项目与 MaaAssistantArknights 官方无隶属关系，不是官方发行版，也不代表官方路线。许可证 **AGPL-3.0-only**（见 [`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)、第三方清单 [`docs/compliance/THIRD_PARTY.md`](docs/compliance/THIRD_PARTY.md)）。
 >
-> **覆盖范围**：当前只验证了 **StartUp** 与 **Award** 两个日常任务，其余任务显式 `unsupported`；远未达到原版功能覆盖，不使用「1:1 复刻」「全功能覆盖」这类说法。与原版的优势与边界见 [`docs/comparison.md`](docs/comparison.md)。
->
-> 文档总索引见 [`docs/README.md`](docs/README.md)；计划与架构见 [`docs/architecture.md`](docs/architecture.md)（v0.3，含 §0.1 A–F 六项确认）。
+> **覆盖范围**：真机只验证了 **`StartUp`** 与 **`Award`** 两个日常任务，其余任务显式 `unsupported`；远未达到原版功能覆盖，不使用「1:1 复刻」「全功能覆盖」这类说法。优势与边界见 [`docs/comparison.md`](docs/comparison.md)，逐项完成度见 [`docs/STATUS.md`](docs/STATUS.md)，未做清单见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+
+## 从这里开始
+
+| 我想 | 去看 |
+| --- | --- |
+| 5 分钟在本机跑起来 | [`docs/QUICKSTART.md`](docs/QUICKSTART.md) |
+| 知道现在到底做到了哪一步 | [`docs/STATUS.md`](docs/STATUS.md) |
+| 知道哪些没做、为什么 | [`docs/ROADMAP.md`](docs/ROADMAP.md) |
+| 按角色找文档 | [`docs/README.md`](docs/README.md) |
+| 给 AI 编码助手交接 | [`AGENTS.md`](AGENTS.md) |
+
+<details>
+<summary>目录</summary>
+
+- [1. 项目定位](#1-项目定位)
+- [2. 架构](#2-架构)
+- [3. 授权与安全模型](#3-授权与安全模型)
+- [4. 当前已验证范围](#4-当前已验证范围)
+- [5. 明确未实现 / 边界](#5-明确未实现--边界)
+- [6. 快速开始](#6-快速开始)
+- [7. 仓库结构](#7-仓库结构)
+- [8. 引擎边界](#8-引擎边界)
+- [9. 环境与依赖](#9-环境与依赖)
+- [10. 文档](#10-文档)
+- [合规与免责](#合规与免责)
+
+</details>
 
 ## 1. 项目定位
 
 | 维度 | 说明 |
 | --- | --- |
 | 是什么 | 非官方社区 Rust 重写：MAA `resource/` 资源 + Rust 引擎 + JSON-RPC 控制面 + Tauri 2 GUI + CLI / MCP / AI 接入 |
-| 不是什么 | 不是官方发行版，不附带官方资源（`vendor/` 由 `resource.lock` 固定并 gitignore），不是原版的功能等价替代 |
-| 已验证任务 | `StartUp`（含 `StartWithSanity` 等闭包）、`Award`（`Mission` 接口层映射到 `Award`） |
-| 未实现任务 | `Fight` / `Recruit` / `Infrast` / `Mall`：接口层显式 `unsupported_*`，不做静默降级 |
+| 不是什么 | 不是官方发行版；不带完整上游资源（`vendor/` 由 `resource.lock` 固定并 gitignore）；不是原版的功能等价替代 |
+| 已验证任务 | `StartUp`（含 `StartWithSanity` 等闭包）、`Award`（`Mission` 接口层映射到 `Award`，默认领奖路径） |
+| 未实现任务 | `Fight` / `Recruit` / `Mall` / `Infrast` / `Mail` 及肉鸽 / Copilot / SSS：接口层显式 `unsupported_*`，不做静默降级 |
 | 运行形态 | 无头 daemon（`maad`）为主，GUI 是薄客户端；GUI 关闭不影响任务执行 |
-| 真机环境 | Windows 11 + MuMu 模拟器（1280×720） + 国服客户端，`127.0.0.1:16384` |
+| 真机环境 | Windows 11 + MuMu 模拟器（固定 1280×720）+ 国服客户端，`127.0.0.1:16384` |
 | 许可 | AGPL-3.0-only；上游资源各自遵循其原始许可（见 `NOTICE`） |
 
 ## 2. 架构
+
+```mermaid
+flowchart TB
+  subgraph clients["客户端：都只是 daemon 的客户端"]
+    G["Tauri 2 GUI<br/>maa-desktop"]
+    C["maa CLI<br/>人类 / 脚本"]
+    M["maa-mcp<br/>MCP 网关"]
+    A["任意 AI 客户端<br/>JSON-RPC over WS"]
+  end
+
+  G -->|"WS + Bearer"| D
+  C -->|"WS + Bearer"| D
+  M -->|"stdio JSON-RPC"| D
+  A -->|"WS + Bearer"| D
+
+  subgraph daemon["maa-daemon（maad）单进程"]
+    IPC["maa-ipc<br/>JSON-RPC 2.0 分发"]
+    CORE["maa-core<br/>状态机 / 队列 / 租约 / 轨迹"]
+    TASK["maa-task<br/>ProcessTask 引擎"]
+    VIS["maa-vision<br/>模板匹配 + OCR"]
+    CTRL["maa-controller<br/>Runtime Surface + ADB / Mock"]
+    RES["maa-resource<br/>资源加载与校验"]
+  end
+
+  D["maa-daemon（maad）"] --> IPC
+  IPC --> CORE
+  CORE --> TASK
+  TASK --> VIS
+  TASK --> CTRL
+  CORE --> RES
+  CTRL --> DEV["模拟器<br/>ADB 127.0.0.1:16384<br/>固定 1280×720"]
+```
+
+<details>
+<summary>纯文本架构图（Mermaid 不可用时看这个）</summary>
 
 ```
 ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
@@ -43,13 +118,33 @@
                        模拟器（ADB 127.0.0.1:16384）
 ```
 
+</details>
+
 关键设计取舍（详见 [`docs/architecture.md`](docs/architecture.md) 与 [`docs/adr/`](docs/adr/)）：
 
-- **daemon 与 GUI 解耦**：任务由 daemon 承载，GUI 只是持有租约的客户端；GUI 关闭后任务继续跑（已验证）。
-- **单写者租约**：写操作必须 `control.acquire` 拿租约，带 `epoch`；`command_id` 幂等重试；旧 epoch 证明一律 `stale_or_missing_lease`。
-- **AI 不能接管人类**：`owner=ai` 只能拿空闲租约；人类租约存在时 AI 的 acquire 被拒。kill switch 可撤销 AI 写入。
+- **daemon 与 GUI 解耦**：任务由 daemon 承载，GUI 只是持有租约的客户端；GUI 关闭后任务继续跑（真机已验证）。
+- **单写者租约**：写操作必须 `control.acquire` 拿租约并带 `epoch`；`command_id` 幂等重试；旧 epoch 证明一律 `stale_or_missing_lease`。
+- **AI 不能接管人类**：`owner=ai` 只能拿空闲租约；人类租约存在时 AI 的 acquire 被拒；kill switch 可撤销 AI 写入。
 - **可观测**：每个节点产出 `NodeTrace`（`reason_code`、`candidates`、`last_device_action.verification`），trace 落盘 `.jsonl`，支持离线回放与差分。
-- **协议优先**：`rpc.discover` 自描述方法表 + 9 个 JSON Schema，AI 无需读源码即可理解能力边界。
+- **协议优先**：`rpc.discover` 自描述方法表 + **15 个 JSON Schema**，AI 无需读源码即可理解能力边界。
+
+### 写一致性的线性化链路
+
+所有设备写入（任务动作与直写）走同一个线性化点，避免「任务和 AI 同时点屏幕」：
+
+```mermaid
+flowchart LR
+  REQ["请求来源<br/>任务 / GUI / CLI / MCP"] --> GATE{"权限闸门<br/>租约 + epoch + 写密钥 + allowlist"}
+  GATE -- 拒绝 --> REJ["tool_not_enabled<br/>write_denied<br/>stale_or_missing_lease"]
+  GATE -- 通过 --> EXEC["DeviceWriteExecutor<br/>单写线性化点"]
+  EXEC --> LEDGER["ledger / 停止屏障 / kill latch"]
+  LEDGER --> POLICY["Policy 两阶段预算<br/>deny / ask / auto_allow"]
+  POLICY --> SINK["Surface InputSink<br/>ADB tap / swipe"]
+  SINK --> RESULT["dispatch_status<br/>accepted / unknown"]
+  RESULT --> TRACE["NodeTrace + verification"]
+```
+
+这条链路的语义是「只报下发结果，不伪造效果确认」：`input.*` 返回 `dispatch_status` 与 `verification:"unknown"`，效果必须由后续 observe 确认（详见 [`docs/mcp.md`](docs/mcp.md) §3 与 [`docs/acceptance/p0-write-consistency.md`](docs/acceptance/p0-write-consistency.md)）。
 
 ## 3. 授权与安全模型
 
@@ -61,58 +156,107 @@
 
 **两把钥匙**：受控写需要网关 `--allow-write` **且** AI 写密钥就位（daemon 侧 `MAA_RS_AI_WRITE_KEY`，网关侧同名环境变量或 `--ai-key-file`；`--allow-write` 但网关读不到密钥时启动即返回 `ai_write_key_missing`）；直写在此基础上还要网关 `--direct-write` **且** daemon `--direct-input`。任一侧未开即按层级拒绝（`tool_not_enabled` / `direct_input_disabled` / `write_denied`），已真机逐项验证。
 
-**kill switch**：`control.kill_switch` 无需租约、幂等；CLI 与 GUI 都可触发（GUI 需二次确认）。触发后撤销 AI 租约、AI 写入在 daemon 重启前不可恢复，人类租约与已有运行按语义处理（详见 [`docs/mcp.md`](docs/mcp.md) §4 与 [`docs/protocol.md`](docs/protocol.md)）。
+**kill switch**：`control.kill_switch` 无需租约、幂等；CLI 与 GUI 都可触发（GUI 需二次确认）。触发后撤销 AI 租约、AI 写入在 daemon 重启前不可恢复，人类租约与已有运行按语义处理（详见 [`docs/mcp.md`](docs/mcp.md) §3 与 [`docs/protocol.md`](docs/protocol.md)）。
+
+**MCP 工具面**：网关共 22 个工具，默认只读模式暴露 **12 个**（11 个 `Read` 类 + 1 个 `kill_switch` 安全类）。写类 10 个必须由人类在启动参数里逐层显式开启：`--allow-write` 后可见 **19 个**（含 7 个受控写），再加 `--direct-write` 为 **21 个**（含 2 个直写），再加 `--allow-config-patch` 为 **22 个**（`config.patch`，daemon 侧还需 `--ai-allow-config-patch`）。
 
 > 安全卫生：仓库与文档不写入 bearer token、`write_key`、`daemon*.json`、discovery 文件或任何个人凭据；`daemon*.json` / `discovery*.json` / `*token*` 均在 `.gitignore` 中。
 
 ## 4. 当前已验证范围
 
-以下结论均来自**实际执行过的验证**；证据文档在 `docs/acceptance/`，本机原始日志在 `artifacts/`（gitignored，不随仓库分发）。
+以下结论均来自**实际执行过的验证**；证据文档在 [`docs/acceptance/`](docs/acceptance/)，本机原始日志在 `artifacts/`（gitignored，不随仓库分发）。
+
+**任务链路**
 
 | 能力 | 状态 | 证据 |
 | --- | --- | --- |
-| `StartUp` 全流程（CLI） | Win11 真机 PASS：`run_status=completed`，92 条 trace / 21 个 unique 节点，`unsupported=0`、error 全 null | [`m1-a3-report.md`](docs/acceptance/m1-a3-report.md) §3.1 |
+| `StartUp` 全流程（CLI） | Win11 真机 PASS：`run_status=completed`，92 条 trace / 21 个 unique 节点，`unsupported=0`、error 全 null | [`m1-a3-report.md`](docs/acceptance/m1-a3-report.md) |
 | `StartUp` 连续 3 次重置后重跑 | Win11 PASS（A6，三次运行归档） | [`m1-a-report.md`](docs/acceptance/m1-a-report.md) |
-| `StartUp`（GUI 勾选/运行/trace 实时） | Win11 PASS：122 条 trace，磁盘与内存一致 | [`m1-b-report.md`](docs/acceptance/m1-b-report.md) |
-| `Award` 垂直切片 | Win11 PASS：CLI 43 条 trace + GUI 勾选/运行/停止 | [`m2-award-slice.md`](docs/acceptance/m2-award-slice.md) |
-| 任务矩阵与 `unsupported` 语义 | 静态矩阵与 `task.append` / `task.catalog` 行为由测试核对；`Fight/Recruit/Infrast/Mall` 显式 `unsupported` | [`m2-matrix.md`](docs/acceptance/m2-matrix.md)、[`m2-coverage.md`](docs/acceptance/m2-coverage.md) |
-| 控制权 / 租约 | 真机 PASS：`epoch` 递增、`command_id` 重试同 task、重启后旧租约证明被拒（`pending_after_old_proof=0`）、GUI 重开接回既有租约、GUI 关闭任务不中断 | `m1-a4-report.md`、`m1-b-report.md`、[`m1-b-suite-b.md`](docs/acceptance/m1-b-suite-b.md) |
-| P0-SEC 写一致性 / CoopGrant | 离线 170 tests + Win11 真机 PASS：人类 lease 拒 AI 直写、CoopGrant 短 TTL 单次安全空白区真实下发且真实鼠标不动、幂等/预算/硬红线/停止屏障/旧 epoch 拒绝/kill switch/ADB 断线重连回归 | [`p0-write-consistency.md`](docs/acceptance/p0-write-consistency.md) |
-| `observe.screenshot`（只读截图） | 真机 PASS：只读可用、2s 限流（`observe_rate_limited`）、任务运行时由任务持有（`observe_capture_owned_by_task`） | `docs/adr/ADR-002`、`docs/mcp.md` |
-| MCP 只读模式 | 真机 PASS：9 个只读工具可用，写工具 `tool_not_enabled` | [`docs/mcp.md`](docs/mcp.md) |
-| MCP 受控写 / 直写两钥匙 | 真机 PASS：单边开启被拒、两把钥匙齐开才生效、消耗型动作仍 `consuming_action_disabled`、越界点被拒（`point_out_of_bounds`） | 同上，`docs/adr/ADR-003` |
-| kill switch | 真机 PASS：CLI 与 GUI 均可触发，停止运行 + 撤销 AI 租约 + `already_engaged` 幂等；engaged 后 AI `kill_switch_engaged` | `docs/adr/ADR-003`、`m1-b-report.md` |
-| 断连与恢复 | 真机 PASS：ADB 断连 → `state=error` + GUI 横幅；重连 → `state=connected` | `m1-a-report.md`、`m1-b-report.md` |
-| 会话持久化与重启降级 | 真机 PASS：`session.json`（`maa-rs/session/1`）标记 running/pid，重启后旧租约拒绝、新会话重新获取 | `docs/adr/ADR-004` |
-| 离线回放 / 差分 / lint | 已实现并跑通：fixture 回放一致、`replay --diff` 输出首个分叉、`replay-lint` 无告警；真实 trace 因 OCR 引擎缺失显式分叉（见 §5） | `docs/adr/ADR-004`、`xtask replay` |
-| 资源校验底座 | 官方快照 `bf524a2`（CN）：91 文件 / **4076 节点** / **2918 模板**，校验 0 error / 285 warning（warning 全带 `json_path`） | [`docs/schemas.md`](docs/schemas.md)、`docs/acceptance/*` |
-| 识别底座回归 | 模板匹配 54 例对照 cv2 4.11.0 oracle（分数差 ≤ 6e-6）；PP-OCRv6 离线评估 95/95 = 100%（门槛 98%） | `m0-report.md`、`xtask ocr-eval` |
-| 可复现构建检查 | `xtask hash-manifest --check` 通过（19 个受控文件）；`scripts\windows\release-check.ps1` 全流程 PASS | [`docs/release/reproducible-build.md`](docs/release/reproducible-build.md)、[`docs/release/hash-manifest.json`](docs/release/hash-manifest.json) |
+| `StartUp`（GUI 勾选 / 运行 / trace 实时） | Win11 PASS：122 条 trace，磁盘与内存一致 | [`m1-b-report.md`](docs/acceptance/m1-b-report.md) |
+| `Award` 默认领奖垂直切片 | Win11 PASS：CLI 43 条 trace + GUI 勾选 / 运行 / 停止 | [`m2-award-slice.md`](docs/acceptance/m2-award-slice.md) |
+| 任务矩阵与 `unsupported` 语义 | 静态矩阵与 `task.append` / `task.catalog` 行为由测试核对；`Fight` / `Recruit` / `Infrast` / `Mall` / `Mail` 显式 `unsupported` | [`m2-matrix.md`](docs/acceptance/m2-matrix.md)、[`m2-coverage.md`](docs/acceptance/m2-coverage.md) |
+
+**控制、恢复与可观测**
+
+| 能力 | 状态 | 证据 |
+| --- | --- | --- |
+| 暂停 / 恢复 / 停止 | Win11 真机 PASS：语义符合计划 §0.1-B（含停止屏障） | [`m1-a4-report.md`](docs/acceptance/m1-a4-report.md)、[`m1-b-suite-b.md`](docs/acceptance/m1-b-suite-b.md) |
+| 控制权 / 租约 | 真机 PASS：`epoch` 递增、`command_id` 重试同 task、重启后旧租约证明被拒（`pending_after_old_proof=0`） | [`m1-a4-report.md`](docs/acceptance/m1-a4-report.md) |
+| GUI 关闭后任务继续 / 重开接回租约 | 真机 PASS：关闭 GUI 不中断运行；重开后同 owner 接回既有租约 | [`m1-b-report.md`](docs/acceptance/m1-b-report.md)、[`m1-b-suite-b.md`](docs/acceptance/m1-b-suite-b.md) |
+| ADB 断线重连 | 真机 PASS：断连 → `state=error` + GUI 横幅；重连 → `state=connected` | [`m1-a-report.md`](docs/acceptance/m1-a-report.md) |
+| 会话持久化与重启降级 | 真机 PASS：`session.json`（`maa-rs/session/1`）标记 running/pid，重启后旧租约拒绝、新会话重新获取 | [`docs/adr/ADR-004-p2-engineering.md`](docs/adr/ADR-004-p2-engineering.md) |
+| `trace.jsonl` == `trace.query` / 按 run 过滤 | 真机 PASS：磁盘与内存一致，`trace.runs` + `trace.query {"run_id":...}` 可定位单次运行 | [`m1-b-report.md`](docs/acceptance/m1-b-report.md)、[`m1-a5-report.md`](docs/acceptance/m1-a5-report.md) |
+| `observe.screenshot`（只读截图） | 真机 PASS：只读可用、2s 限流（`observe_rate_limited`）、任务运行时由任务持有（`observe_capture_owned_by_task`） | [`ADR-002`](docs/adr/ADR-002-m2-ux-gui-ai-observe.md)、[`docs/mcp.md`](docs/mcp.md) |
+| 离线回放 / 差分 / lint | 已实现并跑通：fixture 回放一致、`xtask replay` 输出 `maa-rs/replay-diff/1` 差分报告（可定位首个分叉）、`xtask replay --lint-only` 无告警 | [`ADR-004`](docs/adr/ADR-004-p2-engineering.md)、`xtask replay` |
+
+**安全与写一致性**
+
+| 能力 | 状态 | 证据 |
+| --- | --- | --- |
+| P0-SEC 写一致性 / CoopGrant | 离线 170 tests + Win11 真机 PASS：人类 lease 拒 AI 直写、CoopGrant 短 TTL 单次安全空白区真实下发且真实鼠标不动、幂等 / 预算 / 硬红线 / 停止屏障 / 旧 epoch 拒绝 / kill switch / ADB 断线重连回归 | [`p0-write-consistency.md`](docs/acceptance/p0-write-consistency.md) |
+| MCP 只读模式 | 真机 PASS：12 个默认工具可用，写工具返回 `tool_not_enabled` | [`docs/mcp.md`](docs/mcp.md) |
+| MCP 受控写 / 直写两钥匙 | 真机 PASS：单边开启被拒、两把钥匙齐开才生效、消耗型动作仍 `consuming_action_disabled`、越界点被拒（`point_out_of_bounds`） | [`docs/mcp.md`](docs/mcp.md)、[`ADR-003`](docs/adr/ADR-003-mcp-gateway.md) |
+| kill switch | 真机 PASS：CLI 与 GUI 均可触发，停止运行 + 撤销 AI 租约 + `already_engaged` 幂等；engaged 后 AI `kill_switch_engaged` | [`ADR-003`](docs/adr/ADR-003-mcp-gateway.md)、[`m1-b-report.md`](docs/acceptance/m1-b-report.md) |
+
+**工具链与质量门**
+
+| 能力 | 状态 | 证据 |
+| --- | --- | --- |
+| 资源校验底座 | 官方快照 `bf524a2`（CN）：91 文件 / **4076 节点** / **2918 模板**，校验 0 error / 285 warning（warning 全带 `json_path`） | [`docs/schemas.md`](docs/schemas.md)、[`m0-report.md`](docs/acceptance/m0-report.md) |
+| 识别底座回归 | 模板匹配 54 例对照 cv2 4.11.0 oracle（分数差 ≤ 6e-6）；PP-OCRv6 离线评估 95/95 = 100%（门槛 98%） | [`m0-report.md`](docs/acceptance/m0-report.md)、`xtask ocr-eval` |
+| 可复现构建检查 | `xtask hash-manifest --check` 通过（**22 个受控文件**，3 个 pins）；`scripts\windows\release-check.ps1` 全流程 PASS | [`docs/release/reproducible-build.md`](docs/release/reproducible-build.md)、[`hash-manifest.json`](docs/release/hash-manifest.json) |
 | 静态质量门 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`xtask schemas --check`、`xtask m2-coverage --check` 本机全 PASS | `docs/acceptance/*`、`artifacts/` 日志 |
+| GitHub Actions CI | **已实际执行**：`linux` / `windows` / `desktop-windows` 三个 job 在 GitHub Actions 上通过（真机、GUI 交互、PC Window Surface 不纳入 hosted CI） | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
-## 5. 明确未验证 / 边界
+## 5. 明确未实现 / 边界
 
-**这一节比上一节更重要：下列内容尚未验证，不要据此做承诺。**
+**这一节比上一节更重要：以下是当前真实边界，不要据此做承诺。**
 
-| 未验证项 | 当前真实情况 |
+| 未覆盖项 | 当前真实情况 |
 | --- | --- |
-| GitHub Windows CI | `.github/workflows/ci.yml` 只是 **definition only**：从未在 GitHub Actions 上跑过，Windows 结论全部来自本机真机；CI 首次运行结果未知 |
-| 真实直写点击 | 直写通路的**权限闸门**已真机验证（单边开启被拒、两把钥匙齐开、点越界被拒），但**没有在真机上真正下发过一次点击/滑动动作**；直写链路的实际点击效果未验证 |
-| vendor OCR 黄金样例 | 真实 StartUp trace（123 条）回放在 `ocr=None` 下于第 5 条分叉：`ocr_mismatch` → `ocr_unavailable`，回放提前结束。OCR 节点回放的可复现性依赖「真机录像固化黄金样例」，该样例**尚未固化**；当前只有 OCR 离线评估 95/95 与 fixture 级回放 |
-| 第三方许可证 | [`docs/compliance/THIRD_PARTY.md`](docs/compliance/THIRD_PARTY.md) 的许可证一栏**统一标注「待核对」**，尚未用 `cargo about` / `cargo deny check licenses` 产出权威结论；模板图含游戏美术，再分发前需单独评估 |
-| 跨平台 | 只有 **Windows 11 + MuMu** 真机验证；Linux 只有 Mock/fixture 与离线验收；macOS 未验证；跨平台 controller / 打包为预留设计，不是已实现能力 |
+| 任务覆盖 | 只有 `StartUp` 与 `Award`（默认领奖）。`Fight` / `Recruit` / `Mall` / `Infrast` / `Mail`、肉鸽（Roguelike）、Copilot、SSS 均**未实现**，接口层显式 `unsupported` |
+| PC Window Surface | 只在 `feature/pc-surface-poc` 分支上有 PoC（`9b7a545`），**未合入 `main`**；未安装输入驱动、未使用 `SendInput`，不能视为可用能力 |
+| VideoSurface | 仅预留接口（`maa-controller` 的 Runtime Surface 抽象），无实现 |
+| 分辨率 | 固定 **1280×720** 基线；其它分辨率归一化未做 |
+| OCR / 视觉栈 | 当前**冻结**：只用 `MatchTemplate` + `OcrDetect`（PP-OCRv6），不新增算法、不改模型、不做调参；`PaddleCharOCR`、`resource/onnx/*.onnx` 不支持 |
+| 真实直写点击 | 直写的**权限闸门**与参数校验已真机验证；真实设备上的下发只覆盖 P0-SEC 的 CoopGrant 安全空白区用例（真实下发、真实鼠标不动），**没有把直写用于常规任务流程**，效果验证仍依赖 observe |
+| vendor OCR 黄金样例 | 真实 `StartUp` trace（123 条）回放在 `ocr=None` 下于第 5 条分叉：`ocr_mismatch` → `ocr_unavailable`，回放提前结束。OCR 节点回放的可复现性依赖「真机录像固化黄金样例」，该样例**尚未固化**；当前只有 OCR 离线评估 95/95 与 fixture 级回放 |
+| 跨平台 | 只有 **Windows 11 + MuMu** 真机验证；Linux 只有 Mock / fixture 与离线验收；macOS 未验证；打包为预留设计 |
 | 传输层 | stdio JSON-RPC 已实现；loopback HTTP/SSE **未实现**（ADR-003 后置项） |
 | 任务参数 | `Award` 只支持空参数 `{}`，非空参数显式 `unsupported`；`StartUp` 的冷启动（`start_game_enabled=true`）与切换账号未验证 |
-| GUI 范围 | 仅最小闭环：连接/租约/任务勾选/运行停止/trace 浏览/直写与 kill switch 提示；不是完整 MAA GUI 的等价实现 |
+| GUI 范围 | 仅最小闭环：连接 / 租约 / 任务勾选 / 运行停止 / trace 浏览 / 直写与 kill switch 提示；不是完整 MAA GUI 的等价实现 |
 | 平台与账号 | 仅 CN 客户端与官方 resource 快照 `bf524a2`；其它 client variant 未真机验证 |
 
-## 6. 目录结构
+## 6. 快速开始
+
+完整步骤（含 vendor 准备、环境变量、离线门禁）见 **[`docs/QUICKSTART.md`](docs/QUICKSTART.md)**。最短路径：
+
+```bash
+cd maa-rs
+
+# 1) 离线质量门（不需要模拟器）
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p xtask -- schemas --check
+
+# 2) 启动 daemon（默认回环随机端口，写发现文件 daemon.json）
+cargo run -p maa-daemon -- --resource vendor/MaaAssistantArknights/resource
+
+# 3) 另一个终端：只读看状态
+cargo run -p maa-cli -- status
+cargo run -p maa-cli -- rpc rpc.discover
+```
+
+真机任务还需要 MuMu 模拟器（1280×720、国服客户端、停在「开始唤醒」）与 ADB 连接，见 [`docs/QUICKSTART.md`](docs/QUICKSTART.md) §4。
+
+## 7. 仓库结构
 
 ```
 maa-rs/
 ├── Cargo.toml                 # workspace（不含 apps/desktop）
 ├── config/ort-linux-glibc235.toml  # Ubuntu 22.04 动态链接模板（不生效；需要时复制到 .cargo/，已 gitignore）
-├── .github/workflows/ci.yml   # Linux / Windows / Tauri 编译 CI 定义（definition only，未执行）
+├── .github/workflows/ci.yml   # Linux / Windows / Tauri 编译 CI（已在 GitHub Actions 实际执行）
 ├── scripts/
 │   ├── verify-m0-ipc.sh       # 真实 maad/maa 生命周期·token·重连脚本（Linux，已实跑）
 │   └── windows/               # bootstrap-vendor / verify-m0 / verify-m1-a2..a5 / run-daemon / build-desktop / ort-directml-guard / release-check
@@ -132,17 +276,28 @@ maa-rs/
 │   ├── maa-replay/            # 离线回放、trace 差分、回放 lint
 │   └── maa-desktop-core/      # GUI 侧逻辑核心（Tauri 壳只做薄适配）
 ├── xtask/                     # schemas / validate-resource / ocr-* / m2-coverage / startup-coverage / replay / diag-bundle / hash-manifest
-├── schemas/                   # 生成的 *.schema.json（与代码同步，`xtask schemas --check` 校验）
-├── testdata/                  # 离线 fixture 与 golden（OCR、模板匹配 oracle、故障 trace、M2 矩阵）
+├── schemas/                   # 生成的 *.schema.json（15 个，与代码同步，`xtask schemas --check` 校验）
+├── testdata/                  # 离线夹具：OCR golden、模板匹配 oracle、故障 trace、M2 矩阵、MCP 握手
 ├── tools/gen_template_fixtures.py  # 54 例模板 oracle 生成器（cv2 4.11.0）
 ├── apps/desktop/              # Tauri 2 外壳（独立 workspace，不参与主 workspace 构建）
 ├── docs/                      # 架构 / 协议 / schema / ADR / 验收 / 合规 / 发布（索引见 docs/README.md）
 └── vendor/                    # gitignored：上游 resource 快照、MaaTestSet、onnxruntime 动态库
 ```
 
-## 7. 环境与依赖
+## 8. 引擎边界
 
-- Rust **1.92+**（workspace `rust-version = "1.92"`；Linux 本机实测 1.100.1，Windows 实测 MSVC 工具链）
+**边界原则**：不认识的节点、算法、参数、动作一律在 trace 里显式 `unsupported_*`，不静默降级、不猜测。
+
+- **直接复用上游**：`resource/tasks/**/*.json`（解析、CN+variant 合并、校验、`resource.resolve_task` 查询，**不执行**未经实现的线上任务链）；`resource/template/**/*.png` 索引与模板；`PaddleOCR/{det,rec}/inference.onnx`、`rec/keys.txt`、`version.txt`、`ocr_config.json`；`tasks/hotfix/*.json`。
+- **不支持的上游部分**：`PaddleCharOCR`、`resource/onnx/*.onnx`、`copilot/roguelike/custom_infrast/stronghold_protocol/Arknights-Tile-Pos/arps/minitouch/platform_diff` 等语义、`resource_android`、`interface.json`、`package-definition.json`。
+- **已实现的算法**：`MatchTemplate`（Ccoeff、`templThreshold`、单/多 template、1280×720 基线 ROI 缩放）、`OcrDetect`（默认 det+rec、`text` 任一命中、子串匹配）、`JustReturn`。
+- **已实现的动作**：`ClickSelf` / `ClickRect` / `DoNothing` / `Stop` / `Swipe`（`highResolutionSwipeFix=true` 与 `specialParams` 额外值显式 `unsupported_feature`）。
+- **任务层**：只实现 `StartUp` 闭包与 `Award`（空参数、默认领奖）；`Mission` 在接口层映射到 `Award`；其余日常任务与肉鸽 / Copilot / SSS 显式 `unsupported`。
+- **不可绕过的安全语义**：写操作需租约（`epoch`）、`command_id` 幂等、kill switch 撤销 AI 写入、直写双钥匙。
+
+## 9. 环境与依赖
+
+- Rust **1.92+**（workspace `rust-version = "1.92"`；Linux 实跑 1.100.1，Windows 为 MSVC 工具链）
 - 系统库（Linux 开发机）：`libopencv-dev`（本机 4.5.4）、`libclang-dev`、`clang`
 - 锁定版本：`opencv = "=0.102.0"`（`default-features = false, features = ["imgproc"]`）、`ort = "=2.0.0-rc.15"`（默认 features，内置 ONNX Runtime 1.31.0），详见 [`docs/architecture.md`](docs/architecture.md) §0.1-E。
 
@@ -206,101 +361,33 @@ mkdir -p .cargo && cp config/ort-linux-glibc235.toml .cargo/config.toml
 
 **Windows 不要有 `.cargo/config.toml`**：直接使用 `ort` 默认 `download-binaries` 静态链接链路——已由用户在 Win11 实测通过（`ort-sys` 下载 ONNX Runtime 1.31.0 Windows 预编译包并静态链接，`ocr-eval` 在该环境跑通，2026-12-18）。
 
-## 8. 常用命令（在 `maa-rs/` 下，`export PATH="$HOME/.cargo/bin:$PATH"`）
-
-```bash
-cargo build --workspace                       # 构建全部 crate
-cargo test --workspace                        # 含 M0/M1/M2/P1/P2 全部测试（数量随开发变化，以输出为准）
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-
-cargo xtask schemas --check                    # schemas/ 与代码同步
-cargo xtask validate-resource --json           # 官方 resource 快照校验报告
-cargo xtask ocr-fixtures                       # 从 MaaTestSet 生成 OCR 评估 fixture
-cargo xtask ocr-eval                           # PP-OCRv6 离线评估（门槛 ≥98%）
-cargo xtask ocr-probe --image <png> [--rect x,y,w,h]  # 单张图 OCR 探针（调参与排障）
-cargo xtask m2-coverage --check                # 日常任务覆盖扫描一致性
-cargo xtask hash-manifest --check              # 受控文件哈希清单核对
-python3 tools/gen_template_fixtures.py         # 重新生成 54 例模板 oracle（需要 cv2 4.11.0）
-```
-
-### 启动 daemon 与 CLI
-
-```bash
-# 启动 maad（默认回环 127.0.0.1 随机端口；写发现文件 daemon.json）
-cargo run -p maa-daemon -- --resource vendor/MaaAssistantArknights/resource
-# 可选：--stdio（stdio NDJSON，无发现文件）；--replace（接管已运行实例）；--ws-port <p>；--variant CN|YoStarEN|...
-# 退出码：2=ValidationFailed，3=AlreadyRunning（端口/已运行），4=Internal；失败写 last_error.json
-
-# 另一个终端
-cargo run -p maa-cli -- status            # 人类可读
-cargo run -p maa-cli -- status --json     # JSON（对应 schemas/status.schema.json）
-cargo run -p maa-cli -- rpc rpc.discover  # 协议自描述（方法表 + schema）
-cargo run -p maa-cli -- resource info
-cargo run -p maa-cli -- resource resolve StartUp
-cargo run -p maa-cli -- task catalog
-cargo run -p maa-cli -- rpc daemon.shutdown
-```
-
-环境变量：`MAA_RS_RESOURCE`（daemon 默认 resource 目录）、`MAA_RS_DAEMON`（覆盖发现文件路径）、`XDG_RUNTIME_DIR`（Linux 运行时目录；默认 `$XDG_RUNTIME_DIR/maa-rs/daemon.json`，Windows 为 `%LOCALAPPDATA%\maa-rs\daemon.json`）、`MAA_RS_WRITE_KEY`（daemon 控制权写密钥，未设置时随机生成并写入 `daemon.write.json`）、`MAA_RS_AI_WRITE_KEY`（AI 受控写密钥；daemon 侧与 `maa-mcp` 侧同名变量，网关也可改用 `--ai-key-file` 读取文件）。以上密钥均不写入仓库、不打印到日志或错误提示。
-
-### 诊断与回放
-
-```bash
-# trace 诊断：直接回答「在哪失败 / 为什么 / 动作是否生效」
-cargo run -p maa-cli -- rpc trace.query '{"limit":1,"tail":true}'
-
-# 离线回放（recorded 动作只记录、不发送到设备）
-cargo run -p xtask -- replay --trace <state>/runs/<run>/trace.jsonl
-cargo run -p xtask -- replay --trace <file> --diff <baseline.json>
-cargo run -p xtask -- replay-lint --trace <file>
-
-# 脱敏诊断包
-cargo run -p xtask -- diag-bundle --state-dir <state> --out <dir>
-```
-
-### 自动化与桌面外壳（Tauri 2）
-
-```bash
-bash scripts/verify-m0-ipc.sh      # Linux：真实 maad/maa 跑 discovery → token → ping → shutdown → 重启重连
-```
-
-Windows（Win11 已实测 PASS）：`powershell -ExecutionPolicy Bypass -File scripts\windows\verify-m0.ps1`（fmt/clippy/build/test/schemas/validate/ocr-eval + Tauri 编译 + 同一套 daemon 生命周期断言）；发布前检查用 `scripts\windows\release-check.ps1`。随后按 [`docs/acceptance/windows-m0-checklist.md`](docs/acceptance/windows-m0-checklist.md) 第 3 节用 `scripts\windows\run-daemon.ps1` + `cargo tauri dev`（或直接运行 `apps\desktop\src-tauri\target\debug\maa-desktop.exe`）。桌面外壳说明见 [`apps/desktop/README.md`](apps/desktop/README.md)（独立 workspace，不进入 `cargo build --workspace`）。
-
-## 9. 引擎边界
-
-**边界原则**：不认识的节点、算法、参数、动作一律在 trace 里显式 `unsupported_*`，不静默降级、不猜测。
-
-- **直接复用上游**：`resource/tasks/**/*.json`（解析、CN+variant 合并、校验、`resource.resolve_task` 查询，**不执行**未经实现的线上任务链）；`resource/template/**/*.png` 索引与模板；`PaddleOCR/{det,rec}/inference.onnx`、`rec/keys.txt`、`version.txt`、`ocr_config.json`；`tasks/hotfix/*.json`。
-- **不支持的上游部分**：`PaddleCharOCR`、`resource/onnx/*.onnx`、`copilot/roguelike/custom_infrast/stronghold_protocol/Arknights-Tile-Pos/arps/minitouch/platform_diff` 等语义、`resource_android`、`interface.json`、`package-definition.json`。
-- **已实现的算法**：`MatchTemplate`（Ccoeff、`templThreshold`、单/多 template、1280×720 基线 ROI 缩放）、`OcrDetect`（默认 det+rec、`text` 任一命中、子串匹配）、`JustReturn`。
-- **已实现的动作**：`ClickSelf` / `ClickRect` / `DoNothing` / `Stop` / `Swipe`（`highResolutionSwipeFix=true` 与 `specialParams` 额外值显式 `unsupported_feature`）。
-- **任务层**：只实现 `StartUp` 闭包与 `Award`（空参数）；`Mission` 在接口层映射到 `Award`；`Fight` / `Recruit` / `Infrast` / `Mall` 显式 `unsupported`。
-- **不可绕过的安全语义**：写操作需租约（`epoch`）、`command_id` 幂等、kill switch 撤销 AI 写入、直写双钥匙。
-
 ## 10. 文档
 
-完整文档索引（阅读路径、每份文档的用途与事实口径）见 **[`docs/README.md`](docs/README.md)**。常用入口：
+完整索引（阅读路径、每份文档的用途与事实口径）见 **[`docs/README.md`](docs/README.md)**。
 
 | 文档 | 内容 |
 | --- | --- |
+| [`docs/QUICKSTART.md`](docs/QUICKSTART.md) | 从零到跑通：环境、离线门禁、daemon / CLI、真机任务 |
+| [`docs/STATUS.md`](docs/STATUS.md) | 单一事实表：已实现 / 已验证 / 未实现 / 不做什么 |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | 未做清单与前置条件、明确不做的范围 |
 | [`docs/README.md`](docs/README.md) | 文档索引：架构 / 协议 / 验收 / ADR / 风险 / 与原版对比 |
 | [`docs/architecture.md`](docs/architecture.md) | 计划与架构 v0.3（§0.1 A–F 六项确认、crate 划分、控制接口、GUI 范围、分阶段验收） |
 | [`docs/protocol.md`](docs/protocol.md) | `maad` JSON-RPC 协议、发现文件、错误码、订阅补发、退出码与降级语义 |
-| [`docs/schemas.md`](docs/schemas.md) | JSON Schema、强类型映射、诊断 JSONPath 约定、NodeTrace 字段与 reason_code |
+| [`docs/schemas.md`](docs/schemas.md) | 15 个 JSON Schema、强类型映射、诊断 JSONPath 约定、NodeTrace 字段与 reason_code |
 | [`docs/mcp.md`](docs/mcp.md) | MCP 网关三种模式（只读 / 受控写 / 直写）与两把钥匙、kill switch |
 | [`docs/ai-quickstart.md`](docs/ai-quickstart.md) | AI 客户端如何只靠 RPC/CLI 理解与操控 daemon |
 | [`docs/comparison.md`](docs/comparison.md) | 与原版 MAA 的优势、边界与不做的事 |
-| [`docs/compliance/THIRD_PARTY.md`](docs/compliance/THIRD_PARTY.md) | 第三方依赖与资源来源清单（许可证待核对） |
+| [`docs/compliance/THIRD_PARTY.md`](docs/compliance/THIRD_PARTY.md) | 第三方依赖与资源来源清单（含许可证列与风险提示） |
 | [`docs/release/reproducible-build.md`](docs/release/reproducible-build.md) | 版本锁定、可复现构建、发布前检查 |
-| [`docs/acceptance/`](docs/acceptance/) | M0 / M1-A / M1-B / M2 / P1 / P2 逐条验收证据 |
-| [`docs/adr/`](docs/adr/) | 架构决策记录（ADR-002 观察与 trace、ADR-003 MCP 与直写、ADR-004 P2 工程化） |
-| [`docs/m1-kickoff.md`](docs/m1-kickoff.md) | M1 门禁（M1-A → M1-B）、任务拆分 A0–A6、Win11 新增依赖（ADB / 模拟器 / 客户端） |
+| [`docs/acceptance/`](docs/acceptance/) | M0 / M1-A / M1-B / M2 / P0 逐条验收证据 |
+| [`docs/adr/`](docs/adr/) | 架构决策记录（ADR-002 观察与 trace、ADR-003 MCP 与直写、ADR-004 P2 工程化、ADR-005 Policy、ADR-006 Runtime Surface） |
+| [`docs/m1-kickoff.md`](docs/m1-kickoff.md) | M1 门禁（M1-A → M1-B）、任务拆分 A0–A6（历史文档） |
 | [`AGENTS.md`](AGENTS.md) | 给 AI 编码助手的仓库约定 |
 
 ## 合规与免责
 
-- 本项目以 AGPL-3.0-only 发布；上游 MaaAssistantArknights 的代码与资源遵循其自身 AGPL-3.0 许可，本项目**不随仓库分发**上游资源（`vendor/` 由 `resource.lock` 固定、gitignore）。
-- 模板图来自游戏画面截图，**游戏美术著作权归游戏权利人**；再分发前需单独评估。
+- 本项目以 **AGPL-3.0-only** 发布；上游 MaaAssistantArknights 的代码与资源遵循其自身 AGPL-3.0 许可。仓库**不包含完整的上游 resource / vendor 内容**（`vendor/` 由 `resource.lock` 固定并 gitignore），但**提交了 `testdata/` 离线测试夹具**，其中含少量模板截图与帧图，仅用于离线回归与模板匹配 oracle。
+- 模板图来自游戏画面截图，**游戏美术著作权归游戏权利人**；再分发前需单独评估。第三方依赖与资源来源、许可证列与风险提示记录在 [`docs/compliance/THIRD_PARTY.md`](docs/compliance/THIRD_PARTY.md)；维护者已完成人工核对，该清单基于人工比对整理，**不构成法律结论**。
+- 根目录的 [`README-b4cb5d9-overlay.md`](README-b4cb5d9-overlay.md)、[`README-m2ux-overlay.md`](README-m2ux-overlay.md)、[`TESTS-b4cb5d9-overlay.md`](TESTS-b4cb5d9-overlay.md) 是历史基线增量留存，不代表当前状态。
 - 使用自动化工具可能违反游戏服务条款，账号风险由使用者自担；本项目不提供绕过游戏反作弊或规避服务条款的能力。
 - 本项目与 MaaAssistantArknights 官方、鹰角网络（Hypergryph）均无隶属或背书关系。

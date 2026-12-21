@@ -1,6 +1,6 @@
 # ADR-003：MCP 网关、直写模式与 kill switch
 
-- 状态：**采纳（P1，未编译验证）**；依赖 ADR-002（observe / trace.runs / tail）
+- 状态：**采纳（P1，已编译并在 Win11 真机验证）**；依赖 ADR-002（observe / trace.runs / tail）。原成文时的验证状态说明已过期，现状见 [`../STATUS.md`](../STATUS.md)
 - 非官方社区重写，AGPL-3.0。
 
 ## 1. 决策

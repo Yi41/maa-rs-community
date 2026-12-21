@@ -1,0 +1,145 @@
+# STATUS：单一事实表
+
+本页是仓库状态的**唯一权威口径**，其它文档（根 `README.md`、`docs/README.md`、各 ADR）引用本页结论，不再各自维护状态表。
+
+**图例**
+
+- **已验证**：在真机或真实进程中实际跑过，且有验收文档记录（`docs/acceptance/`）。
+- **已实现未真机**：代码与离线测试通过，但只在 Mock / fixture 上验证。
+- **未实现**：接口层显式 `unsupported_*` 或完全不存在。
+- 「真机」= Windows 11 + MuMu 模拟器（固定 1280×720）+ 国服客户端。
+
+---
+
+## 1. 关键数字（只在本页维护）
+
+| 指标 | 数值 | 来源 / 校验命令 |
+| --- | --- | --- |
+| JSON Schema 数量 | **15** | `schemas/*.schema.json`；`cargo run -p xtask -- schemas --check` |
+| MCP 工具总数 | **22** | `crates/maa-mcp/src/policy.rs` 的 `ToolDef` 表 |
+| MCP 默认只读模式暴露工具 | **12**（11 个 `Read` + 1 个 `Safety`） | `ToolClass::enabled`；`cargo run -p maa-mcp` |
+| MCP 受控写（`--allow-write`） | **19**（12 + 7 个 `Write`） | 同上 |
+| MCP 直写（再加 `--direct-write`） | **21**（19 + 2 个 `Direct`） | 同上；daemon 侧还需 `--direct-input` |
+| MCP 配置补丁（再加 `--allow-config-patch`） | **20**（19 + 1 个 `ConfigPatch`；与 `--direct-write` 叠加时为 22，即全部工具） | 同上；daemon 侧还需 `--ai-allow-config-patch` |
+| hash-manifest 受控文件 | **22** | `docs/release/hash-manifest.json`；`cargo run -p xtask -- hash-manifest --check` |
+| hash-manifest pins | **3**（onnxruntime / opencv / resource） | 同上 |
+| 资源快照规模 | 91 文件 / **4076 节点** / **2918 模板** | 快照 `bf524a2`（CN）；`cargo run -p xtask -- validate-resource --json` |
+| 资源校验结果 | 0 error / 285 warning（warning 全带 `json_path`） | 同上 |
+| OCR 离线评估 | 95/95 = 100%（门槛 98%） | `cargo run -p xtask -- ocr-eval` |
+| 模板匹配回归 | 54 例对照 cv2 4.11.0 oracle，分数差 ≤ 6e-6 | `testdata/template_fixtures`、`tools/gen_template_fixtures.py` |
+| P0-SEC 离线测试 | 170 tests 通过 | `cargo test -p maa-core` 等 |
+| CI | `linux` / `windows` / `desktop-windows` 三个 job 在 GitHub Actions 通过 | `.github/workflows/ci.yml` |
+
+---
+
+## 2. 任务覆盖
+
+| 任务 | 状态 | 验证级别 | 说明 |
+| --- | --- | --- | --- |
+| `StartUp` | 已实现 | **真机 PASS** | 闭包含 `StartWithSanity` 等；92 条 trace / 21 unique 节点 / `unsupported=0`；连续 3 次重置后重跑 PASS；GUI 侧 122 条 trace 磁盘与内存一致 |
+| `Award`（默认领奖） | 已实现 | **真机 PASS** | CLI 43 条 trace；GUI 勾选 / 运行 / 停止 PASS；只接受空参数 `{}`，非空参数显式 `unsupported` |
+| `Mission`（接口层任务类型） | 已映射 | **真机 PASS** | 接口层映射到 `Award` 默认领奖路径，不改上游资源 |
+| `Fight` / `Recruit` / `Mall` / `Infrast` / `Mail` | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中标为 `unsupported`；`task.append` 显式拒绝，不静默降级 |
+| 肉鸽（Roguelike）/ Copilot / SSS | 未实现 | — | 上游对应语义（`copilot/`、`roguelike/`、`stronghold_protocol/`）不解析、不执行 |
+| `StartUp` 冷启动（`start_game_enabled=true`） | 未验证 | — | 需要模拟器侧启动 App 权限与冷启动路径 |
+| 切换账号 / 多账号 | 未实现 | — | — |
+
+任务矩阵与覆盖扫描：`docs/acceptance/m2-matrix.md`、`docs/acceptance/m2-coverage.md`、`docs/acceptance/startup-coverage.md`（后两者为生成文档，`--check` 保一致）。
+
+## 3. 控制与恢复
+
+| 能力 | 状态 | 验证级别 | 说明 |
+| --- | --- | --- | --- |
+| 暂停 / 恢复 / 停止 | 已实现 | **真机 PASS** | 语义符合计划 §0.1-B；含停止屏障 |
+| 单写者租约（`epoch`） | 已实现 | **真机 PASS** | `epoch` 递增；`command_id` 幂等重试；旧 epoch 证明被拒（`stale_or_missing_lease`，`pending_after_old_proof=0`） |
+| 人类 / AI 租约隔离 | 已实现 | **真机 PASS** | AI 不能接管人类租约；AI 权限不随运行时提权 |
+| GUI 关闭后任务继续 | 已实现 | **真机 PASS** | daemon 承载任务，GUI 只是客户端 |
+| 重开 GUI 接回租约 | 已实现 | **真机 PASS** | 同 owner 接回既有租约，不新起运行 |
+| ADB 断线重连 | 已实现 | **真机 PASS** | 断连 → `state=error` + GUI 横幅；重连 → `state=connected` |
+| 会话持久化与重启降级 | 已实现 | **真机 PASS** | `session.json`（`maa-rs/session/1`）标记 running/pid；重启后旧租约拒绝、新会话重新获取 |
+| kill switch | 已实现 | **真机 PASS** | 无需租约、幂等（`already_engaged`）；撤销 AI 租约并阻断 AI 写入；CLI 与 GUI 均可触发 |
+| Policy / Capability（`deny`/`ask`/`auto_allow`/`auto_deny`） | 已实现 | **真机 PASS** | 离线 8 例 policy 测试通过；P0-SEC Win11 真机验证人类 lease 拒 AI 直写、CoopGrant 短 TTL 消费/撤销、硬红线、预算、审计脱敏与 `policy_version` 递增（见 [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)） |
+| CoopGrant（短 TTL 单次安全空白区） | 已实现 | **真机 PASS** | 真实下发且真实鼠标不动 |
+| 无人值守自动化（ADB 自愈 / 通知 / 定时） | 已实现 | **离线 PASS** | 默认全部关闭；离线 2 + 2 例通过；真机未验证（不在 P0-SEC 真机回归范围内） |
+
+## 4. 协议与数据
+
+| 能力 | 状态 | 验证级别 | 说明 |
+| --- | --- | --- | --- |
+| JSON-RPC 2.0（WS + stdio） | 已实现 | **真机 PASS** | 单连接多请求、通知、订阅补发（`seq > since_seq`） |
+| `rpc.discover` 自描述 | 已实现 | **真机 PASS** | 方法表 + schema 引用，AI 无需读源码 |
+| 15 个 JSON Schema | 已实现 | **离线 PASS** | 代码生成，`xtask schemas --check` 保同步 |
+| 发现文件 + bearer token | 已实现 | **真机 PASS** | 回环绑定；401 语义已验证；`daemon.json` 不入库 |
+| 退出码与降级语义 | 已实现 | **真机 PASS** | 2=校验失败，3=已运行，4=内部错误；`last_error.json` |
+| `NodeTrace` + `trace.jsonl` | 已实现 | **真机 PASS** | 磁盘与 `trace.query` 一致；按 `run_id` 过滤；`trace.runs` 分页 |
+| `observe.screenshot`（只读） | 已实现 | **真机 PASS** | 2s 限流（`observe_rate_limited`）；任务运行时由任务持有（`observe_capture_owned_by_task`） |
+| 失败诊断 `trace.query.failure` | 已实现 | **离线 PASS** | 2 例；脱敏诊断包 `diagnosis.export` 不含像素与凭据 |
+| loopback HTTP / SSE 传输 | 未实现 | — | ADR-003 后置项 |
+
+## 5. MCP 网关
+
+| 能力 | 状态 | 验证级别 | 说明 |
+| --- | --- | --- | --- |
+| 只读模式（12 工具） | 已实现 | **真机 PASS** | 写工具返回 `tool_not_enabled` |
+| 受控写（两把钥匙） | 已实现 | **真机 PASS** | 单边开启被拒；`--allow-write` + `MAA_RS_AI_WRITE_KEY` 齐备才生效；缺密钥启动即 `ai_write_key_missing` |
+| 直写（`--direct-write` + daemon `--direct-input`） | 已实现（权限闸门） | **真机 PASS**（闸门 / 参数校验） | 越界点被拒（`point_out_of_bounds`）；真实点击下发只覆盖 CoopGrant 安全空白区用例，未用于常规任务流程 |
+| 消耗型动作（领奖等） | 默认拒绝 | **真机 PASS** | `consuming_action_disabled` |
+| kill switch（MCP 侧） | 已实现 | **真机 PASS** | engaged 后 AI 调用返回 `kill_switch_engaged` |
+| 审计与参数卫生 | 已实现 | **离线 PASS** | 不写 token / 密钥；不打印发现文件内容 |
+| HTTP / SSE 传输 | 未实现 | — | — |
+
+## 6. 识别与视觉
+
+| 能力 | 状态 | 验证级别 | 说明 |
+| --- | --- | --- | --- |
+| `MatchTemplate` | 已实现 | **离线 PASS + 真机** | OpenCV CCOEFF_NORMED；54 例对照 cv2 oracle；1280×720 基线 ROI 缩放 |
+| `OcrDetect`（PP-OCRv6，det+rec） | 已实现 | **离线 PASS** | 95/95 = 100%（门槛 98%）；`text` 任一命中 / 子串匹配 |
+| `JustReturn` | 已实现 | **真机 PASS** | — |
+| 动作：`ClickSelf` / `ClickRect` / `DoNothing` / `Stop` / `Swipe` | 已实现 | **真机 PASS** | `highResolutionSwipeFix=true` 与 `specialParams` 额外值显式 `unsupported_feature` |
+| `PaddleCharOCR` | 未实现 | — | 显式 unsupported |
+| `resource/onnx/*.onnx` | 未实现 | — | 显式 unsupported |
+| OCR / 视觉栈**冻结** | 策略 | — | 不新增算法、不改模型、不做调参；只修 bug |
+| OCR 节点回放黄金样例 | 未固化 | — | 真实 `StartUp` trace（123 条）在 `ocr=None` 下第 5 条分叉（`ocr_mismatch` → `ocr_unavailable`） |
+
+## 7. Runtime Surface
+
+| 能力 | 状态 | 验证级别 | 说明 |
+| --- | --- | --- | --- |
+| Surface 抽象（`RuntimeProvider` / `FrameSource` / `InputSink` / `Supervisor`） | 已实现（阶段 1） | **真机 PASS**（ADB） | 默认 provider 仍为 `adb`；`core.connect` 只新增可选 `provider` 与只读 `surface` 字段 |
+| ADB + MuMu 内部迁入 | 已实现 | **真机 PASS** | 行为与迁移前一致 |
+| Mock provider | 已实现 | **离线 PASS** | 云侧与测试用 |
+| PC Window Surface | PoC only | 未合入 `main` | 仅 `feature/pc-surface-poc`（`9b7a545`）；未安装输入驱动；未使用 `SendInput`；不能视为可用能力 |
+| VideoSurface | 仅预留接口 | — | 无实现 |
+| 多分辨率归一化 | 未实现 | — | 固定 1280×720 基线 |
+
+## 8. 工程化与质量
+
+| 能力 | 状态 | 验证级别 | 说明 |
+| --- | --- | --- | --- |
+| fmt / clippy（`-D warnings`）/ test | 已实现 | **本机 PASS** | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` |
+| GitHub Actions CI | 已实现并**实际执行** | **CI PASS** | `linux` / `windows` / `desktop-windows` 三 job 通过；真机、GUI 交互、PC 窗口不纳入 hosted CI |
+| 离线回放 / 差分 / lint | 已实现 | **离线 PASS** | fixture 回放一致；`xtask replay` 输出 `maa-rs/replay-diff/1` 差分报告定位首个分叉；`--lint-only` 无告警 |
+| 可复现构建 | 已实现 | **本机 PASS** | `hash-manifest --check`（22 文件 / 3 pins）；`release-check.ps1` 全流程通过 |
+| GUI 桌面外壳（Tauri 2） | 已实现（最小闭环） | **真机 PASS** | 连接 / 租约 / 任务 / 运行停止 / trace / 直写与 kill switch 提示；CI 侧编译通过 |
+| macOS 支持 | 未验证 | — | 未构建、未真机 |
+| 打包分发 | 预留设计 | — | `build-desktop.ps1` 可出包，但未做发布流程与签名 |
+
+## 9. 平台与合规
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| 真机验证平台 | Windows 11 + MuMu（1280×720） | 唯一真机环境 |
+| 客户端 / 资源版本 | 国服（CN）+ 官方快照 `bf524a2` | 其它 variant 未真机验证 |
+| Linux | Mock / fixture + 离线验收 | `scripts/verify-m0-ipc.sh` 真实进程级验证通过 |
+| 第三方清单 | `docs/compliance/THIRD_PARTY.md` | 许可证与来源已由维护者人工核对；风险项（模板图含游戏美术）保留在表内；**不构成法律结论** |
+| 上游资源分发 | 不入库 | `vendor/` 由 `resource.lock` 固定并 gitignore |
+| 仓库内测试资产 | `testdata/` 含少量模板截图与帧图 | 仅用于离线回归与模板匹配 oracle |
+
+---
+
+## 维护规则
+
+1. 状态变化时**只改本页**，再由本页同步到根 `README.md` §4/§5 与 `docs/README.md` 的引用段落。
+2. 「已验证」必须有 `docs/acceptance/*.md` 或 CI 运行记录支撑；没有证据的一律写「已实现未真机」或「未验证」。
+3. 不写「1:1 复刻」「全功能覆盖」；不把 PoC 分支的成果写成 `main` 的能力。
+4. 数字只在本页 §1 维护。

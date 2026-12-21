@@ -1,6 +1,6 @@
 # 可复现构建与发布准备（P2-G）
 
-> 状态：**说明与脚本定义**。CI 和打包脚本均为 *definition only*（没有在 GitHub Actions 或 Win11 上实际运行过），验收以本地 Win11 结果为准。
+> 状态：**已实际执行**。`scripts\windows\release-check.ps1` 已在 Win11 本机跑通全流程；CI 已在 GitHub Actions 实际执行通过（`linux` / `windows` / `desktop-windows`，真机与 GUI 交互不纳入 hosted CI），现状见 [`../STATUS.md`](../STATUS.md)。历史记录：本文件成文时 CI 与打包脚本均尚未在 GitHub Actions 或 Win11 上实际运行过。
 
 ## 1. 版本锁定
 
@@ -28,8 +28,8 @@
 
 ## 4. 发布检查脚本
 
-`scripts\windows\release-check.ps1`（definition only）依次执行：环境检查（longpath、LIBCLANG_PATH、OpenCV 变量）→ fmt → clippy → test → `schemas --check` → `hash-manifest --check` → validate-resource → ocr-eval → `replay --lint-only testdata\fault_runs\startup_fail_trace.json` → 桌面端 `cargo build`（可选 `-Bundle` 执行 `cargo tauri build`）。任一步失败就以非零退出码退出，并打印步骤名。
+`scripts\windows\release-check.ps1`（已在 Win11 本机跑通全流程）依次执行：环境检查（longpath、LIBCLANG_PATH、OpenCV 变量）→ fmt → clippy → test → `schemas --check` → `hash-manifest --check` → validate-resource → ocr-eval → `replay --trace testdata\fault_runs\startup_fail_trace.json --lint-only` → 桌面端 `cargo build`（可选 `-Bundle` 执行 `cargo tauri build`）。任一步失败就以非零退出码退出，并打印步骤名。
 
 ## 5. CI
 
-`.github/workflows/ci.yml` 在 Windows job 末尾追加了 `hash-manifest --check`、回放结构检查、`maa-mcp` / `maa-replay` 测试步骤（**definition only**，未在 GitHub Actions 运行过）。
+`.github/workflows/ci.yml` 在 Windows job 末尾追加了 `hash-manifest --check`、回放结构检查、`maa-mcp` / `maa-replay` 测试步骤。**已实际执行**：`linux` / `windows` / `desktop-windows` 三个 job 在 GitHub Actions 上通过（历史记录：本文件成文时这些步骤尚未在 GitHub Actions 运行过）。

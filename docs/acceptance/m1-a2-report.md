@@ -1,7 +1,7 @@
 # M1-A2 验收报告：Core / IPC 设备、截图、识别、任务控制、trace/frame/log/events 链路
 
 - 日期：2026-12-18
-- 状态：**云端 Linux Mock 验收完成；待 Win11 真机冒烟（A2 范围）；Windows CI 未触发（definition only）**
+- 状态：**云端 Linux Mock 验收完成（历史报告）；截至成文时待 Win11 真机冒烟、Windows CI 尚未运行；后续 Win11 真机与 GitHub Actions CI 均已通过，当前状态见 [`../STATUS.md`](../STATUS.md)**
 - 工具链：rustc 1.100.1 / cargo 1.100.1（云端 Linux，系统 OpenCV 4.5.4，ONNX Runtime 1.31.0 动态链接）
 - 关联：`docs/protocol.md`、`docs/schemas.md`、`docs/m1-kickoff.md`、`docs/acceptance/m1-a-report-template.md`
 
@@ -98,8 +98,8 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\verify-m1-a2.ps1 `
 
 | 项 | 状态 |
 | --- | --- |
-| Win11 真机 A2 冒烟（`core.connect` ADB 截图/裁剪/token/日志） | **待用户 Win11 执行**（本报告不声称真机通过） |
-| Windows CI（`windows-latest` build/test/clippy） | **仍 definition only，未触发/未在云端验证**；本机 Win11 `verify-m0.ps1` 已 PASS 为既有证据 |
+| Win11 真机 A2 冒烟（`core.connect` ADB 截图/裁剪/token/日志） | **成文时待用户 Win11 执行（历史状态）**；后续 A2 真机已 PASS，见 [`../STATUS.md`](../STATUS.md) |
+| Windows CI（`windows-latest` build/test/clippy） | **成文时尚未在 GitHub Actions 触发（历史状态）**；当前已实际通过，见 [`../STATUS.md`](../STATUS.md)；本机 Win11 `verify-m0.ps1` 已 PASS 为既有证据 |
 | 真实拔 ADB 断开 ≤5 s 计时 | **待 A6**；A2 将 ADB capture 超时降为 4 s 并完成 Mock DeviceError 链路验证 |
 | StartUp 完整真实 resource 闭包 | **A3 未开始**：baseTask/fullMatch/maskRange/reduceOtherTimes/#next 表达式、Swipe/rectMove、HSVCount/RGBCount 等尚未实现；A2 的 StartUp 链仅用 fixture/Mock 与简化 M0 引擎，`task.catalog.implemented` 仍 false |
 | `trace.query` 历史跨重启 | 仅内存环形 4096 条 + runs 摘要；daemon 重启后不从历史 `trace.jsonl` 自动回载（文件已持久化可外部读取） |

@@ -1,6 +1,6 @@
 # M2 B4 Mall（信用商店）最小切片验收记录
 
-- 当前状态：离线实现 + 离线/回放测试 + 全量离线门禁 PASS；待真机只读/单次购买验收。
+- 当前状态：离线实现 + 离线/回放测试 + 全量离线门禁 PASS；Win11 真机只读/未授权拒绝/单次信用点购买 PASS（真机适配修复见第 4 节）。
 - 边界：仅新增 `MallInspect`（`mall:inspect`）与 `MallBuyCredit`（`mall:buy_credit`）；通用 `Mall` 仍显式 `unsupported / task:consuming`，不改 `Mission -> Award` 映射。
 
 ## 1. 上游 Mall 只读闭包扫描摘要
@@ -25,10 +25,26 @@
 
 ## 3. 离线压测与回放结果
 
-- `crates/maa-ipc/tests/mall_slice.rs`（4 tests PASS）：
+- `crates/maa-ipc/tests/mall_slice.rs`（5 tests PASS）：
   - 非信用/付费硬红线拦截：grant 存在下 popup（`RecruitRefreshConfirm`）、信用不足（`CreditShop-NoMoney`）、非信用页面（`UnknownSurface`）均零点击、grant `used_count=0`；`originium/orundum/voucher/certificate/paid/refresh/expedite/stone/sanity/medicine` 全部硬红线拒绝；`MallInspect` 单次预算审计 `used_count=0/remaining=63`。
   - `UseStone` / `GachaConfirm` 弹窗 fail-closed + 脱敏诊断包无 token/`write_key`/像素泄漏。
   - 未授权 `MallBuyCredit` Ask 拒绝 `permission_or_policy` 零点击；人工授权 `budget.count=1` 后单次购买 `mall_purchased`，仅 1 次 `CreditShop-BuyIt` accepted 点击，`CreditShop-Bought` 只读终止，grant `used_count=1`，立即 `policy.revoke`。
+  - 商品详情浮层入口（真机同构）：页签标题被模糊时，仅 BuyCredit 允许 `CreditShop-CreditOcr` + `CreditShop-BuyIt` 认证进入，未授权 Ask 拒绝零点击、授权后单次购买成功，不自动点击 `CreditShop-Bought` 收起弹窗。
   - 购买途中 `task.stop`：`action_result=unknown`、`in_flight_unknown=1`、trace `dispatch_status=unknown`、`trace.jsonl` 与 `trace.query` 逐行一致。
 - `crates/maa-replay/tests/mall_matrix.rs`（1 test PASS）：录制的 `CreditShop-BuyIt` Unknown 回放为 Unknown，`unknown_actions=1`、零合成点击、diff identical。
 - 全量离线门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked --no-fail-fast`、`cargo run -p xtask -- schemas --check` 全部 PASS。
+
+## 4. Win11 + MuMu 12 真机验收结果
+
+- 环境：`127.0.0.1:16384`，1280×720；隔离 daemon `--direct-input`；人工安全导航仅用单次 `input:tap` grant（每次点击后立即 `policy.revoke`，有效 `grants=0`）：公开招募总览→返回主页→采购中心→信用交易所。
+- 初始总览页只读 `MallInspect`（`run-1797876684837-01`，后续同结构复验 `run-1797877000468-03`）：
+  - `Completed / mall_inspected`，2 条 trace（`CreditStoreOcr` → `CreditShop-CreditOcr`，无 action），`dispatched_total=0`，`trace.jsonl` 与 `trace.query` 2/2 行一致；`mall:inspect` 单次预算审计 `used_count=0 / remaining=63`；购买前信用点 `679`，购买后复验 `629`，`soldOutVisible=true`、`purchasable=false`（聚酯售罄）。
+- 真机发现并安全修复 UI 适配缺陷：真实信用商店点击商品后进入详情浮层，页签标题被模糊导致 `CreditStoreOcr` 无法匹配；修复为仅 `MallBuyCredit` 额外接受“信用点余额 OCR + 信用商店专属 `CreditShop-BuyIt` 模板 + 无红线/无信用不足”的详情浮层入口（`MallInspect` 仍严格要求总览页指纹）；补离线同构测试与全量门禁复跑（修复 commit `2f9baaf`）。
+- 选品：单次 `input:tap` 选择普通养成材料“聚酯（2 个，售价 50 信用点）”，截图确认详情浮层无源石/合成玉/凭证/加急/刷新等入口，随后立即 revoke。
+- 未授权 `MallBuyCredit`（`run-1797876942324-01`）：`Failed / action_failed`，`failed_node=CreditShop-BuyIt`，`category=permission_or_policy`（`policy_approval_required`），零点击、有效 `grants=0`。
+- 显式授权：`subject=cli`、`scope=session`、`budget={count:1, cooldown_ms:0}`，`authorized_by=cli`（`source=human_rpc`）。
+- 单次授权购买（`run-1797876955939-02`）：`Completed / mall_purchased`，3 条 trace（`CreditShop-CreditOcr` 余额 `679` / `entry=detail_overlay` → `CreditShop-BuyIt` 仅 1 次 accepted 点击 → `CreditShop-Bought` 只读终止无二次点击）；`in_flight_unknown=0`；`trace.jsonl` 与 `trace.query` 3/3 行一致；购买后截图确认“获得物资：聚酯 ×2”、聚酯卡片售罄、信用点 `679→629`，未触发任何源石/合成玉/凭证/付费/加急/刷新入口。
+- 立刻 `policy.revoke`：`effective_immediately=true`，grant `used_count=1/1`、`revoked=true`，有效 `grants=0`；`mall:buy_credit` 审计含 1 条未授权 `ask` 与 1 条授权后 `allowed`。
+- 脱敏诊断包：对 `run-1797877000468-03`（只读）、`run-1797876942324-01`（未授权）、`run-1797876955939-02`（授权购买）执行 `diagnosis.export`，均 `redacted=true`、`screenshot_pixels_included=false`、11 文件、0 PNG，扫描 0 泄漏（daemon token / `write_key` / `Bearer `）。
+- 清理：`control.kill_switch` + `daemon.shutdown`；`maad` 进程 0、`daemon*.json` 残留 0、持久化 `policy.json` 有效 grants=0。
+- 证据目录：`artifacts/windows-m2-mall/`（`adb-1..adb-6.png`、`post_dismiss` 截图、`diag_start/`、`pre_restart_runs/`、`daemon*.log`；均 gitignored）。

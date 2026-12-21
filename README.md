@@ -11,15 +11,15 @@
 ![Rust](https://img.shields.io/badge/rust-1.92%2B-orange)
 ![Real device](https://img.shields.io/badge/real--device-Windows%2011%20%C2%B7%20MuMu-brightgreen)
 
-已验证：`StartUp` · `Award`（默认领奖） · `Mail`（无红点大厅早退；带红点领取待补验） · `FightInspect` / `FightStart`（人工停在关卡详情页的单关单次；通用 `Fight` 未实现） · `RecruitInspect` / `RecruitStart`（公开招募标签页单槽位单次；通用 `Recruit` 未实现） · 暂停 / 恢复 / 停止 · ADB 断线重连 · GUI 关闭后任务继续
+已验证：`StartUp` · `Award`（默认领奖） · `Mail`（无红点大厅早退；带红点领取待补验） · `FightInspect` / `FightStart`（人工停在关卡详情页的单关单次；通用 `Fight` 未实现） · `RecruitInspect` / `RecruitStart`（公开招募标签页单槽位单次；通用 `Recruit` 未实现） · `MallInspect` / `MallBuyCredit`（信用商店总览只读 + 普通商品单次信用点购买；通用 `Mall` 未实现） · 暂停 / 恢复 / 停止 · ADB 断线重连 · GUI 关闭后任务继续
 
-未实现：通用 `Fight`（完整闭包） / 通用 `Recruit`（完整闭包） / `Mall` / `Infrast` · 肉鸽 / Copilot / SSS · PC Window Surface（仅 `feature/pc-surface-poc` PoC，未合入 `main`）
+未实现：通用 `Fight`（完整闭包） / 通用 `Recruit`（完整闭包） / 通用 `Mall`（完整闭包） / `Infrast` · 肉鸽 / Copilot / SSS · PC Window Surface（仅 `feature/pc-surface-poc` PoC，未合入 `main`）
 
 </div>
 
 > **非官方社区重写**：本项目与 MaaAssistantArknights 官方无隶属关系，不是官方发行版，也不代表官方路线。许可证 **AGPL-3.0-only**（见 [`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)、第三方清单 [`docs/compliance/THIRD_PARTY.md`](docs/compliance/THIRD_PARTY.md)）。
 >
-> **覆盖范围**：真机只验证了 **`StartUp`**、**`Award`**、**`Mail` 无红点大厅早退**（带红点 `MailClaim` 待补验）、**`FightInspect` / `FightStart` 单关单次最小切片**（人工停在 1-7 详情页）与 **`RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片**（普通标签、标签选择页单次确认）；通用 `Fight` 完整闭包、通用 `Recruit` 完整闭包及其他任务仍显式 `unsupported`；远未达到原版功能覆盖，不使用「1:1 复刻」「全功能覆盖」这类说法。优势与边界见 [`docs/comparison.md`](docs/comparison.md)，逐项完成度见 [`docs/STATUS.md`](docs/STATUS.md)，未做清单见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+> **覆盖范围**：真机只验证了 **`StartUp`**、**`Award`**、**`Mail` 无红点大厅早退**（带红点 `MailClaim` 待补验）、**`FightInspect` / `FightStart` 单关单次最小切片**（人工停在 1-7 详情页）与 **`RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片**（普通标签、标签选择页单次确认）与 **`MallInspect` / `MallBuyCredit` 信用商店最小切片**（总览只读 + 单次信用点购买普通材料）；通用 `Fight` 完整闭包、通用 `Recruit` 完整闭包、通用 `Mall` 完整闭包及其他任务仍显式 `unsupported`；远未达到原版功能覆盖，不使用「1:1 复刻」「全功能覆盖」这类说法。优势与边界见 [`docs/comparison.md`](docs/comparison.md)，逐项完成度见 [`docs/STATUS.md`](docs/STATUS.md)，未做清单见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 
 ## 从这里开始
 
@@ -54,8 +54,8 @@
 | --- | --- |
 | 是什么 | 非官方社区 Rust 重写：MAA `resource/` 资源 + Rust 引擎 + JSON-RPC 控制面 + Tauri 2 GUI + CLI / MCP / AI 接入 |
 | 不是什么 | 不是官方发行版；不带完整上游资源（`vendor/` 由 `resource.lock` 固定并 gitignore）；不是原版的功能等价替代 |
-| 已验证任务 | `StartUp`（含 `StartWithSanity` 等闭包）、`Award`（`Mission` 接口层映射到 `Award`，默认领奖路径）、`MailInspect` / `MailClaim`（无红点大厅安全早退；带红点 `MailClaim` 待补验）、`FightInspect` / `FightStart`（人工停在关卡详情页的单关单次最小切片；通用 `Fight` 未实现）、`RecruitInspect` / `RecruitStart`（公开招募标签页单槽位单次最小切片；通用 `Recruit` 未实现） |
-| 未实现任务 | 通用 `Fight`（完整闭包）/ 通用 `Recruit`（完整闭包）/ `Mall` / `Infrast` 及肉鸽 / Copilot / SSS：接口层显式 `unsupported_*`，不做静默降级 |
+| 已验证任务 | `StartUp`（含 `StartWithSanity` 等闭包）、`Award`（`Mission` 接口层映射到 `Award`，默认领奖路径）、`MailInspect` / `MailClaim`（无红点大厅安全早退；带红点 `MailClaim` 待补验）、`FightInspect` / `FightStart`（人工停在关卡详情页的单关单次最小切片；通用 `Fight` 未实现）、`RecruitInspect` / `RecruitStart`（公开招募标签页单槽位单次最小切片；通用 `Recruit` 未实现）、`MallInspect` / `MallBuyCredit`（信用商店总览只读 + 普通商品单次信用点购买最小切片；通用 `Mall` 未实现） |
+| 未实现任务 | 通用 `Fight`（完整闭包）/ 通用 `Recruit`（完整闭包）/ 通用 `Mall`（完整闭包）/ `Infrast` 及肉鸽 / Copilot / SSS：接口层显式 `unsupported_*`，不做静默降级 |
 | 运行形态 | 无头 daemon（`maad`）为主，GUI 是薄客户端；GUI 关闭不影响任务执行 |
 | 真机环境 | Windows 11 + MuMu 模拟器（固定 1280×720）+ 国服客户端，`127.0.0.1:16384` |
 | 许可 | AGPL-3.0-only；上游资源各自遵循其原始许可（见 `NOTICE`） |
@@ -180,7 +180,9 @@ flowchart LR
 | `FightStart`（`fight:start`） | Win11 真机 PASS（单关单次）：未授权 Ask 拒绝 `permission_or_policy` 零点击；人工 session 授权后 1 次 1-7 `Completed / fight_completed`，9 条 trace，末条 `StartButton1` 只读终止无二次开始点击，6 次 accepted 点击；结束即 `policy.revoke` 无有效残留 grant；诊断包脱敏无像素 | [`m2-fight-slice.md`](docs/acceptance/m2-fight-slice.md) |
 | `RecruitInspect`（`recruit:inspect`） | Win11 真机 PASS：公开招募标签选择页 `Completed / recruit_inspected`，2 条 trace（`FromRecruitTagsPage`、`RecruitTags` 只读无 action），普通标签 `manualReviewRequired=false`、推荐标签组合输出，零点击、`dispatched_total=0`、单次预算计数；`trace.jsonl` 与 `trace.query` 逐行一致 | [`m2-recruit-slice.md`](docs/acceptance/m2-recruit-slice.md) |
 | `RecruitStart`（`recruit:start`） | Win11 真机 PASS（单槽位单次）：未授权蓝勾前 Ask 拒绝 `permission_or_policy`、零点击、零许可消耗；人工 `subject=cli` / `scope=session` / `budget.count=2` 授权后 1 次 `Completed / recruit_started`，3 条 trace，仅 `RecruitConfirm` `ClickSelf accepted` 1 次点击；立刻 `policy.revoke` 有效 `grants=0`；许可 `47→46`，槽位进入倒计时，源石/合成玉/加急未变化 | [`m2-recruit-slice.md`](docs/acceptance/m2-recruit-slice.md) |
-| 任务矩阵与 `unsupported` 语义 | 静态矩阵与 `task.append` / `task.catalog` 行为由测试核对；通用 `Fight` / `Recruit` / `Infrast` / `Mall` 显式 `unsupported`，`Mail`、`FightInspect` / `FightStart` 与 `RecruitInspect` / `RecruitStart` 已按上述切片实现 | [`m2-matrix.md`](docs/acceptance/m2-matrix.md)、[`m2-coverage.md`](docs/acceptance/m2-coverage.md)、[`m2-mail-slice.md`](docs/acceptance/m2-mail-slice.md)、[`m2-fight-slice.md`](docs/acceptance/m2-fight-slice.md)、[`m2-recruit-slice.md`](docs/acceptance/m2-recruit-slice.md) |
+| `MallInspect`（`mall:inspect`） | Win11 真机 PASS：信用商店总览页 `Completed / mall_inspected`，2 条 trace（`CreditStoreOcr`、`CreditShop-CreditOcr` 只读无 action），信用点/商品/购买按钮/售罄/不足状态输出，零点击、`dispatched_total=0`、单次预算计数；购买后复验余额 `679→629`，`trace.jsonl` 与 `trace.query` 逐行一致 | [`m2-mall-slice.md`](docs/acceptance/m2-mall-slice.md) |
+| `MallBuyCredit`（`mall:buy_credit`） | Win11 真机 PASS（单次信用点购买）：未授权 Ask 拒绝 `permission_or_policy` 零点击；人工 `subject=cli` / `scope=session` / `budget.count=1` 授权后选中普通材料“聚酯”单次 `Completed / mall_purchased`，3 条 trace，仅 `CreditShop-BuyIt` accepted 1 次点击，`CreditShop-Bought` 只读终止无二次点击；立刻 `policy.revoke` 有效 `grants=0`、`used_count=1/1`；信用点 `679→629`，源石/合成玉/凭证/付费/加急/刷新零触发；脱敏诊断包无 token/像素 | [`m2-mall-slice.md`](docs/acceptance/m2-mall-slice.md) |
+| 任务矩阵与 `unsupported` 语义 | 静态矩阵与 `task.append` / `task.catalog` 行为由测试核对；通用 `Fight` / `Recruit` / `Mall` / `Infrast` 显式 `unsupported`，`Mail`、`FightInspect` / `FightStart`、`RecruitInspect` / `RecruitStart` 与 `MallInspect` / `MallBuyCredit` 已按上述切片实现 | [`m2-matrix.md`](docs/acceptance/m2-matrix.md)、[`m2-coverage.md`](docs/acceptance/m2-coverage.md)、[`m2-mail-slice.md`](docs/acceptance/m2-mail-slice.md)、[`m2-fight-slice.md`](docs/acceptance/m2-fight-slice.md)、[`m2-recruit-slice.md`](docs/acceptance/m2-recruit-slice.md)、[`m2-mall-slice.md`](docs/acceptance/m2-mall-slice.md) |
 
 **控制、恢复与可观测**
 
@@ -220,7 +222,7 @@ flowchart LR
 
 | 未覆盖项 | 当前真实情况 |
 | --- | --- |
-| 任务覆盖 | 已实现 `StartUp`、`Award`（默认领奖）、`MailInspect` / `MailClaim` 最小切片（无红点大厅早退真机 PASS；带红点 `MailClaim` 的 Ask 拒绝与单次领取待真机补验）、`FightInspect` / `FightStart` 单关单次最小切片（人工停在关卡详情页；真机 1-7 PASS，只支持手动选关后单次运行，不含跨章节导航、失败重试或理智药/碎石策略）与 `RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片（普通标签、标签选择页单次确认；真机 PASS，不含多槽位循环、自动选标签/计时或刷新策略）。通用 `Fight`（完整闭包）/ 通用 `Recruit`（完整闭包）/ `Mall` / `Infrast`、肉鸽（Roguelike）、Copilot、SSS 均**未实现**，接口层显式 `unsupported` |
+| 任务覆盖 | 已实现 `StartUp`、`Award`（默认领奖）、`MailInspect` / `MailClaim` 最小切片（无红点大厅早退真机 PASS；带红点 `MailClaim` 的 Ask 拒绝与单次领取待真机补验）、`FightInspect` / `FightStart` 单关单次最小切片（人工停在关卡详情页；真机 1-7 PASS，只支持手动选关后单次运行，不含跨章节导航、失败重试或理智药/碎石策略）与 `RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片（普通标签、标签选择页单次确认；真机 PASS，不含多槽位循环、自动选标签/计时或刷新策略）与 `MallInspect` / `MallBuyCredit` 信用商店最小切片（总览页只读 + 商品详情浮层单次信用点购买普通材料；真机 PASS，不含自动选品/优先级/刷新/领取每日信用）。通用 `Fight`（完整闭包）/ 通用 `Recruit`（完整闭包）/ 通用 `Mall`（完整闭包）/ `Infrast`、肉鸽（Roguelike）、Copilot、SSS 均**未实现**，接口层显式 `unsupported` |
 | PC Window Surface | 只在 `feature/pc-surface-poc` 分支上有 PoC（`29146e5`），**未合入 `main`**；登录标题帧 WGC 10–11ms，需要 PC Resource Overlay，单次前台 SendInput 稳定响应但会移动光标；缺已登录大厅帧，未安装输入驱动，不能视为可用能力 |
 | VideoSurface | 仅预留接口（`maa-controller` 的 Runtime Surface 抽象），无实现 |
 | 分辨率 | 固定 **1280×720** 基线；其它分辨率归一化未做 |
@@ -229,7 +231,7 @@ flowchart LR
 | vendor OCR 黄金样例 | 真实 `StartUp` trace（123 条）回放在 `ocr=None` 下于第 5 条分叉：`ocr_mismatch` → `ocr_unavailable`，回放提前结束。OCR 节点回放的可复现性依赖「真机录像固化黄金样例」，该样例**尚未固化**；当前只有 OCR 离线评估 95/95 与 fixture 级回放 |
 | 跨平台 | 只有 **Windows 11 + MuMu** 真机验证；Linux 只有 Mock / fixture 与离线验收；macOS 未验证；打包为预留设计 |
 | 传输层 | stdio JSON-RPC 已实现；loopback HTTP/SSE **未实现**（ADR-003 后置项） |
-| 任务参数 | `Award` 只支持空参数 `{}`，非空参数显式 `unsupported`；`FightInspect` / `FightStart` / `RecruitInspect` / `RecruitStart` 也仅支持空参数 `{}`；`StartUp` 的冷启动（`start_game_enabled=true`）与切换账号未验证 |
+| 任务参数 | `Award` 只支持空参数 `{}`，非空参数显式 `unsupported`；`FightInspect` / `FightStart` / `RecruitInspect` / `RecruitStart` / `MallInspect` / `MallBuyCredit` 也仅支持空参数 `{}`；`StartUp` 的冷启动（`start_game_enabled=true`）与切换账号未验证 |
 | GUI 范围 | 仅最小闭环：连接 / 租约 / 任务勾选 / 运行停止 / trace 浏览 / 直写与 kill switch 提示；不是完整 MAA GUI 的等价实现 |
 | 平台与账号 | 仅 CN 客户端与官方 resource 快照 `bf524a2`；其它 client variant 未真机验证 |
 
@@ -298,7 +300,7 @@ maa-rs/
 - **不支持的上游部分**：`PaddleCharOCR`、`resource/onnx/*.onnx`、`copilot/roguelike/custom_infrast/stronghold_protocol/Arknights-Tile-Pos/arps/minitouch/platform_diff` 等语义、`resource_android`、`interface.json`、`package-definition.json`。
 - **已实现的算法**：`MatchTemplate`（Ccoeff、`templThreshold`、单/多 template、1280×720 基线 ROI 缩放）、`OcrDetect`（默认 det+rec、`text` 任一命中、子串匹配）、`JustReturn`。
 - **已实现的动作**：`ClickSelf` / `ClickRect` / `DoNothing` / `Stop` / `Swipe`（`highResolutionSwipeFix=true` 与 `specialParams` 额外值显式 `unsupported_feature`）。
-- **任务层**：实现 `StartUp` 闭包、`Award`（空参数、默认领奖）、`MailInspect` / `MailClaim`、`FightInspect` / `FightStart` 单关单次与 `RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片（`mail:inspect` / `fight:inspect` / `recruit:inspect` 默认 AutoAllow 受内置预算限制，`mail:claim` / `fight:start` / `recruit:start` 默认 Ask 仅人工授权；`FightStart` 仅允许人工停在目标关卡详情页且代理启用，返回详情页后 `StartButton1` 只读终止；`RecruitStart` 仅允许标签选择页普通标签单次确认，高资/资深/稀有标签、加急/刷新确认/未知弹窗一律 fail-closed；通用 `Fight` / `Recruit` 完整闭包未实现）；`Mission` 在接口层映射到 `Award`；其余日常任务与肉鸽 / Copilot / SSS 显式 `unsupported`。
+- **任务层**：实现 `StartUp` 闭包、`Award`（空参数、默认领奖）、`MailInspect` / `MailClaim`、`FightInspect` / `FightStart` 单关单次与 `RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片、`MallInspect` / `MallBuyCredit` 信用商店最小切片（`mail:inspect` / `fight:inspect` / `recruit:inspect` / `mall:inspect` 默认 AutoAllow 受内置预算限制，`mail:claim` / `fight:start` / `recruit:start` / `mall:buy_credit` 默认 Ask 仅人工授权；`FightStart` 仅允许人工停在目标关卡详情页且代理启用，返回详情页后 `StartButton1` 只读终止；`RecruitStart` 仅允许标签选择页普通标签单次确认，高资/资深/稀有标签、加急/刷新确认/未知弹窗一律 fail-closed；`MallBuyCredit` 仅允许信用商店总览或商品详情浮层单次点击 `CreditShop-BuyIt`，源石/合成玉/凭证/付费/加急/刷新/未知弹窗与超时一律 fail-closed；通用 `Fight` / `Recruit` / `Mall` 完整闭包未实现）；`Mission` 在接口层映射到 `Award`；其余日常任务与肉鸽 / Copilot / SSS 显式 `unsupported`。
 - **不可绕过的安全语义**：写操作需租约（`epoch`）、`command_id` 幂等、kill switch 撤销 AI 写入、直写双钥匙。
 
 ## 9. 环境与依赖

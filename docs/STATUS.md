@@ -45,14 +45,17 @@
 | `Recruit`（上游通用/多槽位闭包） | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中未实现，`task.append` 显式拒绝 `unsupported_capability` / `task:consuming`，不静默降级；单槽位最小切片见下方 `RecruitInspect` / `RecruitStart` |
 | `RecruitInspect`（`recruit:inspect`） | 已实现 | **真机 PASS**（公开招募标签选择页） | 只读 `Completed / recruit_inspected`，2 条 trace（`FromRecruitTagsPage`、`RecruitTags` 均无 action），输出 5 个普通标签与推荐组合、`manualReviewRequired=false`，零点击、`dispatched_total=0`、`recruit:inspect` 单次预算审计 `used_count=0` / `remaining=63`；`trace.jsonl` 与 `trace.query` 2 行逐行一致（`run-1797874992882-01`，见 [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)） |
 | `RecruitStart`（`recruit:start`） | 已实现 | **真机 PASS**（单槽位单次） | 未授权在蓝勾点击前 Ask 拒绝（`permission_or_policy`、`rejected_total=1`、零点击、零许可）；绑定 `subject=cli` 的 `scope=session`、`budget.count=2` 授权后单次运行 `Completed / recruit_started`（3 条 trace，仅 `RecruitConfirm` `ClickSelf accepted` 1 次点击，`in_flight_unknown=0`），随后立即 `policy.revoke` 有效 `grants=0`、`used_count=1/2`；槽位进入倒计时 `00:59:52`，许可 `47→46`，源石/合成玉/加急未变化（`run-1797875026025-03`，见 [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)） |
-| `Mall` / `Infrast` | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中标为 `unsupported`；`task.append` 显式拒绝，不静默降级 |
+| `Mall`（上游通用/多物品种类闭包） | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中未实现，`task.append` 显式拒绝 `unsupported_capability` / `task:consuming`，不静默降级；信用商店最小切片见下方 `MallInspect` / `MallBuyCredit` |
+| `MallInspect`（`mall:inspect`） | 已实现 | **真机 PASS**（信用商店总览页） | 只读 `Completed / mall_inspected`，2 条 trace（`CreditStoreOcr`、`CreditShop-CreditOcr` 均无 action），识别信用点 `679` 与商品/购买按钮/售罄/信用不足状态，零点击、`dispatched_total=0`、`mall:inspect` 单次预算审计 `used_count=0` / `remaining=63`；`trace.jsonl` 与 `trace.query` 2 行一致；购买后复验余额 `629`（`run-1797876684837-01` / `run-1797877000468-03`，见 [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)） |
+| `MallBuyCredit`（`mall:buy_credit`） | 已实现 | **真机 PASS**（单次信用点购买） | 未授权在 `CreditShop-BuyIt` 前 Ask 拒绝（`permission_or_policy`、零点击）；人工 `subject=cli` / `scope=session` / `budget.count=1` 授权后选中普通材料“聚酯（×2，50 信用点）”单次运行 `Completed / mall_purchased`（3 条 trace，仅 `CreditShop-BuyIt` `ClickSelf accepted` 1 次点击，`CreditShop-Bought` 只读终止无二次点击，`in_flight_unknown=0`），立即 `policy.revoke` 有效 `grants=0`、grant `used_count=1/1`；信用点 `679→629`，源石/合成玉/凭证/付费/加急/刷新零触发（`run-1797876942324-01` / `run-1797876955939-02`，见 [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)） |
+| `Infrast` | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中标为 `unsupported`；`task.append` 显式拒绝，不静默降级 |
 | `MailInspect`（`mail:inspect`） | 已实现 | **真机 PASS**（无红点大厅） | 无红点大厅安全早退 `completed`，零点击、零 `mail:claim` 请求、`dispatched_total=0`；`trace.jsonl` 与 `trace.query` 4 行一致（`run-1797860991545-01`，`5a293d6`） |
 | `MailClaim`（`mail:claim`） | 已实现 | **真机 PASS**（无红点早退）；带红点仅 **离线 PASS**，真机待补验 | 无红点大厅早退 `completed`、零点击、零越权（`run-1797861086663-02`，`5a293d6`）；带红点可领邮件下的 Ask 拒绝与绑定 subject 单次 `scope=once` 领取尚未真机验证，见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) |
 | 肉鸽（Roguelike）/ Copilot / SSS | 未实现 | — | 上游对应语义（`copilot/`、`roguelike/`、`stronghold_protocol/`）不解析、不执行 |
 | `StartUp` 冷启动（`start_game_enabled=true`） | 未验证 | — | 需要模拟器侧启动 App 权限与冷启动路径 |
 | 切换账号 / 多账号 | 未实现 | — | — |
 
-任务矩阵与覆盖扫描：`docs/acceptance/m2-matrix.md`、`docs/acceptance/m2-coverage.md`、`docs/acceptance/startup-coverage.md`（后两者为生成文档，`--check` 保一致）；Fight 单关切片真机记录见 [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)，Recruit 单槽位切片真机记录见 [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)。
+任务矩阵与覆盖扫描：`docs/acceptance/m2-matrix.md`、`docs/acceptance/m2-coverage.md`、`docs/acceptance/startup-coverage.md`（后两者为生成文档，`--check` 保一致）；Fight 单关切片真机记录见 [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)，Recruit 单槽位切片真机记录见 [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)，Mall 信用商店切片真机记录见 [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)。
 
 ## 3. 控制与恢复
 

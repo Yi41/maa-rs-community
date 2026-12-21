@@ -21,7 +21,7 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -294,7 +294,50 @@ impl AdbController {
         result
     }
 
-    /// Input sink tap: same coordinate mapping/clamping/fallback as legacy `Controller::click`.
+    /// Structured tap dispatch with phase-aware error mapping (never maps ambiguous writes
+    /// to `Dropped`). Coordinates are validated in surface pixel space (finite/in-bounds).
+    pub fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
+        if !self.is_connected() {
+            return InputDispatchResult::dropped("not_connected");
+        }
+        let (cx, cy) = match self.clamp_point(x, y) {
+            Ok(v) => v,
+            Err(e) => return clamp_error_dispatch(&e),
+        };
+        self.tap_clamped(cx, cy)
+    }
+
+    fn tap_clamped(&self, cx: i64, cy: i64) -> InputDispatchResult {
+        if let Err(e) = self.ensure_touch() {
+            return InputDispatchResult::dropped(format!("touch_init_failed_before_write: {e}"));
+        }
+        {
+            let mut st = self.touch.lock().unwrap();
+            if let Some(session) = st.session.as_mut() {
+                match session.tap(cx, cy) {
+                    Ok(()) => return InputDispatchResult::accepted(),
+                    Err(MinitouchWriteError::BeforeWrite(e)) => {
+                        st.session.take();
+                        st.backend = TouchBackend::AdbInput;
+                        st.fallback_reason = Some(format!("minitouch_prewrite_failed: {e}"));
+                    }
+                    Err(MinitouchWriteError::AfterWrite(e)) => {
+                        st.session.take();
+                        st.backend = TouchBackend::AdbInput;
+                        st.fallback_reason = Some(format!("minitouch_write_failed: {e}"));
+                        // Bytes may already have reached the device: never fall back to a
+                        // second input path for this gesture.
+                        return InputDispatchResult::unknown(format!(
+                            "minitouch_write_failed_no_fallback: {e}"
+                        ));
+                    }
+                }
+            }
+        }
+        self.adb_input_tap_result(cx, cy)
+    }
+
+    /// Input sink tap: legacy `Result<(), MaaError>` compatibility wrapper.
     pub fn tap(&self, x: f64, y: f64) -> Result<(), MaaError> {
         if !self.is_connected() {
             return Err(MaaError::new(
@@ -303,24 +346,66 @@ impl AdbController {
             ));
         }
         let (cx, cy) = self.clamp_point(x, y)?;
-        self.ensure_touch()?;
+        self.tap_clamped(cx, cy).into_legacy_result("input:tap")
+    }
+
+    /// Structured swipe dispatch with phase-aware error mapping.
+    pub fn dispatch_swipe(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        if !self.is_connected() {
+            return InputDispatchResult::dropped("not_connected");
+        }
+        let (x1, y1) = match self.clamp_point(from.0, from.1) {
+            Ok(v) => v,
+            Err(e) => return clamp_error_dispatch(&e),
+        };
+        let (x2, y2) = match self.clamp_point(to.0, to.1) {
+            Ok(v) => v,
+            Err(e) => return clamp_error_dispatch(&e),
+        };
+        self.swipe_clamped(x1, y1, x2, y2, duration_ms)
+    }
+
+    fn swipe_clamped(
+        &self,
+        x1: i64,
+        y1: i64,
+        x2: i64,
+        y2: i64,
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        if let Err(e) = self.ensure_touch() {
+            return InputDispatchResult::dropped(format!("touch_init_failed_before_write: {e}"));
+        }
         {
             let mut st = self.touch.lock().unwrap();
             if let Some(session) = st.session.as_mut() {
-                let result = session.tap(cx, cy);
-                if let Err(e) = result {
-                    st.session.take();
-                    st.backend = TouchBackend::AdbInput;
-                    st.fallback_reason = Some(format!("minitouch_write_failed: {e}"));
-                } else {
-                    return Ok(());
+                match session.swipe((x1, y1), (x2, y2), duration_ms.max(1)) {
+                    Ok(()) => return InputDispatchResult::accepted(),
+                    Err(MinitouchWriteError::BeforeWrite(e)) => {
+                        st.session.take();
+                        st.backend = TouchBackend::AdbInput;
+                        st.fallback_reason = Some(format!("minitouch_prewrite_failed: {e}"));
+                    }
+                    Err(MinitouchWriteError::AfterWrite(e)) => {
+                        st.session.take();
+                        st.backend = TouchBackend::AdbInput;
+                        st.fallback_reason = Some(format!("minitouch_write_failed: {e}"));
+                        return InputDispatchResult::unknown(format!(
+                            "minitouch_write_failed_no_fallback: {e}"
+                        ));
+                    }
                 }
             }
         }
-        self.adb_input_tap(cx, cy)
+        self.adb_input_swipe_result((x1, y1), (x2, y2), duration_ms)
     }
 
-    /// Input sink swipe: same coordinate mapping/clamping/fallback as legacy `Controller::swipe`.
+    /// Input sink swipe: legacy `Result<(), MaaError>` compatibility wrapper.
     pub fn swipe_input(
         &self,
         from: (f64, f64),
@@ -335,21 +420,8 @@ impl AdbController {
         }
         let (x1, y1) = self.clamp_point(from.0, from.1)?;
         let (x2, y2) = self.clamp_point(to.0, to.1)?;
-        self.ensure_touch()?;
-        {
-            let mut st = self.touch.lock().unwrap();
-            if let Some(session) = st.session.as_mut() {
-                let result = session.swipe((x1, y1), (x2, y2), duration_ms.max(1));
-                if let Err(e) = result {
-                    st.session.take();
-                    st.backend = TouchBackend::AdbInput;
-                    st.fallback_reason = Some(format!("minitouch_write_failed: {e}"));
-                } else {
-                    return Ok(());
-                }
-            }
-        }
-        self.adb_input_swipe((x1, y1), (x2, y2), duration_ms)
+        self.swipe_clamped(x1, y1, x2, y2, duration_ms)
+            .into_legacy_result("input:swipe")
     }
 
     /// Surface description advertised to upper layers.
@@ -518,16 +590,19 @@ impl AdbController {
         self.touch.lock().unwrap().abi.clone()
     }
 
-    fn run_adb(&self, args: &[&str], timeout_ms: u64) -> Result<RawOutput, MaaError> {
+    fn run_adb_raw(&self, args: &[&str], timeout_ms: u64) -> Result<RawOutput, ProcError> {
         let argv = build_adb_args(self.config.serial.as_deref(), args);
         run_process_cancelable(&self.config.adb_path, &argv, timeout_ms, Some(&self.cancel))
-            .map_err(|e| {
-                MaaError::new(MaaCode::DeviceError, e.to_string()).context(json!({
-                    "adb_args": args,
-                    "serial": self.config.serial,
-                    "cancelled": self.cancel.is_cancelled(),
-                }))
-            })
+    }
+
+    fn run_adb(&self, args: &[&str], timeout_ms: u64) -> Result<RawOutput, MaaError> {
+        self.run_adb_raw(args, timeout_ms).map_err(|e| {
+            MaaError::new(MaaCode::DeviceError, e.to_string()).context(json!({
+                "adb_args": args,
+                "serial": self.config.serial,
+                "cancelled": self.cancel.is_cancelled(),
+            }))
+        })
     }
 
     fn adb_shell_stdout(&self, args: &[&str], timeout_ms: u64) -> Result<String, MaaError> {
@@ -744,60 +819,38 @@ impl AdbController {
         )
     }
 
-    fn adb_input_tap(&self, x: i64, y: i64) -> Result<(), MaaError> {
+    fn adb_input_tap_result(&self, x: i64, y: i64) -> InputDispatchResult {
         let xs = x.to_string();
         let ys = y.to_string();
-        let out = self.run_adb(
-            &["shell", "input", "tap", xs.as_str(), ys.as_str()],
-            self.config.touch_timeout_ms,
-        )?;
-        if out.success {
-            Ok(())
-        } else {
-            Err(MaaError::new(
-                MaaCode::DeviceError,
-                format!(
-                    "adb shell input tap failed (exit {:?}): {}",
-                    out.code,
-                    out.stderr_lossy().trim()
-                ),
-            ))
+        let args = ["shell", "input", "tap", xs.as_str(), ys.as_str()];
+        match self.run_adb_raw(&args, self.config.touch_timeout_ms) {
+            Ok(out) => adb_input_output_result("adb_input_tap", &out),
+            Err(e) => adb_input_proc_error_result("adb_input_tap", e),
         }
     }
 
-    fn adb_input_swipe(
+    fn adb_input_swipe_result(
         &self,
         from: (i64, i64),
         to: (i64, i64),
         duration_ms: u64,
-    ) -> Result<(), MaaError> {
+    ) -> InputDispatchResult {
         let (x1, y1) = (from.0.to_string(), from.1.to_string());
         let (x2, y2) = (to.0.to_string(), to.1.to_string());
         let dur = duration_ms.max(1).to_string();
-        let out = self.run_adb(
-            &[
-                "shell",
-                "input",
-                "swipe",
-                x1.as_str(),
-                y1.as_str(),
-                x2.as_str(),
-                y2.as_str(),
-                dur.as_str(),
-            ],
-            self.config.touch_timeout_ms,
-        )?;
-        if out.success {
-            Ok(())
-        } else {
-            Err(MaaError::new(
-                MaaCode::DeviceError,
-                format!(
-                    "adb shell input swipe failed (exit {:?}): {}",
-                    out.code,
-                    out.stderr_lossy().trim()
-                ),
-            ))
+        let args = [
+            "shell",
+            "input",
+            "swipe",
+            x1.as_str(),
+            y1.as_str(),
+            x2.as_str(),
+            y2.as_str(),
+            dur.as_str(),
+        ];
+        match self.run_adb_raw(&args, self.config.touch_timeout_ms) {
+            Ok(out) => adb_input_output_result("adb_input_swipe", &out),
+            Err(e) => adb_input_proc_error_result("adb_input_swipe", e),
         }
     }
 }
@@ -864,7 +917,7 @@ impl InputSink for AdbInputSink {
     }
 
     fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
-        InputDispatchResult::from_legacy(self.inner.tap(x, y))
+        self.inner.dispatch_tap(x, y)
     }
 
     fn dispatch_swipe(
@@ -873,7 +926,7 @@ impl InputSink for AdbInputSink {
         to: (f64, f64),
         duration_ms: u64,
     ) -> InputDispatchResult {
-        InputDispatchResult::from_legacy(self.inner.swipe_input(from, to, duration_ms))
+        self.inner.dispatch_swipe(from, to, duration_ms)
     }
 }
 
@@ -1143,6 +1196,89 @@ impl std::fmt::Display for ProcError {
     }
 }
 
+fn clamp_error_dispatch(error: &MaaError) -> InputDispatchResult {
+    let reason = error
+        .context
+        .get("reason_code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("invalid_coordinates");
+    InputDispatchResult::dropped(reason)
+}
+
+fn adb_permission_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "permission denied",
+        "not allowed",
+        "unauthorized",
+        "operation not permitted",
+        "securityexception",
+        "access denied",
+        "no permission",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn adb_ambiguous_write_failure(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "broken pipe",
+        "connection reset",
+        "error: closed",
+        "closed pipe",
+        "transport error",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// Map an `adb shell input` subprocess failure to the structured input status by phase:
+/// spawn failure happened before any bytes could be written (Dropped); timeout/cancel/wait
+/// failure happened after the command was launched (Unknown, conservative); permission errors
+/// are explicit PermissionDenied; a clean non-zero exit without a permission/ambiguous signal
+/// means the injection command did not run (Dropped).
+fn adb_input_proc_error_result(action: &str, error: ProcError) -> InputDispatchResult {
+    match error {
+        ProcError::Spawn(e) => {
+            InputDispatchResult::dropped(format!("{action}_spawn_failed_before_write: {e}"))
+        }
+        ProcError::Timeout(ms) => {
+            InputDispatchResult::unknown(format!("{action}_timeout_after_spawn: {ms}ms"))
+        }
+        ProcError::Cancelled => {
+            InputDispatchResult::unknown(format!("{action}_cancelled_after_spawn"))
+        }
+        ProcError::Wait(e) => {
+            InputDispatchResult::unknown(format!("{action}_wait_failed_after_spawn: {e}"))
+        }
+    }
+}
+
+fn adb_input_output_result(action: &str, out: &RawOutput) -> InputDispatchResult {
+    if out.success {
+        return InputDispatchResult::accepted();
+    }
+    let stderr = out.stderr_lossy();
+    if adb_permission_error(&stderr) {
+        return InputDispatchResult::permission_denied(format!(
+            "{action}_permission_denied: {}",
+            stderr.trim()
+        ));
+    }
+    if adb_ambiguous_write_failure(&stderr) {
+        return InputDispatchResult::unknown(format!(
+            "{action}_write_interrupted: {}",
+            stderr.trim()
+        ));
+    }
+    InputDispatchResult::dropped(format!(
+        "{action}_failed_before_write(exit {:?}): {}",
+        out.code,
+        stderr.trim()
+    ))
+}
+
 fn configure_command(cmd: &mut Command) {
     #[cfg(windows)]
     {
@@ -1347,9 +1483,28 @@ pub(crate) fn parse_minitouch_banner(lines: &[String]) -> Result<MinitouchBanner
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MinitouchWriteError {
+    /// The process was already gone before any bytes were written; fallback to adb input is safe.
+    BeforeWrite(String),
+    /// Writing/flushing the touch command failed after entering the write phase; the target may
+    /// have received part of the gesture, so this must be reported as Unknown (never fallback).
+    AfterWrite(String),
+}
+
+impl std::fmt::Display for MinitouchWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MinitouchWriteError::BeforeWrite(e) | MinitouchWriteError::AfterWrite(e) => {
+                f.write_str(e)
+            }
+        }
+    }
+}
+
 struct MinitouchSession {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Box<dyn Write + Send>,
     max_x: i64,
     max_y: i64,
     max_pressure: i64,
@@ -1420,7 +1575,7 @@ impl MinitouchSession {
         match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
             Ok(Ok(banner)) => Ok(Self {
                 child,
-                stdin,
+                stdin: Box::new(stdin),
                 max_x: banner.max_x,
                 max_y: banner.max_y,
                 max_pressure: banner.max_pressure,
@@ -1458,27 +1613,40 @@ impl MinitouchSession {
         )
     }
 
-    fn write_cmd(&mut self, text: &str) -> Result<(), String> {
+    fn write_cmd(&mut self, text: &str) -> Result<(), MinitouchWriteError> {
         self.stdin
             .write_all(text.as_bytes())
             .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("write: {e}"))
+            .map_err(|e| MinitouchWriteError::AfterWrite(format!("write: {e}")))
     }
 
-    fn tap(&mut self, x: i64, y: i64) -> Result<(), String> {
-        if let Ok(Some(status)) = self.child.try_wait() {
-            return Err(format!("process_exited: {status}"));
+    fn check_alive_before_write(&mut self) -> Result<(), MinitouchWriteError> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Err(MinitouchWriteError::BeforeWrite(format!(
+                "process_exited: {status}"
+            ))),
+            Ok(None) => Ok(()),
+            Err(e) => Err(MinitouchWriteError::BeforeWrite(format!(
+                "process_check_failed: {e}"
+            ))),
         }
+    }
+
+    fn tap(&mut self, x: i64, y: i64) -> Result<(), MinitouchWriteError> {
+        self.check_alive_before_write()?;
         let (px, py) = self.scale(x, y);
         let pressure = 1_i64;
         let cmd = format!("d 0 {px} {py} {pressure}\nc\nw 12\nu 0\nc\n");
         self.write_cmd(&cmd)
     }
 
-    fn swipe(&mut self, from: (i64, i64), to: (i64, i64), duration_ms: u64) -> Result<(), String> {
-        if let Ok(Some(status)) = self.child.try_wait() {
-            return Err(format!("process_exited: {status}"));
-        }
+    fn swipe(
+        &mut self,
+        from: (i64, i64),
+        to: (i64, i64),
+        duration_ms: u64,
+    ) -> Result<(), MinitouchWriteError> {
+        self.check_alive_before_write()?;
         let (x1, y1) = self.scale(from.0, from.1);
         let (x2, y2) = self.scale(to.0, to.1);
         let pressure = 1_i64;
@@ -1780,5 +1948,205 @@ mod tests {
         assert!(ok.success);
         assert_eq!(String::from_utf8_lossy(&ok.stdout), "hi");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected write failure",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected flush failure",
+            ))
+        }
+    }
+
+    fn spawn_sleeper_child() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "ping", "-n", "6", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh")
+                .args(["-c", "sleep 5"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn adb_input_errors_are_mapped_by_phase_not_dropped() {
+        use crate::surface::InputDispatchStatus;
+
+        let timeout = adb_input_proc_error_result("adb_input_tap", ProcError::Timeout(1200));
+        assert_eq!(timeout.status, InputDispatchStatus::Unknown);
+        assert!(timeout.detail.unwrap().contains("timeout_after_spawn"));
+        let cancelled = adb_input_proc_error_result("adb_input_tap", ProcError::Cancelled);
+        assert_eq!(cancelled.status, InputDispatchStatus::Unknown);
+        let wait_failed = adb_input_proc_error_result(
+            "adb_input_tap",
+            ProcError::Wait("injected wait failure".into()),
+        );
+        assert_eq!(wait_failed.status, InputDispatchStatus::Unknown);
+        let spawn_failed =
+            adb_input_proc_error_result("adb_input_tap", ProcError::Spawn("no such binary".into()));
+        assert_eq!(spawn_failed.status, InputDispatchStatus::Dropped);
+
+        let ok = RawOutput {
+            success: true,
+            code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            adb_input_output_result("adb_input_tap", &ok).status,
+            InputDispatchStatus::Accepted
+        );
+        let permission = RawOutput {
+            success: false,
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"java.lang.SecurityException: Permission Denied".to_vec(),
+        };
+        assert_eq!(
+            adb_input_output_result("adb_input_tap", &permission).status,
+            InputDispatchStatus::PermissionDenied
+        );
+        let interrupted = RawOutput {
+            success: false,
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"error: closed broken pipe".to_vec(),
+        };
+        assert_eq!(
+            adb_input_output_result("adb_input_tap", &interrupted).status,
+            InputDispatchStatus::Unknown
+        );
+        let prewrite = RawOutput {
+            success: false,
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"error: device '127.0.0.1:16384' not found".to_vec(),
+        };
+        assert_eq!(
+            adb_input_output_result("adb_input_tap", &prewrite).status,
+            InputDispatchStatus::Dropped
+        );
+    }
+
+    #[test]
+    fn minitouch_after_write_failure_returns_unknown_without_adb_fallback() {
+        use crate::surface::InputDispatchStatus;
+
+        let ctl = AdbController::new(AdbConfig::new("__definitely_missing_adb_binary_for_test__"));
+        ctl.connected.store(true, Ordering::SeqCst);
+        {
+            let mut st = ctl.touch.lock().unwrap();
+            st.initialized = true;
+            st.backend = TouchBackend::Minitouch {
+                abi: "x86_64".into(),
+            };
+            st.session = Some(MinitouchSession {
+                child: spawn_sleeper_child(),
+                stdin: Box::new(FailingWriter),
+                max_x: 1280,
+                max_y: 720,
+                max_pressure: 2048,
+                label: "minitouch",
+            });
+        }
+        let r = ctl.dispatch_tap(100.0, 200.0);
+        assert_eq!(
+            r.status,
+            InputDispatchStatus::Unknown,
+            "after-write failure must be Unknown: {r:?}"
+        );
+        assert!(r
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("minitouch_write_failed_no_fallback"));
+        // No adb fallback attempt was made for this gesture (it would have been Dropped because
+        // the adb binary is missing).
+        assert_eq!(ctl.touch_backend(), TouchBackend::AdbInput);
+        assert!(ctl
+            .touch_fallback_reason()
+            .unwrap()
+            .starts_with("minitouch_write_failed:"));
+    }
+
+    #[test]
+    fn minitouch_before_write_failure_allows_adb_fallback() {
+        use crate::surface::InputDispatchStatus;
+
+        let ctl = AdbController::new(AdbConfig::new("__definitely_missing_adb_binary_for_test__"));
+        ctl.connected.store(true, Ordering::SeqCst);
+        {
+            let mut child = spawn_sleeper_child();
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut st = ctl.touch.lock().unwrap();
+            st.initialized = true;
+            st.backend = TouchBackend::Minitouch {
+                abi: "x86_64".into(),
+            };
+            st.session = Some(MinitouchSession {
+                child,
+                stdin: Box::new(std::io::sink()),
+                max_x: 1280,
+                max_y: 720,
+                max_pressure: 2048,
+                label: "minitouch",
+            });
+        }
+        let r = ctl.dispatch_tap(100.0, 200.0);
+        assert_eq!(
+            r.status,
+            InputDispatchStatus::Dropped,
+            "pre-write failure falls back to adb input (which then fails to spawn): {r:?}"
+        );
+        assert!(r
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("spawn_failed_before_write"));
+        assert_eq!(ctl.touch_backend(), TouchBackend::AdbInput);
+        assert!(ctl
+            .touch_fallback_reason()
+            .unwrap()
+            .starts_with("minitouch_prewrite_failed:"));
+    }
+
+    #[test]
+    fn adb_dispatch_rejects_infinite_coordinates_as_dropped() {
+        use crate::surface::InputDispatchStatus;
+
+        let ctl = AdbController::new(AdbConfig::new("__definitely_missing_adb_binary_for_test__"));
+        ctl.connected.store(true, Ordering::SeqCst);
+        {
+            let mut st = ctl.touch.lock().unwrap();
+            st.initialized = true;
+            st.backend = TouchBackend::AdbInput;
+        }
+        let r = ctl.dispatch_tap(f64::INFINITY, 10.0);
+        assert_eq!(r.status, InputDispatchStatus::Dropped);
+        assert_eq!(r.detail.as_deref(), Some("point_not_finite"));
+        let r2 = ctl.dispatch_swipe((0.0, 0.0), (5000.0, 10.0), 10);
+        assert_eq!(r2.status, InputDispatchStatus::Dropped);
+        assert_eq!(r2.detail.as_deref(), Some("point_out_of_bounds"));
     }
 }

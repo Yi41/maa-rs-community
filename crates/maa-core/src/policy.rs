@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
@@ -24,6 +25,7 @@ const MAX_BUDGET: u64 = 100_000;
 struct Reservation {
     grant_idx: Option<usize>,
     builtin_key: Option<String>,
+    builtin_limit: Option<u64>,
     day: String,
     cost_units: f64,
     reserved_at: DateTime<Utc>,
@@ -39,23 +41,40 @@ struct PolicyInner {
     next_reservation: u64,
     reservations: HashMap<u64, Reservation>,
     builtin_reserved: HashMap<String, u64>,
+    /// Monotonic revision of the persistent policy file; bumped on every state mutation that
+    /// must reach disk (grant/revoke/kill switch/persistent grant commit).
+    persist_revision: u64,
+}
+
+#[derive(Default)]
+struct PersistState {
+    last_revision: u64,
 }
 
 pub struct PolicyStore {
     inner: Mutex<PolicyInner>,
     path: PathBuf,
     retain_persistent: bool,
+    /// Serializes snapshot + write + atomic rename so an older snapshot can never overwrite a
+    /// newer one under concurrent persists.
+    persist_lock: Mutex<PersistState>,
+    tmp_seq: AtomicU64,
 }
 
 impl PolicyStore {
     pub fn load(state_dir: &Path, retain_persistent: bool) -> Self {
         let path = state_dir.join("policy.json");
         let mut grants = Vec::new();
+        let mut persist_revision = 0u64;
         if retain_persistent && path.exists() {
             if let Ok(meta) = std::fs::metadata(&path) {
                 if meta.len() <= MAX_POLICY_FILE {
                     if let Ok(text) = std::fs::read_to_string(&path) {
                         if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            persist_revision = value
+                                .get("persist_revision")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
                             if let Ok(saved) = serde_json::from_value::<Vec<AutoGrant>>(
                                 value.get("grants").cloned().unwrap_or(json!([])),
                             ) {
@@ -74,10 +93,15 @@ impl PolicyStore {
             inner: Mutex::new(PolicyInner {
                 grants,
                 next_audit: 1,
+                persist_revision,
                 ..PolicyInner::default()
             }),
             path,
             retain_persistent,
+            persist_lock: Mutex::new(PersistState {
+                last_revision: persist_revision,
+            }),
+            tmp_seq: AtomicU64::new(0),
         }
     }
 
@@ -229,6 +253,7 @@ impl PolicyStore {
         };
         inner.grants.push(grant.clone());
         inner.policy_version = inner.policy_version.saturating_add(1);
+        inner.persist_revision = inner.persist_revision.saturating_add(1);
         drop(inner);
         self.persist()?;
         Ok(grant)
@@ -243,6 +268,7 @@ impl PolicyStore {
             .ok_or_else(|| policy_error("grant_not_found", "active grant not found"))?;
         inner.grants[idx].revoked = true;
         inner.policy_version = inner.policy_version.saturating_add(1);
+        inner.persist_revision = inner.persist_revision.saturating_add(1);
         let policy_version = inner.policy_version;
         let grant = inner.grants[idx].clone();
         inner.next_audit += 1;
@@ -293,6 +319,7 @@ impl PolicyStore {
             }
         }
         inner.policy_version = inner.policy_version.saturating_add(1);
+        inner.persist_revision = inner.persist_revision.saturating_add(1);
         drop(inner);
         let _ = self.persist();
     }
@@ -347,9 +374,12 @@ impl PolicyStore {
     /// Backward-compatible one-shot authorization: reserve + immediate commit.
     pub fn authorize(&self, request: &PolicyRequest) -> PolicyDecision {
         match self.reserve(request, None) {
-            Ok((decision, ticket)) => {
+            Ok((mut decision, ticket)) => {
                 if let Some(ticket) = ticket {
-                    let _ = self.commit(ticket);
+                    if let Some((used, remaining)) = self.commit_detailed(ticket) {
+                        decision.used_count = Some(used);
+                        decision.remaining = remaining;
+                    }
                 }
                 decision
             }
@@ -404,7 +434,9 @@ impl PolicyStore {
         let redline_markers = is_hard_redline_request(request);
         let mut ticket: Option<u64> = None;
 
-        let mut decision = if redline_always {
+        // Hard redlines are unconditional and are evaluated before grant lookup, budget,
+        // cooldown or conditions so a configured/custom grant can never mask the redline code.
+        let mut decision = if redline_always || redline_markers {
             hard_redline_decision(request, audit_id)
         } else {
             let safe_task_input = request.source == "task_engine"
@@ -431,9 +463,13 @@ impl PolicyStore {
                 .map(|(i, _)| i)
                 .collect();
             if matches!(mode, PolicyMode::Ask | PolicyMode::AutoAllow) && !matching.is_empty() {
-                let idx = *matching.last().unwrap();
-                let effect = inner.grants[idx].effect;
-                if effect == GrantEffect::AutoDeny {
+                // AutoDeny wins over any matching AutoAllow grant, regardless of insertion order.
+                let deny_idx = matching
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&i| inner.grants[i].effect == GrantEffect::AutoDeny);
+                if let Some(idx) = deny_idx {
                     PolicyDecision {
                         mode: PolicyMode::AutoDeny,
                         allowed: false,
@@ -447,6 +483,7 @@ impl PolicyStore {
                         audit_id,
                     }
                 } else {
+                    let idx = *matching.last().unwrap();
                     let totals = reservation_totals(&inner.reservations, idx, &day);
                     let eval = check_grant_budget(&inner.grants[idx], request, now, &day, &totals);
                     match eval {
@@ -467,11 +504,11 @@ impl PolicyStore {
                             used_count: None,
                             audit_id,
                         },
-                        Ok(()) if redline_markers => hard_redline_decision(request, audit_id),
                         Ok(()) => {
                             let tid = allocate_reservation(
                                 &mut inner,
                                 Some(idx),
+                                None,
                                 None,
                                 &day,
                                 request.cost_units.max(0.0),
@@ -526,13 +563,12 @@ impl PolicyStore {
                                 used_count: None,
                                 audit_id,
                             }
-                        } else if redline_markers {
-                            hard_redline_decision(request, audit_id)
                         } else {
                             let tid = allocate_reservation(
                                 &mut inner,
                                 None,
                                 Some(key),
+                                Some(limit),
                                 &day,
                                 request.cost_units.max(0.0),
                                 now,
@@ -587,7 +623,8 @@ impl PolicyStore {
             }
         };
 
-        let used_count = used_count_hint(&decision, &inner.grants);
+        let used_count =
+            used_count_hint(&decision, &inner.grants, &inner.builtin_usage, request, now);
         decision.used_count = used_count;
         let audit = PolicyAudit {
             id: audit_id,
@@ -636,49 +673,102 @@ impl PolicyStore {
 
     /// Commit a successful or Unknown dispatch reservation.
     pub fn commit(&self, ticket: u64) -> Option<PolicyRemaining> {
-        let mut inner = self.inner.lock().unwrap();
-        let res = inner.reservations.remove(&ticket)?;
-        if let Some(idx) = res.grant_idx {
-            {
-                let grant = &mut inner.grants[idx];
-                grant.used_count += 1;
-                *grant.daily_used.entry(res.day.clone()).or_insert(0) += 1;
-                grant.used_cost_units += res.cost_units;
-                grant.last_used_at = Some(res.reserved_at.to_rfc3339());
+        self.commit_detailed(ticket).map(|(_, remaining)| remaining)
+    }
+
+    /// Commit and return `(real committed used_count, remaining)` after releasing the
+    /// reservation. Persistent grant usage is flushed to disk before returning.
+    pub fn commit_detailed(&self, ticket: u64) -> Option<(u64, PolicyRemaining)> {
+        let (result, persist_needed) = {
+            let mut inner = self.inner.lock().unwrap();
+            let res = inner.reservations.remove(&ticket)?;
+            if let Some(idx) = res.grant_idx {
+                let (used, persistent) = {
+                    let grant = &mut inner.grants[idx];
+                    grant.used_count += 1;
+                    *grant.daily_used.entry(res.day.clone()).or_insert(0) += 1;
+                    grant.used_cost_units += res.cost_units;
+                    grant.last_used_at = Some(res.reserved_at.to_rfc3339());
+                    (grant.used_count, grant.scope == GrantScope::Persistent)
+                };
+                let remaining = {
+                    let grant = &inner.grants[idx];
+                    remaining_for_with_reserved(grant, &inner.reservations, idx, &res.day)
+                };
+                if persistent {
+                    inner.persist_revision = inner.persist_revision.saturating_add(1);
+                }
+                (Some((used, remaining)), persistent)
+            } else {
+                let key = res.builtin_key?;
+                let used = {
+                    let entry = inner.builtin_usage.entry(key.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                if let Some(v) = inner.builtin_reserved.get_mut(&key) {
+                    *v = v.saturating_sub(1);
+                    if *v == 0 {
+                        inner.builtin_reserved.remove(&key);
+                    }
+                }
+                let remaining_count = res
+                    .builtin_limit
+                    .map(|limit| limit.saturating_sub(used))
+                    .unwrap_or(0);
+                (
+                    Some((
+                        used,
+                        PolicyRemaining {
+                            count: Some(remaining_count),
+                            ..PolicyRemaining::default()
+                        },
+                    )),
+                    false,
+                )
             }
-            let grant = &inner.grants[idx];
-            Some(remaining_for_with_reserved(
-                grant,
-                &inner.reservations,
-                idx,
-                &res.day,
-            ))
-        } else {
-            let key = res.builtin_key?;
-            let used = inner.builtin_usage.entry(key).or_insert(0);
-            *used += 1;
-            Some(PolicyRemaining {
-                count: Some(0),
-                ..PolicyRemaining::default()
-            })
+        };
+        if persist_needed {
+            let _ = self.persist();
         }
+        result
     }
 
     /// Roll back a reservation after an explicit dispatch failure (no budget consumed).
     pub fn rollback(&self, ticket: u64) -> bool {
+        self.rollback_detailed(ticket).is_some()
+    }
+
+    /// Roll back and return `(real committed used_count, remaining)` after the rollback.
+    pub fn rollback_detailed(&self, ticket: u64) -> Option<(u64, PolicyRemaining)> {
         let mut inner = self.inner.lock().unwrap();
-        let Some(res) = inner.reservations.remove(&ticket) else {
-            return false;
-        };
-        if let Some(key) = res.builtin_key {
+        let res = inner.reservations.remove(&ticket)?;
+        if let Some(idx) = res.grant_idx {
+            let grant = &inner.grants[idx];
+            let used = grant.used_count;
+            let remaining = remaining_for_with_reserved(grant, &inner.reservations, idx, &res.day);
+            Some((used, remaining))
+        } else {
+            let key = res.builtin_key?;
             if let Some(v) = inner.builtin_reserved.get_mut(&key) {
                 *v = v.saturating_sub(1);
                 if *v == 0 {
                     inner.builtin_reserved.remove(&key);
                 }
             }
+            let used = inner.builtin_usage.get(&key).copied().unwrap_or(0);
+            let remaining_count = res
+                .builtin_limit
+                .map(|limit| limit.saturating_sub(used))
+                .unwrap_or(0);
+            Some((
+                used,
+                PolicyRemaining {
+                    count: Some(remaining_count),
+                    ..PolicyRemaining::default()
+                },
+            ))
         }
-        true
     }
 
     pub fn enforce(&self, request: &PolicyRequest) -> Result<PolicyDecision, MaaError> {
@@ -700,14 +790,28 @@ impl PolicyStore {
     }
 
     fn persist(&self) -> Result<(), MaaError> {
-        let inner = self.inner.lock().unwrap();
-        let grants: Vec<_> = inner
-            .grants
-            .iter()
-            .filter(|g| g.scope == GrantScope::Persistent)
-            .cloned()
-            .collect();
-        let text = serde_json::to_string_pretty(&json!({"schema_version": 1, "grants": grants}))?;
+        let mut state = self.persist_lock.lock().unwrap();
+        let (grants, revision) = {
+            let inner = self.inner.lock().unwrap();
+            let grants: Vec<_> = inner
+                .grants
+                .iter()
+                .filter(|g| g.scope == GrantScope::Persistent)
+                .cloned()
+                .collect();
+            (grants, inner.persist_revision)
+        };
+        // Defensive monotonic guard: never overwrite a newer persisted revision with an older
+        // snapshot. Because snapshot + write are serialized by `persist_lock`, this is mostly a
+        // belt-and-suspenders check.
+        if revision < state.last_revision {
+            return Ok(());
+        }
+        let text = serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "persist_revision": revision,
+            "grants": grants,
+        }))?;
         if text.len() as u64 > MAX_POLICY_FILE {
             return Err(policy_error(
                 "policy_file_too_large",
@@ -717,9 +821,24 @@ impl PolicyStore {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, &self.path)?;
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("policy.json");
+        let tmp =
+            self.path
+                .with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+        if let Err(e) = std::fs::write(&tmp, text) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        state.last_revision = revision;
         Ok(())
     }
 }
@@ -877,6 +996,7 @@ fn allocate_reservation(
     inner: &mut PolicyInner,
     grant_idx: Option<usize>,
     builtin_key: Option<String>,
+    builtin_limit: Option<u64>,
     day: &str,
     cost_units: f64,
     now: DateTime<Utc>,
@@ -891,6 +1011,7 @@ fn allocate_reservation(
         Reservation {
             grant_idx,
             builtin_key,
+            builtin_limit,
             day: day.to_string(),
             cost_units,
             reserved_at: now,
@@ -914,19 +1035,24 @@ fn hard_redline_decision(request: &PolicyRequest, audit_id: u64) -> PolicyDecisi
     }
 }
 
-fn used_count_hint(decision: &PolicyDecision, grants: &[AutoGrant]) -> Option<u64> {
+fn used_count_hint(
+    decision: &PolicyDecision,
+    grants: &[AutoGrant],
+    builtin_usage: &HashMap<String, u64>,
+    request: &PolicyRequest,
+    now: DateTime<Utc>,
+) -> Option<u64> {
     if let Some(grant_id) = &decision.grant_id {
         if let Some(grant) = grants.iter().find(|g| &g.id == grant_id) {
-            return decision.remaining.count.map(|remaining| {
-                grant
-                    .budget
-                    .count
-                    .map(|max| max.saturating_sub(remaining))
-                    .unwrap_or(grant.used_count)
-            });
+            // Real committed usage only (does not include in-flight reservations).
+            return Some(grant.used_count);
         }
     }
-    decision.remaining.count
+    if decision.policy_id == format!("builtin:{}", request.capability) {
+        let (key, _) = builtin_key_and_limit(request, now);
+        return Some(builtin_usage.get(&key).copied().unwrap_or(0));
+    }
+    None
 }
 
 fn remaining_for_with_reserved(
@@ -1204,10 +1330,17 @@ mod tests {
         assert_eq!(p.authorize(&over).reason_code, "policy_budget_exhausted");
         let mut other_kind = r.clone();
         other_kind.cost_units = 1.0;
-        other_kind.resource_kind = Some("orundum".into());
+        other_kind.resource_kind = Some("other_resource".into());
         assert_eq!(
             p.authorize(&other_kind).reason_code,
             "policy_budget_exhausted"
+        );
+        let mut redline_kind = r.clone();
+        redline_kind.cost_units = 1.0;
+        redline_kind.resource_kind = Some("orundum".into());
+        assert_eq!(
+            p.authorize(&redline_kind).reason_code,
+            "ERR_POLICY_DENY_HARD_REDLINE"
         );
         let mut other_task = r.clone();
         other_task.task_type = Some("Award".into());
@@ -1224,6 +1357,246 @@ mod tests {
         );
         assert_eq!(maa_types::task::task_capability("StartUp"), "task:start");
         assert_eq!(maa_types::task::task_capability("Mission"), "task:start");
+    }
+
+    #[test]
+    fn builtin_budget_commit_releases_reserved_and_returns_real_remaining() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let mut r = req("human");
+        r.capability = "capture".into();
+        r.source = "test".into();
+        let now = Utc::now();
+        let (key, limit) = builtin_key_and_limit(&r, now);
+        assert_eq!(limit, 10_000);
+        // Leave exactly four units of headroom in the builtin counter.
+        {
+            let mut inner = p.inner.lock().unwrap();
+            inner.builtin_usage.insert(key.clone(), limit - 4);
+        }
+        let expected_remaining = [3u64, 2, 1, 0];
+        for (i, expected) in expected_remaining.iter().enumerate() {
+            let (decision, ticket) = p.reserve(&r, None).unwrap();
+            assert!(decision.allowed, "reserve #{i} should be allowed");
+            assert_eq!(
+                decision.used_count,
+                Some(limit - 4 + i as u64),
+                "reserve used_count is real committed usage before this action"
+            );
+            let tid = ticket.expect("allowed builtin reserve returns a ticket");
+            let (used, remaining) = p.commit_detailed(tid).unwrap();
+            assert_eq!(used, limit - 4 + i as u64 + 1);
+            assert_eq!(remaining.count, Some(*expected));
+        }
+        // The reservation counter must be fully released after commits (no leak).
+        {
+            let inner = p.inner.lock().unwrap();
+            assert!(inner.reservations.is_empty());
+            assert!(
+                !inner.builtin_reserved.contains_key(&key),
+                "builtin_reserved leaked: {:?}",
+                inner.builtin_reserved
+            );
+            assert_eq!(inner.builtin_usage.get(&key), Some(&limit));
+        }
+        // Fifth request is rejected; no reservation/ticket is allocated.
+        let (decision, ticket) = p.reserve(&r, None).unwrap();
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason_code, "policy_budget_exhausted");
+        assert_eq!(decision.remaining.count, Some(0));
+        assert_eq!(decision.used_count, Some(limit));
+        assert!(ticket.is_none());
+    }
+
+    #[test]
+    fn used_count_hint_reports_real_committed_usage_for_builtin_and_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let mut capture = req("human");
+        capture.capability = "capture".into();
+        let first = p.authorize(&capture);
+        assert!(first.allowed);
+        assert_eq!(first.used_count, Some(1));
+        assert_eq!(first.remaining.count, Some(9_999));
+        let second = p.authorize(&capture);
+        assert_eq!(second.used_count, Some(2));
+
+        let mut g = grant(GrantScope::Session);
+        g.budget.count = Some(5);
+        g.budget.cooldown_ms = None;
+        p.grant(g, "human", None).unwrap();
+        let (decision, ticket) = p.reserve(&req("human"), None).unwrap();
+        assert!(decision.allowed);
+        assert_eq!(
+            decision.used_count,
+            Some(0),
+            "reserve must not count in-flight reservations as used"
+        );
+        let (_used, _remaining) = p.commit_detailed(ticket.unwrap()).unwrap();
+        let (decision2, ticket2) = p.reserve(&req("human"), None).unwrap();
+        assert!(decision2.allowed);
+        assert_eq!(decision2.used_count, Some(1));
+        p.rollback(ticket2.unwrap());
+    }
+
+    #[test]
+    fn auto_deny_wins_over_later_auto_allow_matching_same_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let mut deny = grant(GrantScope::Session);
+        deny.effect = GrantEffect::AutoDeny;
+        deny.budget.cooldown_ms = None;
+        p.grant(deny, "human", None).unwrap();
+        let mut allow = grant(GrantScope::Session);
+        allow.budget.count = Some(5);
+        allow.budget.cooldown_ms = None;
+        p.grant(allow, "human", None).unwrap();
+        let d = p.authorize(&req("human"));
+        assert!(
+            !d.allowed,
+            "AutoDeny must not be overridden by later AutoAllow"
+        );
+        assert_eq!(d.mode, PolicyMode::AutoDeny);
+        assert_eq!(d.reason_code, "policy_denied");
+    }
+
+    #[test]
+    fn hard_redline_precedes_grant_budget_and_conditions() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let mut g = grant(GrantScope::Session);
+        g.budget.count = Some(1);
+        g.budget.cooldown_ms = None;
+        g.conditions.allowed_task_types = vec!["StartUp".into()];
+        p.grant(g, "human", None).unwrap();
+        let mut ok = req("human");
+        ok.task_type = Some("StartUp".into());
+        assert!(p.authorize(&ok).allowed);
+        // Grant budget is now exhausted and conditions would fail too; the redline still wins.
+        let mut red = req("human");
+        red.task_type = Some("Recruit".into());
+        let d = p.authorize(&red);
+        assert!(!d.allowed);
+        assert_eq!(d.reason_code, "ERR_POLICY_DENY_HARD_REDLINE");
+        let mut red2 = req("human");
+        red2.task_type = Some("StartUp".into());
+        red2.resource_kind = Some("orundum".into());
+        let d2 = p.authorize(&red2);
+        assert_eq!(d2.reason_code, "ERR_POLICY_DENY_HARD_REDLINE");
+        // Builtin auto_allow capability still returns the redline code before evaluating budget.
+        let mut builtin_red = req("human");
+        builtin_red.capability = "capture".into();
+        builtin_red.task_type = Some("Recruit".into());
+        let d3 = p.authorize(&builtin_red);
+        assert!(!d3.allowed);
+        assert_eq!(d3.reason_code, "ERR_POLICY_DENY_HARD_REDLINE");
+    }
+
+    #[test]
+    fn persistent_grant_commit_usage_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let p = PolicyStore::load(dir.path(), true);
+            let mut g = grant(GrantScope::Persistent);
+            g.budget.count = Some(5);
+            g.budget.daily_limit = Some(5);
+            g.budget.cooldown_ms = None;
+            g.budget.cost_units = Some(10.0);
+            p.grant(g, "human", None).unwrap();
+            let mut r = req("human");
+            r.cost_units = 1.5;
+            let (decision, ticket) = p.reserve(&r, None).unwrap();
+            assert!(decision.allowed);
+            let tid = ticket.unwrap();
+            let (used, remaining) = p.commit_detailed(tid).unwrap();
+            assert_eq!(used, 1);
+            assert_eq!(remaining.count, Some(4));
+            assert_eq!(remaining.daily_count, Some(4));
+            assert_eq!(remaining.cost_units, Some(8.5));
+            let (decision2, ticket2) = p.reserve(&r, None).unwrap();
+            assert!(decision2.allowed);
+            let (used2, _) = p.commit_detailed(ticket2.unwrap()).unwrap();
+            assert_eq!(used2, 2);
+            let day = day_key(Utc::now());
+            let st = p.status(10);
+            assert_eq!(st.grants[0].used_count, 2);
+            assert_eq!(st.grants[0].daily_used.get(&day), Some(&2));
+        }
+        let loaded = PolicyStore::load(dir.path(), true);
+        let st = loaded.status(10);
+        assert_eq!(st.grants.len(), 1);
+        let g = &st.grants[0];
+        let day = day_key(Utc::now());
+        assert_eq!(g.used_count, 2, "used_count must be restored after restart");
+        assert_eq!(g.daily_used.get(&day), Some(&2));
+        assert_eq!(g.used_cost_units, 3.0);
+        assert!(g.last_used_at.is_some());
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("policy.json")).unwrap())
+                .unwrap();
+        assert!(persisted["persist_revision"].as_u64().unwrap() >= 3);
+        assert!(std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[test]
+    fn concurrent_persist_never_overwrites_with_stale_snapshot() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Arc::new(PolicyStore::load(dir.path(), true));
+        let mut g = grant(GrantScope::Persistent);
+        g.budget.count = Some(100);
+        g.budget.daily_limit = Some(100);
+        g.budget.cooldown_ms = None;
+        g.budget.cost_units = Some(100.0);
+        p.grant(g, "human", None).unwrap();
+        let version = p.version();
+        let barrier = Arc::new(Barrier::new(20));
+        let mut handles = Vec::new();
+        for i in 0..20u64 {
+            let p = p.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut r = req("human");
+                r.command_id = Some(format!("persist-concurrent-{i}"));
+                r.cost_units = 1.0;
+                barrier.wait();
+                let (decision, ticket) = p.reserve(&r, Some(version)).unwrap();
+                assert!(
+                    decision.allowed,
+                    "reserve {i} denied: {}",
+                    decision.reason_code
+                );
+                p.commit_detailed(ticket.unwrap()).unwrap()
+            }));
+        }
+        for h in handles {
+            let (used, _remaining) = h.join().unwrap();
+            assert!((1..=20).contains(&used));
+        }
+        let st = p.status(10);
+        let grant = &st.grants[0];
+        assert_eq!(grant.used_count, 20);
+        let day = day_key(Utc::now());
+        assert_eq!(grant.daily_used.get(&day), Some(&20));
+        assert_eq!(grant.used_cost_units, 20.0);
+        let file = dir.path().join("policy.json");
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(persisted["grants"][0]["used_count"], 20);
+        assert_eq!(persisted["grants"][0]["used_cost_units"], 20.0);
+        assert_eq!(persisted["persist_revision"], 21);
+        assert!(std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        drop(p);
+        let loaded = PolicyStore::load(dir.path(), true);
+        assert_eq!(loaded.status(10).grants[0].used_count, 20);
+        assert_eq!(loaded.status(10).grants[0].used_cost_units, 20.0);
     }
 
     #[test]

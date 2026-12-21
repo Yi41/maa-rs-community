@@ -751,3 +751,169 @@ fn trace_jsonl_matches_trace_query_after_surface_writes() {
     // Ensure fixtures stay referenced (path is tempdir; exists while in test).
     let _ = PathBuf::from(file);
 }
+
+#[test]
+fn unknown_dispatch_commits_budget_conservatively_and_never_redispatches() {
+    let state = tempfile::tempdir().unwrap();
+    let policy = Arc::new(PolicyStore::load(&state.path().join("state"), true));
+    let grant = GrantRequest {
+        capability: "input:tap".into(),
+        subject: "gui".into(),
+        scope: GrantScope::Session,
+        budget: PolicyBudget {
+            count: Some(2),
+            daily_limit: Some(2),
+            ..PolicyBudget::default()
+        },
+        ..GrantRequest::default()
+    };
+    policy.grant(grant, "gui", None).unwrap();
+    let version = policy.version();
+    let executor = Arc::new(DeviceWriteExecutor::new(policy.clone()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let req = tap_request(
+        "input:tap",
+        "unknown-budget-1",
+        100.0,
+        120.0,
+        version,
+        None,
+        None,
+    );
+    let calls_cl = calls.clone();
+    let outcome = executor.execute_input(req.clone(), move |_| {
+        calls_cl.fetch_add(1, Ordering::SeqCst);
+        InputDispatchResult::unknown("adb_input_tap_timeout_after_spawn: 2500ms")
+    });
+    assert_eq!(outcome.status, maa_controller::InputDispatchStatus::Unknown);
+    assert_eq!(outcome.reason_code, "dispatch_unknown");
+    assert!(!outcome.replayed);
+    assert_eq!(outcome.used_count, Some(1));
+    assert_eq!(outcome.remaining.as_ref().unwrap().count, Some(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(policy.status(1).grants[0].used_count, 1);
+    assert_eq!(executor.in_flight_unknown(), 1);
+
+    // Replay of an Unknown command only reads the cached outcome and never invokes InputSink.
+    let replay = executor.execute_input(req, |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        InputDispatchResult::accepted()
+    });
+    assert!(replay.replayed);
+    assert_eq!(replay.status, maa_controller::InputDispatchStatus::Unknown);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(policy.status(1).grants[0].used_count, 1);
+}
+
+#[test]
+fn dropped_dispatch_rolls_back_reservation_budget() {
+    let state = tempfile::tempdir().unwrap();
+    let policy = Arc::new(PolicyStore::load(&state.path().join("state"), true));
+    let grant = GrantRequest {
+        capability: "input:tap".into(),
+        subject: "gui".into(),
+        scope: GrantScope::Session,
+        budget: PolicyBudget {
+            count: Some(2),
+            daily_limit: Some(2),
+            ..PolicyBudget::default()
+        },
+        ..GrantRequest::default()
+    };
+    policy.grant(grant, "gui", None).unwrap();
+    let version = policy.version();
+    let executor = Arc::new(DeviceWriteExecutor::new(policy.clone()));
+    let req = tap_request(
+        "input:tap",
+        "dropped-budget-1",
+        100.0,
+        120.0,
+        version,
+        None,
+        None,
+    );
+    let outcome = executor.execute_input(req, |_| InputDispatchResult::dropped("not_connected"));
+    assert_eq!(outcome.status, maa_controller::InputDispatchStatus::Dropped);
+    assert_eq!(outcome.reason_code, "dispatch_dropped");
+    assert_eq!(outcome.used_count, Some(0));
+    assert_eq!(outcome.remaining.as_ref().unwrap().count, Some(2));
+    assert_eq!(policy.status(1).grants[0].used_count, 0);
+    assert_eq!(executor.in_flight_unknown(), 0);
+
+    let req2 = tap_request(
+        "input:tap",
+        "dropped-budget-2",
+        100.0,
+        120.0,
+        version,
+        None,
+        None,
+    );
+    let outcome2 = executor.execute_input(req2, |_| InputDispatchResult::accepted());
+    assert_eq!(
+        outcome2.status,
+        maa_controller::InputDispatchStatus::Accepted
+    );
+    assert_eq!(outcome2.used_count, Some(1));
+    assert_eq!(outcome2.remaining.as_ref().unwrap().count, Some(1));
+    assert_eq!(policy.status(1).grants[0].used_count, 1);
+}
+
+#[test]
+fn coop_grant_is_not_consumed_on_dropped_but_is_consumed_on_unknown() {
+    let (core, ctrl, _res, _state) = gui_core(true);
+    let mut sess = ConnSession::default();
+    grant_ai_tap(&core, &mut sess, "grant-ai", 10);
+
+    // Dropped: the action never reached the input sink, so the grant remains available.
+    ctrl.set_fail_click(true);
+    ctrl.set_fail_click_reason_code(None);
+    let g1 = gui_write_ok(
+        &core,
+        &mut sess,
+        "coop-dropped-create",
+        "control.coop_grant",
+        json!({"grantee":"ai","allowed_caps":["input:tap"],"max_actions":1,"ttl_seconds":60}),
+    );
+    let coop1 = g1["grant_id"].as_str().unwrap().to_string();
+    let err = coop_tap(&core, &mut sess, "coop-dropped-1", &coop1, 1, 640, 360).unwrap_err();
+    assert!(!err.is_null());
+    assert!(ctrl.clicks().is_empty());
+    let st = dispatch(&core, &mut sess, "control.status", json!({}))
+        .0
+        .unwrap();
+    assert_eq!(st["coop_grant"]["grant_id"], coop1.as_str());
+    assert_eq!(st["coop_grant"]["remaining"], 1);
+
+    // The same grant still works on a later dispatch after the transient failure.
+    ctrl.set_fail_click(false);
+    ctrl.set_fail_click_reason_code(None);
+    let ok = coop_tap(&core, &mut sess, "coop-dropped-2", &coop1, 1, 640, 360).unwrap();
+    assert_eq!(ok["dispatch_status"], "accepted");
+    assert_eq!(ctrl.clicks().len(), 1);
+    let st = dispatch(&core, &mut sess, "control.status", json!({}))
+        .0
+        .unwrap();
+    assert!(st["coop_grant"].is_null());
+
+    // Unknown: the action may have reached the sink, so the grant is conservatively consumed.
+    ctrl.set_fail_click(true);
+    ctrl.set_fail_click_reason_code(Some("action_outcome_unknown"));
+    let g2 = gui_write_ok(
+        &core,
+        &mut sess,
+        "coop-unknown-create",
+        "control.coop_grant",
+        json!({"grantee":"ai","allowed_caps":["input:tap"],"max_actions":1,"ttl_seconds":60}),
+    );
+    let coop2 = g2["grant_id"].as_str().unwrap().to_string();
+    let r2 = coop_tap(&core, &mut sess, "coop-unknown-1", &coop2, 1, 640, 360).unwrap();
+    assert_eq!(r2["dispatch_status"], "unknown");
+    assert_eq!(r2["coop_grant_id"], coop2);
+    assert_eq!(ctrl.clicks().len(), 1);
+    let st = dispatch(&core, &mut sess, "control.status", json!({}))
+        .0
+        .unwrap();
+    assert!(st["coop_grant"].is_null(), "Unknown must consume the grant");
+    assert!(st["write_executor"]["in_flight_unknown"].as_u64().unwrap() >= 1);
+}

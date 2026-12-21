@@ -165,3 +165,82 @@ docs/release/hash-manifest.json             xtask hash-manifest 重生成（22 �
 ## 8. 结论与后续
 
 P0 写一致性安全修复 + Runtime Surface 最小兼容增量已实现并通过离线全量测试与 Win11 真机回归；ADB 仍为默认 Provider，未触碰 PC PoC 分支。**建议在用户确认本验收后，再单独进入阶段 3（PC Window Surface 正式接入/资源兼容与安全点击验证）**，本轮不继续 PC PoC 接入。
+
+## 9. 外部复核修复（`60e8b76` 之后补充 commit，2026-12-21）
+
+外部只读复核 `60e8b76` 后，在 `feature/p0-write-consistency` 上补一个修复 commit（不 amend、不触碰 `feature/pc-surface-poc @ 9b7a545`、不改 OCR/视觉栈/JSON-RPC 方法名/`rpc.discover`/NodeTrace 必选字段/1280×720 基准）。
+
+### 9.1 逐条核实与修法
+
+| 项 | 核实结论 | 修法 |
+| --- | --- | --- |
+| P0-1 builtin 配额泄漏 | 属实：`commit()` builtin 分支只 `used += 1`，未递减 `builtin_reserved`，返回硬编码 `count: Some(0)` | `Reservation` 记录 `builtin_limit`；commit 递减并在 0 时移除 `builtin_reserved`，返回真实剩余 `limit - used`；新增“限额 4 连续 4 次 reserve→commit 成功、第 5 次拒绝”单测 |
+| P0-2 ADB 失败一律 Dropped | 属实：`AdbInputSink::dispatch_*` 经 `from_legacy` 把超时/取消/写后中断都降为 `Dropped` | `AdbController::dispatch_tap/swipe` 直接返回结构化结果：启动前失败/明确未写出=`Dropped`，权限错误=`PermissionDenied`，启动后超时/取消/等待失败/写出中断=`Unknown`；`from_legacy`/`into_legacy_result` 保留 `Unknown/PermissionDenied/Unsupported`；补分类与预算保守 commit 测试 |
+| P0-3 minitouch 写失败回退 | 属实：`session.tap/swipe` 任何错误都会清 session 并回退 `adb shell input` | 区分 `MinitouchWriteError::{BeforeWrite,AfterWrite}`：仅进程写出前退出允许回退；进入写入/flush 阶段失败直接 `Unknown` 且禁止回退。stdin 改为可注入 `Box<dyn Write + Send>`，补 BeforeWrite/AfterWrite 故障注入单测 |
+| P0-4 commit 未持久化 / 并发 persist | 属实：grant commit 不落盘；tmp 文件固定为 `policy.json.tmp` 且无串行锁 | persistent grant commit 后落盘 `used_count/daily_used/used_cost_units/last_used_at`；新增 `persist_lock` 串行化“快照+唯一临时文件+原子 rename”、单调 `persist_revision`；补重启恢复和 20 线程并发 persist 测试 |
+| P1-5 AutoDeny 优先级 | 属实：取 `matching.last()`，后添加的 AutoAllow 会覆盖 AutoDeny | 匹配集合中只要存在 AutoDeny（取最新一条）即优先拒绝；补单测 |
+| P1-6 硬红线顺序 / used_count | 属实：硬红线在预算/条件之后；`used_count_hint` 对 grant 是 `used+reserved`，对 builtin 是剩余配额而非已用次数 | 硬红线判定提前到 grant/预算/条件之前；`used_count_hint` 返回真实已提交次数（grant=`used_count`，builtin=`builtin_usage[key]`）；`commit_detailed`/`rollback_detailed` 返回 `(真实 used_count, remaining)`，`WriteOutcome`/RPC 结果使用 commit 后真实值 |
+| P1-7 测试盲区 | 属实：只读 `dispatch_swipe/dispatch_key`、`UnsupportedInputSink`、`f64::INFINITY`、CoopGrant 在 Dropped/Unknown 的消费时机缺测试 | 补齐：只读 Surface tap/swipe/key 均 `Unsupported(surface_not_writable)`；`UnsupportedInputSink` 单测；`INFINITY/NEG_INFINITY` 在 Surface 校验与 ADB dispatch 均 `Dropped(point_not_finite)`；CoopGrant 在 Dropped 不消费、在 Unknown 保守消费 |
+| P1-8 五处复核 | 已核对：`input_tap_admitted/input_swipe_admitted` 均经 `admit_with_write`→surface dispatch→`DeviceWriteExecutor`，无旁路；`task_stop` 已返回 `in_flight_unknown`；`admit_with_write`/`kill_switch` 锁顺序无反转（admission→inner，executor 不在 admission 内反向获取）；automation tick 先落盘尝试日期并跳过 kill/closed/run/queue/外租约，不自动重试；`RecordingSurface`/`diagnosis.export` 已走脱敏 | 增强 `redact_text`/`redact_value` 覆盖 `write_key`/`lease_id` 片段并补测试；ADR-005 §8 明确“幂等重放只回读历史结果、不触达 InputSink”，保留现有检查顺序 |
+
+关于 `used_count` 语义：`PolicyAudit`/reserve 记录动作前真实已提交次数（首次为 `0`），Accepted/Unknown commit 后 `WriteOutcome`/RPC 结果更新为提交后的真实值（首次为 `1`）；持久 grant 的 `policy.status.grants[].used_count` 同步为 `1`。本轮同步更新了本机真机脚本断言（`audit_used_count:0`、`outcome_used_count:1`），未放宽测试。
+
+### 9.2 修改文件与 diff 摘要
+
+```
+crates/maa-core/src/policy.rs          builtin_reserved 释放/真实剩余；commit_detailed/rollback_detailed；
+                                       persist_lock + persist_revision + 唯一 tmp + 原子 rename；grant commit 持久化；
+                                       硬红线前置、AutoDeny 优先、used_count_hint 真实已用；新增 6 个单测
+crates/maa-core/src/write.rs           commit/rollback 使用 detailed 返回值更新 outcome.used_count/remaining
+crates/maa-controller/src/adb.rs       dispatch_tap/swipe 阶段化结果、minitouch BeforeWrite/AfterWrite、
+                                       run_adb_raw、注入式 stdin + 4 个新单测
+crates/maa-controller/src/surface.rs   只读 Surface 先拒写；from_legacy/into_legacy_result 保留 Unknown/PermissionDenied；
+                                       新增 UnsupportedInputSink 单测
+crates/maa-controller/src/lib.rs       MockController 测试用 fail_click_reason_code 注入
+crates/maa-controller/tests/p0_surface.rs          swipe/key 拒写、INFINITY/NEG_INFINITY 校验断言
+crates/maa-types/src/redact.rs         脱敏覆盖 write_key/lease_id 文本与 JSON 字段 + 测试
+crates/maa-ipc/tests/p0_write_consistency.rs       Unknown 保守 commit、Dropped rollback、CoopGrant Dropped/Unknown 消费时机（7→10 项）
+docs/adr/ADR-005-policy-diagnosis-automation.md   §8 幂等重放语义、§8.1 复核修复
+docs/acceptance/p0-write-consistency.md           本节
+```
+
+新增字段/接口（无 RPC schema 破坏）：`PolicyStore::commit_detailed/rollback_detailed`；`policy.json` 追加可选 `persist_revision`（旧文件缺省 0 兼容）；`MinitouchWriteError` 内部枚举。未新增 RPC 方法名/错误码；`Cargo.lock` 无变更。
+
+### 9.3 离线验证（本机 Windows 11 / PowerShell）
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace --locked --no-fail-fast` | PASS：47 个 test result 行全部 ok，合计 **184 passed / 0 failed**（policy 14、controller 24 + p0_surface 3、p0_write_consistency 10 等；新增 14 项） |
+| `cargo run -q -p xtask -- schemas --check` | `schemas OK (15 files)` |
+| `cargo run -q -p xtask -- hash-manifest --check` | `HASH_MANIFEST ok (22 files)` |
+| `cargo run -q -p xtask -- validate-resource --resource vendor\MaaAssistantArknights\resource --variant CN` | PASS：`files=91 nodes=4076 templates=2918 errors=0 warnings=285` |
+| `cargo run -q -p xtask -- ocr-eval` | PASS：`total=95 matched=95 rate=1.0000 sha_errors=0`（已还原生成的 `testdata/ocr_eval_report.json`） |
+| `cargo run -q -p xtask -- startup-coverage ... --check` | PASS：`aliases=99 executable_nodes=74 scanned_nodes=80 edges=736 unresolved=0 unclassified_fields=0` |
+| `cargo run -q -p xtask -- m2-coverage ... --check` | PASS：unresolved=0 unclassified=0（Fight/Recruit/Infrast/Mall/Mission/Award gaps=0） |
+| GUI workspace：`cargo fmt -- --check` / `check` / `clippy -- -D warnings` / `build` | PASS（GUI 未改，仍重建并通过） |
+| `node --check apps/desktop/src/main.js` | PASS |
+
+### 9.4 Win11 + MuMu 真机回归（`127.0.0.1:16384`，1280×720，真实 `maad --direct-input` + GUI）
+
+重建 `target\debug\maad.exe` 后重跑本地脱敏脚本 `artifacts\windows-p0\p0-phase.ps1`（gitignored），结果全 PASS（`artifacts/windows-p0/p0-results.txt`）：
+
+- 资源 `4076 节点 / 2918 模板`；human GUI lease `epoch=1`，连接 `connected · 1280×720 · 127.0.0.1:16384`。
+- 人类 GUI 持 lease：AI `control.acquire` → `lease_held/ERR_LEASE_HELD`；AI 直写 → `ERR_HUMAN_LEASE_ACTIVE`，不排队、`in_flight_unknown=0`。
+- GUI CoopGrant 控件创建/撤销 PASS；RPC 短 TTL (`30s/max=1`) + 标题画面空白区 `(100,200)` 真实直写 1 次：`dispatch_status=accepted`、`verification=unknown`、`actor_kind=ai`、`lease_holder=gui`、`epoch=1`、`coop_grant_id` 命中、`used_count=1`、`remaining.count=0`；真实鼠标位置 `584,853` 前后一致（未移动）；无消耗性/不可逆点击。
+- 前后帧均 `1280×720` 非黑帧（SHA-256 不同，标题画面动画）；`dispatch_logs=1`。
+- 同 `command_id` 重放缓存 accepted；不同 payload `ERR_COMMAND_ID_CONFLICT`；grant 消费后新 command `ERR_COOP_GRANT_INVALID`。
+- 审计 `actor_kind=ai lease_holder=gui epoch=1 command_id=p0-coop-safe-tap-1 capability=input:tap policy_rule_id 命中 decision=allowed audit_used_count=0 outcome_used_count=1`；撤销后 `policy_version 0→1→2`、grant `used_count=1`、`revoked=true`。
+- 旧 epoch/旧 lease：`ERR_STALE_EPOCH`；暂停/恢复/停止屏障：`stop 15ms`、`in_flight_unknown=0`、trace `stopped`。
+- 暂停运行中强杀 GUI → core 保持 running / owner=gui / epoch=1；重开 GUI 接回原租约，运行至 `completed`，`209` 条 trace，`trace.jsonl == trace.query`，按 run 过滤无串扰。
+- ADB 断线 → `failure.category=adb_disconnected`，重连后 `state=connected, last_error=null`，人类租约保留。
+- kill switch：GUI 两击后 `flag 161ms / stop 164ms`，AI 租约撤销、运行停止、`policy_version 3→4`、活跃 AI grant 0、AI 再 acquire `ERR_KILL_SWITCH`；human 接管 epoch3 后仍可运行/停止。
+- 脱敏扫描：`policy.status`/GUI UI 快照/daemon 日志/results 均不含随机 AI key 与 human write_key；无 token/discovery/`daemon*.json` 写入或回传；`daemon.shutdown` 后残留进程 0。
+- 截图/证据路径（`artifacts/windows-p0/`，gitignored，已覆盖为本次修复后证据）：`p0-01-gui-direct-banner.png`、`p0-02-gui-connected-human-lease.png`、`p0-03-gui-coop-granted.png`、`p0-04-gui-coop-revoked.png`、`p0-05-gui-coop-short-ttl.png`、`p0-06-before-safe-tap.png`、`p0-07-after-safe-tap.png`、`p0-10-gui-run-started.png`、`p0-12-gui-reopened-existing-lease.png`、`p0-13-gui-lease-reattached.png`、`p0-14-gui-run-completed.png`、`p0-21-gui-adb-failure.png`、`p0-22-gui-adb-reconnected.png`、`p0-30-gui-ai-running-before-kill.png`、`p0-31-gui-kill-switch-engaged.png`、`p0-32-gui-human-run-after-kill.png`；结果 `p0-results.txt`、`p0-coop-tap-result.json`、`p0-phase-fix.console.log`。
+
+### 9.5 未验证项 / 风险 / 回滚
+
+- ADB Timeout/Cancelled/PermissionDenied 与 minitouch 写失败未在真机强行制造（真机验证的是正常 accepted 路径与 ADB 断线/重连回归）；阶段映射与预算保守 commit 由离线分类/故障注入/Mock/executor 测试覆盖，不宣称真机实际触发过 Unknown。
+- 未安装任何驱动、未改 hosts/代理/凭据、未动 `feature/pc-surface-poc @ 9b7a545`、未进入阶段 3；真机 `Stop 15ms` 未制造 in-flight Unknown；并发 20 请求预算防超支为离线测试覆盖。
+- 回滚：本轮为 `60e8b76` 之上的单独 commit，可 `git revert <新 commit>` 回滚；`policy.json` 新增 `persist_revision` 对旧版本缺省兼容，无数据迁移；回滚后重跑 fmt/clippy/test 与 xtask check 即可回到 `60e8b76` 行为。

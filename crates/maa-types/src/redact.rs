@@ -13,7 +13,7 @@ pub fn is_sensitive_key(key: &str) -> bool {
     k.contains("token")
         || k.contains("authorization")
         || k.contains("password")
-        || k == "write_key"
+        || k.contains("write_key")
         || k == "lease_id"
         || k.contains("secret")
 }
@@ -45,7 +45,14 @@ fn is_boundary(b: u8) -> bool {
 /// Redacts `Bearer <token>` fragments and `"token"/"authorization"` key/value snippets in text.
 pub fn redact_text(input: &str) -> String {
     let mut s = redact_bearer(input);
-    for key in ["token", "authorization", "password", "secret"] {
+    for key in [
+        "token",
+        "authorization",
+        "password",
+        "secret",
+        "write_key",
+        "lease_id",
+    ] {
         s = redact_key_snippets(&s, key);
     }
     s
@@ -179,5 +186,15 @@ mod tests {
         let r2 = redact_text(&s2);
         assert!(!r2.contains(token), "{r2}");
         assert_eq!(r2, r#"{"token": "***", "x": 1}"#);
+
+        let v2 = json!({"write_key": token, "lease_id": "lease-secret", "ok": 1});
+        let text2 = redact_value(&v2).to_string();
+        assert!(
+            !text2.contains(token) && !text2.contains("lease-secret"),
+            "{text2}"
+        );
+        let s3 = format!("write_key={token} lease_id=lease-secret");
+        let r3 = redact_text(&s3);
+        assert!(!r3.contains(token) && !r3.contains("lease-secret"), "{r3}");
     }
 }

@@ -124,12 +124,17 @@ impl InputDispatchResult {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                if reason == "unsupported_capability"
-                    || e.message.contains("unsupported_capability")
-                {
-                    Self::unsupported(if reason.is_empty() { e.message } else { reason })
-                } else {
-                    Self::dropped(if reason.is_empty() { e.message } else { reason })
+                let detail = if reason.is_empty() { e.message } else { reason };
+                match detail.as_str() {
+                    "unsupported_capability" => Self::unsupported(detail),
+                    "permission_denied" | "dispatch_permission_denied" => {
+                        Self::permission_denied(detail)
+                    }
+                    "unknown" | "action_outcome_unknown" | "dispatch_unknown" => {
+                        Self::unknown(detail)
+                    }
+                    _ if detail.contains("unsupported_capability") => Self::unsupported(detail),
+                    _ => Self::dropped(detail),
                 }
             }
         }
@@ -543,6 +548,9 @@ impl SurfaceSession {
     /// Structured tap dispatch. Validates capabilities + surface-pixel bounds; a read-only or
     /// missing-input surface returns `Unsupported` explicitly.
     pub fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
+        if !self.info.capabilities.writable {
+            return InputDispatchResult::unsupported("surface_not_writable");
+        }
         if !self.info.capabilities.input_tap {
             return InputDispatchResult::unsupported("input_tap_unsupported");
         }
@@ -562,6 +570,9 @@ impl SurfaceSession {
         to: (f64, f64),
         duration_ms: u64,
     ) -> InputDispatchResult {
+        if !self.info.capabilities.writable {
+            return InputDispatchResult::unsupported("surface_not_writable");
+        }
         if !self.info.capabilities.input_swipe {
             return InputDispatchResult::unsupported("input_swipe_unsupported");
         }
@@ -579,6 +590,9 @@ impl SurfaceSession {
     }
 
     pub fn dispatch_key(&self, key: &str) -> InputDispatchResult {
+        if !self.info.capabilities.writable {
+            return InputDispatchResult::unsupported("surface_not_writable");
+        }
         if !self.info.capabilities.input_key {
             return InputDispatchResult::unsupported("input_key_unsupported");
         }
@@ -707,11 +721,21 @@ impl InputDispatchResult {
                 self.detail
                     .unwrap_or_else(|| "action is unsupported by this surface".into()),
             )),
-            status => Err(MaaError::new(
-                MaaCode::DeviceError,
-                self.detail.unwrap_or_else(|| format!("input {status:?}")),
-            )
-            .context(json!({"reason_code": format!("{status:?}").to_ascii_lowercase()}))),
+            status => {
+                let reason = match status {
+                    InputDispatchStatus::Unknown => "action_outcome_unknown",
+                    InputDispatchStatus::PermissionDenied => "permission_denied",
+                    InputDispatchStatus::Dropped => "dropped",
+                    InputDispatchStatus::Accepted | InputDispatchStatus::Unsupported => {
+                        unreachable!("handled above")
+                    }
+                };
+                Err(MaaError::new(
+                    MaaCode::DeviceError,
+                    self.detail.unwrap_or_else(|| format!("input {status:?}")),
+                )
+                .context(json!({"reason_code": reason})))
+            }
         }
     }
 }
@@ -1048,6 +1072,37 @@ mod tests {
 
     fn frame(w: u32, h: u32) -> Frame {
         Frame::new("t", w, h, vec![0u8; (w * h * 4) as usize])
+    }
+
+    #[test]
+    fn unsupported_input_sink_rejects_tap_swipe_key_explicitly() {
+        let sink = UnsupportedInputSink;
+        assert!(sink.tap(1.0, 2.0).is_err());
+        assert!(sink.swipe((1.0, 2.0), (3.0, 4.0), 10).is_err());
+        assert!(sink.key("home").is_err());
+        for r in [
+            sink.dispatch_tap(1.0, 2.0),
+            sink.dispatch_swipe((1.0, 2.0), (3.0, 4.0), 10),
+            sink.dispatch_key("home"),
+        ] {
+            assert_eq!(r.status, InputDispatchStatus::Unsupported);
+            assert_eq!(r.detail.as_deref(), Some("surface_not_writable"));
+        }
+        // Legacy round-trip of unknown/permission-denied keeps structured status.
+        let unknown = InputDispatchResult::unknown("x")
+            .into_legacy_result("input:tap")
+            .unwrap_err();
+        assert_eq!(
+            InputDispatchResult::from_legacy(Err(unknown)).status,
+            InputDispatchStatus::Unknown
+        );
+        let denied = InputDispatchResult::permission_denied("x")
+            .into_legacy_result("input:tap")
+            .unwrap_err();
+        assert_eq!(
+            InputDispatchResult::from_legacy(Err(denied)).status,
+            InputDispatchStatus::PermissionDenied
+        );
     }
 
     #[test]

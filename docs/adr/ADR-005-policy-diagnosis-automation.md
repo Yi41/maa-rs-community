@@ -113,7 +113,18 @@
 - **CoopGrant 最小版**（`maa-core/src/coop.rs`）：只能人类 GUI 持 active lease 时显式开启（`control.coop_grant`），绑定 `grantee`、`allowed_caps`（`input:tap`/`input:swipe`）、`max_actions`、短 TTL（默认 300 s，上限 1800 s）与当前 `lease_epoch`；人类切回/抢操作/release/revoke/kill switch 立即清除/失效并写审计。`control.coop_revoke` 无需 lease，`control.coop_status` 只读。
 - **Policy 硬红线**：抽卡、碎石、商城消费、公招加急、账号/驱动级操作、未分类直写 = 不可 `auto_allow`；即使配置授权也拒绝（`ERR_POLICY_DENY_HARD_REDLINE`）。`auto_allow` 仍强制 TTL、单次/单日频次、预算与条件；grant/revoke/kill switch 递增 `policy_version`，executor 在线性化点校验 `expected_policy_version`；并发预算采用 reserve → commit/rollback 两阶段防超支。
 - **停止屏障 / Unknown**：`task.stop` / shutdown 推进 stop barrier；越过 `Dispatched` 的动作停止后标 `Unknown`，不伪造成功或宣称零残留；`core.status.write_executor.in_flight_unknown` 与 `task.stop.in_flight_unknown` 可查询。任务动作 `dispatch_status = "unknown"` 写入 `ActionRecord`/`Stages` 与失败摘要。
-- **审计字段**：`WriteOutcome` / 直写返回 / `PolicyAudit` 新增 `actor_kind`、`lease_holder`、`epoch`、`command_id`、`capability`、`policy_rule_id`、`policy_version`、`decision`、`used_count`、`remaining`、`coop_grant_id` 等；脱敏输出，不含 token/write_key。
+- **审计字段**：`WriteOutcome` / 直写返回 / `PolicyAudit` 新增 `actor_kind`、`lease_holder`、`epoch`、`command_id`、`capability`、`policy_rule_id`、`policy_version`、`decision`、`used_count`、`remaining`、`coop_grant_id` 等；脱敏输出（`redact_text`/`redact_value` 也覆盖 `write_key`/`lease_id` 片段），不含 token/write_key。
+- **幂等重放语义**：`command_id` 幂等检查（控制层缓存与 `DeviceWriteExecutor` ledger）位于部分鉴权之前时，重放**只回读历史缓存结果**（`replayed=true`），不触达 `InputSink`、不再次 reserve/扣预算、不消耗 CoopGrant，也不改变租约/策略状态；未命中缓存的新 command_id 仍在线性化点接受 kill-switch/停止屏障/lease-epoch/Policy 鉴权。`used_count` 为真实已提交次数：`reserve`/审计记录动作前已提交数（首次为 0），Accepted/Unknown commit 后 `WriteOutcome`/RPC 结果更新为提交后的值（首次为 1）。
 - **RPC 错误码**：`error.data.error_code` 增加规范码（`ERR_HUMAN_LEASE_ACTIVE`、`ERR_STALE_EPOCH`、`ERR_LEASE_HELD`、`ERR_KILL_SWITCH`、`ERR_POLICY_DENY_HARD_REDLINE`、`ERR_COOP_GRANT_INVALID`、`ERR_COOP_GRANT_DENIED`、`ERR_COMMAND_ID_CONFLICT`、`ERR_STOP_BARRIER`、`ERR_ACTION_OUTCOME_UNKNOWN`、`ERR_COORDINATE_OUT_OF_BOUNDS`、`ERR_POLICY_VERSION_CHANGED` 等），旧 `reason_code` 保持兼容。
 - **RPC 追加**：`control.coop_grant`（写）、`control.coop_revoke`、`control.coop_status`（只读）；`control.status`/`core.status`/`task.stop` 追加只读字段；`rpc.discover` 与方法名保持兼容。
 - **离线 / 真机**：新增 `p0_write_consistency` 7 项、`p0_surface` 3 项，全 workspace 170 项通过；Win11 + MuMu 真机验证人类 lease 拒直写、GUI CoopGrant 控件 + 短 TTL 单次安全空白区 `(100,200)` 真机直写（真实鼠标不动）、幂等/冲突、Policy 审计/撤销、旧 epoch/lease、停止屏障、关闭 GUI 继续/重开接租约、ADB 断线重连、kill switch 与人类不受影响；证据路径与未验证项见验收记录。
+
+### 8.1 外部复核修复（2026-12-21）
+
+外部只读复核 `60e8b76` 后补充的修复 commit（不 amend，保留 `60e8b76` 为历史节点）：
+
+- `PolicyStore::commit` 对 builtin 配额同时递减/清理 `builtin_reserved` 并返回真实剩余配额；`commit_detailed`/`rollback_detailed` 返回 `(真实已提交 used_count, remaining)`，持久 grant 的 `used_count/daily_used/used_cost_units/last_used_at` 在 commit 后落盘。
+- `persist()` 使用独立 `persist_lock` 串行化“快照+写唯一临时文件+原子 rename”，文件 schema 追加单调 `persist_revision`（旧文件缺省 0 兼容）。
+- 硬红线判定提前到 grant/预算/条件之前；匹配集合含 `AutoDeny` 时优先拒绝；`used_count_hint` 返回真实已提交次数。
+- ADB 输入失败按阶段映射：进程启动前/明确未写出 = `Dropped`，权限错误 = `PermissionDenied`，启动后超时/取消/等待失败/写出中断 = `Unknown`（预算保守 commit）；minitouch 进入写出阶段失败直接 `Unknown` 且禁止回退 `adb shell input`，仅写出前失败允许回退。
+- 只读 Surface 的 tap/swipe/key 均先因 `surface_not_writable` 返回 `Unsupported`；旧 `Result` 映射保留 `Unknown/PermissionDenied/Unsupported`。

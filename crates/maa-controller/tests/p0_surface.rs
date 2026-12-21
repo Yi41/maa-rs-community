@@ -57,9 +57,17 @@ fn read_only_surface_rejects_writes_as_unsupported() {
     assert!(!session.info().capabilities.writable);
     let r = session.dispatch_tap(100.0, 100.0);
     assert_eq!(r.status, InputDispatchStatus::Unsupported);
-    assert!(r.detail.is_some());
+    assert_eq!(r.detail.as_deref(), Some("surface_not_writable"));
+    let swipe = session.dispatch_swipe((10.0, 10.0), (20.0, 20.0), 10);
+    assert_eq!(swipe.status, InputDispatchStatus::Unsupported);
+    assert_eq!(swipe.detail.as_deref(), Some("surface_not_writable"));
+    let key = session.dispatch_key("home");
+    assert_eq!(key.status, InputDispatchStatus::Unsupported);
+    assert_eq!(key.detail.as_deref(), Some("surface_not_writable"));
     let legacy = session.tap(100.0, 100.0);
     assert!(legacy.is_err());
+    assert!(session.swipe((10.0, 10.0), (20.0, 20.0), 10).is_err());
+    assert!(session.key("home").is_err());
     // Explicit structured result exists even through the legacy InputSink object.
     let via_trait: &dyn InputSink = &session;
     assert_eq!(
@@ -85,12 +93,26 @@ fn coordinates_out_of_bounds_are_rejected_not_clamped() {
         validate_surface_point(f64::NAN, 10.0, &geom).unwrap_err(),
         "point_not_finite"
     );
+    assert_eq!(
+        validate_surface_point(f64::INFINITY, 10.0, &geom).unwrap_err(),
+        "point_not_finite"
+    );
+    assert_eq!(
+        validate_surface_point(f64::NEG_INFINITY, 10.0, &geom).unwrap_err(),
+        "point_not_finite"
+    );
     // Legacy controller surface still exposes structured dispatch and rejects bounds.
     let controller = Arc::new(maa_controller::MockController::new(vec![]));
     let session = SurfaceSession::from_controller("mock", None, controller);
     let r = session.dispatch_tap(5000.0, 10.0);
     assert_eq!(r.status, InputDispatchStatus::Dropped);
     assert_eq!(r.detail.as_deref(), Some("point_out_of_bounds"));
+    let inf = session.dispatch_tap(f64::INFINITY, 10.0);
+    assert_eq!(inf.status, InputDispatchStatus::Dropped);
+    assert_eq!(inf.detail.as_deref(), Some("point_not_finite"));
+    let inf_swipe = session.dispatch_swipe((0.0, 0.0), (10.0, f64::INFINITY), 10);
+    assert_eq!(inf_swipe.status, InputDispatchStatus::Dropped);
+    assert_eq!(inf_swipe.detail.as_deref(), Some("point_not_finite"));
     assert_eq!(
         session.info().capabilities.timebase,
         FrameTimebase::Monotonic

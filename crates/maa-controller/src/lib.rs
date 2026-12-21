@@ -93,6 +93,7 @@ struct MockState {
     swipes: Vec<SwipeRecord>,
     fail_capture: bool,
     fail_click: bool,
+    fail_click_reason_code: Option<String>,
     fail_click_after: Option<usize>,
 }
 
@@ -107,6 +108,7 @@ impl MockController {
                 swipes: Vec::new(),
                 fail_capture: false,
                 fail_click: false,
+                fail_click_reason_code: None,
                 fail_click_after: None,
             }),
         }
@@ -126,6 +128,12 @@ impl MockController {
 
     pub fn set_fail_click(&self, fail: bool) {
         self.state.lock().unwrap().fail_click = fail;
+    }
+
+    /// Optional `reason_code` context attached to injected click failures so tests can exercise
+    /// structured dispatch mappings (`unknown`, `permission_denied`, ...).
+    pub fn set_fail_click_reason_code(&self, reason_code: Option<&str>) {
+        self.state.lock().unwrap().fail_click_reason_code = reason_code.map(str::to_string);
     }
 
     /// Fail clicks once `n` successful clicks have already been recorded (fault injection).
@@ -191,7 +199,11 @@ impl Controller for MockController {
             ));
         }
         if st.fail_click {
-            return Err(MaaError::new(MaaCode::DeviceError, "mock click failure"));
+            let err = MaaError::new(MaaCode::DeviceError, "mock click failure");
+            return Err(match &st.fail_click_reason_code {
+                Some(code) => err.context(json!({"reason_code": code})),
+                None => err,
+            });
         }
         if let Some(after) = st.fail_click_after {
             if st.clicks.len() >= after {

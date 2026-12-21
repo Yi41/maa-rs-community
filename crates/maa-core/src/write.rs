@@ -470,18 +470,22 @@ impl DeviceWriteExecutor {
                 None
             }
         });
-        let remaining = match ticket {
+        let (used_count, remaining) = match ticket {
             Some(tid) => {
                 if status == InputDispatchStatus::Accepted || status == InputDispatchStatus::Unknown
                 {
-                    self.policy.commit(tid);
-                    Some(decision.remaining.clone())
+                    match self.policy.commit_detailed(tid) {
+                        Some((used, remaining)) => (Some(used), Some(remaining)),
+                        None => (decision.used_count, Some(decision.remaining.clone())),
+                    }
                 } else {
-                    self.policy.rollback(tid);
-                    Some(decision.remaining.clone())
+                    match self.policy.rollback_detailed(tid) {
+                        Some((used, remaining)) => (Some(used), Some(remaining)),
+                        None => (decision.used_count, Some(decision.remaining.clone())),
+                    }
                 }
             }
-            None => Some(decision.remaining.clone()),
+            None => (decision.used_count, Some(decision.remaining.clone())),
         };
         if status == InputDispatchStatus::Unknown {
             inner.in_flight_unknown = inner.in_flight_unknown.saturating_add(1);
@@ -497,7 +501,7 @@ impl DeviceWriteExecutor {
             reason_code,
             detail.map(|d| redact_text(&d)),
             Some(decision.policy_id.clone()),
-            decision.used_count,
+            used_count,
             remaining,
             Some(self.policy.version()),
         )

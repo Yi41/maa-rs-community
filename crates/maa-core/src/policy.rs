@@ -110,7 +110,7 @@ impl PolicyStore {
         for cap in CAPABILITIES {
             let mode = match *cap {
                 "input:tap" | "input:swipe" | "task:consuming" | "config:write"
-                | "device:reconnect" => PolicyMode::Ask,
+                | "device:reconnect" | "mail:claim" => PolicyMode::Ask,
                 _ => PolicyMode::AutoAllow,
             };
             out.insert((*cap).to_string(), mode);
@@ -163,6 +163,14 @@ impl PolicyStore {
             return Err(policy_error(
                 "ERR_POLICY_DENY_HARD_REDLINE",
                 "hard-redline capability can never be auto-allowed",
+            ));
+        }
+        // mail:claim may only be explicitly granted by a human-facing owner; an AI/automation
+        // caller can never self-authorize claim writes.
+        if request.capability == "mail:claim" && !matches!(authorized_by, "human" | "gui" | "cli") {
+            return Err(policy_error(
+                "human_approval_required",
+                "mail:claim requires explicit human authorization",
             ));
         }
         if !matches!(
@@ -1092,13 +1100,16 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
         "diagnose" | "export_bundle" => 1_000,
         "input:tap" => 10_000,
         "input:swipe" => 1_000,
+        "mail:inspect" => 64,
         "device:connect" => 1_000,
         "task:start" => 256,
         "task:pause" | "task:resume" | "task:stop" => 10_000,
         _ => 1,
     };
     let scope = if request.capability == "task:start"
-        || ((request.capability == "input:tap" || request.capability == "input:swipe")
+        || ((request.capability == "input:tap"
+            || request.capability == "input:swipe"
+            || request.capability == "mail:inspect")
             && request.source == "task_engine")
     {
         request.run_id.as_deref().unwrap_or("queue")

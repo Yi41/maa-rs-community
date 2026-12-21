@@ -9,14 +9,16 @@
 //! frame per capture, so this reproduces the capture sequence exactly. When frames run out
 //! the controller fails with `replay_frames_exhausted` instead of inventing a screen.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 use maa_controller::{Controller, SurfaceRef};
 use maa_resource::ResourceSet;
-use maa_task::{run_award, run_chain, run_startup, EngineContext, RunOutcome};
+use maa_task::{
+    run_award, run_chain, run_mail_claim, run_mail_inspect, run_startup, EngineContext, RunOutcome,
+};
 use maa_types::error::{MaaCode, MaaError};
 use maa_types::frame::Frame;
 use maa_types::trace::NodeTrace;
@@ -36,14 +38,24 @@ pub struct ReplayController {
     frames: Mutex<VecDeque<Frame>>,
     clicks: Mutex<Vec<(f64, f64)>>,
     swipes: Mutex<Vec<Swipe>>,
+    unknown_frame_ids: HashSet<String>,
+    current_frame_id: Mutex<Option<String>>,
+    suppressed_unknown: Mutex<usize>,
 }
 
 impl ReplayController {
     pub fn new(frames: Vec<Frame>) -> Self {
+        Self::with_unknown_frames(frames, HashSet::new())
+    }
+
+    fn with_unknown_frames(frames: Vec<Frame>, unknown_frame_ids: HashSet<String>) -> Self {
         Self {
             frames: Mutex::new(frames.into()),
             clicks: Mutex::new(Vec::new()),
             swipes: Mutex::new(Vec::new()),
+            unknown_frame_ids,
+            current_frame_id: Mutex::new(None),
+            suppressed_unknown: Mutex::new(0),
         }
     }
     /// Actions the engine *would* have sent. Recorded only.
@@ -56,6 +68,26 @@ impl ReplayController {
     pub fn remaining(&self) -> usize {
         self.frames.lock().unwrap().len()
     }
+    pub fn suppressed_unknown(&self) -> usize {
+        *self.suppressed_unknown.lock().unwrap()
+    }
+    fn suppress_if_recorded_unknown(&self) -> Result<(), MaaError> {
+        let is_unknown = self
+            .current_frame_id
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|id| self.unknown_frame_ids.contains(id));
+        if is_unknown {
+            *self.suppressed_unknown.lock().unwrap() += 1;
+            return Err(MaaError::new(
+                MaaCode::DeviceError,
+                "replay_recorded_action_unknown: recorded action had dispatch_status=unknown; no click synthesized",
+            )
+            .context(json!({"reason_code": "action_outcome_unknown"})));
+        }
+        Ok(())
+    }
 }
 
 impl Controller for ReplayController {
@@ -63,18 +95,22 @@ impl Controller for ReplayController {
         true
     }
     fn capture(&self) -> Result<Frame, MaaError> {
-        self.frames.lock().unwrap().pop_front().ok_or_else(|| {
+        let frame = self.frames.lock().unwrap().pop_front().ok_or_else(|| {
             MaaError::new(
                 MaaCode::DeviceError,
                 format!("{EXHAUSTED}: no recorded frame left"),
             )
-        })
+        })?;
+        *self.current_frame_id.lock().unwrap() = Some(frame.id.clone());
+        Ok(frame)
     }
     fn click(&self, x: f64, y: f64) -> Result<(), MaaError> {
+        self.suppress_if_recorded_unknown()?;
         self.clicks.lock().unwrap().push((x, y));
         Ok(())
     }
     fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
+        self.suppress_if_recorded_unknown()?;
         self.swipes.lock().unwrap().push((from, to, duration_ms));
         Ok(())
     }
@@ -141,10 +177,29 @@ pub struct ReplayRun {
     pub clicks: Vec<(f64, f64)>,
     pub swipes: usize,
     pub frames_left: usize,
+    /// Recorded actions with dispatch_status=unknown that were replayed without synthesizing a click.
+    pub unknown_actions: usize,
 }
 
 pub fn replay(spec: &ReplaySpec<'_>, frames: Vec<Frame>) -> ReplayRun {
-    let ctrl = ReplayController::new(frames);
+    replay_with_recorded(spec, frames, &[])
+}
+
+/// Replays against recorded frames while honoring recorded `dispatch_status=unknown` outcomes.
+/// A click/swipe on a frame whose recorded action outcome was unknown is rejected with
+/// `action_outcome_unknown` instead of being synthesized as a new click.
+pub fn replay_with_recorded(
+    spec: &ReplaySpec<'_>,
+    frames: Vec<Frame>,
+    recorded: &[NodeTrace],
+) -> ReplayRun {
+    let unknown_frame_ids: HashSet<String> = recorded
+        .iter()
+        .filter(|t| t.action.as_ref().and_then(|a| a.dispatch_status.as_deref()) == Some("unknown"))
+        .map(|t| t.frame_id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let ctrl = ReplayController::with_unknown_frames(frames, unknown_frame_ids);
     let cancel = AtomicBool::new(false);
     let ctx = EngineContext {
         run_id: spec.run_id,
@@ -163,6 +218,8 @@ pub fn replay(spec: &ReplaySpec<'_>, frames: Vec<Frame>) -> ReplayRun {
     let outcome = match spec.task_type {
         "StartUp" => run_startup(&ctx, &mut |t| traces.push(t)),
         "Award" => run_award(&ctx, &mut |t| traces.push(t)),
+        "MailInspect" => run_mail_inspect(&ctx, &mut |t| traces.push(t)),
+        "MailClaim" => run_mail_claim(&ctx, &mut |t| traces.push(t)),
         _ => run_chain(&ctx, spec.chain, &mut |t| traces.push(t)),
     };
     ReplayRun {
@@ -171,6 +228,7 @@ pub fn replay(spec: &ReplaySpec<'_>, frames: Vec<Frame>) -> ReplayRun {
         clicks: ctrl.clicks(),
         swipes: ctrl.swipes().len(),
         frames_left: ctrl.remaining(),
+        unknown_actions: ctrl.suppressed_unknown(),
     }
 }
 
@@ -341,6 +399,15 @@ pub fn lint(traces: &[NodeTrace]) -> Vec<LintIssue> {
                     "error",
                     "failed_but_ok",
                     format!("action {} ok=true but dispatch failed", a.kind),
+                ),
+                (Some(a), "unknown") if a.ok => issue(
+                    t.seq,
+                    "error",
+                    "unknown_but_ok",
+                    format!(
+                        "action {} ok=true but dispatch outcome unknown must not claim success",
+                        a.kind
+                    ),
                 ),
                 _ => {}
             }

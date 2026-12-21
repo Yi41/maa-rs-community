@@ -348,6 +348,28 @@ pub trait InputSink: Send + Sync {
     fn dispatch_key(&self, key: &str) -> InputDispatchResult {
         InputDispatchResult::from_legacy(self.key(key))
     }
+
+    /// Capability-scoped tap dispatch used by task slices with a dedicated policy capability
+    /// (for example `mail:inspect` / `mail:claim`). Default preserves legacy behavior.
+    fn dispatch_tap_with_capability(
+        &self,
+        _capability: &str,
+        x: f64,
+        y: f64,
+    ) -> InputDispatchResult {
+        self.dispatch_tap(x, y)
+    }
+
+    /// Capability-scoped swipe dispatch; default preserves legacy behavior.
+    fn dispatch_swipe_with_capability(
+        &self,
+        _capability: &str,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        self.dispatch_swipe(from, to, duration_ms)
+    }
 }
 
 /// Validate coordinates in the surface pixel layer: finite and inside `[0, width) × [0, height)`.
@@ -819,6 +841,31 @@ impl<'a> SurfaceRef<'a> {
     ) -> InputDispatchResult {
         match self {
             Self::Surface(s) => s.dispatch_swipe(from, to, duration_ms),
+            Self::Controller(c) => InputDispatchResult::from_legacy(c.swipe(from, to, duration_ms)),
+        }
+    }
+
+    pub fn dispatch_tap_with_capability(
+        &self,
+        capability: &str,
+        x: f64,
+        y: f64,
+    ) -> InputDispatchResult {
+        match self {
+            Self::Surface(s) => s.dispatch_tap_with_capability(capability, x, y),
+            Self::Controller(c) => InputDispatchResult::from_legacy(c.click(x, y)),
+        }
+    }
+
+    pub fn dispatch_swipe_with_capability(
+        &self,
+        capability: &str,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        match self {
+            Self::Surface(s) => s.dispatch_swipe_with_capability(capability, from, to, duration_ms),
             Self::Controller(c) => InputDispatchResult::from_legacy(c.swipe(from, to, duration_ms)),
         }
     }

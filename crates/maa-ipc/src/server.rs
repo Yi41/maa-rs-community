@@ -139,6 +139,8 @@ fn catalog() -> Value {
         .unwrap_or(Value::Null);
     let startup = maa_types::task::task_policy_metadata("StartUp").unwrap();
     let award = maa_types::task::task_policy_metadata("Award").unwrap();
+    let mail_inspect = maa_types::task::task_policy_metadata("MailInspect").unwrap();
+    let mail_claim = maa_types::task::task_policy_metadata("MailClaim").unwrap();
     json!([
         {
             "type": "StartUp",
@@ -161,6 +163,34 @@ fn catalog() -> Value {
                 "properties": {},
                 "additionalProperties": false,
                 "description": "M2 Award slice accepts an empty params object"
+            },
+        },
+        {
+            "type": "MailInspect",
+            "display_name": "邮件查看 / MailInspect（只读进入邮件列表，不领取）",
+            "implemented": true,
+            "policy_capability": mail_inspect.capability,
+            "consuming": mail_inspect.consuming,
+            "irreversible": mail_inspect.irreversible,
+            "params_schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+                "description": "M2 MailInspect slice accepts an empty params object"
+            },
+        },
+        {
+            "type": "MailClaim",
+            "display_name": "邮件领取 / MailClaim（仅人工显式授权 mail:claim 后执行）",
+            "implemented": true,
+            "policy_capability": mail_claim.capability,
+            "consuming": mail_claim.consuming,
+            "irreversible": mail_claim.irreversible,
+            "params_schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+                "description": "M2 MailClaim slice accepts an empty params object"
             },
         }
     ])
@@ -188,7 +218,7 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name": "core.connect", "introduced": "M1-A2", "description": "连接设备（ADB 或测试注入 Mock）；参数 {adb_path?, address?|serial?, touch_mode?, minitouch_root?}"},
         {"name": "core.disconnect", "introduced": "M1-A2", "description": "断开设备（运行中先 stop 再断开），回到 idle"},
         {"name": "core.screenshot", "introduced": "M1-A2", "description": "抓取一帧并落盘，返回 FrameInfo（frame_id/width/height/path/metadata_path）"},
-        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（M2 切片：StartUp / Award；拒绝 start_game_enabled=true、账号切换、Mission→请用 Award）"},
+        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（M2 切片：StartUp / Award / MailInspect / MailClaim；拒绝 start_game_enabled=true、账号切换、Mission→请用 Award）"},
         {"name": "task.update", "introduced": "M1-A2", "description": "更新 pending 任务参数 {task_id, params}"},
         {"name": "task.remove", "introduced": "M1-A2", "description": "移除 pending 任务 {task_id}"},
         {"name": "task.list", "introduced": "M1-A2", "description": "查看任务队列"},

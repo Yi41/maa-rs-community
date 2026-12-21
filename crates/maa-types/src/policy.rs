@@ -192,11 +192,9 @@ pub fn is_hard_redline_request(request: &PolicyRequest) -> bool {
     {
         return true;
     }
-    if request
-        .task_type
-        .as_deref()
-        .is_some_and(|v| hard_redline_marker(v) && !matches!(v, "StartUp" | "Award"))
-    {
+    if request.task_type.as_deref().is_some_and(|v| {
+        hard_redline_marker(v) && !matches!(v, "StartUp" | "Award" | "MailInspect" | "MailClaim")
+    }) {
         return true;
     }
     request
@@ -305,6 +303,8 @@ pub const CAPABILITIES: &[&str] = &[
     "device:connect",
     "input:tap",
     "input:swipe",
+    "mail:inspect",
+    "mail:claim",
     "task:start",
     "task:pause",
     "task:resume",

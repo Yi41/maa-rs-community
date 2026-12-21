@@ -34,6 +34,18 @@ pub const TASK_POLICY_METADATA: &[TaskPolicyMetadata] = &[
         consuming: false,
         irreversible: false,
     },
+    TaskPolicyMetadata {
+        task_type: "MailInspect",
+        capability: "mail:inspect",
+        consuming: false,
+        irreversible: false,
+    },
+    TaskPolicyMetadata {
+        task_type: "MailClaim",
+        capability: "mail:claim",
+        consuming: false,
+        irreversible: false,
+    },
 ];
 
 pub fn task_policy_metadata(task_type: &str) -> Option<&'static TaskPolicyMetadata> {
@@ -44,6 +56,18 @@ pub fn task_policy_metadata(task_type: &str) -> Option<&'static TaskPolicyMetada
 
 pub fn task_capability(task_type: &str) -> &'static str {
     task_policy_metadata(task_type).map_or("task:consuming", |m| m.capability)
+}
+
+/// Queue/control-plane capability for task lifecycle RPCs. Registering or starting a task only
+/// takes `task:start`; the task's own runtime input capability (for example `mail:claim`) is
+/// still enforced by the write executor at each dispatch. Unknown task types keep the
+/// fail-closed `task:consuming` mapping.
+pub fn task_control_capability(task_type: &str) -> &'static str {
+    if task_policy_metadata(task_type).is_some() {
+        "task:start"
+    } else {
+        task_capability(task_type)
+    }
 }
 
 /// A JSON field that MAA allows to be either a single string or a list of strings.

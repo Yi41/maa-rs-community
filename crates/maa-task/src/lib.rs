@@ -518,6 +518,7 @@ fn execute_action_resolved(
     task: &ResolvedTask,
     observation: &Observation,
     frame_size: (i32, i32),
+    input_capability: Option<&str>,
 ) -> ActionOutcome {
     let started = Instant::now();
     let kind = task.action.as_str();
@@ -552,7 +553,11 @@ fn execute_action_resolved(
                 rec.params["rectMove"] = json!(task.rect_move);
             }
             rec.point = Some([x, y]);
-            apply_dispatch(&mut rec, &mut failure, ctx.surface.dispatch_tap(x, y));
+            let result = match input_capability {
+                Some(cap) => ctx.surface.dispatch_tap_with_capability(cap, x, y),
+                None => ctx.surface.dispatch_tap(x, y),
+            };
+            apply_dispatch(&mut rec, &mut failure, result);
         }
         "ClickRect" => {
             if let Some(specific) = task.specific_rect {
@@ -561,7 +566,11 @@ fn execute_action_resolved(
                 rec.params =
                     json!({"target": "specificRect", "rect": target.to_array(), "frame": [fw, fh]});
                 rec.point = Some([x, y]);
-                apply_dispatch(&mut rec, &mut failure, ctx.surface.dispatch_tap(x, y));
+                let result = match input_capability {
+                    Some(cap) => ctx.surface.dispatch_tap_with_capability(cap, x, y),
+                    None => ctx.surface.dispatch_tap(x, y),
+                };
+                apply_dispatch(&mut rec, &mut failure, result);
             } else {
                 rec.error = Some("ClickRect requires `specificRect`".to_string());
                 failure = Some(("action_failed".to_string(), MaaCode::InvalidParams));
@@ -598,11 +607,13 @@ fn execute_action_resolved(
                     "frame": [fw, fh],
                 });
                 rec.point = Some([from.0, from.1]);
-                apply_dispatch(
-                    &mut rec,
-                    &mut failure,
-                    ctx.surface.dispatch_swipe(from, to, duration),
-                );
+                let result = match input_capability {
+                    Some(cap) => ctx
+                        .surface
+                        .dispatch_swipe_with_capability(cap, from, to, duration),
+                    None => ctx.surface.dispatch_swipe(from, to, duration),
+                };
+                apply_dispatch(&mut rec, &mut failure, result);
             } else {
                 rec.error =
                     Some("Swipe requires `specificRect` (start) and `rectMove` (end)".to_string());
@@ -1169,7 +1180,7 @@ fn decide_step_legacy(
 
     if observation.result.matched {
         let kind = task.action.clone();
-        let outcome = execute_action_resolved(ctx, task, observation, frame_size);
+        let outcome = execute_action_resolved(ctx, task, observation, frame_size, None);
         let record = outcome.record;
         if !record.ok {
             let err = record.error.clone();
@@ -1447,6 +1458,151 @@ fn calc_time_limit(task: &ResolvedTask, times_limits: &BTreeMap<String, u64>) ->
     task.max_times.unwrap_or(u64::MAX)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MailMode {
+    Inspect,
+    Claim,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MailNameClass {
+    Allowed,
+    Stop,
+    BlockedDangerous,
+    BlockedUnknown,
+}
+
+enum MailFrontier {
+    Evaluate {
+        allowed: Vec<String>,
+        watch: Vec<String>,
+    },
+    CompleteEmpty,
+    Blocked(Vec<String>),
+}
+
+const MAIL_STEP_LIMIT: usize = 64;
+
+fn mail_segments(name: &str) -> Vec<&str> {
+    name.split('@')
+        .map(|seg| seg.split('#').next().unwrap_or(seg))
+        .collect()
+}
+
+fn mail_dangerous_segment(seg: &str) -> bool {
+    seg == "TodaysSupplies"
+        || seg.starts_with("TodaysSupplies")
+        || seg.starts_with("StartToWakeUp")
+        || seg.starts_with("StartLoginBServer")
+        || seg.starts_with("GameStart")
+        || seg.starts_with("OfflineConfirm")
+        || seg.starts_with("SwitchTheme")
+        || seg.starts_with("CloseAnno")
+        || seg.starts_with("WeeklyTask")
+        || seg.starts_with("AwardFinished")
+        || seg.starts_with("DailyTask")
+        || seg.starts_with("ReceiveAward")
+        || seg.starts_with("NotDownloadVoice")
+        || seg == "Home"
+}
+
+fn mail_allowed_base(mode: MailMode, base: &str) -> bool {
+    match base {
+        "MailBegin"
+        | "MailReturnToHome"
+        | "Mail"
+        | "MailWithoutAward"
+        | "ReceivedAllMail"
+        | "LoadingText"
+        | "LoadingTextPostDelay"
+        | "LoadingIcon"
+        | "ReturnButton"
+        | "ReturnConfirm"
+        | "QuickSwitch@ToHome"
+        | "QuickSwitch@ToHome@Entry"
+        | "QuickSwitch@ToHome@Open"
+        | "QuickSwitch@Confirm"
+        | "ReceiveMail" => true,
+        "CloseTaskMail" | "CloseTaskMailDouble" => mode == MailMode::Claim,
+        _ => false,
+    }
+}
+
+fn mail_classify_name(mode: MailMode, name: &str) -> MailNameClass {
+    let segs = mail_segments(name);
+    if segs.last().is_some_and(|s| *s == "Stop") {
+        return MailNameClass::Stop;
+    }
+    if segs.iter().any(|s| mail_dangerous_segment(s)) {
+        return MailNameClass::BlockedDangerous;
+    }
+    for i in 0..segs.len() {
+        let suffix = segs[i..].join("@");
+        if mail_allowed_base(mode, &suffix) {
+            return MailNameClass::Allowed;
+        }
+    }
+    MailNameClass::BlockedUnknown
+}
+
+fn filter_mail_frontier(mode: MailMode, names: &[String]) -> MailFrontier {
+    let mut allowed = Vec::new();
+    let mut dangerous = Vec::new();
+    let mut unknown = Vec::new();
+    for name in names {
+        match mail_classify_name(mode, name) {
+            MailNameClass::Allowed => allowed.push(name.clone()),
+            MailNameClass::Stop => {}
+            MailNameClass::BlockedDangerous => dangerous.push(name.clone()),
+            MailNameClass::BlockedUnknown => unknown.push(name.clone()),
+        }
+    }
+    if !allowed.is_empty() {
+        return MailFrontier::Evaluate {
+            allowed,
+            watch: dangerous,
+        };
+    }
+    if dangerous.is_empty() && unknown.is_empty() {
+        MailFrontier::CompleteEmpty
+    } else {
+        let mut blocked = dangerous;
+        blocked.extend(unknown);
+        MailFrontier::Blocked(blocked)
+    }
+}
+
+fn mail_suffix_equals(name: &str, target: &str) -> bool {
+    let segs = mail_segments(name);
+    (0..segs.len()).any(|i| segs[i..].join("@") == target)
+}
+
+fn mail_terminal_reason(mode: MailMode, name: &str) -> Option<&'static str> {
+    if mail_suffix_equals(name, "ReceivedAllMail") {
+        return Some("mailbox_empty");
+    }
+    if mode == MailMode::Inspect && mail_suffix_equals(name, "ReceiveMail") {
+        return Some("mail_present");
+    }
+    None
+}
+
+fn mail_input_capability(mode: MailMode, name: &str) -> &'static str {
+    if mode == MailMode::Claim
+        && (mail_suffix_equals(name, "ReceiveMail")
+            || mail_suffix_equals(name, "CloseTaskMail")
+            || mail_suffix_equals(name, "CloseTaskMailDouble"))
+    {
+        "mail:claim"
+    } else {
+        "mail:inspect"
+    }
+}
+
+fn mail_action_safe(action: &str) -> bool {
+    matches!(action, "ClickSelf" | "ClickRect" | "DoNothing")
+}
+
 /// Runs upstream-style StartUp ProcessTask (initial 4 entry tasks, retry_times=50,
 /// task_delay=Config.task_delay*2 = 1000ms, `ReturnButton`/`StartButton1` Pre limit 0).
 /// Falls back to the legacy single-chain runner only when fixture resources do not define
@@ -1489,6 +1645,52 @@ pub fn run_award(ctx: &EngineContext<'_>, on_trace: &mut dyn FnMut(NodeTrace)) -
     run_task_list(ctx, "Award", &opts, on_trace)
 }
 
+pub fn run_mail_inspect(
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    run_mail_slice(ctx, "MailInspect", MailMode::Inspect, on_trace)
+}
+
+/// M2 vertical slice: claims mail using only explicitly human-granted `mail:claim` writes for
+/// `ReceiveMail` / `CloseTaskMail*`; navigation uses bounded `mail:inspect`.
+pub fn run_mail_claim(ctx: &EngineContext<'_>, on_trace: &mut dyn FnMut(NodeTrace)) -> RunOutcome {
+    run_mail_slice(ctx, "MailClaim", MailMode::Claim, on_trace)
+}
+
+fn run_mail_slice(
+    ctx: &EngineContext<'_>,
+    chain: &str,
+    mode: MailMode,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let opts = ProcessTaskOptions {
+        initial_tasks: vec!["MailBegin".to_string()],
+        retry_times: 20,
+        task_delay_ms: 500,
+        times_limits: BTreeMap::new(),
+    };
+    let started = Instant::now();
+    let resolver = TaskResolver::new(ctx.resources);
+    let sink = TraceSink::new(on_trace);
+    let mut runner = ProcessRunner {
+        ctx,
+        resolver: &resolver,
+        chain,
+        started,
+        sink,
+        mail_mode: Some(mode),
+        mail_steps: 0,
+    };
+    runner.run_process(
+        &opts.initial_tasks,
+        opts.retry_times,
+        opts.task_delay_ms,
+        &opts.times_limits,
+        0,
+    )
+}
+
 /// Runs an upstream-style candidate-list ProcessTask with the supplied initial list/options.
 pub fn run_task_list(
     ctx: &EngineContext<'_>,
@@ -1505,6 +1707,8 @@ pub fn run_task_list(
         chain,
         started,
         sink,
+        mail_mode: None,
+        mail_steps: 0,
     };
     runner.run_process(
         &options.initial_tasks,
@@ -1521,6 +1725,8 @@ struct ProcessRunner<'a, 'b, 't> {
     chain: &'a str,
     started: Instant,
     sink: TraceSink<'t>,
+    mail_mode: Option<MailMode>,
+    mail_steps: usize,
 }
 
 impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
@@ -1532,6 +1738,53 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
             traces: self.sink.traces,
             error: None,
             reason: Some(reason.to_string()),
+        }
+    }
+
+    fn blocked_node_outcome(
+        &mut self,
+        node: &str,
+        frame_id: &str,
+        obs: Option<Observation>,
+        reason: String,
+    ) -> RunOutcome {
+        let obs = obs.unwrap_or_else(|| Observation {
+            algorithm: "Unknown".to_string(),
+            roi: None,
+            params: Value::Null,
+            result: ObserveResult {
+                matched: false,
+                score: None,
+                threshold: None,
+                rect: None,
+                ocr: None,
+                alternatives: vec![],
+                error: Some(reason.clone()),
+            },
+            elapsed_ms: 0.0,
+        });
+        let decision = Decision {
+            outcome: "error".to_string(),
+            reason_code: "blocked_node".to_string(),
+            reason: reason.clone(),
+            next: None,
+            candidates: vec![Candidate {
+                index: 0,
+                target: node.to_string(),
+                matched: obs.result.matched,
+                score: obs.result.score,
+                reason: Some("blocked_node".to_string()),
+            }],
+        };
+        self.sink
+            .emit(self.ctx, self.chain, node, 1, frame_id, obs, decision, None);
+        RunOutcome {
+            status: RunStatus::Failed,
+            last_node: self.sink.last_node.clone(),
+            steps: self.sink.steps,
+            traces: self.sink.traces,
+            error: Some(MaaError::new(MaaCode::InvalidState, reason).data()),
+            reason: Some("blocked_node".to_string()),
         }
     }
 
@@ -1582,8 +1835,66 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                 };
             }
 
+            let mail_mode = self.mail_mode;
+            let (frontier_names, watch_names) = if let Some(mode) = mail_mode {
+                self.mail_steps += 1;
+                if self.mail_steps > MAIL_STEP_LIMIT {
+                    let msg = format!(
+                        "mail_step_limit: exceeded {MAIL_STEP_LIMIT} steps in mail chain `{}`",
+                        self.chain
+                    );
+                    return RunOutcome {
+                        status: RunStatus::Failed,
+                        last_node: self.sink.last_node.clone(),
+                        steps: self.sink.steps,
+                        traces: self.sink.traces,
+                        error: Some(MaaError::new(MaaCode::InvalidState, msg).data()),
+                        reason: Some("mail_step_limit".to_string()),
+                    };
+                }
+                match filter_mail_frontier(mode, &to_recognize) {
+                    MailFrontier::Evaluate { allowed, watch } => (allowed, watch),
+                    MailFrontier::CompleteEmpty => {
+                        return RunOutcome {
+                            status: RunStatus::Completed,
+                            last_node: self.sink.last_node.clone(),
+                            steps: self.sink.steps,
+                            traces: self.sink.traces,
+                            error: None,
+                            reason: Some("completed".to_string()),
+                        };
+                    }
+                    MailFrontier::Blocked(blocked) => {
+                        let node = blocked
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "<blocked>".to_string());
+                        let reason = format!(
+                            "blocked_node: non-allowlisted frontier {:?} in chain `{}`; refusing to dispatch",
+                            blocked, self.chain
+                        );
+                        return self.blocked_node_outcome(&node, "", None, reason);
+                    }
+                }
+            } else {
+                (to_recognize.clone(), Vec::new())
+            };
+            // Watch-listed dangerous template nodes are observed only (never dispatched) so an
+            // unexpected popup is rejected immediately with `blocked_node`.
+            let watch_tasks: Vec<(String, ResolvedTask)> = if mail_mode.is_some() {
+                watch_names
+                    .iter()
+                    .filter_map(|name| {
+                        let task = self.resolver.resolve(name).ok()?;
+                        (task.algorithm == "MatchTemplate").then(|| (name.clone(), task))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             // Compile the complete frontier before capture or dispatch, preserving first-hit order.
-            let ir = match NormalizedTaskIr::compile(self.resolver, &to_recognize) {
+            let ir = match NormalizedTaskIr::compile(self.resolver, &frontier_names) {
                 Ok(ir) => ir,
                 Err((cname, e)) => {
                     let fname = cname.clone();
@@ -1632,6 +1943,30 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                 }
             };
             let candidates = ir.candidates();
+            if let Some(mode) = mail_mode {
+                if let Some((cname, _)) = candidates
+                    .iter()
+                    .find(|(name, _)| mail_classify_name(mode, name) != MailNameClass::Allowed)
+                {
+                    let name = cname.clone();
+                    let reason = format!(
+                        "blocked_node: compiled candidate `{}` is not on the mail allowlist",
+                        name
+                    );
+                    return self.blocked_node_outcome(&name, "", None, reason);
+                }
+                if let Some((cname, ctask)) = candidates
+                    .iter()
+                    .find(|(_, task)| !mail_action_safe(&task.action))
+                {
+                    let name = cname.clone();
+                    let reason = format!(
+                        "blocked_node: node `{}` resolves to non-allowlisted action `{}` in mail slice",
+                        name, ctask.action
+                    );
+                    return self.blocked_node_outcome(&name, "", None, reason);
+                }
+            }
             let mut retry_round: u32 = 0;
             loop {
                 if retry_round > 0 {
@@ -1705,6 +2040,20 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                 };
                 let frame_id = frame.id.clone();
                 let frame_size = (frame.width as i32, frame.height as i32);
+                if !watch_tasks.is_empty() {
+                    for (wname, wtask) in &watch_tasks {
+                        let mut no_cache: Option<&mut OcrCacheMap> = None;
+                        let (obs, fatal) =
+                            observe_resolved(self.ctx, wname, wtask, &frame, &mut no_cache);
+                        if fatal.is_none() && obs.result.matched {
+                            let reason = format!(
+                                "blocked_node: deny-listed node `{wname}` matched (score={:?}); no action dispatched",
+                                obs.result.score
+                            );
+                            return self.blocked_node_outcome(wname, &frame_id, Some(obs), reason);
+                        }
+                    }
+                }
                 let mut ocr_cache: HashMap<(i32, i32, i32, i32), CachedOcr> = HashMap::new();
                 let mut eval_trace: Vec<Candidate> = Vec::new();
                 let is_final_cycle = retry_round == retry_times;
@@ -1765,6 +2114,40 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                             score: obs.result.score,
                             reason: Some("matched".to_string()),
                         });
+                        if let Some(mode) = mail_mode {
+                            if let Some(reason_tag) = mail_terminal_reason(mode, cname) {
+                                let detail = if reason_tag == "mail_present" {
+                                    format!(
+                                        "node `{cname}` matched ({}) in mail slice; observe-only, no claim action dispatched",
+                                        summarize_obs(&obs)
+                                    )
+                                } else {
+                                    format!(
+                                        "node `{cname}` matched ({}) in mail slice; mailbox has no claimable mail, no action dispatched",
+                                        summarize_obs(&obs)
+                                    )
+                                };
+                                let decision = Decision {
+                                    outcome: "matched".to_string(),
+                                    reason_code: "matched".to_string(),
+                                    reason: detail,
+                                    next: None,
+                                    candidates: eval_trace,
+                                };
+                                self.sink.emit(
+                                    self.ctx, self.chain, cname, attempt, &frame_id, obs, decision,
+                                    None,
+                                );
+                                return RunOutcome {
+                                    status: RunStatus::Completed,
+                                    last_node: self.sink.last_node.clone(),
+                                    steps: self.sink.steps,
+                                    traces: self.sink.traces,
+                                    error: None,
+                                    reason: Some(reason_tag.to_string()),
+                                };
+                            }
+                        }
                         let limit = calc_time_limit(ctask, times_limits);
                         let used = *exec_times.get(cname).unwrap_or(&0);
                         if used >= limit {
@@ -1809,10 +2192,15 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                         if self.ctx.cancel.load(Ordering::SeqCst) {
                             return self.abort_outcome("stopped");
                         }
-                        let action_out = execute_action_resolved(self.ctx, ctask, &obs, frame_size);
+                        let input_cap = mail_mode.map(|mode| mail_input_capability(mode, cname));
+                        let action_out =
+                            execute_action_resolved(self.ctx, ctask, &obs, frame_size, input_cap);
                         let kind = ctask.action.as_str();
                         if !action_out.record.ok {
-                            if self.ctx.cancel.load(Ordering::SeqCst) {
+                            let cancelled = self.ctx.cancel.load(Ordering::SeqCst);
+                            let dispatch_unknown =
+                                action_out.record.dispatch_status.as_deref() == Some("unknown");
+                            if cancelled && !dispatch_unknown {
                                 return self.abort_outcome("stopped");
                             }
                             let (reason_code, code) = action_out.failure.unwrap_or_else(|| {
@@ -1839,6 +2227,19 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                                 decision,
                                 Some(action_out.record),
                             );
+                            if cancelled && dispatch_unknown {
+                                // task.stop crossed an in-flight dispatch: the error trace above is
+                                // durably emitted with dispatch_status=unknown, no retry is attempted,
+                                // and the run keeps its `stopped` outcome.
+                                return RunOutcome {
+                                    status: RunStatus::Cancelled,
+                                    last_node: self.sink.last_node.clone(),
+                                    steps: self.sink.steps,
+                                    traces: self.sink.traces,
+                                    error: None,
+                                    reason: Some("stopped".to_string()),
+                                };
+                            }
                             return RunOutcome {
                                 status: RunStatus::Failed,
                                 last_node: self.sink.last_node.clone(),
@@ -2044,5 +2445,124 @@ mod tests {
         assert!(!ocr_text_matches("abc", "ABC", true));
         assert!(!ocr_text_matches("anything", "", true));
         assert!(!ocr_text_matches("anything", "", false));
+    }
+
+    #[test]
+    fn mail_allowlist_is_strict_and_fail_closed() {
+        for mode in [MailMode::Inspect, MailMode::Claim] {
+            for denied in [
+                "TodaysSupplies",
+                "StartToWakeUpCheck",
+                "StartLoginBServer",
+                "GameStartUpdateOCR",
+                "OfflineConfirm",
+                "OfflineConfirmImpl",
+                "Mail@OfflineConfirm",
+                "SwitchTheme@ToggleSettingsMenu",
+                "CloseAnnos",
+                "CloseAnnoTexas",
+                "Mail@CloseAnno#next",
+                "WeeklyTask",
+                "AwardFinished",
+                "DailyTask",
+                "ReceiveAward",
+                "NotDownloadVoice",
+            ] {
+                assert_eq!(
+                    mail_classify_name(mode, denied),
+                    MailNameClass::BlockedDangerous,
+                    "{denied} must be denied"
+                );
+            }
+            for allowed in [
+                "MailBegin",
+                "MailReturnToHome",
+                "Mail",
+                "MailWithoutAward",
+                "ReceivedAllMail",
+                "LoadingText",
+                "Mail@LoadingText",
+                "LoadingTextPostDelay",
+                "LoadingIcon",
+                "ReturnButton",
+                "ReturnButton@LoadingText",
+                "ReturnConfirm",
+                "QuickSwitch@ToHome",
+                "QuickSwitch@ToHome@Entry",
+                "QuickSwitch@ToHome@Open",
+                "QuickSwitch@Confirm",
+                "ReceiveMail",
+            ] {
+                assert_eq!(
+                    mail_classify_name(mode, allowed),
+                    MailNameClass::Allowed,
+                    "{allowed} should be allowed"
+                );
+            }
+            assert_eq!(mail_classify_name(mode, "Stop"), MailNameClass::Stop);
+            assert_eq!(mail_classify_name(mode, "Mail@Stop"), MailNameClass::Stop);
+            assert_eq!(
+                mail_classify_name(mode, "FromStageSN"),
+                MailNameClass::BlockedUnknown
+            );
+        }
+        assert_eq!(
+            mail_classify_name(MailMode::Claim, "CloseTaskMail"),
+            MailNameClass::Allowed
+        );
+        assert_eq!(
+            mail_classify_name(MailMode::Claim, "CloseTaskMailDouble"),
+            MailNameClass::Allowed
+        );
+        assert_eq!(
+            mail_classify_name(MailMode::Inspect, "CloseTaskMail"),
+            MailNameClass::BlockedUnknown
+        );
+
+        let names = vec![
+            "Mail".to_string(),
+            "ReceiveMail".to_string(),
+            "OfflineConfirm".to_string(),
+            "Stop".to_string(),
+        ];
+        match filter_mail_frontier(MailMode::Inspect, &names) {
+            MailFrontier::Evaluate { allowed, watch } => {
+                assert_eq!(allowed, vec!["Mail", "ReceiveMail"]);
+                assert_eq!(watch, vec!["OfflineConfirm"]);
+            }
+            _ => panic!("expected evaluate frontier"),
+        }
+        match filter_mail_frontier(MailMode::Claim, &["Stop".to_string()]) {
+            MailFrontier::CompleteEmpty => {}
+            _ => panic!("Stop-only frontier must complete safely"),
+        }
+        match filter_mail_frontier(
+            MailMode::Claim,
+            &["OfflineConfirm".to_string(), "Stop".to_string()],
+        ) {
+            MailFrontier::Blocked(blocked) => assert_eq!(blocked, vec!["OfflineConfirm"]),
+            _ => panic!("dangerous blocked frontier must fail closed"),
+        }
+        match filter_mail_frontier(MailMode::Inspect, &["CloseTaskMail".to_string()]) {
+            MailFrontier::Blocked(blocked) => assert_eq!(blocked, vec!["CloseTaskMail"]),
+            _ => panic!("claim-only node must be blocked in MailInspect"),
+        }
+
+        assert_eq!(
+            mail_input_capability(MailMode::Claim, "ReceiveMail"),
+            "mail:claim"
+        );
+        assert_eq!(
+            mail_input_capability(MailMode::Claim, "CloseTaskMailDouble"),
+            "mail:claim"
+        );
+        assert_eq!(
+            mail_input_capability(MailMode::Claim, "Mail"),
+            "mail:inspect"
+        );
+        assert_eq!(
+            mail_input_capability(MailMode::Inspect, "ReceiveMail"),
+            "mail:inspect"
+        );
     }
 }

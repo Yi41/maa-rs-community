@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use maa_replay::{capture_order, diff, lint, load_frames, read_trace_jsonl, replay, ReplaySpec};
+use maa_replay::{
+    capture_order, diff, lint, load_frames, read_trace_jsonl, replay_with_recorded, ReplaySpec,
+};
 use maa_resource::{ClientVariant, ResourceSet};
 use maa_types::trace::NodeTrace;
 use maa_vision::TemplateLibrary;
@@ -76,7 +78,7 @@ pub fn run(a: ReplayArgs, workspace: &Path) -> Result<()> {
         frames.len()
     );
     // OCR nodes need the OCR engine; without it they diverge explicitly instead of guessing.
-    let result = replay(
+    let result = replay_with_recorded(
         &ReplaySpec {
             resources: &resources,
             templates: &templates,
@@ -88,13 +90,15 @@ pub fn run(a: ReplayArgs, workspace: &Path) -> Result<()> {
             max_steps: traces.len() + 16,
         },
         frames,
+        &traces,
     );
     let report = diff(&traces, &result.traces);
     let out = serde_json::json!({
         "diff": report,
         "lint": issues,
         "replay": {"traces": result.traces.len(), "status": format!("{:?}", result.outcome.status),
-                   "would_click": result.clicks.len(), "would_swipe": result.swipes, "frames_left": result.frames_left},
+                   "would_click": result.clicks.len(), "would_swipe": result.swipes, "frames_left": result.frames_left,
+                   "unknown_actions": result.unknown_actions},
         "limits": ["OCR nodes are replayed without an OCR engine (ocr=None) and will diverge if the run used OCR"],
     });
     emit(&out, a.out.as_deref())?;

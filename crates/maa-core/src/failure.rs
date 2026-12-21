@@ -27,8 +27,16 @@ pub fn failure_report(summary: &RunSummary, rows: &VecDeque<NodeTrace>) -> Failu
             .unwrap_or("")
     );
     let lower = combined.to_ascii_lowercase();
-    let category = if summary.status != "failed" {
+    let unknown_action = rows.iter().any(|t| {
+        t.run_id == summary.run_id
+            && t.action.as_ref().and_then(|a| a.dispatch_status.as_deref()) == Some("unknown")
+    });
+    let category = if summary.status != "failed" && !unknown_action {
         "none"
+    } else if unknown_action {
+        "action_unknown"
+    } else if lower.contains("blocked_node") {
+        "popup_or_unknown_surface"
     } else if lower.contains("policy")
         || lower.contains("lease")
         || lower.contains("epoch")
@@ -68,6 +76,7 @@ pub fn failure_report(summary: &RunSummary, rows: &VecDeque<NodeTrace>) -> Failu
         "recognition_mismatch"
     } else if lower.contains("popup")
         || lower.contains("unknown_surface")
+        || lower.contains("blocked_node")
         || lower.contains("timeout_no_next")
         || lower.contains("no_next")
         || lower.contains("announcement")

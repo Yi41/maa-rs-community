@@ -736,7 +736,7 @@ impl CoreService {
                     "task:stop"
                 }
                 "task.append" | "task.update" | "task.remove" | "task.start" => {
-                    maa_types::task::task_capability(task_type.as_deref().unwrap_or(""))
+                    maa_types::task::task_control_capability(task_type.as_deref().unwrap_or(""))
                 }
                 _ => "task:start",
             };

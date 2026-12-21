@@ -324,6 +324,33 @@ impl InputSink for RecordingSurface {
             self.inner.dispatch_swipe(from, to, duration_ms)
         })
     }
+
+    fn dispatch_tap_with_capability(
+        &self,
+        capability: &str,
+        x: f64,
+        y: f64,
+    ) -> InputDispatchResult {
+        let action = DeviceWriteAction::Tap { x, y };
+        self.execute_input(capability, action, |_| self.inner.dispatch_tap(x, y))
+    }
+
+    fn dispatch_swipe_with_capability(
+        &self,
+        capability: &str,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        let action = DeviceWriteAction::Swipe {
+            from: [from.0, from.1],
+            to: [to.0, to.1],
+            duration_ms,
+        };
+        self.execute_input(capability, action, |_| {
+            self.inner.dispatch_swipe(from, to, duration_ms)
+        })
+    }
 }
 
 impl Supervisor for RecordingSurface {
@@ -1823,15 +1850,17 @@ impl CoreService {
             MaaError::new(MaaCode::InvalidParams, "task params must be an object")
         })?;
         match task_type {
-            "Award" => {
+            "Award" | "MailInspect" | "MailClaim" => {
                 if !obj.is_empty() {
                     return Err(MaaError::new(
                         MaaCode::InvalidParams,
-                        "unsupported_capability: Award M2 slice accepts only an empty params object {}",
+                        format!(
+                            "unsupported_capability: {task_type} M2 slice accepts only an empty params object {{}}"
+                        ),
                     )
                     .context(json!({
                         "reason_code": "unsupported_capability",
-                        "task_type": "Award",
+                        "task_type": task_type,
                         "supported_params": {},
                     })));
                 }
@@ -1852,7 +1881,7 @@ impl CoreService {
             _ => {
                 return Err(MaaError::new(
                     MaaCode::InvalidParams,
-                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award)"),
+                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim)"),
                 )
                 .context(json!({"reason_code": "unsupported_capability", "task_type": task_type})));
             }
@@ -2425,6 +2454,8 @@ impl CoreService {
         };
         let outcome = match entry.task_type.as_str() {
             "Award" => maa_task::run_award(&ctx, &mut on_trace),
+            "MailInspect" => maa_task::run_mail_inspect(&ctx, &mut on_trace),
+            "MailClaim" => maa_task::run_mail_claim(&ctx, &mut on_trace),
             _ => maa_task::run_startup(&ctx, &mut on_trace),
         };
         surface.clear_cancel();

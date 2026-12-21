@@ -1,6 +1,6 @@
 # M2：Mail 最小垂直切片（B1）
 
-> 状态：**离线实现与全量离线门禁 PASS；真机无红点大厅场景第 1 阶段 PASS；带红点可领邮件的单次 MailClaim / Ask 拒绝待有可领邮件时补验**。日期 2026-12-21。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
+> 状态：**离线实现与全量离线门禁 PASS；真机无红点大厅场景 PASS；2026-12-22 复核时账号主页信封图标无红点、未读邮件 0，`MailClaim` 再次按 `MailWithoutAward` 早退，带红点可领邮件的 Ask 拒绝 / 单次授权领取仍未真机验证**。日期 2026-12-22。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
 
 ## 1. 范围与权限拆分
 
@@ -52,13 +52,23 @@ cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15
 | 未授权 `MailClaim`（`run-1797861086663-02`） | 未授予 `mail:claim`。同一无红点大厅下同样经 `MailWithoutAward` 早退为 `completed`，全程零点击、零 `input:tap`、`dispatched_total=0`、策略审计 0、零越权；因未进入邮箱，未触发领奖前 Ask 拒绝路径（符合上游 `MailWithoutAward` 无 `next` 的早退语义，判定不改其收敛行为）。 |
 
 - 两轮均核对磁盘 `trace.jsonl` 与 `trace.query`：各 4 行，`seq/node/reason_code/outcome` 逐行一致。
-- 测试用隔离 daemon 已 `control.kill_switch` + `daemon.shutdown`，无 `maad` 残留进程，无 discovery 文件，无残留 grant；`docs/acceptance/m2-mail-coverage.md` 保持未跟踪、未提交。
+- 测试用隔离 daemon 已 `control.kill_switch` + `daemon.shutdown`，无 `maad` 残留进程，无 discovery 文件，无残留 grant；`docs/acceptance/m2-mail-coverage.md` 已归档提交并纳入 `docs/README.md` 索引。
+
+### 4.1 2026-12-22 红点状态复核（未触发 Ask，待补验）
+
+环境：同一 Win11 + MuMu 12（`127.0.0.1:16384`，1280×720），隔离 daemon（`artifacts\windows-m2-mail-red\state`，`owner=cli`、`epoch=1`），`mail:inspect=auto_allow`、`mail:claim=ask`、有效 `grants=0`。B5 结束后游戏位于基建概览页，仅用 3 次 `input:tap` 单次 grant（每次点击后立即 `policy.revoke`，有效 `grants=0`）安全导航：返回→设置页→返回主页→主页信封图标；未点击公告、活动、其他入口。
+
+- 主页截图 `home-red-dot.png`（`artifacts\windows-m2-mail-red\`，gitignored）：信封图标为无角标版本，橙红菱形角标仅在公告与检索入口；邮件模板匹配结果 `Mail.png` 得分 `0.6029 < 0.8`、`MailWithoutAward.png` 得分 `0.9550 ≥ 0.9`。进入邮箱截图 `mailbox-before.png` 显示 `8/100 未读邮件 0`，邮件为已读状态。
+- 未授权 `MailClaim`（`run-1797879516851-01`，未授予 `mail:claim`）：`run_summary.status=completed`、`reason=completed`、`steps=8`；trace 依次为 `MailBegin` → `MailReturnToHome@ReturnButton`（仅 1 次 `mail:inspect` 点击返回主页）→ `MailReturnToHome` → `Mail` 未命中 → `MailWithoutAward` 命中（`DoNothing`，`next=[]`）早退；**零 `mail:claim` 请求、零领奖点击、零资源变化**，未进入 `ReceiveMail`，因此未触发 Ask 拒绝路径。
+- 脱敏诊断包 `diagnosis.export run-1797879516851-01`：`redacted=true`、`screenshot_pixels_included=false`、11 文件、0 PNG；逐文件扫描无 `write_key` / `Bearer ` / token 值 / discovery 内容泄漏（仅 `README.txt` 声明句中出现这些词），`trace.jsonl` 与 `trace.query` 8 行按 `seq/node/reason_code/outcome` 逐行比对全部一致。
+- 清理：`control.kill_switch` → `kill_switch=true`、`direct_input=false`；`shutdown` → `ok=true`；`maad` 进程 0、`daemon*.json` 残留 0、持久化 `policy.json` 有效 `grants=0`。
+- 结论：当前账号没有可领的红点邮件（仅“邮件夹”页签 NEW 角标与公告/检索红点，不属于 `MailClaim` 的 `Mail.png` 可领红点状态）。未进行任何人工代点“收取所有邮件”或跨页签操作；带红点 `MailClaim` 的 Ask 拒绝、人工授权、`ReceiveMail` / `CloseTaskMail*` 单次领取与撤销仍保持**待补验**。
 
 ### 待有可领邮件时补验
 
 - 带红点可领邮件下的真机 `MailClaim`：未授权时在领奖前被 Ask 拒绝（`permission_or_policy`、零领奖点击）；人工显式授权后仅领取一次（授权绑定当前实际 subject，`scope="once"`，结束后确认 grant 已消费或显式撤销，不留残留）。
 - 带红点时的 `Mail` / `ReturnButton` / `ReceiveMail` / `ReceivedAllMail` 真机命中与退出 reason（`mailbox_empty` / `mail_present`）。
-- 以上路径的离线与回放已由第 3 节测试覆盖；真机 `task.stop` 产生 Unknown、failure 摘要与脱敏诊断包仍为后续真机待验项。
+- 以上路径的离线与回放已由第 3 节测试覆盖；`task.stop` 产生 Unknown、failure 摘要与脱敏诊断包仍为后续真机待验项。
 
 ## 5. 真机最小操作步骤（带红点邮件补验时参考）
 

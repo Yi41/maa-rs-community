@@ -9,7 +9,7 @@ use maa_replay::{
 };
 use maa_resource::{ClientVariant, ResourceSet};
 use maa_types::trace::NodeTrace;
-use maa_vision::TemplateLibrary;
+use maa_vision::{OcrEngine, TemplateLibrary};
 
 pub struct ReplayArgs {
     pub trace: PathBuf,
@@ -19,6 +19,7 @@ pub struct ReplayArgs {
     pub task_type: Option<String>,
     pub out: Option<PathBuf>,
     pub lint_only: bool,
+    pub ocr: bool,
 }
 
 /// Accepts `trace.jsonl` or a `trace.query` JSON result (e.g. testdata/fault_runs/*.json).
@@ -71,18 +72,31 @@ pub fn run(a: ReplayArgs, workspace: &Path) -> Result<()> {
     let resources = ResourceSet::load(&root, variant, None)
         .map_err(|e| anyhow!("resource load failed: {}", e.message))?;
     let templates = TemplateLibrary::new();
+    let ocr_engine = if a.ocr {
+        let assets = resources
+            .ocr
+            .as_ref()
+            .ok_or_else(|| anyhow!("--ocr requested but resource has no OCR assets"))?;
+        Some(
+            OcrEngine::load(&assets.det_model, &assets.rec_model, &assets.rec_keys, 1)
+                .map_err(|e| anyhow!("OCR engine load failed: {}", e.message))?,
+        )
+    } else {
+        None
+    };
     let frames = load_frames(&frames_dir, &capture_order(&traces)).map_err(|e| anyhow!(e))?;
     eprintln!(
-        "replaying {} traces of {run_id} ({task_type}) with {} recorded frames; device actions are recorded, never sent",
+        "replaying {} traces of {run_id} ({task_type}) with {} recorded frames; device actions are recorded, never sent; ocr={}",
         traces.len(),
-        frames.len()
+        frames.len(),
+        if a.ocr { "pp-ocrv6" } else { "none" }
     );
     // OCR nodes need the OCR engine; without it they diverge explicitly instead of guessing.
     let result = replay_with_recorded(
         &ReplaySpec {
             resources: &resources,
             templates: &templates,
-            ocr: None,
+            ocr: ocr_engine.as_ref(),
             task_type: &task_type,
             chain: &traces[0].chain,
             run_id: &run_id,
@@ -99,7 +113,11 @@ pub fn run(a: ReplayArgs, workspace: &Path) -> Result<()> {
         "replay": {"traces": result.traces.len(), "status": format!("{:?}", result.outcome.status),
                    "would_click": result.clicks.len(), "would_swipe": result.swipes, "frames_left": result.frames_left,
                    "unknown_actions": result.unknown_actions},
-        "limits": ["OCR nodes are replayed without an OCR engine (ocr=None) and will diverge if the run used OCR"],
+        "limits": if a.ocr {
+            serde_json::json!([])
+        } else {
+            serde_json::json!(["OCR nodes are replayed without an OCR engine (ocr=None) and will diverge if the run used OCR; pass --ocr to load the frozen PP-OCRv6 engine"])
+        },
     });
     emit(&out, a.out.as_deref())?;
     if !report.identical {

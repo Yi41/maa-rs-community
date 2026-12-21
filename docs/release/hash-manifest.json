@@ -21,6 +21,8 @@
     "schemas/validation-report.schema.json": "f79b45db2b69aaa8bc69faf1e7dd3afdc608e44057a502baedb616a2350baa45",
     "testdata/fault_runs/startup_fail_trace.json": "ea46a27724caf1e6e8d6b3e03db13405dade3039e1f860a5ad4b8eae0c255f5c",
     "testdata/ocr_golden.json": "3117c0fdde3fb23bfe339ac28f564d49b54edb03b55a91e51642c084cd70cffc",
+    "testdata/ocr_replay_golden/manifest.json": "e82b618c19f76bb4d2665bdb9ef15c38737e4ec71f76233292e724bf652e136d",
+    "testdata/ocr_replay_golden/startup_todays_supplies.png": "e9f697308edf3bcc35c105f69deb7a1a4cfc579d201d35a45b159eb8c5d166d7",
     "testdata/ocr_subset.json": "9e96eefd8667a06f9a09bde6bff58ad566618d7641af5c01a582b7edf5c7b82a",
     "testdata/template_fixtures/manifest.json": "3d3ec8e0cdaf535cd93d260e88340f436f206cac45faf954dbf091e68d24249c"
   },

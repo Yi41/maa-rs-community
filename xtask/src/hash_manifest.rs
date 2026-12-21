@@ -18,6 +18,8 @@ pub const FILES: &[&str] = &[
     "resource.lock",
     "testdata/ocr_golden.json",
     "testdata/ocr_subset.json",
+    "testdata/ocr_replay_golden/manifest.json",
+    "testdata/ocr_replay_golden/startup_todays_supplies.png",
     "testdata/template_fixtures/manifest.json",
     "testdata/fault_runs/startup_fail_trace.json",
 ];

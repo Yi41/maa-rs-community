@@ -21,7 +21,7 @@
 | MCP 受控写（`--allow-write`） | **19**（12 + 7 个 `Write`） | 同上 |
 | MCP 直写（再加 `--direct-write`） | **21**（19 + 2 个 `Direct`） | 同上；daemon 侧还需 `--direct-input` |
 | MCP 配置补丁（再加 `--allow-config-patch`） | **20**（19 + 1 个 `ConfigPatch`；与 `--direct-write` 叠加时为 22，即全部工具） | 同上；daemon 侧还需 `--ai-allow-config-patch` |
-| hash-manifest 受控文件 | **22** | `docs/release/hash-manifest.json`；`cargo run -p xtask -- hash-manifest --check` |
+| hash-manifest 受控文件 | **24** | `docs/release/hash-manifest.json`；`cargo run -p xtask -- hash-manifest --check` |
 | hash-manifest pins | **3**（onnxruntime / opencv / resource） | 同上 |
 | 资源快照规模 | 91 文件 / **4076 节点** / **2918 模板** | 快照 `bf524a2`（CN）；`cargo run -p xtask -- validate-resource --json` |
 | 资源校验结果 | 0 error / 285 warning（warning 全带 `json_path`） | 同上 |
@@ -50,13 +50,13 @@
 | `MallBuyCredit`（`mall:buy_credit`） | 已实现 | **真机 PASS**（单次信用点购买） | 未授权在 `CreditShop-BuyIt` 前 Ask 拒绝（`permission_or_policy`、零点击）；人工 `subject=cli` / `scope=session` / `budget.count=1` 授权后选中普通材料“聚酯（×2，50 信用点）”单次运行 `Completed / mall_purchased`（3 条 trace，仅 `CreditShop-BuyIt` `ClickSelf accepted` 1 次点击，`CreditShop-Bought` 只读终止无二次点击，`in_flight_unknown=0`），立即 `policy.revoke` 有效 `grants=0`、grant `used_count=1/1`；信用点 `679→629`，源石/合成玉/凭证/付费/加急/刷新零触发（`run-1797876942324-01` / `run-1797876955939-02`，见 [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)） |
 | `Infrast`（上游通用/换班闭包） | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中标为 `unsupported`；`task.append` 显式拒绝，不静默降级；`task_capability("Infrast") == "task:consuming"`；`InfrastShift` / `custom_infrast` 未实现，只读切片见下方 `InfrastInspect` |
 | `InfrastInspect`（`infrast:inspect`） | 已实现 | **真机 PASS**（基建概览页） | 只读 `Completed / infrast_inspected`，1 条 trace（`InfrastEnteredFlag` matched `0.9707`，`action=null`），零点击/零换班、`dispatched_total=2` 仅来自导航两次单点、`infrast:inspect` 单次预算审计 `used_count=0` / `remaining=63`；输出 `roomsDetected=["dorm","office","reception","processing"]`，`operators` / `roomShift` / `customInfrast` / `productionRooms` 显式 `unsupported_feature`；`trace.jsonl` 与 `trace.query` 1 行一致；脱敏诊断包 0 泄漏（`run-1797877869615-01`，见 [`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)） |
-| `MailInspect`（`mail:inspect`） | 已实现 | **真机 PASS**（无红点大厅） | 无红点大厅安全早退 `completed`，零点击、零 `mail:claim` 请求、`dispatched_total=0`；`trace.jsonl` 与 `trace.query` 4 行一致（`run-1797860991545-01`，`5a293d6`） |
-| `MailClaim`（`mail:claim`） | 已实现 | **真机 PASS**（无红点早退）；带红点仅 **离线 PASS**，真机待补验 | 无红点大厅早退 `completed`、零点击、零越权（`run-1797861086663-02`，`5a293d6`）；带红点可领邮件下的 Ask 拒绝与绑定 subject 单次 `scope=once` 领取尚未真机验证，见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) |
+| `MailInspect`（`mail:inspect`） | 已实现 | **真机 PASS**（无红点大厅） | 无红点大厅安全早退 `completed`，零点击、零 `mail:claim` 请求、`dispatched_total=0`；`trace.jsonl` 与 `trace.query` 4 行一致（`run-1797860991545-01`，`5a293d6`）；2026-12-22 复核当前账号主页信封无红点、未读 0（`artifacts/windows-m2-mail-red/`，gitignored） |
+| `MailClaim`（`mail:claim`） | 已实现 | **真机 PASS**（无红点早退）；带红点仅 **离线 PASS**，真机待补验 | 无红点大厅早退 `completed`、零点击、零越权（`run-1797861086663-02`，`5a293d6`）；2026-12-22 复核 `run-1797879516851-01` 再次按 `MailWithoutAward` 早退（零 `mail:claim` 请求、零领奖点击、诊断脱敏、清理无残留），当前账号无可领红点邮件，Ask 拒绝与绑定 subject 单次授权领取仍未真机验证，见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) |
 | 肉鸽（Roguelike）/ Copilot / SSS | 未实现 | — | 上游对应语义（`copilot/`、`roguelike/`、`stronghold_protocol/`）不解析、不执行 |
 | `StartUp` 冷启动（`start_game_enabled=true`） | 未验证 | — | 需要模拟器侧启动 App 权限与冷启动路径 |
 | 切换账号 / 多账号 | 未实现 | — | — |
 
-任务矩阵与覆盖扫描：`docs/acceptance/m2-matrix.md`、`docs/acceptance/m2-coverage.md`、`docs/acceptance/startup-coverage.md`（后两者为生成文档，`--check` 保一致）；Fight 单关切片真机记录见 [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)，Recruit 单槽位切片真机记录见 [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)，Mall 信用商店切片真机记录见 [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)，Infrast 只读切片真机记录见 [`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)。
+任务矩阵与覆盖扫描：`docs/acceptance/m2-matrix.md`、`docs/acceptance/m2-coverage.md`、`docs/acceptance/startup-coverage.md`（后两者为生成文档，`--check` 保一致）；Mail B0 扫描归档见 [`acceptance/m2-mail-coverage.md`](acceptance/m2-mail-coverage.md)、B1 验收见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)；Fight 单关切片真机记录见 [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)，Recruit 单槽位切片真机记录见 [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)，Mall 信用商店切片真机记录见 [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)，Infrast 只读切片真机记录见 [`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)。
 
 ## 3. 控制与恢复
 
@@ -111,7 +111,7 @@
 | `PaddleCharOCR` | 未实现 | — | 显式 unsupported |
 | `resource/onnx/*.onnx` | 未实现 | — | 显式 unsupported |
 | OCR / 视觉栈**冻结** | 策略 | — | 不新增算法、不改模型、不做调参；只修 bug |
-| OCR 节点回放黄金样例 | 未固化 | — | 真实 `StartUp` trace（123 条）在 `ocr=None` 下第 5 条分叉（`ocr_mismatch` → `ocr_unavailable`） |
+| OCR 节点回放黄金样例 | 已固化 | **本机回归 PASS** | 真机 `StartUp` 帧 `testdata/ocr_replay_golden/startup_todays_supplies.png` + `manifest.json`（帧 SHA-256 `e9f69730…166d7`，ROI `[500,50,300,150]`，预期文本「今日配给」，真机分数 `0.9992564`）；`xtask ocr-golden` 与 workspace 测试校验资源/模型哈希与最低分 0.98；真实 `StartUp` 139 条 trace 在 `xtask replay --ocr` 下 `identical=true`、零分叉 |
 
 ## 7. Runtime Surface
 
@@ -131,7 +131,7 @@
 | fmt / clippy（`-D warnings`）/ test | 已实现 | **本机 PASS** | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` |
 | GitHub Actions CI | 已实现并**实际执行** | **CI PASS** | `linux` / `windows` / `desktop-windows` 三 job 通过；真机、GUI 交互、PC 窗口不纳入 hosted CI |
 | 离线回放 / 差分 / lint | 已实现 | **离线 PASS** | fixture 回放一致；`xtask replay` 输出 `maa-rs/replay-diff/1` 差分报告定位首个分叉；`--lint-only` 无告警 |
-| 可复现构建 | 已实现 | **本机 PASS** | `hash-manifest --check`（22 文件 / 3 pins）；`release-check.ps1` 全流程通过 |
+| 可复现构建 | 已实现 | **本机 PASS** | `hash-manifest --check`（24 文件 / 3 pins）；`release-check.ps1` 全流程通过 |
 | GUI 桌面外壳（Tauri 2） | 已实现（最小闭环） | **真机 PASS** | 连接 / 租约 / 任务 / 运行停止 / trace / 直写与 kill switch 提示；CI 侧编译通过 |
 | macOS 支持 | 未验证 | — | 未构建、未真机 |
 | 打包分发 | 预留设计 | — | `build-desktop.ps1` 可出包，但未做发布流程与签名 |

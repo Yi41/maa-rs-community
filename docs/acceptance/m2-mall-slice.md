@@ -1,6 +1,7 @@
 # M2 B4 Mall（信用商店）最小切片验收记录
 
 - 当前状态：离线实现 + 离线/回放测试 + 全量离线门禁 PASS；Win11 真机只读/未授权拒绝/单次信用点购买 PASS（真机适配修复见第 4 节）。
+- **消耗记录**：信用点 `679 → 629`（50 信用点购买普通材料“聚酯 ×2”）；源石、合成玉、凭证、付费礼包、加急许可、刷新均零触发；`mall:buy_credit` grant 已 revoke，有效 `grants=0`。
 - 边界：仅新增 `MallInspect`（`mall:inspect`）与 `MallBuyCredit`（`mall:buy_credit`）；通用 `Mall` 仍显式 `unsupported / task:consuming`，不改 `Mission -> Award` 映射。
 
 ## 1. 上游 Mall 只读闭包扫描摘要

@@ -1,6 +1,7 @@
 # M2 B5 Infrast（基建）最小切片验收记录
 
 - 当前状态：仅 `InfrastInspect`（`infrast:inspect`）只读切片离线实现 + 离线/回放测试 + 全量离线门禁 PASS，Win11 真机只读验收 PASS；**`InfrastShift`（`infrast:shift`）与通用 `Infrast` 未实现**。
+- **消耗记录**：零资源消耗、零基建写操作（仅只读识别；导航两次单点均已 revoke，未点击红点/通知/收获/换班/进驻总览）。
 - 边界：仅新增 `InfrastInspect`；通用 `Infrast` 仍显式 `unsupported / task:consuming`，不改变 `Mission -> Award` 映射；不改 OCR/视觉栈、既有 JSON-RPC/schema 必选字段、CI/LICENSE/NOTICE。
 
 ## 1. 上游 Infrast 只读闭包扫描摘要

@@ -1,0 +1,36 @@
+{
+  "schema": "maa-rs/ocr-replay-golden/1",
+  "description": "Real-device StartUp OCR golden sample: matched TodaysSupplies popup text on a 1280x720 Win11 + MuMu 12 frame. No account name, UID, tokens or write_key are present in the frame.",
+  "captured_from": {
+    "task_type": "StartUp",
+    "run_id": "run-1797670533132-01",
+    "node": "StartUp@TodaysSupplies",
+    "frame_id": "adb-12",
+    "trace_seq": 126,
+    "device": "Win11 + MuMu 12 127.0.0.1:16384",
+    "resolution": "1280x720"
+  },
+  "frame": {
+    "path": "testdata/ocr_replay_golden/startup_todays_supplies.png",
+    "width": 1280,
+    "height": 720,
+    "sha256": "e9f697308edf3bcc35c105f69deb7a1a4cfc579d201d35a45b159eb8c5d166d7"
+  },
+  "resource": {
+    "snapshot_commit": "bf524a20b2c1028940f9fa00aeb46e11de65bde9",
+    "lock_path": "resource.lock",
+    "lock_sha256": "b3f54acd78c969a0560e76bd2f75dc1f8e3751425460db382b165b7e5d8ba88a",
+    "det_version": "PP-OCRv6_small_det_infer",
+    "det_onnx_sha256": "decf4b48bc8c456ef33545f5aef53e9329ab2d137b7a1f2c81a38fc30ec2f317",
+    "rec_version": "PP-OCRv6_small_rec_infer",
+    "rec_onnx_sha256": "f9439bc49866e39c5403dd73f6807cf1d19800a0c25ef014b4786d39c6bc34e2",
+    "rec_keys_sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
+    "onnxruntime": "1.31.0"
+  },
+  "roi": [500, 50, 300, 150],
+  "expected_text": "今日配给",
+  "expected_full_match": false,
+  "expected_score": 0.999256432056427,
+  "min_score": 0.98,
+  "matching": "NFKC-compatible exact text comparison after trim; observed score must be >= min_score"
+}

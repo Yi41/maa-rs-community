@@ -1,6 +1,7 @@
 mod diag_bundle;
 mod hash_manifest;
 mod m2_coverage;
+mod ocr_golden;
 mod replay_cmd;
 mod startup_coverage;
 
@@ -111,6 +112,18 @@ enum Cmd {
         out: Option<PathBuf>,
         #[arg(long)]
         lint_only: bool,
+        /// Load the frozen PP-OCRv6 engine so OcrDetect nodes replay deterministically
+        #[arg(long)]
+        ocr: bool,
+    },
+    /// Verify the committed real-device OCR golden fixture (frame/resource hashes + PP-OCRv6 text/score)
+    OcrGolden {
+        #[arg(long)]
+        golden: Option<PathBuf>,
+        #[arg(long)]
+        resource: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Export a redacted diagnostic bundle directory (no frame pixels, no credentials)
     DiagBundle {
@@ -199,6 +212,7 @@ fn main() -> Result<()> {
             task_type,
             out,
             lint_only,
+            ocr,
         } => replay_cmd::run(
             replay_cmd::ReplayArgs {
                 trace,
@@ -208,8 +222,19 @@ fn main() -> Result<()> {
                 task_type,
                 out,
                 lint_only,
+                ocr,
             },
             &workspace_root(),
+        ),
+        Cmd::OcrGolden {
+            golden,
+            resource,
+            out,
+        } => ocr_golden::run(
+            &workspace_root(),
+            golden.as_deref(),
+            resource.as_deref(),
+            out.as_deref(),
         ),
         Cmd::DiagBundle {
             state_dir,

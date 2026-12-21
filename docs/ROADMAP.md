@@ -14,7 +14,7 @@
 | M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award` 已 PASS（[`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md)），`Mail` 无红点早退已 PASS（[`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)），`FightInspect` / `FightStart` 单关单次最小切片已真机 PASS（[`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)），`RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)），`MallInspect` / `MallBuyCredit` 信用商店最小切片已真机 PASS（[`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)），`InfrastInspect` 基建概览只读切片已真机 PASS（[`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)）；通用 `Fight` / 通用 `Recruit` / 通用 `Mall` / 通用 `Infrast`（含 `InfrastShift`）完整闭包及其余日常任务未开始 |
 | P0-SEC | 写一致性与安全边界 | 已完成（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)） |
 | P1 | MCP 网关 + Policy | 主体已完成；loopback HTTP/SSE 与部分真机项未做 |
-| P2 | 工程化 / 可复现构建 / 合规 | 主体已完成；vendor trace 回放的 OCR 黄金样例、macOS、打包未做 |
+| P2 | 工程化 / 可复现构建 / 合规 | 主体已完成；真机 OCR 黄金样例已固化并接入 `xtask replay --ocr` / `xtask ocr-golden`（真实 `StartUp` 139 条 trace 回放 `identical=true`），macOS、打包未做 |
 
 ## 1. 任务覆盖（M2 之后的最大缺口）
 
@@ -52,7 +52,7 @@
 
 ### 1.5 `Mail`（邮件）
 
-- **待补验**：带红点可领邮件下的真机 `MailClaim`——未授权时在领奖前被 Ask 拒绝（`permission_or_policy`、零领奖点击），以及绑定当前实际 subject、`scope="once"` 的单次领取；离线与回放已覆盖，无红点大厅早退已真机 PASS（`5a293d6`，见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)）。
+- **待补验**：带红点可领邮件下的真机 `MailClaim`——未授权时在领奖前被 Ask 拒绝（`permission_or_policy`、零领奖点击），以及绑定当前实际 subject、`scope="once"` 的单次领取。离线与回放已覆盖，无红点大厅早退已真机 PASS（`5a293d6`，见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)）；2026-12-22 复核时账号主页信封无红点、未读 0，`MailClaim` 再次按 `MailWithoutAward` 早退（`run-1797879516851-01`），未触发 Ask 或领取，故该项继续保留。
 - **验收**：有可领邮件时真机补验并回写 `docs/acceptance/m2-mail-slice.md`；结束后确认 grant 已消费或显式撤销、无残留。
 
 ## 2. Runtime Surface 与跨平台
@@ -83,14 +83,7 @@
 
 ## 3. 识别与可复现
 
-### 3.1 OCR 黄金样例固化
-
-- **现状**：真实 `StartUp` trace（123 条）在 `ocr=None` 下第 5 条分叉（`ocr_mismatch` → `ocr_unavailable`），回放提前结束。
-- **前置条件**：真机录像帧 + 冻结的 OCR 输出作为 golden；`testdata/` 体积评估（当前仓库只放小尺寸 fixture）。
-- **验收**：`replay` 在 `ocr=Some` 下连续跑完一段真实 `StartUp` trace 且无分叉；golden 文件纳入 `hash-manifest`。
-- **注意**：视觉栈处于**冻结**状态，此项只固化数据，不改算法。
-
-### 3.2 更多上游算法 / 动作
+### 3.1 更多上游算法 / 动作
 
 - **未实现**：`PaddleCharOCR`、`resource/onnx/*.onnx`、`highResolutionSwipeFix=true` 的完整语义、`specialParams` 额外值。
 - **前置条件**：逐个评估能否在不改视觉栈的前提下用现有能力近似（`unsupported_feature` → 支持）。

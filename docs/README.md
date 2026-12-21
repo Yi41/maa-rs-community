@@ -3,7 +3,7 @@
 本索引把仓库里的文档串成一条可读的线：**项目是什么 → 怎么设计 → 协议 / 数据长什么样 → 验证做到哪一步 → 还剩什么没做 → 发布前要核对什么**。
 
 > **事实口径（全文通用）**：只写实际执行过的验证；没执行的明确标为「未实现 / 未验证」。不使用「1:1 复刻」「全功能覆盖」这类说法。
-> 真机只验证了 `StartUp` 与 `Award` 两个日常任务，真机环境只有 Windows 11 + MuMu（1280×720）。CI 已在 GitHub Actions 实际执行（Linux / Windows / Tauri 编译三个 job 通过），但真机、GUI 交互与 PC Window Surface 不在 hosted CI 范围内。
+> 真机环境只有 Windows 11 + MuMu（1280×720）。真机已验证 `StartUp`、`Award`、`Mail` 无红点早退、`FightInspect` / `FightStart`、`RecruitInspect` / `RecruitStart`、`MallInspect` / `MallBuyCredit`、`InfrastInspect` 与通用控制 / Policy；带红点 `MailClaim` 与通用 `Fight` / `Recruit` / `Mall` / `Infrast` 完整闭包未验证或未实现。CI 已在 GitHub Actions 实际执行（Linux / Windows / Tauri 编译三个 job 通过），但真机、GUI 交互与 PC Window Surface 不在 hosted CI 范围内。
 
 如果你只读三份文档：本页 → [`../README.md`](../README.md) → [`STATUS.md`](STATUS.md)。
 
@@ -66,7 +66,13 @@
 | [`acceptance/m1-b-suite-a.md`](acceptance/m1-b-suite-a.md) | Suite A：识别链路 + 预启动不重启 daemon + GUI 不关 | PASS |
 | [`acceptance/m1-b-suite-b.md`](acceptance/m1-b-suite-b.md) | Suite B：关闭 GUI 不中断任务、进程与降级 | PASS |
 | [`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md) | M2 日常任务覆盖扫描 + `Award` 最小垂直切片 | 扫描完成；切片 Win11 真机 PASS（CLI 43 trace + GUI） |
-| [`acceptance/m2-matrix.md`](acceptance/m2-matrix.md) | 任务静态语义矩阵（Verified / Mapped / Unsupported）与测试对齐 | `StartUp`、`Award` Verified；其余 Unsupported；`Mission`→`Award` |
+| [`acceptance/m2-matrix.md`](acceptance/m2-matrix.md) | 任务静态语义矩阵（Verified / Implemented / Mapped / Unsupported）与测试对齐 | 通用 `Fight` / `Recruit` / `Mall` / `Infrast` Unsupported；`Mission`→`Award`；B1–B5 切片分别记录 |
+| [`acceptance/m2-mail-coverage.md`](acceptance/m2-mail-coverage.md) | Mail B0 覆盖扫描与最小计划（归档） | 历史扫描归档；当前实现与真机结论见 `m2-mail-slice.md` |
+| [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) | Mail B1 最小切片（`MailInspect` / `MailClaim`） | 离线/回放 PASS；无红点大厅早退真机 PASS；带红点 Ask / 单次领取待补验（2026-12-22 复核仍无红点） |
+| [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md) | Fight B2 单关最小切片（`FightInspect` / `FightStart`） | 离线/回放 PASS；1-7 真机 PASS（人工停在详情页、单关单次） |
+| [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md) | Recruit B3 单槽位最小切片（`RecruitInspect` / `RecruitStart`） | 离线/回放 PASS；真机 PASS（许可 `47→46`） |
+| [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md) | Mall B4 信用商店最小切片（`MallInspect` / `MallBuyCredit`） | 离线/回放 PASS；真机 PASS（信用点 `679→629`） |
+| [`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md) | Infrast B5 概览只读切片（`InfrastInspect`） | 离线/回放 + 真机只读 PASS；`InfrastShift` / 通用 `Infrast` 未实现 |
 | [`acceptance/m2-coverage.md`](acceptance/m2-coverage.md) | 日常任务资源覆盖扫描（`supported_m1` / `needs_m2_impl` / `unclassified`） | 生成文档，`--check` 保一致 |
 | [`acceptance/startup-coverage.md`](acceptance/startup-coverage.md) | `StartUp` 闭包资源覆盖扫描（M1-A0） | 生成文档，`--check` 保一致 |
 | [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md) | P0-SEC 写一致性（单写 executor、人类 lease / CoopGrant、Policy 硬红线 / 预算 / 撤销、停止屏障 / Unknown、审计、Surface 最小兼容增量） | 离线 170 tests + Win11 真机 PASS（MuMu 1280×720，真实 maad + GUI）；PC PoC 分支未接入 |
@@ -79,7 +85,7 @@
 | --- | --- | --- |
 | [`adr/ADR-002-m2-ux-gui-ai-observe.md`](adr/ADR-002-m2-ux-gui-ai-observe.md) | 引入只读 `observe.screenshot`（与写动作 `core.screenshot` 区分）、trace 查询分页与 `trace.runs`、GUI `reason_code` 映射、同 owner 接回租约、ADB 手动恢复 | 采纳（M2-UX 增量）；后置项含离线回放、持久化、可复现构建、合规、安全补测 |
 | [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md) | `maa-mcp` 薄网关；权限由 daemon 执行；`input.tap/swipe` 默认关闭需 `--direct-input`；AI 不能运行时提权；`control.kill_switch` 无需租约且幂等；消耗型动作默认拒绝 | 采纳（P1），两把钥匙与 kill switch 已真机验证；loopback HTTP/SSE 未实现 |
-| [`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md) | P2 工程化：`maa-replay` 离线回放 / 差分 / lint、session 持久化与重启降级、`diag-bundle`、`hash-manifest` / `release-check`、M2 矩阵、合规、安全补测 | 采纳；CI 已在 GitHub Actions 执行；`hash-manifest --check` 通过（22 个受控文件）；vendor trace 回放的 OCR 黄金样例尚未固化 |
+| [`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md) | P2 工程化：`maa-replay` 离线回放 / 差分 / lint、session 持久化与重启降级、`diag-bundle`、`hash-manifest` / `release-check`、M2 矩阵、合规、安全补测 | 采纳；CI 已在 GitHub Actions 执行；`hash-manifest --check` 通过（24 个受控文件）；真机 OCR 黄金样例已固化并纳入 `hash-manifest` |
 | [`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) | 统一 Policy / Capability Kernel（`deny/ask/auto_allow/auto_deny`、带 scope + budget + conditions + audit 的自动授权与撤销、`Admission::admit` 顺序）、`trace.query.failure` 失败诊断摘要 + 脱敏诊断包 `diagnosis.export`、默认全部关闭的 P1 ADB 自愈 / 通知 / 定时 | 采纳；离线验证通过（policy 8 / failure 2 / automation 2 / policy_diag 5 等）；P0-SEC 写一致性 / CoopGrant / 审计已在 Win11 真机验证（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)）；P1 自动化定时真机未验证 |
 | [`adr/ADR-006-runtime-surface.md`](adr/ADR-006-runtime-surface.md) | Runtime Surface 抽象（阶段 0 审计 + 阶段 1 实现）：`RuntimeProvider` / `SurfaceSession` / `FrameSource` / `InputSink` / `Supervisor` / `SurfaceLifecycle`；ADB / MuMu 内部迁入，默认 provider 仍为 `adb`，`core.connect` 仅新增可选 `provider` 与只读 `surface` 字段 | 采纳（阶段 1）；PC Window Surface 仅在 `feature/pc-surface-poc` PoC，未合入 `main`；VideoSurface 仅预留；多分辨率归一化未做 |
 
@@ -89,16 +95,16 @@
 | --- | --- | --- |
 | [`compliance/THIRD_PARTY.md`](compliance/THIRD_PARTY.md) | 第三方依赖与资源来源清单（上游 resource、PaddleOCR 模型、ONNX Runtime、OpenCV、WebView2、测试数据） | 许可证与来源**已由维护者人工核对**并记录在该清单；风险项（模板图含游戏美术、再分发需单独评估）保留在表内。该清单为人工比对整理，**不构成法律结论** |
 | [`release/reproducible-build.md`](release/reproducible-build.md) | 版本锁定（`Cargo.lock`、`resource.lock`、`opencv` / `ort` 精确版本）、Windows 环境要点、CRLF / BOM 约定、发布前检查清单 | `scripts\windows\release-check.ps1` 已在本机全流程执行通过；CI job 已在 GitHub Actions 实际运行（真机步骤不在 hosted CI 内） |
-| [`release/hash-manifest.json`](release/hash-manifest.json) | 受控文件哈希清单（两个 lockfile、`resource.lock`、15 个 `schemas/*`、OCR / 模板 / 故障黄金数据，共 **22 个文件**；另有 3 个 `pins`：onnxruntime / opencv / resource），由 `cargo run -p xtask -- hash-manifest [--check]` 生成或校验 | 本机 `--check` 通过（22 个受控文件 / 3 个 pins） |
+| [`release/hash-manifest.json`](release/hash-manifest.json) | 受控文件哈希清单（两个 lockfile、`resource.lock`、15 个 `schemas/*`、OCR / OCR 真机 golden / 模板 / 故障黄金数据，共 **24 个文件**；另有 3 个 `pins`：onnxruntime / opencv / resource），由 `cargo run -p xtask -- hash-manifest [--check]` 生成或校验 | 本机 `--check` 通过（24 个受控文件 / 3 个 pins） |
 
 ### 已知风险与未验证项（汇总，详见 [`STATUS.md`](STATUS.md) 与根 [`README.md`](../README.md) §5）
 
 1. **真机覆盖窄**：只有 Windows 11 + MuMu（1280×720）真机；Linux 为 Mock / fixture，macOS 未验证。
-2. **任务覆盖窄**：只有 `StartUp` 与 `Award`；`Fight` / `Recruit` / `Mall` / `Infrast` / `Mail` 及肉鸽 / Copilot / SSS 未实现，接口显式 `unsupported`。
+2. **任务覆盖窄**：已实现 `StartUp`、`Award` 与 B1–B5 切片（`MailInspect` / `MailClaim`、`FightInspect` / `FightStart`、`RecruitInspect` / `RecruitStart`、`MallInspect` / `MallBuyCredit`、`InfrastInspect`）；通用 `Fight` / `Recruit` / `Mall` / `Infrast`、肉鸽 / Copilot / SSS 未实现，接口显式 `unsupported`；带红点 `MailClaim` 待补验。
 3. **PC Window Surface 未落地**：仅 `feature/pc-surface-poc`（`9b7a545`）PoC，未合 `main`，未装驱动，未使用 `SendInput`；VideoSurface 仅预留。
 4. **固定分辨率**：1280×720 基线，其它分辨率归一化未做。
 5. **OCR / 视觉栈冻结**：只支持 `MatchTemplate` + `OcrDetect`（PP-OCRv6）；不新增算法、不调参、不支持 `PaddleCharOCR` 与 `resource/onnx/*.onnx`。
-6. **vendor trace 回放的 OCR 黄金样例未固化**：真实 `StartUp` trace（123 条）回放在 `ocr=None` 下于第 5 条分叉（`ocr_mismatch` → `ocr_unavailable`），回放提前结束；OCR 节点回放的可复现性依赖真机录像固化黄金样例（与 `testdata/ocr_golden.json` 的离线 OCR 评估 95/95 不同）。
+6. **OCR 真机黄金样例已固化**：`testdata/ocr_replay_golden/` 保存真机 `StartUp` 帧（SHA-256 `e9f69730…166d7`）、ROI `[500,50,300,150]`、预期文本「今日配给」、真机分数 `0.9992564` 与资源/模型哈希，纳入 `hash-manifest`；`xtask ocr-golden` 与 workspace 回归校验，`xtask replay --ocr` 回放真实 `StartUp` 139 条 trace 与录制逐条一致；`ocr=None` 仍会在 OCR 节点显式分叉。
 7. **直写效果验证有限**：直写权限闸门与参数校验已真机验证；真实下发只覆盖 P0-SEC 的 CoopGrant 安全空白区用例，未用于常规任务流程。
 8. **传输层**：stdio 已实现；loopback HTTP/SSE 未实现。
 9. **第三方再分发**：模板图含游戏美术，再分发需单独评估；`THIRD_PARTY.md` 为人工核对记录，不构成法律结论。

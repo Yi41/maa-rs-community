@@ -11,7 +11,7 @@
 ![Rust](https://img.shields.io/badge/rust-1.92%2B-orange)
 ![Real device](https://img.shields.io/badge/real--device-Windows%2011%20%C2%B7%20MuMu-brightgreen)
 
-已验证：`StartUp` · `Award`（默认领奖） · `Mail`（无红点大厅早退；带红点领取待补验） · `FightInspect` / `FightStart`（人工停在关卡详情页的单关单次；通用 `Fight` 未实现） · `RecruitInspect` / `RecruitStart`（公开招募标签页单槽位单次；通用 `Recruit` 未实现） · `MallInspect` / `MallBuyCredit`（信用商店总览只读 + 普通商品单次信用点购买；通用 `Mall` 未实现） · `InfrastInspect`（基建概览只读识别，零换班点击；`InfrastShift` / 通用 `Infrast` 未实现） · 暂停 / 恢复 / 停止 · ADB 断线重连 · GUI 关闭后任务继续
+已验证：`StartUp` · `Award`（默认领奖） · `Mail`（无红点大厅早退；2026-12-22 复核仍无可领红点邮件，带红点补验待办） · `FightInspect` / `FightStart`（人工停在关卡详情页的单关单次；通用 `Fight` 未实现） · `RecruitInspect` / `RecruitStart`（公开招募标签页单槽位单次，许可 `47→46`；通用 `Recruit` 未实现） · `MallInspect` / `MallBuyCredit`（信用商店总览只读 + 普通商品单次信用点购买，信用点 `679→629`；通用 `Mall` 未实现） · `InfrastInspect`（基建概览只读识别，零换班点击、零消耗；`InfrastShift` / 通用 `Infrast` 未实现） · 真机 OCR 黄金样例与 `StartUp` 139 条 trace 回放一致 · 暂停 / 恢复 / 停止 · ADB 断线重连 · GUI 关闭后任务继续
 
 未实现：通用 `Fight`（完整闭包） / 通用 `Recruit`（完整闭包） / 通用 `Mall`（完整闭包） / 通用 `Infrast`（换班闭包、`InfrastShift`、`custom_infrast`） · 肉鸽 / Copilot / SSS · PC Window Surface（仅 `feature/pc-surface-poc` PoC，未合入 `main`）
 
@@ -19,7 +19,7 @@
 
 > **非官方社区重写**：本项目与 MaaAssistantArknights 官方无隶属关系，不是官方发行版，也不代表官方路线。许可证 **AGPL-3.0-only**（见 [`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)、第三方清单 [`docs/compliance/THIRD_PARTY.md`](docs/compliance/THIRD_PARTY.md)）。
 >
-> **覆盖范围**：真机只验证了 **`StartUp`**、**`Award`**、**`Mail` 无红点大厅早退**（带红点 `MailClaim` 待补验）、**`FightInspect` / `FightStart` 单关单次最小切片**（人工停在 1-7 详情页）与 **`RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片**（普通标签、标签选择页单次确认）与 **`MallInspect` / `MallBuyCredit` 信用商店最小切片**（总览只读 + 单次信用点购买普通材料）与 **`InfrastInspect` 基建概览只读切片**（零换班点击）；通用 `Fight` 完整闭包、通用 `Recruit` 完整闭包、通用 `Mall` 完整闭包、通用 `Infrast`（含 `InfrastShift` / `custom_infrast`）及其他任务仍显式 `unsupported`；远未达到原版功能覆盖，不使用「1:1 复刻」「全功能覆盖」这类说法。优势与边界见 [`docs/comparison.md`](docs/comparison.md)，逐项完成度见 [`docs/STATUS.md`](docs/STATUS.md)，未做清单见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+> **覆盖范围**：真机已验证 **`StartUp`**、**`Award`**、**`Mail` 无红点大厅早退**（2026-12-22 复核仍无可领红点邮件，带红点 `MailClaim` 待补验）、**`FightInspect` / `FightStart` 单关单次最小切片**（人工停在 1-7 详情页）与 **`RecruitInspect` / `RecruitStart` 公开招募单槽位最小切片**（普通标签、标签选择页单次确认，许可 `47→46`）与 **`MallInspect` / `MallBuyCredit` 信用商店最小切片**（总览只读 + 单次信用点购买普通材料，信用点 `679→629`）与 **`InfrastInspect` 基建概览只读切片**（零换班点击、零消耗）；通用 `Fight` 完整闭包、通用 `Recruit` 完整闭包、通用 `Mall` 完整闭包、通用 `Infrast`（含 `InfrastShift` / `custom_infrast`）及其他任务仍显式 `unsupported`；远未达到原版功能覆盖，不使用「1:1 复刻」「全功能覆盖」这类说法。优势与边界见 [`docs/comparison.md`](docs/comparison.md)，逐项完成度见 [`docs/STATUS.md`](docs/STATUS.md)，未做清单见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 
 ## 从这里开始
 
@@ -175,7 +175,7 @@ flowchart LR
 | `StartUp`（GUI 勾选 / 运行 / trace 实时） | Win11 PASS：122 条 trace，磁盘与内存一致 | [`m1-b-report.md`](docs/acceptance/m1-b-report.md) |
 | `Award` 默认领奖垂直切片 | Win11 PASS：CLI 43 条 trace + GUI 勾选 / 运行 / 停止 | [`m2-award-slice.md`](docs/acceptance/m2-award-slice.md) |
 | `MailInspect`（`mail:inspect`） | Win11 真机 PASS（无红点大厅早退 `completed`，零点击、零 `mail:claim` 请求、`dispatched_total=0`；`5a293d6`） | [`m2-mail-slice.md`](docs/acceptance/m2-mail-slice.md) |
-| `MailClaim`（`mail:claim`） | 无红点大厅早退真机 PASS；带红点 Ask 拒绝与单次领取仅离线 PASS，真机待补验 | [`m2-mail-slice.md`](docs/acceptance/m2-mail-slice.md) |
+| `MailClaim`（`mail:claim`） | 无红点大厅早退真机 PASS；2026-12-22 复核当前账号仍无红点可领邮件（再次按 `MailWithoutAward` 早退、零 `mail:claim` 请求）；带红点 Ask 拒绝与单次领取仅离线 PASS，真机待补验 | [`m2-mail-slice.md`](docs/acceptance/m2-mail-slice.md) |
 | `FightInspect`（`fight:inspect`） | Win11 真机 PASS：1-7 详情页 `Completed / fight_ready`，2 条 trace（`StartButton1`、`UsePrtsSuccessCheck` 只读无 action），零点击、`dispatched_total=0`、单次预算计数；`trace.jsonl` 与 `trace.query` 逐行一致（`3d05d2f`） | [`m2-fight-slice.md`](docs/acceptance/m2-fight-slice.md) |
 | `FightStart`（`fight:start`） | Win11 真机 PASS（单关单次）：未授权 Ask 拒绝 `permission_or_policy` 零点击；人工 session 授权后 1 次 1-7 `Completed / fight_completed`，9 条 trace，末条 `StartButton1` 只读终止无二次开始点击，6 次 accepted 点击；结束即 `policy.revoke` 无有效残留 grant；诊断包脱敏无像素 | [`m2-fight-slice.md`](docs/acceptance/m2-fight-slice.md) |
 | `RecruitInspect`（`recruit:inspect`） | Win11 真机 PASS：公开招募标签选择页 `Completed / recruit_inspected`，2 条 trace（`FromRecruitTagsPage`、`RecruitTags` 只读无 action），普通标签 `manualReviewRequired=false`、推荐标签组合输出，零点击、`dispatched_total=0`、单次预算计数；`trace.jsonl` 与 `trace.query` 逐行一致 | [`m2-recruit-slice.md`](docs/acceptance/m2-recruit-slice.md) |
@@ -212,8 +212,8 @@ flowchart LR
 | 能力 | 状态 | 证据 |
 | --- | --- | --- |
 | 资源校验底座 | 官方快照 `bf524a2`（CN）：91 文件 / **4076 节点** / **2918 模板**，校验 0 error / 285 warning（warning 全带 `json_path`） | [`docs/schemas.md`](docs/schemas.md)、[`m0-report.md`](docs/acceptance/m0-report.md) |
-| 识别底座回归 | 模板匹配 54 例对照 cv2 4.11.0 oracle（分数差 ≤ 6e-6）；PP-OCRv6 离线评估 95/95 = 100%（门槛 98%） | [`m0-report.md`](docs/acceptance/m0-report.md)、`xtask ocr-eval` |
-| 可复现构建检查 | `xtask hash-manifest --check` 通过（**22 个受控文件**，3 个 pins）；`scripts\windows\release-check.ps1` 全流程 PASS | [`docs/release/reproducible-build.md`](docs/release/reproducible-build.md)、[`hash-manifest.json`](docs/release/hash-manifest.json) |
+| 识别底座回归 | 模板匹配 54 例对照 cv2 4.11.0 oracle（分数差 ≤ 6e-6）；PP-OCRv6 离线评估 95/95 = 100%（门槛 98%）；真机 OCR 黄金样例 `testdata/ocr_replay_golden/`（ROI `[500,50,300,150]`「今日配给」、分数 `0.9992564`、资源/帧哈希校验）通过 `xtask ocr-golden` 与 workspace 回归，真实 `StartUp` 139 条 trace 在 `xtask replay --ocr` 下 `identical=true` | [`m0-report.md`](docs/acceptance/m0-report.md)、`xtask ocr-golden`、`xtask replay --ocr` |
+| 可复现构建检查 | `xtask hash-manifest --check` 通过（**24 个受控文件**，3 个 pins）；`scripts\windows\release-check.ps1` 全流程 PASS | [`docs/release/reproducible-build.md`](docs/release/reproducible-build.md)、[`hash-manifest.json`](docs/release/hash-manifest.json) |
 | 静态质量门 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`xtask schemas --check`、`xtask m2-coverage --check` 本机全 PASS | `docs/acceptance/*`、`artifacts/` 日志 |
 | GitHub Actions CI | **已实际执行**：`linux` / `windows` / `desktop-windows` 三个 job 在 GitHub Actions 上通过（真机、GUI 交互、PC Window Surface 不纳入 hosted CI） | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 
@@ -229,10 +229,10 @@ flowchart LR
 | 分辨率 | 固定 **1280×720** 基线；其它分辨率归一化未做 |
 | OCR / 视觉栈 | 当前**冻结**：只用 `MatchTemplate` + `OcrDetect`（PP-OCRv6），不新增算法、不改模型、不做调参；`PaddleCharOCR`、`resource/onnx/*.onnx` 不支持 |
 | 真实直写点击 | 直写的**权限闸门**与参数校验已真机验证；真实设备上的下发只覆盖 P0-SEC 的 CoopGrant 安全空白区用例（真实下发、真实鼠标不动），**没有把直写用于常规任务流程**，效果验证仍依赖 observe |
-| vendor OCR 黄金样例 | 真实 `StartUp` trace（123 条）回放在 `ocr=None` 下于第 5 条分叉：`ocr_mismatch` → `ocr_unavailable`，回放提前结束。OCR 节点回放的可复现性依赖「真机录像固化黄金样例」，该样例**尚未固化**；当前只有 OCR 离线评估 95/95 与 fixture 级回放 |
+| vendor OCR 黄金样例 | 已固化 `testdata/ocr_replay_golden/`（真机 `StartUp` 帧 + ROI + 预期文本「今日配给」+ 分数 + 资源/模型/帧哈希，不含 token/write_key），纳入 `hash-manifest`；`xtask replay --ocr` 加载冻结 PP-OCRv6 引擎回放真实 `StartUp` 139 条 trace 与录制逐条一致（`identical=true`），`ocr=None` 仍会按预期在第 5 条显式分叉 |
 | 跨平台 | 只有 **Windows 11 + MuMu** 真机验证；Linux 只有 Mock / fixture 与离线验收；macOS 未验证；打包为预留设计 |
 | 传输层 | stdio JSON-RPC 已实现；loopback HTTP/SSE **未实现**（ADR-003 后置项） |
-| 任务参数 | `Award` 只支持空参数 `{}`，非空参数显式 `unsupported`；`FightInspect` / `FightStart` / `RecruitInspect` / `RecruitStart` / `MallInspect` / `MallBuyCredit` / `InfrastInspect` 也仅支持空参数 `{}`；`StartUp` 的冷启动（`start_game_enabled=true`）与切换账号未验证 |
+| 任务参数 | `Award` / `MailInspect` / `MailClaim` 只支持空参数 `{}`，非空参数显式 `unsupported`；`FightInspect` / `FightStart` / `RecruitInspect` / `RecruitStart` / `MallInspect` / `MallBuyCredit` / `InfrastInspect` 也仅支持空参数 `{}`；`StartUp` 的冷启动（`start_game_enabled=true`）与切换账号未验证 |
 | GUI 范围 | 仅最小闭环：连接 / 租约 / 任务勾选 / 运行停止 / trace 浏览 / 直写与 kill switch 提示；不是完整 MAA GUI 的等价实现 |
 | 平台与账号 | 仅 CN 客户端与官方 resource 快照 `bf524a2`；其它 client variant 未真机验证 |
 

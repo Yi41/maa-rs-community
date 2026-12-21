@@ -4952,7 +4952,9 @@ fn mall_observe_credit_store(
             &f.reason_code,
         )));
     }
-    if !page_obs.result.matched {
+    let page_matched = page_obs.result.matched;
+    let page_obs_for_fallback = page_obs.clone();
+    if mode == MallMode::Inspect && !page_matched {
         let detail = format!(
             "unknown_surface: expected credit store `{page_node}`; {}; {}",
             summarize_obs(&page_obs),
@@ -4968,19 +4970,21 @@ fn mall_observe_credit_store(
             detail,
         )));
     }
-    let page_summary = summarize_obs(&page_obs);
-    let page_candidates = mall_candidates(page_node, &page_obs);
-    mall_emit_matched(
-        ctx,
-        sink,
-        chain,
-        page_node,
-        &frame_id,
-        page_obs,
-        format!("credit_store_page_ready: {page_node} ({page_summary})"),
-        Some("CreditShop-CreditOcr"),
-        page_candidates,
-    );
+    if page_matched {
+        let page_summary = summarize_obs(&page_obs);
+        let page_candidates = mall_candidates(page_node, &page_obs);
+        mall_emit_matched(
+            ctx,
+            sink,
+            chain,
+            page_node,
+            &frame_id,
+            page_obs,
+            format!("credit_store_page_ready: {page_node} ({page_summary})"),
+            Some("CreditShop-CreditOcr"),
+            page_candidates,
+        );
+    }
 
     let balance_node = "CreditShop-CreditOcr";
     let mut balance_task =
@@ -5015,6 +5019,22 @@ fn mall_observe_credit_store(
         .map(|o| o.text.clone())
         .unwrap_or_default();
     let Some(balance) = mall_parse_credit(&balance_text) else {
+        if !page_matched {
+            let detail = format!(
+                "unknown_surface: expected credit store `{page_node}` or credit item detail overlay; {}; {}",
+                summarize_obs(&page_obs_for_fallback),
+                unmatched_reason(&page_obs_for_fallback).1
+            );
+            return Err(Box::new(mall_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                "UnknownSurface",
+                &frame_id,
+                page_obs_for_fallback,
+                detail,
+            )));
+        }
         let detail = format!(
             "credit_balance_unreadable: expected ASCII digits in {balance_node}; fail-closed"
         );
@@ -5118,10 +5138,39 @@ fn mall_observe_credit_store(
     let buy_button_available = buy_obs.result.matched;
     let sold_out_visible = sold_out_obs.result.matched;
     let insufficient_credit = no_money_obs.result.matched;
+    // Real CN credit-store item detail overlay blurs the tab header, so `CreditStoreOcr`
+    // cannot match there. For BuyCredit only, accept the detail overlay when the credit
+    // balance OCR and the credit-specific BuyIt template both match and no redline/sold-out
+    // state is present. Inspect still requires the clear overview page above.
+    let detail_overlay = !page_matched && buy_button_available && !insufficient_credit;
+    if !page_matched && !detail_overlay {
+        let detail = format!(
+            "unknown_surface: expected credit store `{page_node}` or credit item detail overlay; {}; {}",
+            summarize_obs(&page_obs_for_fallback),
+            unmatched_reason(&page_obs_for_fallback).1
+        );
+        return Err(Box::new(mall_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            page_obs_for_fallback,
+            detail,
+        )));
+    }
     let purchasable =
         buy_button_available && !sold_out_visible && !insufficient_credit && balance > 0;
     if let Value::Object(map) = &mut balance_obs.params {
         map.insert("page".to_string(), json!("credit_store"));
+        map.insert(
+            "entry".to_string(),
+            json!(if detail_overlay {
+                "detail_overlay"
+            } else {
+                "overview"
+            }),
+        );
         map.insert("currency".to_string(), json!("credit"));
         map.insert("creditBalance".to_string(), json!(balance));
         map.insert("commoditiesVisible".to_string(), json!(commodities_visible));

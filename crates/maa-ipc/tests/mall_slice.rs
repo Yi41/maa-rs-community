@@ -284,6 +284,35 @@ fn credit_store_frame(vendor: &Path, id: &str) -> Frame {
     Frame::new(id, 1280, 720, credit_store_rgba(vendor))
 }
 
+/// Real CN item detail overlay: tab header is blurred/absent, but credit balance at top
+/// right and the credit-specific BuyIt button are visible.
+fn credit_detail_frame(vendor: &Path, id: &str) -> Frame {
+    let w = 1280u32;
+    let mut rgba = base_rgba();
+    paste_rgb(
+        &mut rgba,
+        w,
+        &testdata("mall_credit_balance_roi.png"),
+        1140,
+        25,
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &vendor.join("template/Credit/Store/CreditPoint.png"),
+        180,
+        520,
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &vendor.join("template/Credit/Store/BuyIt.png"),
+        899,
+        552,
+    );
+    Frame::new(id, w, 720, rgba)
+}
+
 fn credit_store_insufficient_frame(vendor: &Path, id: &str) -> Frame {
     let w = 1280u32;
     let mut rgba = credit_store_rgba(vendor);
@@ -763,6 +792,62 @@ fn mall_buy_credit_unauthorized_ask_then_single_authorized_purchase() {
         .expect("grant visible");
     assert_eq!(g.used_count, 1, "single purchase consumes exactly one unit");
     assert_redacted_bundle(&core2, &mut sess2, &run_id, &q);
+}
+
+#[test]
+fn mall_buy_credit_detail_overlay_ask_then_single_authorized_purchase() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![credit_detail_frame(
+        &vendor, "d0",
+    )]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    let run_id = start_task(&core, &mut sess, "MallBuyCredit");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "failed", "{q}");
+    assert_eq!(q["failure"]["category"], "permission_or_policy", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    assert_eq!(rows.last().unwrap()["node"], "CreditShop-BuyIt");
+    assert!(
+        ctrl.clicks().is_empty(),
+        "Ask denial must not click detail buy"
+    );
+
+    let ctrl2 = Arc::new(MockController::new(vec![
+        credit_detail_frame(&vendor, "d1"),
+        bought_frame(&vendor, "d2"),
+    ]));
+    let Some((core2, _state2, mut sess2)) = connected(ctrl2.clone()) else {
+        return;
+    };
+    grant_mall_buy(&core2, &mut sess2, 1);
+    let run_id = start_task(&core2, &mut sess2, "MallBuyCredit");
+    assert!(core2.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core2, &mut sess2, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    assert_eq!(q["run_summary"]["reason"], "mall_purchased", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(
+        nodes,
+        vec![
+            "CreditShop-CreditOcr",
+            "CreditShop-BuyIt",
+            "CreditShop-Bought"
+        ]
+    );
+    assert_eq!(rows[0]["observation"]["params"]["entry"], "detail_overlay");
+    assert_eq!(rows[0]["observation"]["params"]["creditBalance"], 1234);
+    assert_eq!(rows[1]["action"]["dispatch_status"], "accepted");
+    assert_eq!(ctrl2.clicks().len(), 1);
+    assert!(
+        rows.last().unwrap().get("action").is_none() || rows.last().unwrap()["action"].is_null()
+    );
 }
 
 #[test]

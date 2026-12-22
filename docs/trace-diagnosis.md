@@ -1,6 +1,6 @@
 # Trace 诊断（只读）
 
-> 状态：**已实现并通过离线测试、门禁、CI（[`51010459140`](https://github.com/Yi41/maa-rs-community/actions/runs/51010459140)）与 Win11 只读真机验证**。只读取已有记录，不连接设备、不重试、不生成识别规则、不修改资源或坐标。真机只读：失败 run `run-1797920831951-01` 归类 `mode=unknown_surface` / `root_cause.category=popup_or_unknown_surface`，与 `run-1797920995636-07` 对比 `common_steps=0`；完成 run `run-1797920875660-03` 结论 `completed`、与成功基线对比 `common_steps=2` 且无 divergence。脱敏回归已修复：`schema` 与中文斜杠提示保持原样，默认不写 `testdata`，`--sample-out` 的 `expected.schema` 保持完整。
+> 状态：**已实现并通过离线测试、门禁、CI（[`51079866733`](https://github.com/Yi41/maa-rs-community/actions/runs/51079866733)）与 Win11 只读真机验证**。只读取已有记录，不连接设备、不重试、不生成识别规则、不修改资源或坐标。真机只读：失败 run `run-1797920831951-01` 归类 `mode=unknown_surface` / `root_cause.category=popup_or_unknown_surface`，与 `run-1797920995636-07` 对比 `common_steps=0`；完成 run `run-1797920875660-03` 结论 `completed`、与成功基线对比 `common_steps=2` 且无 divergence。脱敏回归已修复：`schema` 与中文斜杠提示保持原样，默认不写 `testdata`，`--sample-out` 的 `expected.schema` 保持完整。2026-12-22 新增只读/失败切片（大厅 `SanityInspect`、`AwardInspect` 弹窗 fail-closed、`InfrastInspect` 无通知、`MailInspect` 自然红点、未授权 `MailClaim` Ask 拒绝）的 trace 使用同一 `NodeTrace` 结构，诊断格式与字段不变；其中 Policy 拒绝类原因按现有规则归入 `policy_denied`。
 
 ```bash
 # 从 daemon 读取（分页调用现有 trace.query）

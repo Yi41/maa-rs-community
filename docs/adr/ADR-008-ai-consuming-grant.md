@@ -2,7 +2,7 @@
 
 - 状态：**设计草案，未实现，未采纳**。本文只供评审；`policy.rs`、`control.rs`、`write.rs`、`coop.rs` 均未改动安全语义。
 - 建议：**默认维持方案 C**（人类主导执行，Agent 只规划、核验、诊断），消耗型任务保持 Ask 并绑定 lease/epoch。A、B 只作为需要显式开启的实验方案。
-- 当前验证边界：离线测试、门禁、CI 与 Win11 只读验证通过；`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`，未验证 grant 实际审批执行，未做大厅理智读取。MCP 网关已将 `FightStart` / `RecruitStart` / `MallBuyCredit` 及旧聚合名列入消耗型任务前置拒绝（仅 `--allow-write` 时 `consuming_action_disabled` 且不入队），但 daemon 的 Ask/预算/grant 绑定不变。`Award` 是低风险奖励领取（非消耗型），`source=task_engine` 的 `input:tap/swipe` 保持 AutoAllow；`AwardInspect` 结果不会触发或解锁 `Award`。
+- 当前验证边界：离线测试、门禁、CI 与 Win11 真机只读验证通过，包含 1-7 详情页 / 大厅 `SanityInspect`、`AwardInspect`（含领取弹窗 fail-closed）、`InfrastInspect` 通知/无通知、`MailInspect` 自然红点与未授权 `MailClaim` Ask 拒绝。人类 CLI / GUI 直接执行任务时，单次人类租约 grant 驱动 `FightStart` 已真机验证（`run-1797933103665-03`，`182→177`，`used_count=4/16`，用后立即 revoke）；**`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`**，Agent 的 `ai` 租约不能复用人类租约下签发的消耗类 grant；普通低价值邮件单次授权领取未验证。MCP 网关已将 `FightStart` / `RecruitStart` / `MallBuyCredit` 及旧聚合名列入消耗型任务前置拒绝（仅 `--allow-write` 时 `consuming_action_disabled` 且不入队），但 daemon 的 Ask/预算/grant 绑定不变。`Award` 是低风险奖励领取（非消耗型），`source=task_engine` 的 `input:tap/swipe` 保持 AutoAllow；`AwardInspect` 结果不会触发或解锁 `Award`。
 
 ## 1. 背景
 

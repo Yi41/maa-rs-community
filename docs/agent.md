@@ -1,6 +1,6 @@
 # maa-agent：目标驱动的日常管家（MVP 框架）
 
-> 状态：**MVP 框架已编译，离线测试、门禁、CI（[`51010459140`](https://github.com/Yi41/maa-rs-community/actions/runs/51010459140)）与 Win11 只读真机验证通过**（ADR-007）：`SanityInspect`（1-7 详情页 `117/201`、零点击，`run-1797909510422-01`）、`AwardInspect`（日常 `run-1797920875660-03` `claimable=true`/`section=other`，周常 `run-1797920906648-04` `claimable=false`/`section=weekly`，大厅与过渡帧失败关闭，均零点击）、`InfrastInspect` 通知字段（`run-1797921085626-08` `notificationVisible=true`、`notificationScore=0.95389`）、`state` / `plan` 与真实 MCP stdio 冒烟。**未验证**：`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`；未在领取弹窗打开时测 `AwardInspect`；未测基建无通知图标；未捕获任务列表未加载完成的精确帧；未验证 grant 实际审批执行；未做大厅理智读取。不改变 daemon 的任何行为；所有写操作仍受租约、Policy 和 kill switch 约束。
+> 状态：**MVP 框架已编译，离线测试、门禁、CI（[`51079866733`](https://github.com/Yi41/maa-rs-community/actions/runs/51079866733)）与 Win11 只读真机验证通过**（ADR-007）：`SanityInspect`（1-7 详情页 `117/201` 与大厅 `201/201`，零点击）、`AwardInspect`（日常 `run-1797920875660-03` `claimable=true`/`section=other`，周常 `run-1797920906648-04` `claimable=false`/`section=weekly`，大厅、过渡帧与领取弹窗 `run-1797929382399-01` 失败关闭，均零点击）、`InfrastInspect` 通知字段（有通知 `run-1797921085626-08` `notificationVisible=true`、无通知 `run-1797930301012-03` `notificationVisible=false`，均零点击）、`MailInspect` 自然红点 `mail_present` 只读与未授权 `MailClaim` 在 `ReceiveMail` 被 Ask 拒绝（零领奖点击）、`state` / `plan` 与真实 MCP stdio 冒烟、`diagnose` 分类与对比。**未验证**：`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`；未捕获任务列表/按钮未加载完成的精确帧；未做普通低价值邮件单次授权领取；Agent 使用 `ai` 租约，不能复用人类租约下签发的消耗类 grant（ADR-008 草案，默认人类主导执行）。不改变 daemon 的任何行为；所有写操作仍受租约、Policy 和 kill switch 约束。
 
 ## 用法
 
@@ -55,7 +55,7 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 
 ## 任务奖励：只看不领
 
-> 状态：**已实现并通过离线测试、门禁与 Win11 任务页真机只读验证**。真机结果：日常页 `run-1797920875660-03`（`completed / award_inspected`，`claimable=true`、`section=other`、`pageScore=0.95097`、`buttonScore=0.97388`）、周常无奖励页 `run-1797920906648-04`（`claimable=false`、`section=weekly`、`pageScore=0.91375`、`buttonScore=0.11898`）、大厅 `run-1797920831951-01` 失败关闭（`UnknownSurface`，1 条 trace `action=null`）、150ms 过渡帧 `run-1797920973772-06` 失败关闭（`WeeklyTask 0.7131 < 0.8`，未误报 `claimable=false`），全部零点击；`maa-agent state` 投影 `award.claimable` / `award.section` 为 confirmed（带 source/confidence），`plan --goal`（`check_task_rewards`）只生成一步只读 `AwardInspect`，不生成领奖步骤。**未验证**：领取弹窗打开时的 fail-closed、列表/按钮尚未加载完成时的精确帧、`Award` 真机领取。
+> 状态：**已实现并通过离线测试、门禁与 Win11 任务页真机只读验证**。真机结果：日常页 `run-1797920875660-03`（`completed / award_inspected`，`claimable=true`、`section=other`、`pageScore=0.95097`、`buttonScore=0.97388`）、周常无奖励页 `run-1797920906648-04`（`claimable=false`、`section=weekly`、`pageScore=0.91375`、`buttonScore=0.11898`）、大厅 `run-1797920831951-01` 失败关闭（`UnknownSurface`，1 条 trace `action=null`）、150ms 过渡帧 `run-1797920973772-06` 失败关闭（`WeeklyTask 0.7131 < 0.8`，未误报 `claimable=false`）、领取弹窗打开 `run-1797929382399-01` 失败关闭（`blocked_node / UnknownSurface`、`WeeklyTask 0.41414 < 0.8`、`action=null`、`dispatch_status=not_sent`，未误判可领取、未点击），全部零点击；`maa-agent state` 投影 `award.claimable` / `award.section` 为 confirmed（带 source/confidence），`plan --goal`（`check_task_rewards`）只生成一步只读 `AwardInspect`，不生成领奖步骤。**未验证**：列表/按钮尚未加载完成时的精确帧、`Award` 真机领取。
 
 目标 `check_task_rewards` 生成一步 `AwardInspect`：人工先打开任务页，切片读取当前标签后结束。看到可领取也**不会**增加领奖步骤；要领奖须另写 `claim_task_rewards`。两者写在同一目标里时，`AwardInspect` 排在 `StartUp` 之前，因为后者会离开任务页。
 
@@ -63,7 +63,7 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 
 ## 理智：先读，再规划
 
-> 状态：**已实现并通过离线测试与 Win11 1-7 详情页 / 大厅真机只读验证**：1-7 详情页 `run-1797909510422-01` 读取 `117/201`、零点击；大厅 `run-1797947120868-01` 读取 `201/201`、零点击（3 条 trace 全 `action=null`，经 `TerminalDefault` + `InfrastDefault` 双锚点确认）。`maa-agent state` 均投影 `observed`；`plan --goal examples/agent/spend-sanity.json` 解除阻塞（大厅 `plan_hash=12edc922b2803ec96801aaa6463ccd387c6ab5134248e64371da94bd76ccdbe4`）。`maa-agent run` 未在真机执行，Agent 未执行 `FightStart`；未验证 Agent grant 实际审批执行。
+> 状态：**已实现并通过离线测试与 Win11 1-7 详情页 / 大厅真机只读验证**：1-7 详情页 `run-1797909510422-01` 读取 `117/201`、零点击；大厅 `run-1797947120868-01` 读取 `201/201`、零点击（3 条 trace 全 `action=null`，经 `TerminalDefault` + `InfrastDefault` 双锚点确认）。`maa-agent state` 均投影 `observed`；`plan --goal examples/agent/spend-sanity.json` 解除阻塞（大厅 `plan_hash=12edc922b2803ec96801aaa6463ccd387c6ab5134248e64371da94bd76ccdbe4`）。人类 CLI 单次 grant 驱动 `FightStart` 已真机验证（`run-1797933103665-03`，理智 `182→177`）；`maa-agent run` 未在真机执行，Agent 未执行 `FightStart`，且 Agent 的 `ai` 租约不能复用人类 grant。
 
 1. 人工停在 **1-7 关卡详情页或大厅**，运行一次 `SanityInspect`（空参数、零点击、`sanity:inspect` 默认 AutoAllow）。其他界面会直接失败，不会猜。
 2. 30 分钟内执行 `maa-agent plan`。理智为 Observed / Confirmed 时，`spend_sanity` 解除阻塞；Unknown / Stale 仍然阻塞。
@@ -72,9 +72,11 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 5. 任何消耗理智的步骤（`FightStart`）结束后，无论 `completed` / `failed` / 超时 / 战后 kill switch，执行器都会重新采集状态；若采集失败或仍没有更新观测，`sanity.current` 降为 Stale/Unknown，旧读数不可再用，也不会自动继续下一局。
 6. 核验后理智变化仍不匹配（如 `60→48` 或 `60→60`）时，`stopped_reason` 写入 `sanity_spend_mismatch: before→after`，步骤文案标“无法核验/需复核”，不推断“多扣”，CLI 以非零退出码停止；`60→55`（消耗 6 + 自然回复 1）仍视为正常。核验后的新读数会更新 state，但计划立即停止。
 
-**已知限制**：消耗类 grant 绑定签发它的人类租约和 epoch，而 `maa-agent run` 使用自己的 `ai` 租约，因此 `FightStart` 会被 daemon 拒绝，计划在该步暂停。`plan` / `validate` 可用；校验结果会给出 `consuming_grant_lease_binding` 警告。放开它需要改授权模型，见 [`ADR-008`](adr/ADR-008-ai-consuming-grant.md) 草案，默认维持现状。
+**已知限制**：消耗类 grant 绑定签发它的人类租约和 epoch，而 `maa-agent run` 使用自己的 `ai` 租约，因此 `FightStart` 会被 daemon 拒绝，计划在该步暂停。`plan` / `validate` 可用；校验结果会给出 `consuming_grant_lease_binding` 警告。人类通过 CLI / GUI 直接执行任务并持有租约时，单次 grant 已真机验证（`FightStart` `run-1797933103665-03`）；`maa-agent run` 尚未在真机执行消耗步骤。放开它需要改授权模型，见 [`ADR-008`](adr/ADR-008-ai-consuming-grant.md) 草案（仍为设计草案，默认维持人类主导执行）。
 
-**已知问题**：计划先用 `StartUp` 回到大厅，而 `InfrastInspect`、`RecruitInspect`、`MallInspect` 都要求已停在各自页面，自己不会导航。含这些目标的计划可以预览，但真机 `run` 预计会停在对应步骤。需要先补安全导航，见 [`ROADMAP.md`](ROADMAP.md)。
+**已知问题**：所有 `*Inspect` 切片都不自行导航，计划以 `StartUp` 回大厅为前提；`InfrastInspect`、`RecruitInspect`、`MallInspect` 要求已停在各自页面，含这些目标的计划可以预览，但真机 `run` 预计会停在对应步骤。需要先补安全导航，见 [`ROADMAP.md`](ROADMAP.md)。
+
+**授权边界**：`Award` 是低风险奖励领取（非消耗型）；`source=task_engine` 且 `task_type` 为 `StartUp` / `Award` 的 `input:tap` / `input:swipe` 保持 AutoAllow。消耗型任务（`FightStart` / `RecruitStart` / `MallBuyCredit` / `MailClaim` 等）必须 Ask，授权绑定当前 lease/epoch 与预算，不能使用 `any` / `persistent`；`AwardInspect` / `MailInspect` 等只读结果不会触发或解锁领取。
 
 ## 从 MCP 使用
 

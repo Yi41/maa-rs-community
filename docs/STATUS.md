@@ -28,7 +28,7 @@
 | OCR 离线评估 | 95/95 = 100%（门槛 98%） | `cargo run -p xtask -- ocr-eval` |
 | 模板匹配回归 | 54 例对照 cv2 4.11.0 oracle，分数差 ≤ 6e-6 | `testdata/template_fixtures`、`tools/gen_template_fixtures.py` |
 | P0-SEC 离线测试 | 170 tests 通过 | `cargo test -p maa-core` 等 |
-| CI | `linux` / `windows` / `desktop-windows` 三个 job 在 GitHub Actions 通过 | `.github/workflows/ci.yml`；[`51010459140`](https://github.com/Yi41/maa-rs-community/actions/runs/51010459140)（`main` @ `3b158b2`；此前分支 run `51005641492`） |
+| CI | `linux` / `windows` / `desktop-windows` 三个 job 在 GitHub Actions 通过 | `.github/workflows/ci.yml`；[`51079866733`](https://github.com/Yi41/maa-rs-community/actions/runs/51079866733)（`main` @ `5a1341a`） |
 
 ---
 
@@ -61,6 +61,12 @@
 
 任务矩阵与覆盖扫描：`docs/acceptance/m2-matrix.md`、`docs/acceptance/m2-coverage.md`、`docs/acceptance/startup-coverage.md`（后两者为生成文档，`--check` 保一致）；Mail B0 扫描归档见 [`acceptance/m2-mail-coverage.md`](acceptance/m2-mail-coverage.md)、B1 验收见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)；Fight 覆盖与 B6 固定 1-7 真机记录见 [`acceptance/m2-fight-coverage.md`](acceptance/m2-fight-coverage.md) / [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md)，Recruit 单槽位切片真机记录见 [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)，Mall 信用商店切片真机记录见 [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)，Infrast 只读切片真机记录见 [`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)。
 
+**任务边界与计划前提（所有切片通用）**：
+
+- `Award` 是低风险奖励领取（非消耗型）；`source=task_engine` 且 `task_type` 为 `StartUp` / `Award` 的 `input:tap` / `input:swipe` 保持 AutoAllow；`AwardInspect` 的结果不会触发或解锁 `Award`。
+- `FightStart` / `RecruitStart` / `MallBuyCredit` / `MailClaim` 等消耗型任务必须 Ask；grant 绑定签发时的 lease/epoch 与预算，不能使用 `any` / `persistent`，换租约 / epoch / 重启 / kill switch 后立即失效。人类 CLI 单次 grant 驱动 `FightStart` 已真机验证；`maa-agent run` 以 `ai` 租约执行消耗步骤未在真机验证，且不能复用人类租约下签发的 grant。
+- 所有 `*Inspect` 切片都不自行导航页面；`maa-agent` 计划以 `StartUp` 回大厅为前提。当前 `InfrastInspect` / `RecruitInspect` / `MallInspect` 仍需人工先停在各自页面，真机 `run` 会停在对应步骤，页面导航为后续待办。
+
 ## 3. 控制与恢复
 
 | 能力 | 状态 | 验证级别 | 说明 |
@@ -73,7 +79,7 @@
 | ADB 断线重连 | 已实现 | **真机 PASS** | 断连 → `state=error` + GUI 横幅；重连 → `state=connected` |
 | 会话持久化与重启降级 | 已实现 | **真机 PASS** | `session.json`（`maa-rs/session/1`）标记 running/pid；重启后旧租约拒绝、新会话重新获取 |
 | kill switch | 已实现 | **真机 PASS** | 无需租约、幂等（`already_engaged`）；撤销 AI 租约并阻断 AI 写入；CLI 与 GUI 均可触发 |
-| Policy / Capability（`deny`/`ask`/`auto_allow`/`auto_deny`） | 已实现 | **真机 PASS** | 离线 8 例 policy 测试通过；P0-SEC Win11 真机验证人类 lease 拒 AI 直写、CoopGrant 短 TTL 消费/撤销、硬红线、预算、审计脱敏与 `policy_version` 递增（见 [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)） |
+| Policy / Capability（`deny`/`ask`/`auto_allow`/`auto_deny`） | 已实现 | **真机 PASS** | 离线 8 例 policy 测试通过；P0-SEC Win11 真机验证人类 lease 拒 AI 直写、CoopGrant 短 TTL 消费/撤销、硬红线、预算、审计脱敏与 `policy_version` 递增（见 [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)）；2026-12-22 人类 CLI 单次 `fight:start` grant 真机验证（`run-1797933103665-03`，`subject=cli`、`time_window`、`used_count=4/16`，用后立即 `policy.revoke`、有效 grant=0）。`Award` 低风险奖励领取的 `input:tap/swipe` 保持 AutoAllow；消耗型任务必须 Ask 且绑定 lease/epoch |
 | CoopGrant（短 TTL 单次安全空白区） | 已实现 | **真机 PASS** | 真实下发且真实鼠标不动 |
 | 无人值守自动化（ADB 自愈 / 通知 / 定时） | 已实现 | **离线 PASS** | 默认全部关闭；离线 2 + 2 例通过；真机未验证（不在 P0-SEC 真机回归范围内） |
 
@@ -133,8 +139,8 @@
 | 能力 | 状态 | 验证级别 | 说明 |
 | --- | --- | --- | --- |
 | fmt / clippy（`-D warnings`）/ test | 已实现 | **本机 PASS** | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` |
-| GitHub Actions CI | 已实现并**实际执行** | **CI PASS** | `linux` / `windows` / `desktop-windows` 三 job 通过；[`51010459140`](https://github.com/Yi41/maa-rs-community/actions/runs/51010459140)（`main` @ `3b158b2`）；真机、GUI 交互、PC 窗口不纳入 hosted CI |
-| `maa-agent`（MVP 框架） | 已实现 | **离线 PASS + 真机只读 PASS** | 离线测试、门禁与 CI 通过；Win11 1-7 详情页只读 `run-1797909510422-01`（`117/201`，零点击），`state` / `plan --goal examples/agent/spend-sanity.json` 只读验证通过；新增 `AwardInspect` / 基建通知字段 / MCP 只读工具 / `diagnose` 分类与对比均通过离线与真机只读（见上表）；`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`，未验证 grant 实际审批执行，未做大厅理智读取，见 [`agent.md`](agent.md) |
+| GitHub Actions CI | 已实现并**实际执行** | **CI PASS** | `linux` / `windows` / `desktop-windows` 三 job 通过；[`51079866733`](https://github.com/Yi41/maa-rs-community/actions/runs/51079866733)（`main` @ `5a1341a`）；真机、GUI 交互、PC 窗口不纳入 hosted CI |
+| `maa-agent`（MVP 框架） | 已实现 | **离线 PASS + 真机只读 PASS** | 离线测试、门禁与 CI 通过；Win11 真机只读：`SanityInspect`（1-7 详情页 `117/201`、大厅 `201/201`，零点击）、`AwardInspect`（日常有奖励 / 周常无奖励 / 大厅与过渡帧失败关闭 / 领取弹窗 `run-1797929382399-01` 失败关闭，均零点击）、`InfrastInspect` 通知字段（有通知 `true` / 无通知 `false`，零点击）、`MailInspect` 自然红点 `mail_present` 只读与未授权 `MailClaim` 在 `ReceiveMail` 被 Ask 拒绝（零领奖点击）、`state` / `plan --goal examples/agent/spend-sanity.json`、MCP `maa_agent_*` 真实 stdio 冒烟、`diagnose` 分类与对比、只读脱敏回归；`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`；未捕获任务列表/按钮未加载完成的精确帧；未做低价值普通邮件单次授权领取；消耗类 grant 在 Agent `ai` 租约下仍未放开（ADR-008 草案，默认人类主导执行）。见 [`agent.md`](agent.md) |
 | `maa-agent diagnose`（trace 诊断） | 已实现 | **离线 PASS + 真机只读 PASS** | 证据不全返回 `unknown`；动作 accepted 未视觉确认 → 动作 `unknown` / `missing_evidence` 含 `action_unverified`，run 结论仍 `completed`，recovery 提示只读 `observe.screenshot` 或下一轮 `Inspect`；路径/密钥自由文本脱敏测试通过，`schema`（如 `maa-rs/trace-diagnosis/1`）与中文斜杠提示不被误伤；真机只读 `run-1797920831951-01` 归类 `unknown_surface` 并与 `run-1797920995636-07` 对比 `common_steps=0`，`run-1797920875660-03` 结论 `completed`、对比 `common_steps=2`；默认不写 `testdata`，`--sample-out` 的 `expected.schema` 保持完整；见 [`trace-diagnosis.md`](trace-diagnosis.md) |
 | `diagnose` 失败分类与成功对比 | 已实现 | **离线 PASS + Win11 真机只读 PASS** | `failure_class`、`comparison`；真机失败 run 分类 `mode=unknown_surface` / `root_cause.category=popup_or_unknown_surface`，与最近成功 run 对比 `common_steps`；见 [`trace-diagnosis.md`](trace-diagnosis.md) |
 | 离线回放 / 差分 / lint | 已实现 | **离线 PASS** | fixture 回放一致；`xtask replay` 输出 `maa-rs/replay-diff/1` 差分报告定位首个分叉；`--lint-only` 无告警 |

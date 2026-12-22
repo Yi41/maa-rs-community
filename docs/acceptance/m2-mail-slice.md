@@ -62,7 +62,7 @@ cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15
 - 未授权 `MailClaim`（`run-1797879516851-01`，未授予 `mail:claim`）：`run_summary.status=completed`、`reason=completed`、`steps=8`；trace 依次为 `MailBegin` → `MailReturnToHome@ReturnButton`（仅 1 次 `mail:inspect` 点击返回主页）→ `MailReturnToHome` → `Mail` 未命中 → `MailWithoutAward` 命中（`DoNothing`，`next=[]`）早退；**零 `mail:claim` 请求、零领奖点击、零资源变化**，未进入 `ReceiveMail`，因此未触发 Ask 拒绝路径。
 - 脱敏诊断包 `diagnosis.export run-1797879516851-01`：`redacted=true`、`screenshot_pixels_included=false`、11 文件、0 PNG；逐文件扫描无 `write_key` / `Bearer ` / token 值 / discovery 内容泄漏（仅 `README.txt` 声明句中出现这些词），`trace.jsonl` 与 `trace.query` 8 行按 `seq/node/reason_code/outcome` 逐行比对全部一致。
 - 清理：`control.kill_switch` → `kill_switch=true`、`direct_input=false`；`shutdown` → `ok=true`；`maad` 进程 0、`daemon*.json` 残留 0、持久化 `policy.json` 有效 `grants=0`。
-- 结论：当前账号没有可领的红点邮件（仅“邮件夹”页签 NEW 角标与公告/检索红点，不属于 `MailClaim` 的 `Mail.png` 可领红点状态）。未进行任何人工代点“收取所有邮件”或跨页签操作；带红点 `MailClaim` 的 Ask 拒绝、人工授权、`ReceiveMail` / `CloseTaskMail*` 单次领取与撤销仍保持**待补验**。
+- 结论：当前账号没有可领的红点邮件（仅“邮件夹”页签 NEW 角标与公告/检索红点，不属于 `MailClaim` 的 `Mail.png` 可领红点状态）。未进行任何人工代点“收取所有邮件”或跨页签操作；本节时带红点 `MailClaim` 的 Ask 拒绝、人工授权与单次领取仍待补验；其中未授权 Ask 拒绝已在下方 4.2 自然红点场景补验 PASS，人工授权单次领取继续待普通低价值邮件补验。
 
 
 ### 4.2 2026-12-22 自然红点出现：只读 Inspect 与未授权 Ask 拒绝（PASS，未执行领取）
@@ -80,8 +80,8 @@ cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15
 
 ### 待有可领邮件时补验
 
-- 带红点可领邮件下的真机 `MailClaim`：未授权时在领奖前被 Ask 拒绝（`permission_or_policy`、零领奖点击）；人工显式授权后仅领取一次（授权绑定当前实际 subject，`scope="once"`，结束后确认 grant 已消费或显式撤销，不留残留）。
-- 带红点时的 `Mail` / `ReturnButton` / `ReceiveMail` / `ReceivedAllMail` 真机命中与退出 reason（`mailbox_empty` / `mail_present`）。
+- 带红点可领普通低价值邮件下的**单次人工授权 `MailClaim`**：`run-1797947729634-03` 已验证未授权在 `ReceiveMail` 前被 Ask 拒绝（零领奖点击）；人工显式授权后仅领取一次（授权绑定当前实际 subject，`scope="once"`，结束后确认 grant 已消费或显式撤销，不留残留），且记录理智/源石/合成玉/加急/招募许可/信用点前后值。
+- 带红点时的 `Mail` / `ReturnButton` / `ReceiveMail` / `ReceivedAllMail` 授权领取后命中与退出 reason（`mailbox_empty` / `mail_present`）。
 - 以上路径的离线与回放已由第 3 节测试覆盖；`task.stop` 产生 Unknown、failure 摘要与脱敏诊断包仍为后续真机待验项。
 
 ## 5. 真机最小操作步骤（带红点邮件补验时参考）

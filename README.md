@@ -93,12 +93,14 @@ MaaAssistantArknights 的非官方社区重写 · 复用上游 <code>resource/</
 | 任务 | 状态 | 范围 | 证据 |
 | :-- | :-: | :-- | :-- |
 | `StartUp` | ● | 完整闭包（含 `StartWithSanity` 等）；冷启动与切换账号未验证 | [m1-a3](docs/acceptance/m1-a3-report.md) · [m1-b](docs/acceptance/m1-b-report.md) |
-| `Award` | ● | 默认领奖，空参数；`Mission` 在接口层显式映射为 `Award` | [m2-award](docs/acceptance/m2-award-slice.md) |
-| `MailInspect` / `MailClaim` | ◐ | 无红点大厅安全早退已真机通过；**带红点的单次领取仅离线通过，真机待补验** | [m2-mail](docs/acceptance/m2-mail-slice.md) |
-| `FightInspect` / `FightStart` | ◐ | 自动安全导航到**固定 1-7** + 单关单次；hardening：返回阶段仅正向 `EndOfAction` 确认后 `ClickCorner`、固定 1-7 费用必须恰好 6、费用范围 `1..=30`、消耗类 grant 绑定 lease/epoch、参数仅 `{}` / `{"max_runs":1}`（hardening 真机实测理智 `84 → 79`，消耗 6 + 自然回复 1） | [m2-fight](docs/acceptance/m2-fight-slice.md) · [coverage](docs/acceptance/m2-fight-coverage.md) |
-| `RecruitInspect` / `RecruitStart` | ◐ | 公开招募**单槽位单次**，只用普通标签；高资 / 资深 / 稀有一律 fail-closed（实测许可 `47 → 46`） | [m2-recruit](docs/acceptance/m2-recruit-slice.md) |
-| `MallInspect` / `MallBuyCredit` | ◐ | 信用商店总览只读 + **单次**信用点购买普通商品（实测 `679 → 629`） | [m2-mall](docs/acceptance/m2-mall-slice.md) |
-| `InfrastInspect` | ◐ | 基建概览**只读**识别，零换班点击 | [m2-infrast](docs/acceptance/m2-infrast-slice.md) |
+| `Award` | ● | 默认领奖，空参数；`Mission` 在接口层显式映射为 `Award`；低风险奖励领取，`input:tap/swipe` 保持 AutoAllow | [m2-award](docs/acceptance/m2-award-slice.md) |
+| `AwardInspect` | ● | 只读当前任务页/标签；日常、周常、大厅、150ms 过渡帧与领取弹窗打开均零点击（异常场景 fail-closed）；不自行导航、不领取 | [m2-award-inspect](docs/acceptance/m2-award-inspect-slice.md) |
+| `MailInspect` / `MailClaim` | ◐ | 无红点早退、自然红点 `MailInspect` 只读与未授权 `MailClaim` 在 `ReceiveMail` 被 Ask 拒绝均真机 PASS（零领奖点击）；**普通低价值邮件单次授权领取待补验**（不领高价值/活动歧义项） | [m2-mail](docs/acceptance/m2-mail-slice.md) |
+| `FightInspect` / `FightStart` | ◐ | 自动安全导航到**固定 1-7** + 单关单次；hardening 与 CLI 单次 grant 复验（`182→177`、4 点击、用后 revoke）；离线 `PrtsErrorConfirm` / `FightMissionFailed` / `AbandonAction` / `OfflineConfirm` / 未知弹窗 / `agent_not_ready` 守卫零后续点击 | [m2-fight](docs/acceptance/m2-fight-slice.md) · [coverage](docs/acceptance/m2-fight-coverage.md) |
+| `SanityInspect` | ● | 1-7 详情页（`117/201`）与大厅（`201/201`）零点击只读；严格解析、双锚点确认大厅，其他界面 fail-closed | [m2-sanity](docs/acceptance/m2-sanity-slice.md) |
+| `RecruitInspect` / `RecruitStart` | ◐ | 公开招募**单槽位单次**，只用普通标签；高资 / 资深 / 稀有一律 fail-closed（实测许可 `47 → 46`）；Inspect 不自行导航 | [m2-recruit](docs/acceptance/m2-recruit-slice.md) |
+| `MallInspect` / `MallBuyCredit` | ◐ | 信用商店总览只读 + **单次**信用点购买普通商品（实测 `679 → 629`）；Inspect 不自行导航 | [m2-mall](docs/acceptance/m2-mall-slice.md) |
+| `InfrastInspect` | ◐ | 基建概览**只读**识别，零换班点击；通知字段有图标 `true` / 无图标 `false` 均真机验证；不自行导航 | [m2-infrast](docs/acceptance/m2-infrast-slice.md) |
 | 通用 `Fight` / `Recruit` / `Mall` / `Infrast` | ○ | 完整闭包、`InfrastShift`、`custom_infrast` 均未实现 | [m2-matrix](docs/acceptance/m2-matrix.md) |
 | 肉鸽 / Copilot / SSS | ○ | 不在当前范围 | [ROADMAP](docs/ROADMAP.md) |
 

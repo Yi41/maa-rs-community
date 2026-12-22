@@ -85,6 +85,8 @@
 
 - 证据与脱敏：`trace.jsonl` 与 `trace.query` 均 14 行、节点/决策/动作逐行一致（`mismatches=0`）；`diagnosis.export`：`redacted=true`、`screenshot_pixels_included=false`、11 个文件、0 PNG、无 token/write_key/discovery 泄漏。原始证据位于 gitignored `artifacts/windows-m2-fight-hardening/`：trace `state/runs/run-1797895561201-01/trace.jsonl`，帧 `state/frames/run-1797895561201-01/adb-*.png`（含 `adb-1/2/3/6/13/72/73/74/75/76/77.png`），脱敏诊断 `diagnosis-run1/diagnostic-run-1797895561201-01-1797895817367/`，截图 `pre-screen.png`、`home-before-run.png`、`home-after-run.png`、`after-run-detail.png`、`depot-before.png`、`depot-items2.png`、`depot-after-run.png`、`store-before.png`、`store-after-run.png`。
 
+- **2026-12-22 CLI 单次授权 1-7 复验（人工在场，全程未用 `maa-agent run` / `--take-control`，未重启 daemon 或切换租约）**：详情页战前 `SanityInspect` `run-1797933009347-02` 读取 `182/201`；人工签发 `subject=cli`、`scope=time_window`、`ttl_seconds=900`、`budget.count=16`、`allowed_task_types=["FightStart"]` 的 `fight:start` grant（`grant-1797933046896536600-10`，由 IPC 绑定当前 lease/epoch），确认队列无 pending/running 后追加 `FightStart {"max_runs":1}` 并单次启动。`run-1797933103665-03` 为 `completed / fight_completed`，11 条 trace，4 次 accepted 点击（`StartButton1`、`StartButton2`、`ClickCorner` ×2），无失败点击；运行后立即 revoke 该 grant，并撤销此前遗留 grant，核验有效 grant=0（该 grant `used_count=4/16`）。随后详情页 `SanityInspect` `run-1797933258034-04` 读取 `177/201`；`182→177` 为战斗消耗 6 + 期间自然回复 1，符合单次固定 1-7 口径；只读 Inspect 零点击。
+
 ## 7. 未验证项、后置项与下一步建议
 
 - 真机未触发（离线整帧/纯函数覆盖）：失败/撤退/代理失效、未知弹窗/空白超时、`CloseAnno` 重复、`StartButton2` preDelay 中途弹窗、理智不足/费用误读/0/12/30/31、租约轮换与 kill switch 后旧 grant 失效、`task.stop` in-flight Unknown；真机导航依赖固定 1280×720 与已保存的“上一次作战 1-7”卡片，缺卡片即 fail-closed。

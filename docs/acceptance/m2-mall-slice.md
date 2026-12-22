@@ -19,7 +19,7 @@
 
 ## 2. 权限与安全设计
 
-- `MallInspect`：空参数 `{}`；默认 `AutoAllow`，内置预算 `64/run`，每次抓帧按单次计数；仅观察 `CreditStoreOcr` + `CreditShop-CreditOcr` 及商品/购买按钮/售罄/信用不足状态，零点击、零购买。
+- `MallInspect`：空参数 `{}`；默认 `AutoAllow`，内置预算 `64/run`，每次抓帧按单次计数；可从已确认大厅自动只读导航到信用商店（见下方补验，导航点击仅用 `mall:inspect`，目标页已在前台零点击，异常 fail-closed），仅观察 `CreditStoreOcr` + `CreditShop-CreditOcr` 及商品/购买按钮/售罄/信用不足状态，零购买。
 - `MallBuyCredit`：空参数 `{}`；默认 `Ask`，仅 `human` / `gui` / `cli` 可显式授权，AI/automation 自授拒绝；沿用 `mall:buy_credit` 单次计数与 session/run 预算。
 - 写路径仅点击 `CreditShop-BuyIt` 一次，授权一次即消耗 1 单位；点击后在 12s 上限内以 500ms 节流等待 `CreditShop-Bought`（无状态变化不刷 trace），不自动点击收起弹窗；任何危险弹窗、`CreditShop-NoMoney`、售罄、未知页面或超时都 fail-closed 且零重试。
 - 策略层 `is_hard_redline_request` 增加 `voucher` / `certificate` / `paid` / `refresh` 标记并允许 `MallInspect` / `MallBuyCredit` 任务类型白名单；`mall:buy_credit` 带 `originium` / `orundum` / `voucher` / `certificate` / `paid` / `refresh` / `expedite` / `stone` / `sanity` / `medicine` 时即使有 grant 也硬红线拒绝。

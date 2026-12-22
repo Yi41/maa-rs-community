@@ -5,7 +5,7 @@
 ## 范围
 
 - 任务 `AwardInspect`，能力 `award:inspect`，默认 AutoAllow，内置预算 64 次 / run，空参数，一次截图，零点击。
-- **人工先打开任务页**，切片不导航、不滚动、不领取。
+- **支持从已确认大厅自动只读导航到任务页**（见下方 2026-12-22 补验），也支持人工先打开任务页；不滚动、不领取。
 - 只回答**当前打开的标签页**。日常标签有没有奖励，不能推断周常标签。
 
 ## 判断依据
@@ -29,7 +29,7 @@
 
 - “不可领取”的依据是**没看到按钮**，资源里没有能证明“已全部领完”的模板。列表还在加载时可能误报 `false`；本轮已测到 150ms 过渡帧会因标签页模板分数不足（`WeeklyTask 0.7131 < 0.8`）直接 `failed`，但未捕获“页头已确认、列表/按钮尚未加载”的精确状态，仍列为真机待补验项。
 - `Award` 是低风险奖励领取（非消耗型），`source=task_engine` 的 `input:tap/swipe` 保持 AutoAllow；`AwardInspect` 的结果不会触发或解锁它。`FightStart` / `RecruitStart` / `MallBuyCredit` 等消耗型任务仍必须 Ask，授权绑定当前 lease/epoch，不能用 `any` / `persistent`。
-- `AwardInspect` 不导航，只读当前已打开的任务页；在计划中它排在 `StartUp` 之前，若与其它需要大厅的目标同用，后续 `StartUp` 会离开任务页。
+- `AwardInspect` 可从已确认大厅只读导航到任务页（见下方补验），目标页已在前台时零点击；只读当前打开的标签页，不滚动、不领取。计划仍以 `StartUp` 回大厅为前提。
 
 ## 真机只读验证结果（2026-12-22）
 
@@ -48,7 +48,8 @@
 - `maa-agent state`：`award.claimable=true` confirmed、`award.section=other` confirmed（source `run-1797920995636-07`，带 confidence/status）。
 - `maa-agent plan --goal`（`check_task_rewards`）：仅一步 `s01 AwardInspect`（`award:inspect`，`read_only`，`needs_approval=false`），无领奖步骤；`plan_hash=8eda34b060fc10abc001abb621984b4381a87df33dce371688cccaba686dff28`，`verdict.ok=true`。
 - 真实 `maa-mcp` stdio 冒烟：`maa_agent_state` / `maa_agent_plan` / `maa_agent_diagnose` 均只读成功，`plan.executed=false`，调用前后队列/租约/grant/Policy 不变。
-- 本轮仍未验证：页头已确认但列表/按钮尚未加载完成的精确帧、真机 `Award` 领取（领取弹窗场景已于 `run-1797929382399-01` 以 `UnknownSurface` 零点击失败关闭）。
+- 2026-12-22 当时仍未验证：页头已确认但列表/按钮尚未加载完成的精确帧、真机 `Award` 领取（领取弹窗场景已于 `run-1797929382399-01` 以 `UnknownSurface` 零点击失败关闭）。其中真机 `Award` 普通日常/周常奖励单次领取已于 2026-12-23 补验（`run-1797960090998-01`，`completed`，合成玉 `30990→31490` 为普通任务奖励、非消耗，无活动/付费入口，见 `m2-award-slice.md`）；列表/按钮未加载完成的精确帧仍待自然场景。
+
 ## 2026-12-22 大厅自动只读导航补验
 
 - `AwardInspect` 可从已确认大厅（`TerminalDefault` + `InfrastDefault` 双锚点）经已确认的 `TaskDefault` 入口只读导航到任务页；导航点击使用 `award:inspect`（AutoAllow），不使用 `input:*` 或任何消耗能力，不点击领取。

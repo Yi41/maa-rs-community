@@ -31,6 +31,63 @@ env:
   MAA_REC_KEYS_SHA256: b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d
 
 jobs:
+  ci-hygiene:
+    name: ci hygiene (gitleaks, actionlint, cargo-deny, lychee)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned hygiene tools
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/ci-tools"
+          mkdir -p "$tools"
+          cd "$tools"
+
+          curl -fsSL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          curl -fsSL -o gitleaks_checksums.txt https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_checksums.txt
+          gitleaks_sha="$(awk '$2=="gitleaks_8.30.1_linux_x64.tar.gz"{print $1}' gitleaks_checksums.txt)"
+          echo "${gitleaks_sha}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz
+
+          curl -fsSL -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fsSL -o actionlint_checksums.txt https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_checksums.txt
+          actionlint_sha="$(awk '$2=="actionlint_1.7.12_linux_amd64.tar.gz"{print $1}' actionlint_checksums.txt)"
+          echo "${actionlint_sha}  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz
+
+          curl -fsSL -o lychee.tar.gz https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz
+          curl -fsSL -o lychee.tar.gz.sha256 https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz.sha256
+          lychee_sha="$(awk '{print $1}' lychee.tar.gz.sha256)"
+          echo "${lychee_sha}  lychee.tar.gz" | sha256sum -c -
+          tar -xzf lychee.tar.gz
+
+          curl -fsSL -o cargo-deny.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          curl -fsSL -o cargo-deny.tar.gz.sha256 https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz.sha256
+          cargo_deny_sha="$(awk '{print $1}' cargo-deny.tar.gz.sha256)"
+          echo "${cargo_deny_sha}  cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf cargo-deny.tar.gz
+
+          for bin in gitleaks actionlint lychee cargo-deny; do
+            found="$(find "$tools" -type f -name "$bin" | head -n 1)"
+            test -n "$found"
+            sudo ln -sf "$found" "/usr/local/bin/$bin"
+          done
+
+      - name: Gitleaks secret scan
+        run: gitleaks detect --source . --no-git --config .gitleaks.toml --redact --verbose --exit-code 1
+
+      - name: Actionlint workflow check
+        run: actionlint -no-color .github/workflows/ci.yml
+
+      - name: Cargo deny (bans, advisories, licenses, sources)
+        run: cargo-deny check
+
+      - name: Lychee offline docs link check
+        run: lychee --offline --no-progress .
+
   linux:
     name: linux (ubuntu-24.04, ort default static)
     runs-on: ubuntu-24.04

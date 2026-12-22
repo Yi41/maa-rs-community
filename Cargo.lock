@@ -957,7 +957,6 @@ dependencies = [
  "clap",
  "hex",
  "maa-ipc",
- "maa-mcp",
  "maa-types",
  "schemars",
  "serde",
@@ -1081,9 +1080,9 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
- "futures-util",
  "hex",
  "image",
+ "maa-agent",
  "maa-controller",
  "maa-core",
  "maa-ipc",
@@ -1093,8 +1092,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tokio",
- "tokio-tungstenite",
 ]
 
 [[package]]

@@ -58,7 +58,8 @@ GoalSpec ──▶ AccountState ──▶ plan() ──▶ validate() ──▶ 
 | --- | --- | --- |
 | **P0-1** | 只读理智切片 `SanityInspect`（零点击，读 `currentSanity/maxSanity`） | **已通过**：离线测试与 CI（[`50962296070`](https://github.com/Yi41/maa-rs-community/actions/runs/50962296070)）通过；Win11 1-7 详情页真机只读 `run-1797909510422-01` 读取 `117/201`、零点击，`maa-agent state` 投影 `observed`，`plan --goal examples/agent/spend-sanity.json` 解除 `spend_sanity` 阻塞（仍只规划一局并生成人工 grant 草案）。真机未执行 `FightStart`，未验证 grant 实际审批执行；大厅读取无实测 ROI，未做 |
 | P0-2 | 编译并跑通 `maa-agent` 测试；真机只读运行 `state` / `plan --goal examples/agent/daily-safe.json` | **已通过**：离线全量测试与门禁通过；Win11 真机只读 `state` / `plan` 验证 Ask/blocked 语义（未执行 `run`） |
-| P0-3 | MCP 只读工具 `maa_agent_plan`（只预览，不执行） | 模型能自己把自然语言转成 GoalSpec 并拿到计划 |
+| P0-3 | MCP 只读工具 `maa_agent_state` / `maa_agent_plan` / `maa_agent_diagnose`（只预览，不执行） | **骨架已提交，待 Win11 编译和真机只读验证**。通过门槛：离线测试通过，且真实 MCP 客户端能把自然语言转成 GoalSpec 并拿到计划 |
+| P0-4 | 让 `InfrastInspect` / `RecruitInspect` / `MallInspect` 能从大厅安全到达各自页面 | 未开始。现状：计划先回大厅，这三个切片又不导航，真机 `run` 预计停在该步 |
 | P1 | 失败诊断与回归样例候选（`maa-agent diagnose`） | **已编译并通过离线/脱敏测试与 CI**；尚未用真实失败运行完成人工核对；样例只生成候选，由人工审查后入库 |
 | P1 | GoalSpec 演进为声明式工作流（条件、重复、人工确认节点） | Schema 校验 + Policy 检查 |
 | P2 | 扩展数字孪生字段（每加一个字段，必须先有对应的只读 Inspect 切片） | —— |
@@ -71,7 +72,7 @@ GoalSpec ──▶ AccountState ──▶ plan() ──▶ validate() ──▶ 
 
 `policy.grant` 对消耗类能力只接受人类签发，并把 grant 绑定到签发时的租约持有者和 epoch；匹配时要求执行方的持有者和 epoch 完全相同。Agent 以 `ai` 身份取得租约，epoch 也不同，所以**按现有规则，人类签发的 `fight:start` 等授权不会对 Agent 生效**。
 
-本次增量不改这条规则，只在校验结果中提示。可选方向：
+本次增量不改这条规则，只在校验结果中提示。方案对比、接口草案和测试计划见 [`ADR-008`](ADR-008-ai-consuming-grant.md)（草案，未实现）。可选方向：
 
 - 维持现状：Agent 负责读取、规划和核验，消耗步骤由人类在 GUI / CLI 中执行。
 - 新增一种由人类签发、显式绑定 `ai` 租约与 `plan_hash` 的一次性授权。这会改变安全模型，需要单独评审。

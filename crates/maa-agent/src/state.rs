@@ -8,7 +8,8 @@
 //!
 //! Sanity has two extra rules. Only a successful `SanityInspect` reading counts, and a reading
 //! taken before the latest `FightStart` is `Stale` however recent it is: that run may have spent
-//! sanity, so the old number no longer describes the account.
+//! sanity, so the old number no longer describes the account. `award.*` follows the same rule:
+//! only a successful `AwardInspect` counts, and a later `Award` run makes it `Stale`.
 
 use std::collections::BTreeMap;
 
@@ -19,6 +20,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const STATE_SCHEMA_ID: &str = "maa-rs/agent-state/1";
+/// Freshness window used unless the operator chooses another one.
+pub const DEFAULT_MAX_AGE_MINUTES: i64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +92,9 @@ pub const KNOWN_FACTS: &[&str] = &[
     "recruit.tags",
     "recruit.manual_review_required",
     "infrast.rooms",
+    "infrast.notification_visible",
+    "award.claimable",
+    "award.section",
     "mail.claimable",
     "fight.ready",
 ];
@@ -132,21 +138,74 @@ pub(crate) fn parse_ts(ts: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
-/// When sanity may last have been spent: the end of the newest `FightStart`, whatever its
-/// outcome (a failed run can still have started a battle). An undatable run counts as `now`.
-fn sanity_spent_at(runs: &[RunTraces], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    runs.iter()
-        .filter(|r| {
-            r.summary["task_type"]
-                .as_str()
-                .is_some_and(crate::catalog::spends_sanity)
-        })
-        .map(|r| {
-            let rows = r.traces.iter().filter_map(|t| parse_ts(&t.ts)).max();
-            let finished = r.summary["finished_at"].as_str().and_then(parse_ts);
-            rows.max(finished).unwrap_or(now)
-        })
-        .max()
+/// Node of `AwardInspect` that publishes its result (`maa-task`'s `AWARD_STATE_NODE`).
+const AWARD_NODE: &str = "AwardClaimState";
+/// Template scores below this are not evidence that something is on screen.
+const TEMPLATE_MIN_CONFIDENCE: f64 = 0.80;
+
+/// `(claimable, section, confidence)` from a successful `AwardInspect` run, or nothing.
+///
+/// "Not claimable" rests on the page being recognised, so its confidence is the page's score,
+/// not the low score of the missing button.
+fn award_reading(task_type: &str, reason: &str, t: &NodeTrace) -> Option<(bool, String, f64)> {
+    let trusted = task_type == "AwardInspect"
+        && reason == "award_inspected"
+        && t.node == AWARD_NODE
+        && t.decision.outcome == "matched";
+    if !trusted {
+        return None;
+    }
+    let p = &t.observation.params;
+    let claimable = p.get("claimable")?.as_bool()?;
+    let section = p.get("section")?.as_str()?.to_string();
+    let page = p.get("pageScore")?.as_f64()?;
+    let button = p.get("buttonScore")?.as_f64()?;
+    let button_agrees = (button >= TEMPLATE_MIN_CONFIDENCE) == claimable;
+    if page < TEMPLATE_MIN_CONFIDENCE || !button_agrees {
+        return None;
+    }
+    Some((
+        claimable,
+        section,
+        if claimable { page.min(button) } else { page },
+    ))
+}
+
+/// Whether the base overview showed the notification icon, from a successful `InfrastInspect`.
+/// It says what was on screen, not that something can be collected.
+fn notification_reading(task_type: &str, reason: &str, t: &NodeTrace) -> Option<(bool, f64)> {
+    let trusted = task_type == "InfrastInspect"
+        && reason == "infrast_inspected"
+        && t.node == "InfrastEnteredFlag"
+        && t.decision.outcome == "matched";
+    if !trusted {
+        return None;
+    }
+    let visible = t.observation.params.get("notificationVisible")?.as_bool()?;
+    let score = if visible {
+        t.observation.params.get("notificationScore")?.as_f64()?
+    } else {
+        confidence(t)?
+    };
+    (score >= TEMPLATE_MIN_CONFIDENCE).then_some((visible, score))
+}
+
+/// Per fact, when it was last made out of date: the end of the newest run that
+/// [`crate::catalog::outdates`] it, whatever its outcome (a failed run can still have started a
+/// battle or claimed something). An undatable run counts as `now`.
+fn outdated_since(runs: &[RunTraces], now: DateTime<Utc>) -> BTreeMap<&'static str, DateTime<Utc>> {
+    let mut out: BTreeMap<&'static str, DateTime<Utc>> = BTreeMap::new();
+    for r in runs {
+        let facts = crate::catalog::outdates(r.summary["task_type"].as_str().unwrap_or_default());
+        let rows = r.traces.iter().filter_map(|t| parse_ts(&t.ts)).max();
+        let finished = r.summary["finished_at"].as_str().and_then(parse_ts);
+        let end = rows.max(finished).unwrap_or(now);
+        for fact in facts {
+            let since = out.entry(*fact).or_insert(end);
+            *since = end.max(*since);
+        }
+    }
+    out
 }
 
 /// Projected observation: fact key, value, confidence, provenance, timestamp.
@@ -189,7 +248,7 @@ impl AccountState {
     /// Project runs (any order) into facts. Newest observation wins; failed runs are ignored.
     pub fn project(runs: &[RunTraces], now: DateTime<Utc>, max_age_minutes: i64) -> Self {
         let mut obs: Vec<ProjectedObservation> = Vec::new();
-        let spent_at = sanity_spent_at(runs, now);
+        let outdated = outdated_since(runs, now);
         for run in runs {
             if run.summary["status"] != "completed" {
                 continue;
@@ -221,6 +280,33 @@ impl AccountState {
                     for (fact, value) in [("sanity.current", current), ("sanity.max", max)] {
                         obs.push((fact.into(), json!(value), confidence(t), src.clone(), at));
                     }
+                }
+                if let Some((claimable, section, conf)) = award_reading(&task_type, reason, t) {
+                    obs.push((
+                        "award.claimable".into(),
+                        json!(claimable),
+                        Some(conf),
+                        src.clone(),
+                        at,
+                    ));
+                    if section != "unknown" {
+                        obs.push((
+                            "award.section".into(),
+                            json!(section),
+                            Some(conf),
+                            src.clone(),
+                            at,
+                        ));
+                    }
+                }
+                if let Some((visible, conf)) = notification_reading(&task_type, reason, t) {
+                    obs.push((
+                        "infrast.notification_visible".into(),
+                        json!(visible),
+                        Some(conf),
+                        src.clone(),
+                        at,
+                    ));
                 }
                 // Run-level outcomes that are facts in their own right.
                 if task_type == "MailInspect"
@@ -260,7 +346,7 @@ impl AccountState {
         let window = Duration::minutes(max_age_minutes);
         let mut state = Self::empty(now, max_age_minutes);
         for (key, value, conf, src, at) in obs {
-            let superseded = key == "sanity.current" && spent_at.is_some_and(|spent| at <= spent);
+            let superseded = outdated.get(key.as_str()).is_some_and(|since| at <= *since);
             let fresh = now - at <= window && !superseded;
             let confirmed = fresh
                 && state.facts.get(&key).is_some_and(|prev| {

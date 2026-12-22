@@ -36,7 +36,7 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 }
 ```
 
-可用的 `kind`：`ensure_lobby`、`claim_task_rewards`、`claim_mail`、`inspect_infrast`、`check_credit_store{max_purchases}`、`check_recruit{start_one}`、`spend_sanity{max_runs}`。范围严格等于现有切片：刷图只有固定 1-7，公招只有单槽位、普通标签，商店只有单次信用点购买。
+可用的 `kind`：`ensure_lobby`、`check_task_rewards`（只看不领）、`claim_task_rewards`、`claim_mail`、`inspect_infrast`、`check_credit_store{max_purchases}`、`check_recruit{start_one}`、`spend_sanity{max_runs}`。范围严格等于现有切片：刷图只有固定 1-7，公招只有单槽位、普通标签，商店只有单次信用点购买。
 
 ## Agent 能读到的状态
 
@@ -46,10 +46,22 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 | `credit.balance` / `mall.purchasable` | `MallInspect` | |
 | `recruit.tags` / `recruit.manual_review_required` | `RecruitInspect` | |
 | `infrast.rooms` | `InfrastInspect` | |
+| `infrast.notification_visible` | `InfrastInspect` | 是否看到通知图标；不代表有东西可收 |
+| `award.claimable` / `award.section` | `AwardInspect`（`award_inspected`） | 只针对当时打开的标签页。之后运行过 `Award`（无论成败）即视为 Stale |
 | `mail.claimable` | `MailInspect`（`MailWithoutAward` / `mail_present`） | |
 | `fight.ready` | `FightInspect`（`fight_ready`） | |
 
 每个事实都带 `source{run_id, seq, frame_id, observed_at}`、`confidence` 和 `status`（Confirmed / Observed / Stale / Unknown）。默认 30 分钟以外的观测视为 Stale。
+
+## 任务奖励：只看不领
+
+> 状态：**骨架，待 Win11 编译和真机只读验证**。
+
+目标 `check_task_rewards` 生成一步 `AwardInspect`：人工先打开任务页，切片读取当前标签后结束。看到可领取也**不会**增加领奖步骤；要领奖须另写 `claim_task_rewards`。两者写在同一目标里时，`AwardInspect` 排在 `StartUp` 之前，因为后者会离开任务页。
+
+## 大厅理智：未实现
+
+TODO：待提供遮 UID 的 1280×720 大厅截图后补。在此之前不猜坐标，大厅运行 `SanityInspect` 会失败。
 
 ## 理智：先读，再规划
 
@@ -62,7 +74,13 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 5. 任何消耗理智的步骤（`FightStart`）结束后，无论 `completed` / `failed` / 超时 / 战后 kill switch，执行器都会重新采集状态；若采集失败或仍没有更新观测，`sanity.current` 降为 Stale/Unknown，旧读数不可再用，也不会自动继续下一局。
 6. 核验后理智变化仍不匹配（如 `60→48` 或 `60→60`）时，`stopped_reason` 写入 `sanity_spend_mismatch: before→after`，步骤文案标“无法核验/需复核”，不推断“多扣”，CLI 以非零退出码停止；`60→55`（消耗 6 + 自然回复 1）仍视为正常。核验后的新读数会更新 state，但计划立即停止。
 
-**已知限制**：消耗类 grant 绑定签发它的人类租约和 epoch，而 `maa-agent run` 使用自己的 `ai` 租约，因此 `FightStart` 会被 daemon 拒绝，计划在该步暂停。`plan` / `validate` 可用；校验结果会给出 `consuming_grant_lease_binding` 警告。放开它需要改授权模型，见 ADR-007 §6。
+**已知限制**：消耗类 grant 绑定签发它的人类租约和 epoch，而 `maa-agent run` 使用自己的 `ai` 租约，因此 `FightStart` 会被 daemon 拒绝，计划在该步暂停。`plan` / `validate` 可用；校验结果会给出 `consuming_grant_lease_binding` 警告。放开它需要改授权模型，见 [`ADR-008`](adr/ADR-008-ai-consuming-grant.md) 草案，默认维持现状。
+
+**已知问题**：计划先用 `StartUp` 回到大厅，而 `InfrastInspect`、`RecruitInspect`、`MallInspect` 都要求已停在各自页面，自己不会导航。含这些目标的计划可以预览，但真机 `run` 预计会停在对应步骤。需要先补安全导航，见 [`ROADMAP.md`](ROADMAP.md)。
+
+## 从 MCP 使用
+
+`maa_agent_state` / `maa_agent_plan` / `maa_agent_diagnose` 提供同样的只读能力，见 [`mcp.md`](mcp.md) §5。执行仍只能由人用命令行批准。
 
 ## 诊断一次运行
 

@@ -6,6 +6,7 @@
 | --- | --- | --- | --- |
 | StartUp | **Verified** | `m1-b-report.md`（Win11 MuMu，122 条 trace） | 冷启动（`start_game_enabled=true`）、切换账号 |
 | Award | **Verified** | `m2-award-slice.md`（Win11 CLI 43 条 trace 加 GUI）；离线 Mock 矩阵见下 | 非空参数 |
+| AwardInspect | Implemented | [`m2-award-inspect-slice.md`](m2-award-inspect-slice.md)（骨架与离线测试；**待 Win11 编译，未真机**） | 仅空参数；仅已打开的任务页，只回答当前标签；不领取 |
 | Mission | **Mapped → Award** | `task.append` 返回 `context.alias_of = "Award"`，不静默改写 | `tasks.json` 中没有 Mission 键 |
 | Fight | Unsupported | 静态扫描 87 节点 / 718 边（可执行 83、继承基 6），0 个未解析；[`m2-fight-coverage.md`](m2-fight-coverage.md) | 选关/换队/理智药/碎石/连续代理；通用闭包未实现 |
 | FightInspect | **Verified** | `m2-fight-slice.md`（1-7 详情页只读真机 PASS）；B6 复验 `run-1797884821282-02` | 仅空参数 `{}` |

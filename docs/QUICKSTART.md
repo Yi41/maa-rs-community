@@ -220,12 +220,12 @@ $env:MAA_RS_AI_WRITE_KEY = "<32..128 位随机串>"
 cargo run -p maa-daemon -- --resource vendor\MaaAssistantArknights\resource
 # 直写才加： --direct-input
 
-# 网关侧：默认只读，暴露 12 个工具
+# 网关侧：默认只读，暴露 15 个工具
 cargo run -p maa-mcp
 cargo run -p maa-mcp -- --allow-write                  # 受控写（19 个工具）
 cargo run -p maa-mcp -- --allow-write --direct-write   # 直写（21 个工具）
 cargo run -p maa-mcp -- --allow-write --allow-config-patch          # 含 config.patch（20 个工具，daemon 需 --ai-allow-config-patch）
-cargo run -p maa-mcp -- --allow-write --direct-write --allow-config-patch  # 全部 22 个工具
+cargo run -p maa-mcp -- --allow-write --direct-write --allow-config-patch  # 全部 25 个工具
 ```
 
 MCP 客户端配置示例（stdio；把 `command` 换成本机仓库构建产物路径，默认只读不需 args）：

@@ -16,11 +16,11 @@
 | 指标 | 数值 | 来源 / 校验命令 |
 | --- | --- | --- |
 | JSON Schema 数量 | **15** | `schemas/*.schema.json`；`cargo run -p xtask -- schemas --check` |
-| MCP 工具总数 | **22** | `crates/maa-mcp/src/policy.rs` 的 `ToolDef` 表 |
-| MCP 默认只读模式暴露工具 | **12**（11 个 `Read` + 1 个 `Safety`） | `ToolClass::enabled`；`cargo run -p maa-mcp` |
-| MCP 受控写（`--allow-write`） | **19**（12 + 7 个 `Write`） | 同上 |
-| MCP 直写（再加 `--direct-write`） | **21**（19 + 2 个 `Direct`） | 同上；daemon 侧还需 `--direct-input` |
-| MCP 配置补丁（再加 `--allow-config-patch`） | **20**（19 + 1 个 `ConfigPatch`；与 `--direct-write` 叠加时为 22，即全部工具） | 同上；daemon 侧还需 `--ai-allow-config-patch` |
+| MCP 工具总数 | **25** | `crates/maa-mcp/src/policy.rs` 的 `ToolDef` 表 |
+| MCP 默认只读模式暴露工具 | **15**（14 个 `Read` + 1 个 `Safety`） | `ToolClass::enabled`；`cargo run -p maa-mcp` |
+| MCP 受控写（`--allow-write`） | **22**（15 + 7 个 `Write`） | 同上 |
+| MCP 直写（再加 `--direct-write`） | **24**（22 + 2 个 `Direct`） | 同上；daemon 侧还需 `--direct-input` |
+| MCP 配置补丁（再加 `--allow-config-patch`） | **23**（22 + 1 个 `ConfigPatch`；与 `--direct-write` 叠加时为 25，即全部工具） | 同上；daemon 侧还需 `--ai-allow-config-patch` |
 | hash-manifest 受控文件 | **24** | `docs/release/hash-manifest.json`；`cargo run -p xtask -- hash-manifest --check` |
 | hash-manifest pins | **3**（onnxruntime / opencv / resource） | 同上 |
 | 资源快照规模 | 91 文件 / **4076 节点** / **2918 模板** | 快照 `bf524a2`（CN）；`cargo run -p xtask -- validate-resource --json` |
@@ -38,6 +38,7 @@
 | --- | --- | --- | --- |
 | `StartUp` | 已实现 | **真机 PASS** | 闭包含 `StartWithSanity` 等；92 条 trace / 21 unique 节点 / `unsupported=0`；连续 3 次重置后重跑 PASS；GUI 侧 122 条 trace 磁盘与内存一致 |
 | `Award`（默认领奖） | 已实现 | **真机 PASS** | CLI 43 条 trace；GUI 勾选 / 运行 / 停止 PASS；只接受空参数 `{}`，非空参数显式 `unsupported` |
+| `AwardInspect`（`award:inspect`） | 骨架 | **待 Win11 编译和真机只读验证** | 只读已打开任务页的当前标签，判断是否可领取；零点击、不领取，其他界面 fail-closed，见 [`acceptance/m2-award-inspect-slice.md`](acceptance/m2-award-inspect-slice.md) |
 | `Mission`（接口层任务类型） | 已映射 | **真机 PASS** | 接口层映射到 `Award` 默认领奖路径，不改上游资源 |
 | `Fight`（上游通用/多关闭包） | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中未实现，`task.append` 显式拒绝 `unsupported_capability` / `task:consuming`，不静默降级；单关最小切片见下方 `FightInspect` / `FightStart` |
 | `FightInspect`（`fight:inspect`） | 已实现 | **真机 PASS**（1-7 详情页） | 只读 `Completed / fight_ready`，2 条 trace（`StartButton1`、`UsePrtsSuccessCheck` 均为 `action=None`），零点击、`dispatched_total=0`、`fight:inspect` 单次预算审计 `used_count=0` / `remaining=63`；`trace.jsonl` 与 `trace.query` 2 行逐行一致（B2 `run-1797869888593-01`，`3d05d2f`；B6 复验 `run-1797884821282-02`） |
@@ -51,6 +52,7 @@
 | `MallBuyCredit`（`mall:buy_credit`） | 已实现 | **真机 PASS**（单次信用点购买） | 未授权在 `CreditShop-BuyIt` 前 Ask 拒绝（`permission_or_policy`、零点击）；人工 `subject=cli` / `scope=session` / `budget.count=1` 授权后选中普通材料“聚酯（×2，50 信用点）”单次运行 `Completed / mall_purchased`（3 条 trace，仅 `CreditShop-BuyIt` `ClickSelf accepted` 1 次点击，`CreditShop-Bought` 只读终止无二次点击，`in_flight_unknown=0`），立即 `policy.revoke` 有效 `grants=0`、grant `used_count=1/1`；信用点 `679→629`，源石/合成玉/凭证/付费/加急/刷新零触发（`run-1797876942324-01` / `run-1797876955939-02`，见 [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)） |
 | `Infrast`（上游通用/换班闭包） | 未实现 | 静态矩阵 + `unsupported` 语义已核对 | `task.catalog` 中标为 `unsupported`；`task.append` 显式拒绝，不静默降级；`task_capability("Infrast") == "task:consuming"`；`InfrastShift` / `custom_infrast` 未实现，只读切片见下方 `InfrastInspect` |
 | `InfrastInspect`（`infrast:inspect`） | 已实现 | **真机 PASS**（基建概览页） | 只读 `Completed / infrast_inspected`，1 条 trace（`InfrastEnteredFlag` matched `0.9707`，`action=null`），零点击/零换班、`dispatched_total=2` 仅来自导航两次单点、`infrast:inspect` 单次预算审计 `used_count=0` / `remaining=63`；输出 `roomsDetected=["dorm","office","reception","processing"]`，`operators` / `roomShift` / `customInfrast` / `productionRooms` 显式 `unsupported_feature`；`trace.jsonl` 与 `trace.query` 1 行一致；脱敏诊断包 0 泄漏（`run-1797877869615-01`，见 [`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)） |
+| `InfrastInspect` 通知图标字段 | 骨架 | **待 Win11 编译和真机只读验证** | 新增 `notificationVisible` / `notificationScore`，只表示是否看到右上角通知图标，不代表有东西可收；读不清为 `null`，不影响原有结果 |
 | `MailInspect`（`mail:inspect`） | 已实现 | **真机 PASS**（无红点大厅） | 无红点大厅安全早退 `completed`，零点击、零 `mail:claim` 请求、`dispatched_total=0`；`trace.jsonl` 与 `trace.query` 4 行一致（`run-1797860991545-01`，`5a293d6`）；2026-12-22 复核当前账号主页信封无红点、未读 0（`artifacts/windows-m2-mail-red/`，gitignored） |
 | `MailClaim`（`mail:claim`） | 已实现 | **真机 PASS**（无红点早退）；带红点仅 **离线 PASS**，真机待补验 | 无红点大厅早退 `completed`、零点击、零越权（`run-1797861086663-02`，`5a293d6`）；2026-12-22 复核 `run-1797879516851-01` 再次按 `MailWithoutAward` 早退（零 `mail:claim` 请求、零领奖点击、诊断脱敏、清理无残留），当前账号无可领红点邮件，Ask 拒绝与绑定 subject 单次授权领取仍未真机验证，见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) |
 | 肉鸽（Roguelike）/ Copilot / SSS | 未实现 | — | 上游对应语义（`copilot/`、`roguelike/`、`stronghold_protocol/`）不解析、不执行 |
@@ -93,7 +95,8 @@
 
 | 能力 | 状态 | 验证级别 | 说明 |
 | --- | --- | --- | --- |
-| 只读模式（12 工具） | 已实现 | **真机 PASS** | 写工具返回 `tool_not_enabled` |
+| 只读模式（原 12 工具） | 已实现 | **真机 PASS** | 写工具返回 `tool_not_enabled` |
+| 只读 Agent 工具（`maa_agent_state` / `plan` / `diagnose`） | 骨架 | **待 Win11 编译和真机只读验证** | 只能调用 `trace.runs` / `trace.query`；不执行计划、不签发授权、不写文件，见 [`mcp.md`](mcp.md) §5 |
 | 受控写（两把钥匙） | 已实现 | **真机 PASS** | 单边开启被拒；`--allow-write` + `MAA_RS_AI_WRITE_KEY` 齐备才生效；缺密钥启动即 `ai_write_key_missing` |
 | 直写（`--direct-write` + daemon `--direct-input`） | 已实现（权限闸门） | **真机 PASS**（闸门 / 参数校验） | 越界点被拒（`point_out_of_bounds`）；真实点击下发只覆盖 CoopGrant 安全空白区用例，未用于常规任务流程 |
 | 消耗型动作（领奖等） | 默认拒绝 | **真机 PASS** | `consuming_action_disabled` |
@@ -133,6 +136,7 @@
 | GitHub Actions CI | 已实现并**实际执行** | **CI PASS** | `linux` / `windows` / `desktop-windows` 三 job 通过；[`50962296070`](https://github.com/Yi41/maa-rs-community/actions/runs/50962296070)；真机、GUI 交互、PC 窗口不纳入 hosted CI |
 | `maa-agent`（MVP 框架） | 已实现 | **离线 PASS + 真机只读 PASS** | 离线测试与 CI 通过；Win11 1-7 详情页只读 `run-1797909510422-01`（`117/201`，零点击），`state` / `plan --goal examples/agent/spend-sanity.json` 只读验证通过；真机未执行 `FightStart`、未验证 grant 实际审批执行、未做大厅理智读取；见 [`agent.md`](agent.md) |
 | `maa-agent diagnose`（trace 诊断） | 已实现 | **离线 PASS** | 证据不全返回 `unknown`；动作 accepted 未视觉确认 → 动作 `unknown` / `missing_evidence` 含 `action_unverified`，run 结论仍 `completed`，recovery 提示只读 `observe.screenshot` 或下一轮 `Inspect`；路径/密钥自由文本脱敏测试通过；见 [`trace-diagnosis.md`](trace-diagnosis.md) |
+| `diagnose` 失败分类与成功对比 | 骨架 | **待 Win11 编译** | `failure_class`、`comparison`，见 [`trace-diagnosis.md`](trace-diagnosis.md) |
 | 离线回放 / 差分 / lint | 已实现 | **离线 PASS** | fixture 回放一致；`xtask replay` 输出 `maa-rs/replay-diff/1` 差分报告定位首个分叉；`--lint-only` 无告警 |
 | 可复现构建 | 已实现 | **本机 PASS** | `hash-manifest --check`（24 文件 / 3 pins）；`release-check.ps1` 全流程通过 |
 | GUI 桌面外壳（Tauri 2） | 已实现（最小闭环） | **真机 PASS** | 连接 / 租约 / 任务 / 运行停止 / trace / 直写与 kill switch 提示；CI 侧编译通过 |

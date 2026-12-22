@@ -195,7 +195,7 @@ flowchart LR
 
 - **权限只来自启动参数。** 没有任何 RPC 或 MCP 工具能提升权限，AI 也不能调用 `policy.grant` / `policy.revoke`。
 - **kill switch 一键拔线。** `control.kill_switch` 不需要租约、幂等，CLI 与 GUI 都能触发：停止 AI 的运行、撤销其租约，daemon 重启前 AI 无法重新获取。人类租约不受影响。
-- **MCP 工具逐层可见。** 共 22 个工具：默认只读暴露 12 个；`--allow-write` 后 19 个；再加 `--direct-write` 为 21 个；再加 `--allow-config-patch` 为 22 个。
+- **MCP 工具逐层可见。** 共 25 个工具：默认只读暴露 15 个；`--allow-write` 后 22 个；再加 `--direct-write` 为 24 个；再加 `--allow-config-patch` 为 25 个。
 
 > [!NOTE]
 > 仓库与文档中不包含 bearer token、`write_key`、`daemon*.json`、发现文件或任何个人凭据，这些文件都在 `.gitignore` 中。

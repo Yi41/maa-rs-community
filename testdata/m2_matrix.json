@@ -13,6 +13,8 @@
     {"type": "Award", "status": "Verified", "append_params": {},
      "evidence": "docs/acceptance/m2-award-slice.md (Win11 CLI 43 traces + GUI)", "offline_matrix": "crates/maa-replay/tests/award_matrix.rs",
      "blockers": ["non-empty params unsupported"]},
+    {"type": "AwardInspect", "status": "Implemented", "append_params": {},
+     "evidence": "docs/acceptance/m2-award-inspect-slice.md (source + offline tests only; not compiled by the author, no real-device run yet)", "blockers": ["empty params only", "already-open mission page only; answers for the open tab only; never claims"]},
     {"type": "Mission", "status": "Mapped", "alias_of": "Award",
      "evidence": "task.append error context.alias_of=Award", "blockers": ["tasks.json has no Mission key"]},
     {"type": "Fight", "status": "Unsupported", "consumes_resources": true,

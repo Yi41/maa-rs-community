@@ -74,6 +74,7 @@ fn rank(o: &Objective) -> u8 {
         Objective::CheckCreditStore { .. } => 4,
         Objective::CheckRecruit { .. } => 5,
         Objective::SpendSanity { .. } => 6,
+        Objective::CheckTaskRewards => 7,
     }
 }
 
@@ -164,16 +165,30 @@ pub fn plan(goal: &GoalSpec, state: &AccountState) -> Plan {
         notes: Vec::new(),
     };
     let floor = i64::from(goal.constraints.sanity_floor);
-    let lobby = b.push(
-        "StartUp",
-        vec![],
-        vec![],
-        "every plan starts from the lobby".into(),
-    );
+    let objectives = canonical(goal);
+    // AwardInspect reads the page the operator left open, so it runs before StartUp leaves it.
+    if objectives.contains(&Objective::CheckTaskRewards) {
+        b.push(
+            "AwardInspect",
+            vec![],
+            vec![],
+            "look at the open mission tab (read-only, nothing is claimed)".into(),
+        );
+    }
+    let lobby = if objectives == [Objective::CheckTaskRewards] {
+        String::new() // no other step, so nothing needs the lobby
+    } else {
+        b.push(
+            "StartUp",
+            vec![],
+            vec![],
+            "every other objective starts from the lobby".into(),
+        )
+    };
 
-    for o in canonical(goal) {
+    for o in objectives {
         match o {
-            Objective::EnsureLobby => {}
+            Objective::EnsureLobby | Objective::CheckTaskRewards => {}
             Objective::ClaimTaskRewards => {
                 b.push(
                     "Award",

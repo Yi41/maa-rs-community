@@ -149,6 +149,7 @@ fn catalog() -> Value {
     let mall_buy = maa_types::task::task_policy_metadata("MallBuyCredit").unwrap();
     let infrast_inspect = maa_types::task::task_policy_metadata("InfrastInspect").unwrap();
     let sanity_inspect = maa_types::task::task_policy_metadata("SanityInspect").unwrap();
+    let award_inspect = maa_types::task::task_policy_metadata("AwardInspect").unwrap();
     let mut entries = json!([
         {
             "type": "StartUp",
@@ -321,6 +322,20 @@ fn catalog() -> Value {
                 "properties": {},
                 "additionalProperties": false,
                 "description": "SanityInspect slice accepts an empty params object"
+            },
+        }));
+        list.push(json!({
+            "type": "AwardInspect",
+            "display_name": "任务奖励读取 / AwardInspect（只读，仅已打开的任务页，零点击不领取）",
+            "implemented": true,
+            "policy_capability": award_inspect.capability,
+            "consuming": award_inspect.consuming,
+            "irreversible": award_inspect.irreversible,
+            "params_schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+                "description": "AwardInspect slice accepts an empty params object"
             },
         }));
     }

@@ -11,7 +11,7 @@ use maa_agent::goal::{Constraints, Objective, GOAL_SCHEMA_ID};
 use maa_agent::state::{FactStatus, RunTraces};
 use maa_agent::verify::{verify, Outcome};
 use maa_agent::{plan, validate, AccountState, GoalSpec, Plan};
-use maa_mcp::{Backend, BackendError};
+use maa_ipc::{Backend, BackendError};
 use maa_types::trace::NodeTrace;
 use serde_json::{json, Value};
 

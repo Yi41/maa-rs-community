@@ -8,10 +8,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use maa_agent::diagnose::{diagnose, sanitize, write_sample, RunEvidence};
+use maa_agent::diagnose::{
+    diagnose_with_baseline, find_baseline, sanitize, write_sample, RunEvidence,
+};
 use maa_agent::execute::{collect_state, execute, ExecOptions};
+use maa_agent::state::DEFAULT_MAX_AGE_MINUTES;
 use maa_agent::{plan, validate, AccountState, GoalSpec};
-use maa_mcp::WsBackend;
+use maa_ipc::WsBackend;
 use serde_json::json;
 
 #[derive(Parser)]
@@ -24,7 +27,7 @@ struct Cli {
     #[arg(long, global = true)]
     daemon_file: Option<PathBuf>,
     /// Facts older than this are stale (treated as unknown).
-    #[arg(long, global = true, default_value_t = 30)]
+    #[arg(long, global = true, default_value_t = DEFAULT_MAX_AGE_MINUTES)]
     max_age_minutes: i64,
     #[command(subcommand)]
     cmd: Cmd,
@@ -64,10 +67,13 @@ enum Cmd {
         /// Read a trace.jsonl or a saved trace.query JSON instead (offline).
         #[arg(long)]
         trace: Option<PathBuf>,
+        /// Compare with this successful run (file) instead of asking the daemon for one.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
         /// Also write a redacted regression-sample candidate into this directory.
         #[arg(long)]
         sample_out: Option<PathBuf>,
-        /// Allow --sample-out to point into a testdata directory.
+        /// Allow --sample-out to point into a testdata or fixtures directory.
         #[arg(long, requires = "sample_out")]
         confirm_testdata: bool,
     },
@@ -166,17 +172,27 @@ fn main() {
         Cmd::Diagnose {
             run_id,
             trace,
+            baseline,
             sample_out,
             confirm_testdata,
         } => {
-            let evidence = match (trace, run_id) {
-                (Some(p), _) => RunEvidence::from_path(p).unwrap_or_else(|e| die(e)),
+            let from_file = |p: &PathBuf| RunEvidence::from_path(p).unwrap_or_else(|e| die(e));
+            let (evidence, retained) = match (trace, run_id) {
+                (Some(p), _) => (from_file(p), None),
                 (None, Some(id)) => {
-                    RunEvidence::from_daemon(&backend(&cli), id).unwrap_or_else(|e| die(e.message))
+                    let b = backend(&cli);
+                    let ev = RunEvidence::from_daemon(&b, id).unwrap_or_else(|e| die(e.message));
+                    // The comparison is optional; failing to fetch it must not hide the diagnosis.
+                    let base = match baseline {
+                        Some(_) => None,
+                        None => find_baseline(&b, &ev).unwrap_or(None),
+                    };
+                    (ev, base)
                 }
                 (None, None) => die("pass --run-id or --trace"),
             };
-            let d = diagnose(&evidence);
+            let base = baseline.as_ref().map(from_file).or(retained);
+            let d = diagnose_with_baseline(&evidence, base.as_ref());
             if let Some(dir) = sample_out {
                 let path =
                     write_sample(&evidence, &d, dir, *confirm_testdata).unwrap_or_else(|e| die(e));

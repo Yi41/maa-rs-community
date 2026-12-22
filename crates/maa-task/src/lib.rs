@@ -6987,6 +6987,7 @@ pub fn run_infrast_inspect(
             detected.push(room);
         }
     }
+    let (notification, notification_score) = infrast_notification(ctx, &resolver, &frame);
     let detected_json = json!(detected);
     let summary =
         format!("roomsDetected={detected:?} zeroClicks=true operators=unsupported_feature");
@@ -6994,6 +6995,8 @@ pub fn run_infrast_inspect(
         map.insert("page".to_string(), json!("infrast_overview"));
         map.insert("rooms".to_string(), Value::Object(rooms));
         map.insert("roomsDetected".to_string(), detected_json);
+        map.insert("notificationVisible".to_string(), json!(notification));
+        map.insert("notificationScore".to_string(), json!(notification_score));
         map.insert("operators".to_string(), json!("unsupported_feature"));
         map.insert("operatorDetailsReadable".to_string(), json!(false));
         map.insert("roomShift".to_string(), json!("unsupported_feature"));
@@ -7027,6 +7030,306 @@ pub fn run_infrast_inspect(
         candidates,
     );
     mall_completed_outcome(&sink, "infrast_inspected")
+}
+
+/// Whether the notification icon in the top right corner is visible, with its score. Optional
+/// extra: a missing node, a recognition error or an unclear score gives `None`, never a failure.
+fn infrast_notification(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+) -> (Option<bool>, Option<f64>) {
+    let node = "InfrastNotification";
+    let Ok(task) = resolver.resolve(node) else {
+        return (None, None);
+    };
+    let known = task.algorithm == "MatchTemplate"
+        && task.templates.len() == 1
+        && task.templates[0] == "InfrastNotification.png";
+    if !known {
+        return (None, None);
+    }
+    let (obs, fatal) = mall_observe(ctx, node, &task, frame);
+    if fatal.is_some() {
+        return (None, None);
+    }
+    let visible = match template_presence(&obs) {
+        Presence::Visible => Some(true),
+        Presence::Absent => Some(false),
+        Presence::Uncertain => None,
+    };
+    (visible, obs.result.score)
+}
+
+// ---------------------------------------------------------------------------
+// AwardInspect: read-only look at an already-open mission page
+// ---------------------------------------------------------------------------
+
+/// The caption of the weekly tab, in its two looks. Upstream names them after how `Award` uses
+/// them: `WeeklyTask.png` is the tab while another tab is open, `AwardFinished.png` the same tab
+/// while it is the open one. Either look proves the mission page is on screen.
+const AWARD_TAB_NODES: &[(&str, &str, &str)] = &[
+    ("WeeklyTask", "WeeklyTask.png", "other"),
+    ("AwardFinished", "AwardFinished.png", "weekly"),
+];
+const AWARD_TAB_ROI: [i32; 4] = [400, 0, 880, 100];
+/// The "collect all" button; upstream `Award` clicks it, this slice only looks at it.
+const AWARD_BUTTON_NODE: &str = "ReceiveAward";
+const AWARD_BUTTON_ROI: [i32; 4] = [950, 50, 330, 150];
+/// Where `AwardInspect` publishes its result; the agent projects award facts from this node only.
+const AWARD_STATE_NODE: &str = "AwardClaimState";
+
+/// A template score this close below its threshold is neither "there" nor "not there".
+/// Engineering margin, not measured on a device.
+const PRESENCE_UNCERTAIN_MARGIN: f64 = 0.15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Visible,
+    Absent,
+    Uncertain,
+}
+
+fn template_presence(obs: &Observation) -> Presence {
+    let r = &obs.result;
+    let (Some(score), Some(threshold)) = (r.score, r.threshold) else {
+        return Presence::Uncertain;
+    };
+    if r.error.is_some() || !score.is_finite() || !threshold.is_finite() {
+        Presence::Uncertain
+    } else if r.matched && score >= threshold {
+        Presence::Visible
+    } else if !r.matched && score < threshold - PRESENCE_UNCERTAIN_MARGIN {
+        Presence::Absent
+    } else {
+        Presence::Uncertain
+    }
+}
+
+/// The three nodes must still be the plain templates and regions this slice was written for.
+fn award_validate_resource(resolver: &TaskResolver) -> Result<(), (String, String)> {
+    let tabs = AWARD_TAB_NODES
+        .iter()
+        .map(|(node, template, _)| (*node, *template, AWARD_TAB_ROI));
+    let button = (AWARD_BUTTON_NODE, "ReceiveAward.png", AWARD_BUTTON_ROI);
+    for (node, template, roi) in tabs.chain(std::iter::once(button)) {
+        let task = resolver.resolve(node).map_err(|e| {
+            (
+                node.to_string(),
+                format!("resource node `{node}` unavailable: {e}"),
+            )
+        })?;
+        let same = task.algorithm == "MatchTemplate"
+            && task.templates.len() == 1
+            && task.templates[0] == template
+            && task.roi == Some(roi);
+        if !same {
+            return Err((
+                node.to_string(),
+                format!("structural mismatch: node `{node}` no longer matches the AwardInspect contract"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read-only award slice: one capture, zero clicks, nothing claimed.
+///
+/// The operator opens the mission page first; this slice does not navigate. It answers for the
+/// tab that is open and for nothing else: "claimable" means the "collect all" button is visible,
+/// "not claimable" means it is clearly absent, and a score in between fails the run.
+pub fn run_award_inspect(
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let chain = "AwardInspect";
+    let resolver = TaskResolver::new(ctx.resources);
+    let mut sink = TraceSink::new(on_trace);
+    if let Err((node, detail)) = award_validate_resource(&resolver) {
+        let obs = mall_unknown_obs(detail.clone());
+        return mall_error_outcome(
+            ctx,
+            &mut sink,
+            chain,
+            &node,
+            "",
+            obs,
+            "resource_incomplete",
+            detail,
+            MaaCode::ResourceError,
+            "resource_incomplete",
+        );
+    }
+    if let Some(reason) = check_boundary_and_cancel(ctx) {
+        return mall_cancel_outcome(&sink, reason);
+    }
+    let frame = match mall_capture_frame(ctx, &mut sink, chain, AWARD_TAB_NODES[0].0) {
+        Ok(f) => f,
+        Err(out) => return *out,
+    };
+    match award_inspect_frame(ctx, &resolver, &mut sink, chain, &frame) {
+        Ok(()) => mall_completed_outcome(&sink, "award_inspected"),
+        Err(out) => *out,
+    }
+}
+
+fn award_inspect_frame(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    frame: &Frame,
+) -> Result<(), Box<RunOutcome>> {
+    let frame_id = frame.id.clone();
+    // Same popup list as the base overview slice: connection, stone, medicine, gacha, recruit.
+    match infrast_watch_popups(ctx, resolver, frame) {
+        MallWatch::Clear => {}
+        MallWatch::Matched(node, obs) => {
+            let detail = format!("dangerous popup `{node}` matched during read-only AwardInspect");
+            return Err(Box::new(mall_blocked_outcome(
+                ctx, sink, chain, &node, &frame_id, obs, detail,
+            )));
+        }
+        MallWatch::Fatal(node, obs, msg) => {
+            let detail = format!("dangerous watch node `{node}` observation failed: {msg}");
+            return Err(Box::new(mall_blocked_outcome(
+                ctx, sink, chain, &node, &frame_id, obs, detail,
+            )));
+        }
+    }
+
+    // 1) The mission page, by its weekly tab.
+    let mut tabs: Vec<(&str, &str, Observation)> = Vec::new();
+    for (node, _, section) in AWARD_TAB_NODES {
+        let obs = award_observe(ctx, resolver, sink, chain, node, &frame_id, frame)?;
+        tabs.push((*node, *section, obs));
+    }
+    let visible = tabs
+        .iter()
+        .filter(|(_, _, o)| template_presence(o) == Presence::Visible)
+        .count();
+    // Best score first; a missing score sorts last.
+    tabs.sort_by(|a, b| {
+        let score = |o: &Observation| o.result.score.unwrap_or(f64::NEG_INFINITY);
+        score(&b.2).total_cmp(&score(&a.2))
+    });
+    let (page_node, open_tab, page_obs) = tabs.swap_remove(0);
+    if visible == 0 || template_presence(&page_obs) != Presence::Visible {
+        let detail = format!(
+            "unknown_surface: AwardInspect reads only an open mission page; {}",
+            summarize_obs(&page_obs)
+        );
+        return Err(Box::new(mall_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            page_obs,
+            detail,
+        )));
+    }
+    // Both looks at once should not happen; the page is certain then, the open tab is not.
+    let section = if visible == 1 { open_tab } else { "unknown" };
+    let page_score = page_obs.result.score;
+    let candidates = mall_candidates(page_node, &page_obs);
+    mall_emit_matched(
+        ctx,
+        sink,
+        chain,
+        page_node,
+        &frame_id,
+        page_obs,
+        format!("mission_page_confirmed: open tab `{section}`"),
+        Some(AWARD_STATE_NODE),
+        candidates,
+    );
+
+    // 2) The button. Seen, clearly not there, or undecided.
+    let mut obs = award_observe(
+        ctx,
+        resolver,
+        sink,
+        chain,
+        AWARD_BUTTON_NODE,
+        &frame_id,
+        frame,
+    )?;
+    let claimable = match template_presence(&obs) {
+        Presence::Visible => true,
+        Presence::Absent => false,
+        Presence::Uncertain => {
+            let detail = format!(
+                "award_uncertain: cannot tell whether the collect button is there; {}",
+                summarize_obs(&obs)
+            );
+            return Err(Box::new(mall_error_outcome(
+                ctx,
+                sink,
+                chain,
+                AWARD_BUTTON_NODE,
+                &frame_id,
+                obs,
+                "award_uncertain",
+                detail,
+                MaaCode::InvalidState,
+                "award_uncertain",
+            )));
+        }
+    };
+    let button_score = obs.result.score;
+    if let Value::Object(map) = &mut obs.params {
+        map.insert("claimable".to_string(), json!(claimable));
+        map.insert("section".to_string(), json!(section));
+        map.insert("scope".to_string(), json!("open_tab_only"));
+        map.insert("pageScore".to_string(), json!(page_score));
+        map.insert("buttonScore".to_string(), json!(button_score));
+        map.insert(
+            "zeroClickPolicy".to_string(),
+            json!("read_only_zero_clicks"),
+        );
+    }
+    let candidates = mall_candidates(AWARD_BUTTON_NODE, &obs);
+    mall_emit_matched(
+        ctx,
+        sink,
+        chain,
+        AWARD_STATE_NODE,
+        &frame_id,
+        obs,
+        format!("award_read: claimable={claimable} section={section}"),
+        None,
+        candidates,
+    );
+    Ok(())
+}
+
+fn award_observe(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    frame: &Frame,
+) -> Result<Observation, Box<RunOutcome>> {
+    let task = mall_resolve_or_error(ctx, resolver, sink, chain, node, frame_id)?;
+    let (obs, fatal) = mall_observe(ctx, node, &task, frame);
+    let Some(f) = fatal else {
+        return Ok(obs);
+    };
+    Err(Box::new(mall_error_outcome(
+        ctx,
+        sink,
+        chain,
+        node,
+        frame_id,
+        obs,
+        &f.reason_code,
+        f.message,
+        f.code,
+        &f.reason_code,
+    )))
 }
 
 /// Runs an upstream-style candidate-list ProcessTask with the supplied initial list/options.
@@ -8119,6 +8422,29 @@ mod tests {
         assert_eq!(FIGHT_RETURN_MAX_WAIT_MS, 10_000);
         assert_eq!(FIGHT_OCR_MIN_SCORE, 0.80);
         assert_eq!(FIGHT_NAV_MAX_ATTEMPTS, 3);
+    }
+
+    #[test]
+    fn template_presence_has_an_undecided_band() {
+        let read = |score: Option<f64>, matched: bool| {
+            let mut obs = mall_unknown_obs(String::new());
+            obs.result.error = None;
+            obs.result.score = score;
+            obs.result.threshold = Some(0.8);
+            obs.result.matched = matched;
+            template_presence(&obs)
+        };
+        assert_eq!(read(Some(0.8), true), Presence::Visible);
+        assert_eq!(read(Some(0.64), false), Presence::Absent);
+        for unclear in [Some(0.79), Some(0.66), Some(f64::NAN), None] {
+            assert_eq!(read(unclear, false), Presence::Uncertain, "{unclear:?}");
+        }
+        // Contradictory or broken observations are never read as an answer.
+        assert_eq!(read(Some(0.5), true), Presence::Uncertain);
+        let mut broken = mall_unknown_obs("template file not found".into());
+        broken.result.score = Some(0.1);
+        broken.result.threshold = Some(0.8);
+        assert_eq!(template_presence(&broken), Presence::Uncertain);
     }
 
     #[test]

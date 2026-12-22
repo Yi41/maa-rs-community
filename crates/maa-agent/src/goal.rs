@@ -24,6 +24,9 @@ pub struct GoalSpec {
 pub enum Objective {
     /// Make sure the game is at the lobby (StartUp).
     EnsureLobby,
+    /// Only look whether the open mission tab has rewards to collect (AwardInspect). Nothing is
+    /// claimed, and the answer never adds a claiming step. The mission page must already be open.
+    CheckTaskRewards,
     /// Claim daily/weekly task rewards (Award).
     ClaimTaskRewards,
     /// Claim mail rewards if any are present (MailInspect, then MailClaim).
@@ -76,6 +79,9 @@ impl Default for Constraints {
 /// Resource kinds that are always forbidden regardless of what the goal says (hard redlines).
 pub const ALWAYS_FORBIDDEN: &[&str] = &["originium", "sanity_potion", "paid", "orundum", "gacha"];
 
+/// Largest `max_purchases` a goal may ask for; keeps plans (and planning time) bounded.
+pub const MAX_PURCHASES: u32 = 50;
+
 impl GoalSpec {
     pub fn parse(json: &str) -> Result<Self, String> {
         let g: GoalSpec = serde_json::from_str(json).map_err(|e| format!("invalid goal: {e}"))?;
@@ -84,6 +90,12 @@ impl GoalSpec {
         }
         if g.objectives.is_empty() {
             return Err("goal has no objectives".into());
+        }
+        let too_many = g.objectives.iter().any(|o| {
+            matches!(o, Objective::CheckCreditStore { max_purchases } if *max_purchases > MAX_PURCHASES)
+        });
+        if too_many {
+            return Err(format!("max_purchases must be at most {MAX_PURCHASES}"));
         }
         Ok(g)
     }

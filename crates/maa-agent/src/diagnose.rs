@@ -1,15 +1,17 @@
 //! Read-only trace diagnosis: one run's `trace.query` result or recorded `trace.jsonl` in, a
 //! structured summary out (last good node, first failure, evidence, rejected candidates, what is
-//! known about each device action, what is missing).
+//! known about each device action, what is missing), the kind of failure, and where the run left
+//! the path of the last successful run of the same task.
 //!
 //! It reuses what the daemon already computed (`failure`, `Stages`) and otherwise reads the rows
 //! as they are. It never upgrades missing or `unknown` evidence to success, proposes no new
 //! recognition rules or coordinates, and never retries anything. Optionally it writes a redacted
 //! regression-sample *candidate* for a human to review.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use maa_mcp::{Backend, BackendError};
+use maa_ipc::{Backend, BackendError};
 use maa_types::geometry::Rect;
 use maa_types::trace::{FailureReport, NodeTrace, RunSummary, Stages};
 use serde::Serialize;
@@ -99,12 +101,69 @@ impl RunEvidence {
                     .push(format!("unreadable_trace_row:seq={}", row["seq"])),
             }
         }
-        if let Ok(s) = serde_json::from_value(page["run_summary"].clone()) {
-            self.summary = s;
+        match serde_json::from_value(page["run_summary"].clone()) {
+            Ok(s) => self.summary = s,
+            Err(_) => self.problem_once("unreadable_run_summary"),
         }
-        if let Ok(f) = serde_json::from_value(page["failure"].clone()) {
-            self.failure = f;
+        match serde_json::from_value(page["failure"].clone()) {
+            Ok(f) => self.failure = f,
+            Err(_) => self.problem_once("unreadable_failure_report"),
         }
+    }
+
+    /// Pages repeat the run-level parts; report a broken one once.
+    fn problem_once(&mut self, problem: &str) {
+        if !self.problems.iter().any(|p| p == problem) {
+            self.problems.push(problem.into());
+        }
+    }
+
+    /// This run's rows in order; rows of other runs are ignored.
+    fn rows(&self) -> (Option<&str>, Vec<&NodeTrace>) {
+        let run_id = self
+            .summary
+            .as_ref()
+            .map(|s| s.run_id.as_str())
+            .or_else(|| self.traces.first().map(|t| t.run_id.as_str()));
+        let mut rows: Vec<&NodeTrace> = self
+            .traces
+            .iter()
+            .filter(|t| Some(t.run_id.as_str()) == run_id)
+            .collect();
+        rows.sort_by_key(|t| t.seq);
+        (run_id, rows)
+    }
+
+    fn task_type(&self) -> Option<&str> {
+        self.summary
+            .as_ref()
+            .map(|s| s.task_type.as_str())
+            .or_else(|| self.traces.first().map(|t| t.task_type.as_str()))
+    }
+}
+
+/// The successful run to compare with: the newest completed run of the same task before this
+/// one, or else the newest one after it. `None` when the daemon retains no such run.
+pub fn find_baseline(
+    backend: &dyn Backend,
+    ev: &RunEvidence,
+) -> Result<Option<RunEvidence>, BackendError> {
+    let (Some(run_id), Some(task_type)) = (ev.rows().0, ev.task_type()) else {
+        return Ok(None);
+    };
+    let runs = backend.call("trace.runs", json!({"limit": 200}))?;
+    let runs: Vec<&Value> = runs.as_array().into_iter().flatten().collect();
+    let good = |r: &&&Value| {
+        r["task_type"] == task_type && r["status"] == "completed" && r["run_id"] != run_id
+    };
+    // Newest first: everything after this run's own position is older.
+    let own = runs.iter().position(|r| r["run_id"] == run_id);
+    let found = own
+        .and_then(|i| runs[i + 1..].iter().find(good))
+        .or_else(|| runs.iter().find(good));
+    match found.and_then(|r| r["run_id"].as_str()) {
+        Some(id) => RunEvidence::from_daemon(backend, id).map(Some),
+        None => Ok(None),
     }
 }
 
@@ -172,6 +231,91 @@ pub struct ActionReport {
     pub evidence: ActionEvidence,
 }
 
+/// What kind of failure the evidence points at. A sorting aid, not proof of the cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureMode {
+    /// Policy, lease, epoch or kill switch refused the action; nothing was sent.
+    PolicyDenied,
+    /// An action may have been sent; nobody knows whether it took effect.
+    ActionUnknown,
+    /// Timeout, retry limit, or no successor matched.
+    StateMachine,
+    /// A popup or a screen this task does not handle.
+    UnknownSurface,
+    /// OCR or template evidence was missing, unreadable or undecided.
+    Recognition,
+    /// A resource node is missing or no longer has the expected shape.
+    Resource,
+    /// Connection, capture or dispatch error. Does not prove that the device disconnected.
+    DeviceIo,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EvidenceField {
+    pub field: &'static str,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FailureClass {
+    pub mode: FailureMode,
+    /// The failing row; absent when only the run summary reports the failure.
+    pub seq: Option<u64>,
+    pub evidence: Vec<EvidenceField>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparisonStatus {
+    Compared,
+    /// No successful run of the same task is available.
+    NoBaseline,
+    /// The offered run is another task, did not complete, or has missing evidence.
+    BaselineUnusable,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StepView {
+    pub seq: u64,
+    pub node: String,
+    pub reason_code: String,
+    pub score: Option<f64>,
+    pub action: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CandidateView {
+    pub matched: bool,
+    pub score: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CandidateDiff {
+    pub target: String,
+    pub this_run: Option<CandidateView>,
+    pub baseline: Option<CandidateView>,
+}
+
+/// The first step where the two runs differ. A missing side means that run had already ended.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Divergence {
+    pub step: usize,
+    pub this_run: Option<StepView>,
+    pub baseline: Option<StepView>,
+    pub candidates: Vec<CandidateDiff>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Comparison {
+    pub status: ComparisonStatus,
+    pub baseline_run_id: Option<String>,
+    /// Steps that were the same in both runs before the first difference.
+    pub common_steps: usize,
+    pub first_divergence: Option<Divergence>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Diagnosis {
     pub schema: &'static str,
@@ -182,11 +326,14 @@ pub struct Diagnosis {
     pub last_successful: Option<NodeRef>,
     pub first_failed: Option<NodeRef>,
     pub root_cause: Option<RootCause>,
+    pub failure_class: Option<FailureClass>,
     /// Candidates rejected on the frame where the run failed.
     pub eliminated: Vec<Eliminated>,
     pub actions: Vec<ActionReport>,
     pub suggested_recovery: String,
     pub missing_evidence: Vec<String>,
+    /// Set by [`diagnose_with_baseline`] only.
+    pub comparison: Option<Comparison>,
 }
 
 /// The daemon's own failure predicate (`maa-core::diagnosis`): an ordinary `unmatched` candidate
@@ -218,7 +365,18 @@ fn action_reports(rows: &[&NodeTrace]) -> Vec<ActionReport> {
                 }
             };
             if dispatch == "not_sent" {
-                return None;
+                // Known no-input kinds and refused actions never reached the device. Anything
+                // else claims success for a kind this tool does not know.
+                if !action.ok || matches!(action.kind.as_str(), "DoNothing" | "Stop") {
+                    return None;
+                }
+                return Some(ActionReport {
+                    seq: t.seq,
+                    node: t.node.clone(),
+                    kind: action.kind.clone(),
+                    dispatch_status: "unrecognized".into(),
+                    evidence: ActionEvidence::Unknown,
+                });
             }
             let confirmed = rows.iter().any(|later| {
                 later
@@ -240,6 +398,212 @@ fn action_reports(rows: &[&NodeTrace]) -> Vec<ActionReport> {
             })
         })
         .collect()
+}
+
+const REFUSAL_MARKS: &[&str] = &[
+    "policy_",
+    "ERR_POLICY",
+    "ERR_HUMAN_LEASE",
+    "kill_switch_engaged",
+    "stale_or_missing_lease",
+    "stale_epoch",
+    "write_denied",
+];
+
+/// Sorts a failure by the evidence at hand. The order matters: a policy refusal and an unknown
+/// dispatch both surface as device errors, and a timeout carries the `device` category too.
+fn classify(ev: &RunEvidence, failed: Option<&NodeTrace>) -> Option<FailureClass> {
+    let summary = ev.summary.as_ref();
+    if failed.is_none() && summary.is_none_or(|s| s.status != "failed") {
+        return None;
+    }
+    let error = summary.and_then(|s| s.error.as_ref());
+    let action = failed.and_then(|t| t.action.as_ref());
+    let code = failed
+        .map(|t| t.decision.reason_code.as_str())
+        .or_else(|| summary.and_then(|s| s.failed_reason_code.as_deref()))
+        .or_else(|| summary.and_then(|s| s.reason.as_deref()))
+        .unwrap_or("unknown");
+    let reason = failed.map(|t| t.decision.reason.as_str()).unwrap_or("");
+    let action_error = action.and_then(|a| a.error.as_deref()).unwrap_or("");
+    let message = error.map(|e| e.message.as_str()).unwrap_or("");
+    let category = error.map(|e| e.category.as_str()).unwrap_or("");
+    let refused = [code, reason, action_error, message]
+        .iter()
+        .any(|text| REFUSAL_MARKS.iter().any(|m| text.contains(m)));
+    let sent_unknown = action.and_then(|a| a.dispatch_status.as_deref()) == Some("unknown");
+
+    let mode = if refused {
+        FailureMode::PolicyDenied
+    } else if sent_unknown || code == "action_outcome_unknown" {
+        FailureMode::ActionUnknown
+    } else if code.contains("timeout") || code.ends_with("_limit") {
+        FailureMode::StateMachine
+    } else if code.ends_with("_unreadable")
+        || code.ends_with("_uncertain")
+        || (code == "blocked_node" && reason.contains("_unreadable"))
+        || matches!(
+            code,
+            "recognition_error"
+                | "ocr_unavailable"
+                | "ocr_mismatch"
+                | "score_below_threshold"
+                | "template_not_found"
+        )
+    {
+        FailureMode::Recognition
+    } else if code == "blocked_node" || code == "unknown_surface" {
+        FailureMode::UnknownSurface
+    } else if code == "resource_incomplete" || code.starts_with("unsupported_") {
+        FailureMode::Resource
+    } else if matches!(code, "capture_failed" | "action_failed") || category == "device" {
+        FailureMode::DeviceIo
+    } else {
+        FailureMode::Other
+    };
+
+    let mut evidence = Vec::new();
+    let mut add = |field: &'static str, value: &str| {
+        if !value.is_empty() {
+            evidence.push(EvidenceField {
+                field,
+                value: mask_text(value),
+            });
+        }
+    };
+    add("decision.reason_code", code);
+    add("decision.reason", reason);
+    add("action.error", action_error);
+    add(
+        "action.dispatch_status",
+        action
+            .and_then(|a| a.dispatch_status.as_deref())
+            .unwrap_or(""),
+    );
+    add("run_summary.error.category", category);
+    add("run_summary.error.message", message);
+    Some(FailureClass {
+        mode,
+        seq: failed.map(|t| t.seq),
+        evidence,
+    })
+}
+
+// ------------------------------------------------------------------ comparison
+
+/// Candidate differences listed at a divergence.
+const MAX_CANDIDATE_DIFFS: usize = 20;
+
+/// What makes two steps "the same": scores and timing vary between good runs, these do not.
+fn step_key(t: &NodeTrace) -> (&str, bool, Option<&str>) {
+    (
+        t.node.as_str(),
+        is_failure(t),
+        t.action.as_ref().map(|a| a.kind.as_str()),
+    )
+}
+
+/// The path a run took: nodes that matched or failed. Rejected candidates and immediate repeats
+/// are left out, because how often a loop polls differs from run to run.
+fn path<'a>(rows: &[&'a NodeTrace]) -> Vec<&'a NodeTrace> {
+    let mut steps: Vec<&NodeTrace> = rows
+        .iter()
+        .copied()
+        .filter(|t| t.decision.outcome == "matched" || is_failure(t))
+        .collect();
+    steps.dedup_by(|a, b| step_key(a) == step_key(b));
+    steps
+}
+
+fn step_view(t: &NodeTrace) -> StepView {
+    StepView {
+        seq: t.seq,
+        node: t.node.clone(),
+        reason_code: t.decision.reason_code.clone(),
+        score: t.observation.result.score,
+        action: t.action.as_ref().map(|a| a.kind.clone()),
+    }
+}
+
+/// Candidates looked at on the frame of `step`, first record of each target.
+fn frame_candidates(
+    rows: &[&NodeTrace],
+    step: Option<&NodeTrace>,
+) -> BTreeMap<String, CandidateView> {
+    let mut out = BTreeMap::new();
+    let Some(step) = step else { return out };
+    for t in rows
+        .iter()
+        .filter(|t| t.frame_id == step.frame_id && t.seq <= step.seq)
+    {
+        for c in &t.decision.candidates {
+            out.entry(c.target.clone()).or_insert(CandidateView {
+                matched: c.matched,
+                score: c.score,
+            });
+        }
+    }
+    out
+}
+
+fn compare(ev: &RunEvidence, baseline: Option<&RunEvidence>) -> Comparison {
+    let mut out = Comparison {
+        status: ComparisonStatus::NoBaseline,
+        baseline_run_id: None,
+        common_steps: 0,
+        first_divergence: None,
+    };
+    let Some(base) = baseline else { return out };
+    out.baseline_run_id = base.rows().0.map(str::to_owned);
+    let usable =
+        base.task_type() == ev.task_type() && diagnose(base).conclusion == Conclusion::Completed;
+    if !usable {
+        out.status = ComparisonStatus::BaselineUnusable;
+        return out;
+    }
+    out.status = ComparisonStatus::Compared;
+    let (rows, base_rows) = (ev.rows().1, base.rows().1);
+    let (steps, base_steps) = (path(&rows), path(&base_rows));
+    out.common_steps = steps
+        .iter()
+        .zip(&base_steps)
+        .take_while(|(a, b)| step_key(a) == step_key(b))
+        .count();
+    let this = steps.get(out.common_steps).copied();
+    let other = base_steps.get(out.common_steps).copied();
+    if this.is_none() && other.is_none() {
+        return out;
+    }
+    let mut seen = frame_candidates(&rows, this);
+    let mut expected = frame_candidates(&base_rows, other);
+    let targets: BTreeSet<String> = seen.keys().chain(expected.keys()).cloned().collect();
+    let candidates = targets
+        .into_iter()
+        .map(|target| CandidateDiff {
+            this_run: seen.remove(&target),
+            baseline: expected.remove(&target),
+            target,
+        })
+        .filter(|c| {
+            c.this_run.as_ref().map(|v| v.matched) != c.baseline.as_ref().map(|v| v.matched)
+        })
+        .take(MAX_CANDIDATE_DIFFS)
+        .collect();
+    out.first_divergence = Some(Divergence {
+        step: out.common_steps,
+        this_run: this.map(step_view),
+        baseline: other.map(step_view),
+        candidates,
+    });
+    out
+}
+
+/// [`diagnose`], plus a comparison with a successful run of the same task. The comparison is
+/// extra information: it never changes the conclusion.
+pub fn diagnose_with_baseline(ev: &RunEvidence, baseline: Option<&RunEvidence>) -> Diagnosis {
+    let mut d = diagnose(ev);
+    d.comparison = Some(compare(ev, baseline));
+    d
 }
 
 fn recovery(
@@ -279,17 +643,7 @@ fn recovery(
 }
 
 pub fn diagnose(ev: &RunEvidence) -> Diagnosis {
-    let run_id = ev
-        .summary
-        .as_ref()
-        .map(|s| s.run_id.clone())
-        .or_else(|| ev.traces.first().map(|t| t.run_id.clone()));
-    let mut rows: Vec<&NodeTrace> = ev
-        .traces
-        .iter()
-        .filter(|t| Some(&t.run_id) == run_id.as_ref())
-        .collect();
-    rows.sort_by_key(|t| t.seq);
+    let (run_id, rows) = ev.rows();
 
     let first_failed = rows.iter().copied().find(|t| is_failure(t));
     let last_successful = rows
@@ -315,7 +669,19 @@ pub fn diagnose(ev: &RunEvidence) -> Diagnosis {
             s.trace_count - rows.len(),
             s.trace_count
         )),
+        Some(s) if s.trace_count < rows.len() => missing.push(format!(
+            "more_trace_rows_than_reported:{}_of_{}",
+            rows.len(),
+            s.trace_count
+        )),
         Some(_) => {}
+    }
+    if ev
+        .summary
+        .as_ref()
+        .is_some_and(|s| s.status == "completed" && s.error.is_some())
+    {
+        missing.push("completed_summary_carries_an_error".into());
     }
     for pair in rows.windows(2) {
         if pair[1].seq != pair[0].seq + 1 {
@@ -430,15 +796,17 @@ pub fn diagnose(ev: &RunEvidence) -> Diagnosis {
             .as_ref()
             .map(|s| s.task_type.clone())
             .or_else(|| rows.first().map(|t| t.task_type.clone())),
-        run_id,
+        run_id: run_id.map(str::to_owned),
         conclusion,
         last_successful: last_successful.map(node_ref),
         first_failed: first_failed.map(node_ref),
         root_cause,
+        failure_class: classify(ev, first_failed),
         eliminated,
         suggested_recovery: recovery(ev, conclusion, uncertain_action, action_unverified),
         actions,
         missing_evidence: missing,
+        comparison: None,
     }
 }
 
@@ -451,6 +819,7 @@ const PATH_KEYS: &[&str] = &["trace_file", "summary_file", "path", "crop_path"];
 /// Identifiers the trace needs intact; they are generated, never read from the screen.
 const ID_KEYS: &[&str] = &[
     "run_id",
+    "baseline_run_id",
     "frame_id",
     "pre_frame_id",
     "post_frame_id",
@@ -496,7 +865,11 @@ fn path_kind_at(s: &str, i: usize) -> Option<PathKind> {
     {
         return Some(PathKind::Unc);
     }
+    // `60/201/9` or a date: game text, and exactly what a failed reading looks like.
+    let between_digits = s[..i].ends_with(|c: char| c.is_ascii_digit())
+        && bytes.get(1).is_some_and(u8::is_ascii_digit);
     if bytes.first() == Some(&b'/')
+        && !between_digits
         && bytes
             .get(1)
             .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'/')
@@ -540,8 +913,25 @@ fn ends_with_file_extension(chunk: &str) -> bool {
     ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// `60/201` has a slash but is a reading, not part of a path.
+fn has_path_separator(chunk: &str) -> bool {
+    let reading = chunk.chars().all(|c| c.is_ascii_digit() || c == '/');
+    chunk.contains('\\') || (chunk.contains('/') && !reading)
+}
+
 fn is_path_continuation(chunk: &str) -> bool {
-    chunk.contains('/') || chunk.contains('\\') || ends_with_file_extension(chunk)
+    has_path_separator(chunk) || ends_with_file_extension(chunk)
+}
+
+/// The path stops right at a user's home directory, so the next words may be the rest of a name.
+fn ends_at_home_dir(path: &str) -> bool {
+    let mut parts = path.rsplit(['/', '\\']);
+    let name = parts.next().unwrap_or("");
+    let parent = parts.next().unwrap_or("");
+    !name.is_empty()
+        && ["users", "home"]
+            .iter()
+            .any(|p| parent.eq_ignore_ascii_case(p))
 }
 
 fn skip_spaces(s: &str, mut p: usize) -> usize {
@@ -563,7 +953,7 @@ fn lookahead_has_path_separator(s: &str, from: usize) -> bool {
             return false;
         }
         let chunk = &s[p..end];
-        if chunk.contains('/') || chunk.contains('\\') {
+        if has_path_separator(chunk) {
             return true;
         }
         p = end;
@@ -573,16 +963,23 @@ fn lookahead_has_path_separator(s: &str, from: usize) -> bool {
 
 fn consume_path(s: &str, start: usize, _kind: PathKind) -> usize {
     let mut end = consume_path_word(s, start);
+    let mut name_words = 0;
     loop {
         let p = skip_spaces(s, end);
         if p == end || p >= s.len() {
             break;
         }
-        if ends_with_file_extension(&s[start..end]) {
-            break;
-        }
         let next_end = consume_path_word(s, p);
         if next_end == p {
+            break;
+        }
+        // `C:\Users\Alice Smith`: better to hide two words too many than half a name.
+        if ends_at_home_dir(&s[start..end]) && name_words < 2 {
+            name_words += 1;
+            end = next_end;
+            continue;
+        }
+        if ends_with_file_extension(&s[start..end]) {
             break;
         }
         let next_chunk = &s[p..next_end];
@@ -697,7 +1094,7 @@ fn resolved(dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// Writes the candidate to `dir` and returns its path. Never overwrites, and refuses any
-/// `testdata` directory unless a human confirmed it explicitly.
+/// `testdata` or `fixtures` directory unless a human confirmed it explicitly.
 pub fn write_sample(
     ev: &RunEvidence,
     d: &Diagnosis,
@@ -706,12 +1103,13 @@ pub fn write_sample(
 ) -> Result<PathBuf, String> {
     let dir = resolved(dir)?;
     let in_testdata = dir.components().any(|c| {
-        c.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case("testdata")
+        let name = c.as_os_str().to_string_lossy();
+        ["testdata", "fixtures"]
+            .iter()
+            .any(|d| name.eq_ignore_ascii_case(d))
     });
     if in_testdata && !confirmed_testdata {
-        return Err("refusing to write into testdata without --confirm-testdata".into());
+        return Err("refusing to write into testdata/fixtures without --confirm-testdata".into());
     }
     let name: String = d
         .run_id

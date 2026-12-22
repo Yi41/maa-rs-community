@@ -14,7 +14,7 @@ use maa_agent::plan::{Budget, Step};
 use maa_agent::state::{FactStatus, RunTraces, KNOWN_FACTS};
 use maa_agent::verify::{verify, Outcome};
 use maa_agent::{plan, validate, AccountState, GoalSpec, Plan, Verdict};
-use maa_mcp::{Backend, BackendError};
+use maa_ipc::{Backend, BackendError};
 use maa_types::policy::GrantRequest;
 use maa_types::trace::NodeTrace;
 use serde_json::{json, Value};

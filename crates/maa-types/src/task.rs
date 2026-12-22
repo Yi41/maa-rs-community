@@ -88,6 +88,13 @@ pub const TASK_POLICY_METADATA: &[TaskPolicyMetadata] = &[
         consuming: false,
         irreversible: false,
     },
+    // Read-only, zero-click: is there anything to collect on an already-open mission page.
+    TaskPolicyMetadata {
+        task_type: "AwardInspect",
+        capability: "award:inspect",
+        consuming: false,
+        irreversible: false,
+    },
     // Read-only, zero-click: reads the sanity counter on an already-open 1-7 detail page.
     TaskPolicyMetadata {
         task_type: "SanityInspect",

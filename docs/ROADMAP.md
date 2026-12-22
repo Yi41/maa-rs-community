@@ -96,6 +96,13 @@
 - **前置条件**：MCP 客户端对 HTTP 的实际需求；鉴权与 CSRF 边界；ADR-003 后置项。
 - **验收**：同一方法表在 HTTP 与 WS 下行为一致；安全评审记录。
 
+### 4.1a Agent 层
+
+- **待验证**：`AwardInspect`、`InfrastInspect` 通知字段、MCP 只读 Agent 工具、`diagnose` 分类与对比，均为骨架，待 Win11 编译和真机只读验证。
+- **缺导航**：`InfrastInspect` / `RecruitInspect` / `MallInspect` 要求已停在各自页面，而计划从大厅开始。前置条件：每个页面各有一条经真机确认的安全导航。验收：`daily-safe.json` 真机 `run` 走完只读步骤。
+- **大厅理智**：待提供遮 UID 的 1280×720 大厅截图后补。验收：大厅读数与画面一致，零点击。
+- **AI 执行消耗动作**：只有草案，见 [`adr/ADR-008-ai-consuming-grant.md`](adr/ADR-008-ai-consuming-grant.md)；默认不做。
+
 ### 4.2 Policy / 无人值守真机收尾
 
 - **现状**：Policy 的 P0-SEC 真机验证已在 Win11 通过（人类 lease 拒直写、CoopGrant、硬红线、预算、审计、kill switch，见 [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)）；无人值守自动化仍仅离线 2 + 2 例通过，默认全部关闭，真机未验证。

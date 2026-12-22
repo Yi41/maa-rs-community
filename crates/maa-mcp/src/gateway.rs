@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 
 use crate::audit::Audit;
-use crate::backend::{Backend, BackendError};
 use crate::policy::{tools, Policy, ToolClass, ToolDef, CONSUMING_TASK_TYPES};
+use crate::{Backend, BackendError};
 
 /// Daemon refusals after which the cached lease must not be reused.
 const LEASE_INVALIDATING: &[&str] = &[
@@ -177,6 +177,12 @@ impl Gateway {
                     "banner": if direct_active { Some("DIRECT WRITE ENABLED: model can tap/swipe the device") } else { None },
                 }
             }));
+        }
+        let trace_dir = self.policy.trace_dir.as_deref();
+        if let Some(r) =
+            crate::agent_tools::call(tool.name, self.backend.as_ref(), trace_dir, &params)
+        {
+            return r;
         }
         self.backend.call(tool.method, params)
     }

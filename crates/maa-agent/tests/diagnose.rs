@@ -8,7 +8,7 @@ use maa_agent::diagnose::{
     diagnose, mask_text, sample_candidate, sanitize, write_sample, ActionEvidence, Conclusion,
     RunEvidence,
 };
-use maa_mcp::{Backend, BackendError};
+use maa_ipc::{Backend, BackendError};
 use maa_types::trace::TraceQueryResult;
 use serde_json::{json, Value};
 
@@ -88,7 +88,9 @@ fn missing_evidence_is_never_reported_as_success() {
     let mut whole = load(GUARD);
     // Pretend the run completed: the failing row contradicts the summary.
     whole.failure = None;
-    whole.summary.as_mut().unwrap().status = "completed".into();
+    let summary = whole.summary.as_mut().unwrap();
+    summary.status = "completed".into();
+    summary.error = None;
     assert_eq!(diagnose(&whole).conclusion, Conclusion::Unknown);
 
     // Only the good row, summary says completed: fine once the count agrees, unknown before.

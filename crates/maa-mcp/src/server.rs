@@ -63,7 +63,8 @@ impl McpServer {
         let mut s = String::from(
             "maa-rs gateway (unofficial community rewrite of MAA). Start with maa_status, then maa_trace_runs / maa_trace_query; \
              the diagnostic answers: where it failed (first_failed_node), why (reason_code, candidates), and whether the last action was verified. \
-             Use maa_observe_screenshot to look at the screen without side effects.",
+             Use maa_observe_screenshot to look at the screen without side effects. \
+             maa_agent_state / maa_agent_plan / maa_agent_diagnose are previews: they never run a plan or approve anything.",
         );
         if !p.allow_write {
             s.push_str(" Mode: READ-ONLY. Write tools are not available; do not ask to enable them, a human controls the start flags.");

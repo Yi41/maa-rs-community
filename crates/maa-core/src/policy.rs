@@ -1207,6 +1207,7 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
         "mall:inspect" => 64,
         "infrast:inspect" => 64,
         "sanity:inspect" => 64,
+        "award:inspect" => 64,
         "device:connect" => 1_000,
         "task:start" => 256,
         "task:pause" | "task:resume" | "task:stop" => 10_000,
@@ -1220,7 +1221,8 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
             || request.capability == "recruit:inspect"
             || request.capability == "mall:inspect"
             || request.capability == "infrast:inspect"
-            || request.capability == "sanity:inspect")
+            || request.capability == "sanity:inspect"
+            || request.capability == "award:inspect")
             && request.source == "task_engine")
     {
         request.run_id.as_deref().unwrap_or("queue")
@@ -1897,6 +1899,33 @@ mod tests {
             ..base
         });
         assert!(!tap.allowed);
+    }
+
+    #[test]
+    fn award_inspect_is_bounded_and_grants_no_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        assert!(!is_consuming_capability("award:inspect"));
+        let base = PolicyRequest {
+            capability: "award:inspect".into(),
+            actor: "core".into(),
+            source: "task_engine".into(),
+            run_id: Some("run-award-inspect".into()),
+            task_type: Some("AwardInspect".into()),
+            ..PolicyRequest::default()
+        };
+        let (d, ticket) = p.reserve(&base, None).unwrap();
+        assert!(d.allowed, "{}", d.reason_code);
+        let (used, remaining) = p.commit_detailed(ticket.unwrap()).unwrap();
+        assert_eq!((used, remaining.count), (1, Some(63)));
+        // `Award` may tap by default; its read-only sibling must not inherit that.
+        for capability in ["input:tap", "input:swipe"] {
+            let d = p.authorize(&PolicyRequest {
+                capability: capability.into(),
+                ..base.clone()
+            });
+            assert!(!d.allowed, "{capability}");
+        }
     }
 
     #[test]

@@ -220,7 +220,7 @@ pub const CATALOG: &[TaskSpec] = &[
         success_reasons: &["infrast_inspected"],
         spends: &[],
         requires_facts: &[],
-        produces_facts: &["infrast.rooms"],
+        produces_facts: &["infrast.rooms", "infrast.notification_visible"],
         max_actions: 5,
         max_seconds: 120,
         scope_note: "base overview room detection; no shifts",
@@ -240,10 +240,37 @@ pub const CATALOG: &[TaskSpec] = &[
         max_seconds: 60,
         scope_note: "zero clicks; reads sanity on an already-open 1-7 detail page, fails anywhere else (lobby included)",
     },
+    TaskSpec {
+        task_type: "AwardInspect",
+        capability: "award:inspect",
+        risk: Risk::ReadOnly,
+        consuming: false,
+        irreversible: false,
+        default_ask: false,
+        success_reasons: &["award_inspected"],
+        spends: &[],
+        requires_facts: &[],
+        produces_facts: &["award.claimable", "award.section"],
+        max_actions: 0,
+        max_seconds: 60,
+        scope_note: "zero clicks; reads the open tab of an already-open mission page, never claims",
+    },
 ];
 
 pub fn spec(task_type: &str) -> Option<&'static TaskSpec> {
     CATALOG.iter().find(|t| t.task_type == task_type)
+}
+
+/// Facts that a run of this task makes out of date, whatever its outcome: readings taken before
+/// it no longer describe the account.
+pub fn outdates(task_type: &str) -> &'static [&'static str] {
+    if spends_sanity(task_type) {
+        &["sanity.current"]
+    } else if task_type == "Award" {
+        &["award.claimable", "award.section"]
+    } else {
+        &[]
+    }
 }
 
 /// Whether a run of this task may lower the account's sanity.

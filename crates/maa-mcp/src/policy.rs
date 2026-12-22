@@ -34,6 +34,9 @@ pub struct Policy {
     /// While this file exists every write tool is refused (operator kill switch on disk).
     #[serde(skip)]
     pub kill_file: Option<PathBuf>,
+    /// `maa_agent_diagnose` may read trace files below this directory; `None` turns that off.
+    #[serde(skip)]
+    pub trace_dir: Option<PathBuf>,
 }
 
 impl Policy {
@@ -56,6 +59,7 @@ impl Policy {
             "direct_write": self.direct_write,
             "allow_config_patch": self.allow_config_patch,
             "allow_consuming": self.allow_consuming,
+            "trace_files_readable": self.trace_dir.is_some(),
             "kill_file": self.kill_file.as_ref().map(|p| p.display().to_string()),
             "change_policy": "restart maa-mcp with different flags (no runtime escalation)",
         })
@@ -157,6 +161,18 @@ pub fn tools() -> Vec<ToolDef> {
     ToolDef { name: "maa_observe_screenshot", method: "observe.screenshot", class: ToolClass::Read,
         description: "Read-only diagnostic capture of the current screen. No lease, never clicks, never changes state. Rate limited (2 s, shared); refused while a run owns the device.",
         schema: empty() },
+    ToolDef { name: "maa_agent_state", method: "trace.runs+trace.query", class: ToolClass::Read,
+        description: "Read-only account state projected from recorded runs. Every fact has a value, status (confirmed/observed/stale/unknown), confidence and source. Treat stale and unknown facts as not known.",
+        schema: empty() },
+    ToolDef { name: "maa_agent_plan", method: "trace.runs+trace.query", class: ToolClass::Read,
+        description: "Read-only plan preview for a GoalSpec (schema maa-rs/agent-goal/1; `maa-agent schema` prints it): plan_hash, steps, budget, verdict and approval drafts for a human. Executes nothing and grants nothing.",
+        schema: json!({"type":"object","required":["goal"],"properties":{
+            "goal":{"type":"object","description":"GoalSpec: {schema, objectives:[{kind,...}], constraints?}. Outcomes and limits only; no coordinates."}},"additionalProperties":false}) },
+    ToolDef { name: "maa_agent_diagnose", method: "trace.runs+trace.query", class: ToolClass::Read,
+        description: "Read-only diagnosis of one recorded run: conclusion, first failure, failure class with evidence, unverified actions, missing evidence, and the first difference from the last successful run of the same task. `unknown` means the evidence is incomplete, not success. Pass run_id, or trace_file if the operator configured a trace directory.",
+        schema: json!({"type":"object","properties":{
+            "run_id":{"type":"string"},
+            "trace_file":{"type":"string","description":"Relative path of a .json/.jsonl trace below the operator's trace directory"}},"additionalProperties":false}) },
     ToolDef { name: "maa_kill_switch", method: "control.kill_switch", class: ToolClass::Safety,
         description: "Emergency stop for AI control: disables direct input, stops the AI-owned run, revokes the AI lease, and blocks all further write tools in this gateway. Cannot be undone without restarting.",
         schema: empty() },

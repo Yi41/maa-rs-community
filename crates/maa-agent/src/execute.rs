@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use maa_mcp::{Backend, BackendError};
+use maa_ipc::{Backend, BackendError};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -45,7 +45,7 @@ fn cmd_id(plan: &str, step: &str, method: &str) -> String {
 }
 
 /// Projects state from the daemon: newest completed runs of fact-producing task types, plus the
-/// newest battle in any state, which outdates sanity readings taken before it.
+/// newest run (in any state) of each task type that outdates readings taken before it.
 pub fn collect_state(
     backend: &dyn Backend,
     max_age_minutes: i64,
@@ -59,8 +59,8 @@ pub fn collect_state(
         // trace.runs is newest first; two runs per type are enough for Confirmed/Observed.
         let n = per_type.get(&ty).copied().unwrap_or(0);
         let fact_run = produces && n < 2 && r["status"] == "completed";
-        let newest_battle = n == 0 && crate::catalog::spends_sanity(&ty);
-        if !fact_run && !newest_battle {
+        let outdates_facts = n == 0 && !crate::catalog::outdates(&ty).is_empty();
+        if !fact_run && !outdates_facts {
             continue;
         }
         per_type.insert(ty, n + 1);
@@ -81,15 +81,17 @@ pub fn collect_state(
     ))
 }
 
-/// A consuming step may have spent sanity even when the state re-read fails. Never leave the
-/// pre-consumption reading usable: mark it stale (or unknown when there was no reading).
-fn invalidate_sanity_current(state: &mut AccountState) {
-    let fact = state
-        .facts
-        .entry("sanity.current".into())
-        .or_insert_with(Fact::unknown);
-    if matches!(fact.status, FactStatus::Observed | FactStatus::Confirmed) {
-        fact.status = FactStatus::Stale;
+/// A step may have changed the account even when the state re-read fails. Never leave the
+/// readings taken before it usable: mark them stale (or unknown when there was no reading).
+fn invalidate(state: &mut AccountState, facts: &[&str]) {
+    for key in facts {
+        let fact = state
+            .facts
+            .entry((*key).to_string())
+            .or_insert_with(Fact::unknown);
+        if fact.usable() {
+            fact.status = FactStatus::Stale;
+        }
     }
 }
 
@@ -277,6 +279,13 @@ pub fn execute(
         let run_id = match started {
             Ok(v) => v["run_id"].as_str().unwrap_or_default().to_string(),
             Err(e) => {
+                // A lost connection does not mean the step did not start.
+                if e.data
+                    .as_ref()
+                    .is_some_and(|d| d["category"] == "transport")
+                {
+                    invalidate(&mut state, crate::catalog::outdates(&step.task_type));
+                }
                 let why = format!("daemon_refused: {}", e.reason_code().unwrap_or(&e.message));
                 report
                     .steps
@@ -290,13 +299,14 @@ pub fn execute(
             let _ = session.write(&plan.plan_hash, &step.id, "task.stop", json!({}));
         }
         let before = state.clone();
-        if step.spends.contains_key("sanity") {
-            // A consuming step can have spent sanity regardless of its outcome (failed, timeout,
-            // stopped/kill switch). Always re-read state; if that fails, make the old reading
-            // unusable so the next step cannot rely on it.
+        let outdated = crate::catalog::outdates(&step.task_type);
+        if !outdated.is_empty() {
+            // Such a step can have changed the account regardless of its outcome (failed,
+            // timeout, stopped/kill switch). Always re-read state; if that fails, make the old
+            // readings unusable so the next step cannot rely on them.
             match collect_state(backend, opts.max_age_minutes) {
                 Ok(s) => state = s,
-                Err(_) => invalidate_sanity_current(&mut state),
+                Err(_) => invalidate(&mut state, outdated),
             }
         } else if step.checkpoint {
             if let Ok(s) = collect_state(backend, opts.max_age_minutes) {
@@ -320,6 +330,9 @@ pub fn execute(
                         battle.reason =
                             format!("{} (无法核验/需复核: sanity {b}→{a})", battle.reason);
                         sanity_mismatch = Some(format!("sanity_spend_mismatch: {b}→{a}"));
+                    } else {
+                        // The check itself succeeded, but its reading could not be collected.
+                        sanity_mismatch = Some("sanity_unverified: no newer reading".into());
                     }
                 }
             }

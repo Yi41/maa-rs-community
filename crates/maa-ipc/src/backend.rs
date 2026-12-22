@@ -1,4 +1,4 @@
-//! Daemon access. `WsBackend` re-reads the discovery file on every call (daemon restarts are
+//! Blocking daemon access shared by the MCP gateway and the agent. `WsBackend` re-reads the discovery file on every call (daemon restarts are
 //! picked up) and keeps the JSON-RPC `error.data` intact so tools can return structured errors.
 
 use std::path::PathBuf;
@@ -83,7 +83,7 @@ impl WsBackend {
 
 impl Backend for WsBackend {
     fn call(&self, method: &str, params: Value) -> Result<Value, BackendError> {
-        let disc = maa_ipc::DiscoveryFile::read(&self.discovery).map_err(|_| {
+        let disc = crate::DiscoveryFile::read(&self.discovery).map_err(|_| {
             BackendError::transport("daemon discovery file not readable (is maad running?)")
         })?;
         if !disc.ws_url.starts_with("ws://127.0.0.1:") {

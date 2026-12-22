@@ -1,6 +1,6 @@
 # maa-mcp：MCP 网关（可选组件）
 
-`maa-mcp` 是一个**可选的薄网关**，把 `maad` 的本地 JSON-RPC 包装成 MCP（Model Context Protocol）工具，供 AI 客户端使用。它**不包含任何业务逻辑**：每个工具都对应一个现有的 daemon 方法，租约、epoch、写密钥、AI allowlist、command_id 幂等和 kill switch 全部由 daemon 执行。
+`maa-mcp` 是一个**可选的薄网关**，把 `maad` 的本地 JSON-RPC 包装成 MCP（Model Context Protocol）工具，供 AI 客户端使用。除三个只读的 `maa_agent_*` 工具外，每个工具都对应一个现有的 daemon 方法；租约、epoch、写密钥、AI allowlist、command_id 幂等和 kill switch 全部由 daemon 执行。
 
 > 非官方社区重写（AGPL-3.0），不是官方 MAA。
 
@@ -8,7 +8,7 @@
 
 | 模式 | 网关参数 | daemon 参数 | 暴露的工具 |
 | --- | --- | --- | --- |
-| **只读（默认）** | 无 | 无 | `maa_status` `maa_resource_info` `maa_policy_status` `maa_automation_status` `maa_diagnosis_export` `maa_task_catalog` `maa_trace_runs` `maa_trace_query` `maa_log_query` `maa_frame_get` `maa_observe_screenshot` `maa_kill_switch` |
+| **只读（默认）** | 无 | 无 | `maa_status` `maa_resource_info` `maa_policy_status` `maa_automation_status` `maa_diagnosis_export` `maa_task_catalog` `maa_trace_runs` `maa_trace_query` `maa_log_query` `maa_frame_get` `maa_observe_screenshot` `maa_agent_state` `maa_agent_plan` `maa_agent_diagnose` `maa_kill_switch` |
 | 受控写 | `--allow-write` | 设置 `MAA_RS_AI_WRITE_KEY` | 只读工具，加上 `maa_task_append/start/pause/resume/stop` `maa_screenshot` `maa_release_control` |
 | **直写** | `--allow-write --direct-write` | `--direct-input`，加上 AI 写密钥 | 受控写工具，加上 `maa_tap` `maa_swipe` |
 | 附加：配置修改 | `--allow-config-patch` | `--ai-allow-config-patch` | 加上 `maa_config_patch` |
@@ -71,12 +71,29 @@ MCP 客户端配置示例（stdio）：
 
 `maa://status`、`maa://trace/latest`（最近 50 条 trace + 诊断）、`maa://trace/runs`、`maa://catalog`、`maa://resource`。
 
-## 5. 传输
+## 5. 只读 Agent 工具
+
+> 状态：**骨架，待 Win11 编译和真机只读验证**。
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `maa_agent_state` | 无 | `AccountState`：每个事实带值、状态、置信度和来源 |
+| `maa_agent_plan` | `goal`（GoalSpec 对象，schema 用 `maa-agent schema` 输出） | `plan_hash`、`steps`、`budget`、`verdict`、`approval_drafts`（供人执行的 `maa policy grant` 文本） |
+| `maa_agent_diagnose` | `run_id` 或 `trace_file`，二选一 | 诊断摘要，见 [`trace-diagnosis.md`](trace-diagnosis.md) |
+
+- **只能读**：这三个工具只能调用 `trace.runs` 和 `trace.query`，其他方法在网关内直接拒绝（`agent_tools_read_only`）。即使网关以 `--allow-write` 启动也一样。
+- **没有执行工具**：不提供 `run`，也不能签发授权。计划由人审查后，用 `maa-agent run --approve <plan_hash>` 执行。
+- **读文件默认关闭**：`trace_file` 需要启动时指定 `--trace-dir <目录>`。只接受该目录下的 `.json` / `.jsonl` 相对路径，拒绝 `..`、绝对路径、指向目录外的符号链接和超过 16 MiB 的文件。
+- **不写文件**：MCP 侧不能生成回归样例，需要时用 `maa-agent diagnose --sample-out`。
+- **输出上限 48 KiB**：超出时缩短列表和长文本，并标记 `truncated: true`。
+- 自然语言到 GoalSpec 的转换由客户端的模型完成，网关不做。
+
+## 6. 传输
 
 - **stdio**：已实现，这是推荐方式。
 - **loopback HTTP/SSE**：本轮**未实现**，见 ADR-003 §3。要做的话，最小要求是：只绑定 `127.0.0.1`、bearer 鉴权、每连接限流、拒绝跨源 `Origin`。
 
-## 6. 手工握手示例
+## 7. 手工握手示例
 
 `testdata/mcp/handshake.jsonl` 每行一个请求：
 

@@ -43,6 +43,9 @@ struct Args {
     /// While this file exists, every write tool is refused (default: <runtime dir>/maa-mcp.kill).
     #[arg(long)]
     kill_file: Option<PathBuf>,
+    /// Let maa_agent_diagnose read .json/.jsonl traces below this directory (default: off).
+    #[arg(long)]
+    trace_dir: Option<PathBuf>,
 }
 
 fn main() {
@@ -62,6 +65,7 @@ fn main() {
                 .clone()
                 .unwrap_or_else(|| runtime.join("maa-mcp.kill")),
         ),
+        trace_dir: args.trace_dir.clone(),
     };
     let ai_key = match &args.ai_key_file {
         Some(p) => match std::fs::read_to_string(p) {

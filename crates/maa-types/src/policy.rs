@@ -338,6 +338,7 @@ pub const CAPABILITIES: &[&str] = &[
     "mall:buy_credit",
     "infrast:inspect",
     "sanity:inspect",
+    "award:inspect",
     "task:start",
     "task:pause",
     "task:resume",

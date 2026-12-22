@@ -45,7 +45,7 @@
 | [`protocol.md`](protocol.md) | `maad` JSON-RPC 2.0 协议：方法表、发现文件、bearer token、错误码、订阅补发、退出码与降级语义 | 已实现部分与代码一致；未实现项在文内显式标注 |
 | [`schemas.md`](schemas.md) | **15 个** JSON Schema（draft-07）的生成与校验、强类型映射、诊断 JSONPath 约定、`NodeTrace` 字段与 `reason_code` 语义；含资源快照规模（91 文件 / 4076 节点 / 2918 模板） | schema 由代码生成，`xtask schemas --check` 保证同步 |
 | [`ai-quickstart.md`](ai-quickstart.md) | AI 客户端如何只靠 RPC / CLI 理解与操控 daemon（含 AI 写权限与 allowlist 说明） | 面向外部 AI 的最小上手路径 |
-| [`mcp.md`](mcp.md) | `maa-mcp` 薄网关：共 **22 个工具**，默认只读暴露 **12 个**；受控写（`--allow-write` + `MAA_RS_AI_WRITE_KEY`）/ 直写（`--direct-write` + `--direct-input`）两把钥匙、kill switch、审计与参数卫生、stdio 已实现 / HTTP·SSE 未实现 | 三档模式的权限闸门已真机验证；直写「实际点击下发」只覆盖 P0-SEC 的 CoopGrant 安全空白区用例 |
+| [`mcp.md`](mcp.md) | `maa-mcp` 薄网关：共 **25 个工具**，默认只读暴露 **15 个**；受控写（`--allow-write` + `MAA_RS_AI_WRITE_KEY`）/ 直写（`--direct-write` + `--direct-input`）两把钥匙、kill switch、审计与参数卫生、stdio 已实现 / HTTP·SSE 未实现 | 三档模式的权限闸门已真机验证；直写「实际点击下发」只覆盖 P0-SEC 的 CoopGrant 安全空白区用例 |
 
 ## 5. 验收证据（`acceptance/`）
 
@@ -66,6 +66,7 @@
 | [`acceptance/m1-b-suite-a.md`](acceptance/m1-b-suite-a.md) | Suite A：识别链路 + 预启动不重启 daemon + GUI 不关 | PASS |
 | [`acceptance/m1-b-suite-b.md`](acceptance/m1-b-suite-b.md) | Suite B：关闭 GUI 不中断任务、进程与降级 | PASS |
 | [`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md) | M2 日常任务覆盖扫描 + `Award` 最小垂直切片 | 扫描完成；切片 Win11 真机 PASS（CLI 43 trace + GUI） |
+| [`acceptance/m2-award-inspect-slice.md`](acceptance/m2-award-inspect-slice.md) | `AwardInspect` 只读任务奖励切片 | 骨架；待 Win11 编译和真机只读验证 |
 | [`acceptance/m2-matrix.md`](acceptance/m2-matrix.md) | 任务静态语义矩阵（Verified / Implemented / Mapped / Unsupported）与测试对齐 | 通用 `Fight` / `Recruit` / `Mall` / `Infrast` Unsupported；`Mission`→`Award`；B1–B6 切片与 Fight hardening 同步记录 |
 | [`acceptance/m2-mail-coverage.md`](acceptance/m2-mail-coverage.md) | Mail B0 覆盖扫描与最小计划（归档） | 历史扫描归档；当前实现与真机结论见 `m2-mail-slice.md` |
 | [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) | Mail B1 最小切片（`MailInspect` / `MailClaim`） | 离线/回放 PASS；无红点大厅早退真机 PASS；带红点 Ask / 单次领取待补验（2026-12-22 复核仍无红点） |
@@ -91,6 +92,7 @@
 | [`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) | 统一 Policy / Capability Kernel（`deny/ask/auto_allow/auto_deny`、带 scope + budget + conditions + audit 的自动授权与撤销、`Admission::admit` 顺序）、`trace.query.failure` 失败诊断摘要 + 脱敏诊断包 `diagnosis.export`、默认全部关闭的 P1 ADB 自愈 / 通知 / 定时 | 采纳；离线验证通过（policy 8 / failure 2 / automation 2 / policy_diag 5 等）；P0-SEC 写一致性 / CoopGrant / 审计已在 Win11 真机验证（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)）；P1 自动化定时真机未验证 |
 | [`adr/ADR-006-runtime-surface.md`](adr/ADR-006-runtime-surface.md) | Runtime Surface 抽象（阶段 0 审计 + 阶段 1 实现）：`RuntimeProvider` / `SurfaceSession` / `FrameSource` / `InputSink` / `Supervisor` / `SurfaceLifecycle`；ADB / MuMu 内部迁入，默认 provider 仍为 `adb`，`core.connect` 仅新增可选 `provider` 与只读 `surface` 字段 | 采纳（阶段 1）；PC Window Surface 仅在 `feature/pc-surface-poc` PoC，未合入 `main`；VideoSurface 仅预留；多分辨率归一化未做 |
 | [`adr/ADR-007-agent-layer.md`](adr/ADR-007-agent-layer.md) | 目标驱动 Agent 层（`GoalSpec` → `AccountState` → 确定性 `plan` / `validate` → 审批门槛 → `execute` / `verify`）；`SanityInspect` 只读切片、`maa-agent diagnose`、消耗类 grant 绑定 / lease / epoch / kill switch 语义不变 | 采纳（MVP）；离线/CI 与 Win11 1-7 详情页只读 PASS（`run-1797909510422-01`，`117/201`，零点击；`state`/`plan` 验证）；真机未执行 `run` / `FightStart`、未验证 grant 实际审批执行、未做大厅理智读取 |
+| [`adr/ADR-008-ai-consuming-grant.md`](adr/ADR-008-ai-consuming-grant.md) | AI 执行消耗类动作的授权流程：三种方案对比、不可放松的条件、接口草案与测试计划 | **草案，未实现**；建议默认维持“人类执行、Agent 只规划” |
 
 ## 7. 合规、发布与风险
 

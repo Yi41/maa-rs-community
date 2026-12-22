@@ -11,7 +11,7 @@
     {"type": "StartUp", "status": "Verified", "append_params": {"start_game_enabled": false},
      "evidence": "docs/acceptance/m1-b-report.md (Win11 MuMu, 122 traces)", "blockers": ["start_game_enabled=true (cold start) unsupported", "account switch unsupported"]},
     {"type": "Award", "status": "Verified", "append_params": {},
-     "evidence": "docs/acceptance/m2-award-slice.md (Win11 CLI 43 traces + GUI)", "offline_matrix": "crates/maa-replay/tests/award_matrix.rs",
+     "evidence": "docs/acceptance/m2-award-slice.md (Win11 CLI 43 traces + GUI; 2026-12-23 ordinary daily/weekly claim run-1797960090998-01 completed, 10 traces, +500 orundum ordinary reward, no event/paid entry)", "offline_matrix": "crates/maa-replay/tests/award_matrix.rs",
      "blockers": ["non-empty params unsupported"]},
     {"type": "AwardInspect", "status": "Verified", "append_params": {},
      "evidence": "docs/acceptance/m2-award-inspect-slice.md (Win11 task-page read-only PASS incl. lobby auto-navigation run-1797957278853-01, 1 nav click, claimable=true, no claim; earlier daily/weekly/lobby/transition/claim-popup fail-closed evidence retained)", "blockers": ["empty params only", "answers for the open tab only; never claims", "exact list-not-loaded frame and real-device Award claim not tested"]},

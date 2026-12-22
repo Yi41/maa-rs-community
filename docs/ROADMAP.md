@@ -52,7 +52,7 @@
 
 ### 1.5 `Mail`（邮件）
 
-- **待补验**：带红点可领普通低价值邮件下的**单次人工授权 `MailClaim`**。已完成真机只读与拒绝路径：无红点大厅早退 PASS；2026-12-22 自然红点下 `MailInspect` `run-1797947678342-02` 只读命中 `mail_present`（5 条 trace、1 次导航点击、`ReceiveMail` 仅观察、零领取点击）；未授权 `MailClaim` `run-1797947729634-03` 在 `ReceiveMail` 被 Ask 拒绝（`policy_approval_required`、2 次导航点击后零领奖点击、`trace.jsonl==trace.query` 9 行）。唯一未读为“制作组通讯#72期奖励发放”（200 合成玉）且 `ReceiveMail` 命中“收取所有邮件”会一次领取全部可领邮件，按“不领活动歧义/高价值项”与“源石/合成玉/加急必须不变”约束未签发 grant，故普通低价值邮件单次授权领取仍待补验。见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)。
+- **待补验**：带红点可领普通低价值邮件下的**单次人工授权 `MailClaim`**。已完成真机只读与拒绝路径：无红点大厅早退 PASS；2026-12-22 自然红点下 `MailInspect` `run-1797947678342-02` 只读命中 `mail_present`（5 条 trace、1 次导航点击、`ReceiveMail` 仅观察、零领取点击）；未授权 `MailClaim` `run-1797947729634-03` 在 `ReceiveMail` 被 Ask 拒绝（`policy_approval_required`、2 次导航点击后零领奖点击、`trace.jsonl==trace.query` 9 行）；2026-12-23 复验 `MailInspect` `run-1797959748183-01`（`completed / mail_present`、5 条 trace、1 次导航点击）与未授权 `MailClaim` `run-1797960028632-01`（`failed / action_failed` 于 `ReceiveMail`、`policy_approval_required`、`grants=0`、零领奖点击）。唯一未读仍为“制作组通讯#72期奖励发放”（200 合成玉）且 `ReceiveMail` 命中“收取所有邮件”会一次领取全部可领邮件，按“不领活动歧义/高价值项”与“源石/合成玉/加急必须不变”约束未签发 grant，故普通低价值邮件单次授权领取仍待补验。见 [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md)。
 - **验收**：出现普通低价值可领邮件时真机补验并回写 `docs/acceptance/m2-mail-slice.md`；记录理智/源石/合成玉/加急/招募许可/信用点前后值，源石/合成玉/加急不变；结束后确认 grant 已消费或显式撤销、无残留。不主动制造邮件、不领活动歧义/高价值项。
 
 ## 2. Runtime Surface 与跨平台

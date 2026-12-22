@@ -1,6 +1,6 @@
 # M2：日常任务覆盖扫描 + Award 最小垂直切片
 
-> 状态：**M2 覆盖扫描完成；Award 垂直切片 Win11 真机 PASS（CLI 完整运行 + GUI 勾选/运行/停止）**。日期 2026-12-19。本报告不包含任何 token / discovery 文件内容。
+> 状态：**M2 覆盖扫描完成；Award 垂直切片 Win11 真机 PASS（CLI 完整运行 + GUI 勾选/运行/停止）**。日期 2026-12-19；2026-12-23 补充普通日常/周常任务奖励单次真机复验（`run-1797960090998-01`）与 AwardInspect 只读确认（`run-1797960051715-01`）。本报告不包含任何 token / discovery 文件内容。
 
 ## 1. 日常任务覆盖扫描（类似 A0）
 
@@ -62,4 +62,12 @@
 
 - Mall / Infrast / Recruit / Fight 的任务参数与配置层尚未实现；当前 `task.append` 对未实现类型显式返回 `unsupported_capability`。
 - Award 仅支持 `{}`；`award` 等扩展参数显式 unsupported。
+
+## 2026-12-23 真机复验：普通日常/周常奖励单次领取（非活动）
+
+环境：Win11 + MuMu 12 `127.0.0.1:16384`，1280×720，隔离 data dir/新 daemon；大厅任务图标有自然徽标 `3`，邮件红点仍在（未处理）。先只读确认，再运行默认 `Award` 一次；未修改代码、未签消耗 grant。
+
+- `AwardInspect`（`run-1797960051715-01`，`c-award-inspect`）：从大厅自动只读导航：`completed / award_inspected`，3 条 trace（`TaskDefault` 1 次导航点击、`WeeklyTask`、`AwardClaimState`），`claimable=true`；截图 `c-after-award-inspect.png` 显示仅“日常任务 / 周常任务”标签有奖励徽标，条目为“累计歼灭任意100名敌人”等普通任务，未出现活动/付费/高价值歧义入口。
+- `Award` 默认领奖（`run-1797960090998-01`，`c-award-claim`，参数 `{}`）：`completed / completed`，10 条 trace（`AwardBegin → ReceiveAward → CloseTaskAward → CloseTaskAwardDouble → WeeklyTask → ReceiveAward → CloseTaskAward → CloseTaskAwardDouble → WeeklyTask → AwardFinished`），`accepted` 点击 7 次；仅操作 `ReceiveAward`/`CloseTaskAward*`/`WeeklyTask`/`AwardFinished`，无活动池/付费/源石/碎石/换队/刷新入口；结束后截图 `c-after-award-claim.png` 显示周常任务页已无可收集横幅，大厅任务徽标消失。
+- 资源前后（大厅截图 `c-lobby2.png` → `c-lobby-after-award.png`）：理智 `201/201 → 201/201`（不变）、源石 `1192 → 1192`（不变）、合成玉 `30990 → 31490`（+500，普通周常任务奖励，非消耗）、LMD `1909890 → 1909890`（不变）；加急许可 `1`、招募许可 `53`、信用点 `119` 未在本操作中消耗（无相关请求/审计）；有效 `grants=0`。
 - `maa-core`/`maa-task`/`maa-ipc` 已改动；如需守门可在下一轮真机门禁复跑 `scripts\windows\verify-m0.ps1` / `verify-m1-a3.ps1`。

@@ -78,6 +78,17 @@ cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15
 
 资源核对（前后均为零领取点击）：大厅 理智 `201/201`、源石 `1192`、合成玉 `30990`、LMD `1909890`；仓库 `depot-after-mail.png` 加急许可 `1`、招聘许可 `53`；信用点沿用最近实测基线 `59`（本次无领取/购买操作）。源石/合成玉/加急均未变化。有效 `grant=0`，任务队列仅 `done`/`failed` 记录。
 
+### 2026-12-23 自然红点复验（仍不领取活动高价值邮件）
+
+环境：Win11 + MuMu 12 `127.0.0.1:16384`，1280×720，国服大厅（信封自然橙红菱形角标）；未制造/删除/修改邮件，未签发任何 `mail:claim` grant。
+
+| 运行 | 结果 |
+| --- | --- |
+| `MailInspect`（`run-1797959748183-01`，`c-mail-inspect`） | 从大厅只读运行：`completed / mail_present`，5 条 trace（`MailBegin`、`MailReturnToHome`、`Mail` 导航点击 1 次 `accepted`、`Mail@LoadingText`、`ReceiveMail` 只观察 `action=null`）；零 `mail:claim` 请求、零领取点击；截图 `c-after-mail-inspect.png` 显示邮箱 `9/100`、未读 `1`，唯一未读仍是“制作组通讯#72期奖励发放”200 合成玉（活动高价值/歧义，且“收取所有邮件”会一次全领）。 |
+| 未授权 `MailClaim`（`run-1797960028632-01`，`c-mail-claim-unauth`） | `failed / action_failed`，`failed_node=ReceiveMail`，5 条 trace；`Mail` 1 次导航点击 `accepted`；领奖 `ClickSelf` 在派发前失败：`dispatch_status=failed`、`error=policy_approval_required: explicit approval required; choose once/this_run/session/time_window/persistent`；策略审计 `mail:claim` 为 `decision=ask / reason_code=policy_approval_required`（`actor_kind=human_cli`、`lease_holder=cli`、`epoch=1`、`grant_id=null`），**零领奖像素点击**；有效 `grants=0`。 |
+
+按“不领活动高价值/歧义项”和“源石/合成玉/加急必须不变”，本次未对制作组通讯邮件签发 grant、未领取。**普通低价值可领邮件单次人工授权领取仍待自然场景补验。**
+
 ### 待有可领邮件时补验
 
 - 带红点可领普通低价值邮件下的**单次人工授权 `MailClaim`**：`run-1797947729634-03` 已验证未授权在 `ReceiveMail` 前被 Ask 拒绝（零领奖点击）；人工显式授权后仅领取一次（授权绑定当前实际 subject，`scope="once"`，结束后确认 grant 已消费或显式撤销，不留残留），且记录理智/源石/合成玉/加急/招募许可/信用点前后值。

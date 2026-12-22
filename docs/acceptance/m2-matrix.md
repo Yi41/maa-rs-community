@@ -5,8 +5,8 @@
 | 任务 | 状态 | 证据 | 阻塞项 |
 | --- | --- | --- | --- |
 | StartUp | **Verified** | `m1-b-report.md`（Win11 MuMu，122 条 trace） | 冷启动（`start_game_enabled=true`）、切换账号 |
-| Award | **Verified** | `m2-award-slice.md`（Win11 CLI 43 条 trace 加 GUI）；离线 Mock 矩阵见下 | 非空参数 |
-| AwardInspect | **Verified** | [`m2-award-inspect-slice.md`](m2-award-inspect-slice.md)（Win11 任务页只读 PASS：日常 `run-1797920875660-03` `claimable=true`/`section=other`、周常 `run-1797920906648-04` `claimable=false`/`section=weekly`、大厅 `run-1797920831951-01`、150ms 过渡帧 `run-1797920973772-06` 与领取弹窗打开 `run-1797929382399-01` 全部失败关闭，未误判 `claimable=true`，均零点击；`state` 投影 confirmed，`plan` 仅一步只读 `AwardInspect`） | 仅空参数；仅已打开的任务页，只回答当前标签；不领取。未验证：列表/按钮未加载完成的精确帧、真机 `Award` 领取 |
+| Award | **Verified** | `m2-award-slice.md`（Win11 CLI 43 条 trace 加 GUI；2026-12-23 普通日常/周常单次复验 `run-1797960090998-01` `completed`、10 条 trace、合成玉 `30990→31490` 普通奖励、无活动/付费入口、`grants=0`）；离线 Mock 矩阵见下 | 非空参数 |
+| AwardInspect | **Verified** | [`m2-award-inspect-slice.md`](m2-award-inspect-slice.md)（Win11 任务页只读 PASS：日常 `run-1797920875660-03` `claimable=true`/`section=other`、周常 `run-1797920906648-04` `claimable=false`/`section=weekly`、大厅 `run-1797920831951-01`、150ms 过渡帧 `run-1797920973772-06` 与领取弹窗打开 `run-1797929382399-01` 全部失败关闭，未误判 `claimable=true`，均零点击；`state` 投影 confirmed，`plan` 仅一步只读 `AwardInspect`；2026-12-23 大厅导航只读 `run-1797960051715-01` `claimable=true`、未领奖） | 仅空参数；仅已打开的任务页，只回答当前标签；不领取。未验证：列表/按钮未加载完成的精确帧 |
 | Mission | **Mapped → Award** | `task.append` 返回 `context.alias_of = "Award"`，不静默改写 | `tasks.json` 中没有 Mission 键 |
 | Fight | Unsupported | 静态扫描 87 节点 / 718 边（可执行 83、继承基 6），0 个未解析；[`m2-fight-coverage.md`](m2-fight-coverage.md) | 选关/换队/理智药/碎石/连续代理；通用闭包未实现 |
 | FightInspect | **Verified** | `m2-fight-slice.md`（1-7 详情页只读真机 PASS）；B6 复验 `run-1797884821282-02` | 仅空参数 `{}` |
@@ -21,8 +21,8 @@
 | MallInspect | **Verified** | `m2-mall-slice.md`（信用商店总览只读真机 PASS） | 仅空参数 `{}` |
 | MallBuyCredit | **Verified** | `m2-mall-slice.md`（普通材料单次信用点购买真机 PASS，信用点 `679→629`） | 仅信用点安全商品；非信用/付费/加急/刷新 fail-closed |
 | Mail | Unsupported | 通用 `Mail` 未实现，拆为 `MailInspect` / `MailClaim` 切片 | 通用闭包未实现 |
-| MailInspect | **Verified** | `m2-mail-slice.md`（无红点大厅早退真机 PASS；自然红点 `run-1797947678342-02` `completed / mail_present`，5 条 trace，仅 `Mail` 导航点击 1 次，`ReceiveMail` 只观察 `action=null`、零领取点击，`trace.jsonl==trace.query`） | 仅空参数；不自选邮件、不领取；等待/加载帧契约有限 |
-| MailClaim | Implemented | `m2-mail-slice.md`（离线 PASS；无红点大厅早退真机 PASS；自然红点未授权 `run-1797947729634-03` 在 `ReceiveMail` 被 Ask 拒绝 `policy_approval_required`、2 次导航点击后零领奖点击、`trace.jsonl==trace.query` 9 行） | 带红点单次人工授权领取待普通低价值邮件补验（唯一未读为 200 合成玉制作组通讯且 `ReceiveMail` 命中“收取所有邮件”，按不领高价值/活动歧义项未授权）；不领高价值/活动歧义项 |
+| MailInspect | **Verified** | `m2-mail-slice.md`（无红点大厅早退真机 PASS；自然红点 `run-1797947678342-02` 与 2026-12-23 复验 `run-1797959748183-01` 均 `completed / mail_present`，5 条 trace，仅 `Mail` 导航点击 1 次，`ReceiveMail` 只观察 `action=null`、零领取点击，`trace.jsonl==trace.query`） | 仅空参数；不自选邮件、不领取；等待/加载帧契约有限 |
+| MailClaim | Implemented | `m2-mail-slice.md`（离线 PASS；无红点大厅早退真机 PASS；自然红点未授权 `run-1797947729634-03` 与 2026-12-23 复验 `run-1797960028632-01` 均在 `ReceiveMail` 被 Ask 拒绝 `policy_approval_required`、零领奖点击、`trace.jsonl==trace.query`；`grants=0`） | 带红点单次人工授权领取待普通低价值邮件补验（唯一未读为 200 合成玉制作组通讯且 `ReceiveMail` 命中“收取所有邮件”，按不领高价值/活动歧义项未授权）；不领高价值/活动歧义项 |
 
 状态定义：**Verified** = 已实现，并有 Win11 真机验收记录；**Implemented** = 已实现，只有离线测试；**Mapped** = 显式别名错误；**Unsupported** = 显式返回 `unsupported_capability`；**Unknown** = 只做了静态扫描。
 

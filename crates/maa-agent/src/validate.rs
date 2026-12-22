@@ -45,6 +45,7 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
     let mut violations = Vec::new();
     let mut warnings = Vec::new();
     let mut by_cap: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut battles = 0usize;
 
     for s in &plan.steps {
         let Some(c) = spec(&s.task_type) else {
@@ -62,6 +63,41 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                 message: reason.clone(),
             });
             continue;
+        }
+        // What a step declares it spends must be what the catalog says, so a plan cannot
+        // understate its cost (1-7 is exactly 6 sanity).
+        let declared = s.spends.iter().map(|(k, v)| (k.as_str(), *v));
+        let catalogued: BTreeMap<&str, u32> =
+            c.spends.iter().map(|x| (x.resource, x.amount)).collect();
+        if declared.collect::<BTreeMap<_, _>>() != catalogued {
+            violations.push(Issue {
+                step: Some(s.id.clone()),
+                code: "spend_mismatch",
+                message: format!("{} must declare exactly {catalogued:?}", s.task_type),
+            });
+        }
+        if s.spends.contains_key("sanity") {
+            battles += 1;
+            // Checked here as well as at run time: an unblocked battle without a usable reading
+            // is an invalid plan, not something to discover halfway through.
+            if state.int("sanity.current").is_none() {
+                violations.push(Issue {
+                    step: Some(s.id.clone()),
+                    code: "unknown_state",
+                    message: "sanity.current is unknown or stale; the step must stay blocked"
+                        .into(),
+                });
+            }
+        }
+        if c.consuming {
+            warnings.push(Issue {
+                step: Some(s.id.clone()),
+                code: "consuming_grant_lease_binding",
+                message: format!(
+                    "`{}` grants bind the human lease holder and epoch that issued them; this agent runs under its own `ai` lease, so the daemon refuses the step and the run pauses there",
+                    s.capability
+                ),
+            });
         }
         for r in s.spends.keys() {
             if forbidden.iter().any(|f| f == r) {
@@ -91,6 +127,16 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                 .or_default()
                 .push(s.id.clone());
         }
+    }
+
+    if battles > 1 {
+        violations.push(Issue {
+            step: None,
+            code: "auto_continue_forbidden",
+            message: format!(
+                "{battles} battles in one plan; at most one may be approved at a time"
+            ),
+        });
     }
 
     let floor = i64::from(goal.constraints.sanity_floor);

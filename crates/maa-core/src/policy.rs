@@ -1206,6 +1206,7 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
         "recruit:inspect" => 64,
         "mall:inspect" => 64,
         "infrast:inspect" => 64,
+        "sanity:inspect" => 64,
         "device:connect" => 1_000,
         "task:start" => 256,
         "task:pause" | "task:resume" | "task:stop" => 10_000,
@@ -1218,7 +1219,8 @@ fn builtin_key_and_limit(request: &PolicyRequest, now: DateTime<Utc>) -> (String
             || request.capability == "fight:inspect"
             || request.capability == "recruit:inspect"
             || request.capability == "mall:inspect"
-            || request.capability == "infrast:inspect")
+            || request.capability == "infrast:inspect"
+            || request.capability == "sanity:inspect")
             && request.source == "task_engine")
     {
         request.run_id.as_deref().unwrap_or("queue")
@@ -1852,6 +1854,49 @@ mod tests {
             "safe lmd context should still be grantable: {}",
             ok.reason_code
         );
+    }
+
+    #[test]
+    fn sanity_inspect_is_auto_allowed_but_sanity_redlines_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        assert_eq!(
+            p.status(1).capabilities.get("sanity:inspect"),
+            Some(&PolicyMode::AutoAllow)
+        );
+        assert!(!is_consuming_capability("sanity:inspect"));
+        let base = PolicyRequest {
+            capability: "sanity:inspect".into(),
+            actor: "core".into(),
+            source: "task_engine".into(),
+            run_id: Some("run-sanity-inspect".into()),
+            task_type: Some("SanityInspect".into()),
+            ..PolicyRequest::default()
+        };
+        let (d, ticket) = p.reserve(&base, None).unwrap();
+        assert!(d.allowed, "{}", d.reason_code);
+        let (used, remaining) = p.commit_detailed(ticket.unwrap()).unwrap();
+        assert_eq!((used, remaining.count), (1, Some(63)));
+        // The exemption is for the exact task name; it unlocks neither look-alikes nor spending.
+        for (task, kind) in [
+            ("SanityInspect", Some("sanity")),
+            ("SanityInspectAndUse", None),
+            ("UseSanityPotion", None),
+        ] {
+            let d = p.authorize(&PolicyRequest {
+                task_type: Some(task.into()),
+                resource_kind: kind.map(str::to_string),
+                ..base.clone()
+            });
+            assert!(!d.allowed, "{task} {kind:?}");
+            assert_eq!(d.reason_code, "ERR_POLICY_DENY_HARD_REDLINE");
+        }
+        // A SanityInspect run can never tap: `input:tap` stays Ask for it.
+        let tap = p.authorize(&PolicyRequest {
+            capability: "input:tap".into(),
+            ..base
+        });
+        assert!(!tap.allowed);
     }
 
     #[test]

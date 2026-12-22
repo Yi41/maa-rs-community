@@ -11,11 +11,13 @@
 //! - [`validate`]: hard checks (prohibitions, budgets, unknown state, approvals).
 //! - [`execute`]: runs an *approved* plan hash through the daemon as `owner=ai`; consuming steps
 //!   need human `policy.grant` drafts the agent prints but can never execute itself.
+//! - [`diagnose`]: read-only summary of one recorded run; separate from the loop above.
 //! - [`verify`]: compares state before/after; "dispatched" is never reported as "achieved".
 //!
 //! No core logic lives here: device control, leases, policy and the kill switch stay in `maad`.
 
 pub mod catalog;
+pub mod diagnose;
 pub mod execute;
 pub mod goal;
 pub mod plan;

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::catalog::spec;
 use crate::plan::Step;
-use crate::state::AccountState;
+use crate::state::{parse_ts, AccountState, Fact};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +44,33 @@ fn fact_for(resource: &str) -> Option<&'static str> {
     }
 }
 
+/// Natural sanity regeneration: one point every six minutes.
+const SANITY_REGEN_MINUTES: i64 = 6;
+
+/// Whether `before → after` shows that `amount` was spent.
+///
+/// Sanity regenerates between the two readings (a recorded 1-7 run went 84 → 79 for a cost of
+/// 6), so a smaller drop is accepted up to what the elapsed time explains. When that allowance
+/// reaches the cost itself, the readings no longer prove anything and the spend stays unverified.
+fn drop_matches(resource: &str, before: &Fact, after: &Fact, amount: i64) -> bool {
+    let (Some(b), Some(a)) = (before.value.as_i64(), after.value.as_i64()) else {
+        return false;
+    };
+    let dropped = b - a;
+    if resource != "sanity" {
+        return dropped == amount;
+    }
+    let at = |f: &Fact| f.source.as_ref().and_then(|s| parse_ts(&s.observed_at));
+    let (Some(t0), Some(t1)) = (at(before), at(after)) else {
+        return false;
+    };
+    if t1 <= t0 {
+        return false;
+    }
+    let regen = (t1 - t0).num_minutes() / SANITY_REGEN_MINUTES + 1;
+    regen < amount && (amount - regen..=amount).contains(&dropped)
+}
+
 pub fn verify(
     step: &Step,
     run_summary: &Value,
@@ -68,10 +95,7 @@ pub fn verify(
             _ => false,
         };
         let (bv, av) = (before.int(f), after.int(f));
-        if !(newer
-            && bv.is_some()
-            && av.is_some()
-            && bv.unwrap_or(0) - av.unwrap_or(0) == i64::from(*amount))
+        if !(newer && bv.is_some() && av.is_some() && drop_matches(res, &b, &a, i64::from(*amount)))
         {
             verified = false;
         }

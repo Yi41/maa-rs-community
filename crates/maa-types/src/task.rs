@@ -88,6 +88,13 @@ pub const TASK_POLICY_METADATA: &[TaskPolicyMetadata] = &[
         consuming: false,
         irreversible: false,
     },
+    // Read-only, zero-click: reads the sanity counter on an already-open 1-7 detail page.
+    TaskPolicyMetadata {
+        task_type: "SanityInspect",
+        capability: "sanity:inspect",
+        consuming: false,
+        irreversible: false,
+    },
 ];
 
 pub fn task_policy_metadata(task_type: &str) -> Option<&'static TaskPolicyMetadata> {

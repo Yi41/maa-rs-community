@@ -1,6 +1,6 @@
 {
   "schema": "maa-rs/agent-goal/1",
-  "note": "刷 1-7，最多 3 次，理智不低于 20（理智未知时会被阻塞，见 ADR-007 P0）",
+  "note": "刷 1-7，理智不低于 20。每份计划最多一局；理智未知或过期时会被阻塞，先在 1-7 详情页运行 SanityInspect",
   "objectives": [
     { "kind": "spend_sanity", "max_runs": 3 }
   ],

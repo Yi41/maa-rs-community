@@ -1,0 +1,202 @@
+{
+  "schema_version": 1,
+  "query": {
+    "run_id": "run-1797000000001-01",
+    "limit": 2000,
+    "matched_total": 2,
+    "returned": 2,
+    "has_more": false
+  },
+  "run_summary": {
+    "run_id": "run-1797000000001-01",
+    "task_id": 1,
+    "task_type": "FightStart",
+    "chain": "FightStart",
+    "status": "failed",
+    "started_at": "2026-12-22T10:00:00.000Z",
+    "finished_at": "2026-12-22T10:01:00.000Z",
+    "steps": 2,
+    "trace_count": 2,
+    "error": {
+      "maa_code": "InvalidState",
+      "category": "control",
+      "message": "blocked_node: sanity_unreadable: stage sanity cost OCR missing",
+      "retriable": false,
+      "context": null
+    },
+    "reason": "blocked_node",
+    "failed_node": "FightSanityGuard",
+    "failed_attempt": 1,
+    "failed_reason_code": "blocked_node",
+    "last_action": null,
+    "last_trace_seq": 42,
+    "trace_file": "C:\\Users\\someone\\state\\runs\\run-1797000000001-01\\trace.jsonl",
+    "summary_file": "C:\\Users\\someone\\state\\runs\\run-1797000000001-01\\run.json"
+  },
+  "traces": [
+    {
+      "seq": 41,
+      "ts": "2026-12-22T10:00:41.000Z",
+      "run_id": "run-1797000000001-01",
+      "task_id": 1,
+      "task_type": "FightStart",
+      "chain": "FightStart",
+      "node": "FightStageTitle",
+      "attempt": 1,
+      "frame_id": "g1",
+      "stages": {
+        "revision": 2,
+        "pre_frame_id": "g1",
+        "post_frame_id": null,
+        "dispatch_status": "not_sent",
+        "verification": "not_applicable",
+        "verifies_seq": null,
+        "follows_dispatch": null,
+        "decision_ms": 1.0,
+        "dispatch_ms": 0.0,
+        "failure_reason": null
+      },
+      "observation": {
+        "algorithm": "OcrDetect",
+        "roi": {
+          "x": 890,
+          "y": 65,
+          "w": 110,
+          "h": 45
+        },
+        "params": {},
+        "result": {
+          "matched": true,
+          "score": 0.99,
+          "threshold": null,
+          "rect": null,
+          "ocr": {
+            "text": "1-7",
+            "confidence": 0.99,
+            "regions": []
+          },
+          "alternatives": [],
+          "error": null
+        },
+        "elapsed_ms": 1.0
+      },
+      "decision": {
+        "outcome": "matched",
+        "reason_code": "matched",
+        "reason": "ok",
+        "next": "FightSanityGuard",
+        "candidates": [
+          {
+            "index": 0,
+            "target": "FightStageTitle",
+            "matched": true,
+            "score": 0.99,
+            "reason": null
+          }
+        ]
+      },
+      "action": null
+    },
+    {
+      "seq": 42,
+      "ts": "2026-12-22T10:00:42.000Z",
+      "run_id": "run-1797000000001-01",
+      "task_id": 1,
+      "task_type": "FightStart",
+      "chain": "FightStart",
+      "node": "FightSanityGuard",
+      "attempt": 1,
+      "frame_id": "g1",
+      "stages": {
+        "revision": 2,
+        "pre_frame_id": "g1",
+        "post_frame_id": null,
+        "dispatch_status": "not_sent",
+        "verification": "not_applicable",
+        "verifies_seq": null,
+        "follows_dispatch": null,
+        "decision_ms": 1.0,
+        "dispatch_ms": 0.0,
+        "failure_reason": "blocked_node: sanity_unreadable: stage sanity cost OCR missing"
+      },
+      "observation": {
+        "algorithm": "OcrDetect",
+        "roi": {
+          "x": 1080,
+          "y": 15,
+          "w": 190,
+          "h": 55
+        },
+        "params": {
+          "currentSanity": 55,
+          "maxSanity": 135
+        },
+        "result": {
+          "matched": false,
+          "score": 0.97,
+          "threshold": null,
+          "rect": null,
+          "ocr": {
+            "text": "55/135",
+            "confidence": 0.97,
+            "regions": [
+              {
+                "text": "55/135",
+                "score": 0.97,
+                "rect": {
+                  "x": 1100,
+                  "y": 20,
+                  "w": 80,
+                  "h": 30
+                }
+              }
+            ]
+          },
+          "alternatives": [],
+          "error": null
+        },
+        "elapsed_ms": 1.0
+      },
+      "decision": {
+        "outcome": "error",
+        "reason_code": "blocked_node",
+        "reason": "blocked_node: sanity_unreadable: stage sanity cost OCR missing",
+        "next": null,
+        "candidates": [
+          {
+            "index": 0,
+            "target": "FightSanityGuard",
+            "matched": false,
+            "score": 0.97,
+            "reason": "blocked_node"
+          }
+        ]
+      },
+      "action": null
+    }
+  ],
+  "diagnostic": null,
+  "failure": {
+    "category": "popup_or_unknown_surface",
+    "summary": "弹窗或未知界面使后继闭包无法确认",
+    "last_successful_node": "FightStageTitle",
+    "first_failed_node": "FightSanityGuard",
+    "evidence": "see trace",
+    "roi": {
+      "x": 1080,
+      "y": 15,
+      "w": 190,
+      "h": 55
+    },
+    "score": 0.97,
+    "ocr_text": "55/135",
+    "candidates": [],
+    "dispatch_status": null,
+    "verification": null,
+    "action_outcome": "not_sent/not_applicable",
+    "device_state": null,
+    "control_state": null,
+    "policy_state": null,
+    "suggested_action": "人工处理公告/更新/登录界面；本程序不会自动更新、重启或切号"
+  }
+}

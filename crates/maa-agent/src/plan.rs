@@ -250,41 +250,44 @@ pub fn plan(goal: &GoalSpec, state: &AccountState) -> Plan {
                 }
             }
             Objective::SpendSanity { max_runs } => {
+                // One battle per approved plan: another one needs a fresh sanity reading, a new
+                // plan hash and a new human decision. It never continues on its own.
                 let cost = spec("FightStart").map_or(6, |s| s.spends[0].amount) as i64;
                 let fit = match state.int("sanity.current") {
                     Some(cur) => {
-                        let fit = ((cur - floor) / cost).clamp(0, i64::from(max_runs));
+                        let fit = ((cur - floor) / cost).clamp(0, i64::from(max_runs.min(1)));
                         if fit < i64::from(max_runs) {
                             b.notes.push(format!(
-                                "sanity: {cur} known, floor {floor}, cost {cost}/run ⇒ only {fit} of {max_runs} runs fit"
+                                "sanity: {cur} known, floor {floor}, cost {cost}/run ⇒ only {fit} of {max_runs} runs planned (at most one battle per plan; re-inspect, re-plan and re-approve for the next)"
                             ));
                         }
                         Some(fit)
                     }
                     None => None,
                 };
-                let mut prev = lobby.clone();
-                let runs = fit.unwrap_or(i64::from(max_runs.min(1)));
-                for i in 0..runs {
+                if fit.unwrap_or(i64::from(max_runs.min(1))) > 0 {
                     let id = b.push(
                         "FightStart",
-                        vec![prev.clone()],
+                        vec![lobby.clone()],
                         vec![Condition::AtLeast {
                             fact: "sanity.current".into(),
                             value: floor + cost,
                         }],
-                        format!(
-                            "stage 1-7 run {} (cost {cost}), never below floor {floor}",
-                            i + 1
-                        ),
+                        format!("one 1-7 battle (cost {cost}), never below floor {floor}"),
                     );
                     if fit.is_none() {
                         b.block(
                             &id,
-                            "sanity.current unknown or stale: no read-only sanity inspection exists yet, so the floor cannot be guaranteed before the first battle (ADR-007 P0)".into(),
+                            "sanity.current unknown or stale: open the 1-7 detail page, run SanityInspect, then plan again; the floor cannot be guaranteed without a fresh reading (ADR-007 P0-1)".into(),
+                        );
+                    } else {
+                        b.push(
+                            "SanityInspect",
+                            vec![id],
+                            vec![],
+                            "read sanity again on the detail page the battle returns to, so the spend can be verified".into(),
                         );
                     }
-                    prev = id;
                 }
             }
         }

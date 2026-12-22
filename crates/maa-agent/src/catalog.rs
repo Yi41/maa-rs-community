@@ -137,7 +137,7 @@ pub const CATALOG: &[TaskSpec] = &[
         }],
         requires_facts: &["sanity.current"],
         // `FightSanityGuard.currentSanity` is a pre-battle read, not a post-battle sanity
-        // observation. Only a future read-only `SanityInspect` may produce `sanity.current`.
+        // observation. Only the read-only `SanityInspect` may produce `sanity.current`.
         produces_facts: &[],
         max_actions: 40,
         max_seconds: 600,
@@ -225,8 +225,28 @@ pub const CATALOG: &[TaskSpec] = &[
         max_seconds: 120,
         scope_note: "base overview room detection; no shifts",
     },
+    TaskSpec {
+        task_type: "SanityInspect",
+        capability: "sanity:inspect",
+        risk: Risk::ReadOnly,
+        consuming: false,
+        irreversible: false,
+        default_ask: false,
+        success_reasons: &["sanity_inspected"],
+        spends: &[],
+        requires_facts: &[],
+        produces_facts: &["sanity.current", "sanity.max"],
+        max_actions: 0,
+        max_seconds: 60,
+        scope_note: "zero clicks; reads sanity on an already-open 1-7 detail page, fails anywhere else (lobby included)",
+    },
 ];
 
 pub fn spec(task_type: &str) -> Option<&'static TaskSpec> {
     CATALOG.iter().find(|t| t.task_type == task_type)
+}
+
+/// Whether a run of this task may lower the account's sanity.
+pub fn spends_sanity(task_type: &str) -> bool {
+    spec(task_type).is_some_and(|t| t.spends.iter().any(|s| s.resource == "sanity"))
 }

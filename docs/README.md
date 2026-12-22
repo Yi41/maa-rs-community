@@ -71,6 +71,7 @@
 | [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) | Mail B1 最小切片（`MailInspect` / `MailClaim`） | 离线/回放 PASS；无红点大厅早退真机 PASS；带红点 Ask / 单次领取待补验（2026-12-22 复核仍无红点） |
 | [`acceptance/m2-fight-slice.md`](acceptance/m2-fight-slice.md) | Fight B2/B6 + Hardening 最小切片（`FightInspect` / `FightStart`） | 离线/回放/门禁 PASS；1-7 真机 PASS（B2 人工停在详情页；B6 自动安全导航；Hardening `run-1797895561201-01` 返回阶段正向结算确认与严格守卫复验） |
 | [`acceptance/m2-fight-coverage.md`](acceptance/m2-fight-coverage.md) | Fight 覆盖扫描 + B6 固定 1-7 最小自治切片 + Hardening 合并审计 | 扫描 87 节点 / 718 边 / 0 未解析；离线/回放/门禁 PASS；Hardening 真机 `run-1797895561201-01` PASS（14 trace、6 点击、理智 `84→79`（-6 +1 自然回复）、资源核对、grant 已撤销）；含五处旁路核实与 TODO |
+| [`acceptance/m2-sanity-slice.md`](acceptance/m2-sanity-slice.md) | `SanityInspect` 只读理智切片 | 源码与离线测试骨架；待 Win11 编译与真机验证 |
 | [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md) | Recruit B3 单槽位最小切片（`RecruitInspect` / `RecruitStart`） | 离线/回放 PASS；真机 PASS（许可 `47→46`） |
 | [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md) | Mall B4 信用商店最小切片（`MallInspect` / `MallBuyCredit`） | 离线/回放 PASS；真机 PASS（信用点 `679→629`） |
 | [`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md) | Infrast B5 概览只读切片（`InfrastInspect`） | 离线/回放 + 真机只读 PASS；`InfrastShift` / 通用 `Infrast` 未实现 |

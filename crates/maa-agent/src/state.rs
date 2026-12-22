@@ -5,6 +5,10 @@
 //! the recogniser was. Nothing is inferred: a fact that was never observed is `Unknown`, one
 //! older than the freshness window is `Stale`, and the same value seen by two separate runs
 //! inside the window is `Confirmed`.
+//!
+//! Sanity has two extra rules. Only a successful `SanityInspect` reading counts, and a reading
+//! taken before the latest `FightStart` is `Stale` however recent it is: that run may have spent
+//! sanity, so the old number no longer describes the account.
 
 use std::collections::BTreeMap;
 
@@ -89,16 +93,10 @@ pub const KNOWN_FACTS: &[&str] = &[
     "fight.ready",
 ];
 
-fn param_map(task_type: &str, key: &str) -> Option<&'static str> {
-    // `FightStart`'s `FightSanityGuard` only reads sanity *before* spending it. Never project
-    // that value as `sanity.current`: only a future read-only `SanityInspect` run may produce
-    // current/max sanity facts. Everything else stays Unknown until such a slice exists.
-    if matches!(key, "currentSanity" | "maxSanity") && task_type != "SanityInspect" {
-        return None;
-    }
+fn param_map(key: &str) -> Option<&'static str> {
+    // Sanity is deliberately absent: `FightStart`'s `FightSanityGuard` publishes the same keys,
+    // but reads them *before* spending. See `sanity_reading` for the only accepted source.
     Some(match key {
-        "currentSanity" => "sanity.current",
-        "maxSanity" => "sanity.max",
         "creditBalance" => "credit.balance",
         "purchasable" => "mall.purchasable",
         "tags" => "recruit.tags",
@@ -106,6 +104,49 @@ fn param_map(task_type: &str, key: &str) -> Option<&'static str> {
         "roomsDetected" => "infrast.rooms",
         _ => return None,
     })
+}
+
+/// Node of `SanityInspect` that publishes the reading (`maa-task`'s `SANITY_NODE`).
+const SANITY_NODE: &str = "SanityOcr";
+/// Same floor as the engine's OCR guard; a weaker reading is not a fact.
+const SANITY_MIN_CONFIDENCE: f64 = 0.80;
+
+/// `(current, max)` from one trace row of a successful `SanityInspect` run, or nothing.
+fn sanity_reading(task_type: &str, reason: &str, t: &NodeTrace) -> Option<(u64, u64)> {
+    let trusted = task_type == "SanityInspect"
+        && reason == "sanity_inspected"
+        && t.node == SANITY_NODE
+        && t.decision.outcome == "matched"
+        && confidence(t).is_some_and(|c| c.is_finite() && c >= SANITY_MIN_CONFIDENCE);
+    if !trusted {
+        return None;
+    }
+    let current = t.observation.params.get("currentSanity")?.as_u64()?;
+    let max = t.observation.params.get("maxSanity")?.as_u64()?;
+    (max > 0).then_some((current, max))
+}
+
+pub(crate) fn parse_ts(ts: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+/// When sanity may last have been spent: the end of the newest `FightStart`, whatever its
+/// outcome (a failed run can still have started a battle). An undatable run counts as `now`.
+fn sanity_spent_at(runs: &[RunTraces], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    runs.iter()
+        .filter(|r| {
+            r.summary["task_type"]
+                .as_str()
+                .is_some_and(crate::catalog::spends_sanity)
+        })
+        .map(|r| {
+            let rows = r.traces.iter().filter_map(|t| parse_ts(&t.ts)).max();
+            let finished = r.summary["finished_at"].as_str().and_then(parse_ts);
+            rows.max(finished).unwrap_or(now)
+        })
+        .max()
 }
 
 /// Projected observation: fact key, value, confidence, provenance, timestamp.
@@ -148,6 +189,7 @@ impl AccountState {
     /// Project runs (any order) into facts. Newest observation wins; failed runs are ignored.
     pub fn project(runs: &[RunTraces], now: DateTime<Utc>, max_age_minutes: i64) -> Self {
         let mut obs: Vec<ProjectedObservation> = Vec::new();
+        let spent_at = sanity_spent_at(runs, now);
         for run in runs {
             if run.summary["status"] != "completed" {
                 continue;
@@ -158,10 +200,7 @@ impl AccountState {
                 .to_string();
             let reason = run.summary["reason"].as_str().unwrap_or_default();
             for t in &run.traces {
-                let Some(at) = DateTime::parse_from_rfc3339(&t.ts)
-                    .ok()
-                    .map(|d| d.with_timezone(&Utc))
-                else {
+                let Some(at) = parse_ts(&t.ts) else {
                     continue;
                 };
                 let src = Source {
@@ -173,9 +212,14 @@ impl AccountState {
                 };
                 if let Value::Object(params) = &t.observation.params {
                     for (k, v) in params {
-                        if let Some(fact) = param_map(&task_type, k) {
+                        if let Some(fact) = param_map(k) {
                             obs.push((fact.into(), v.clone(), confidence(t), src.clone(), at));
                         }
+                    }
+                }
+                if let Some((current, max)) = sanity_reading(&task_type, reason, t) {
+                    for (fact, value) in [("sanity.current", current), ("sanity.max", max)] {
+                        obs.push((fact.into(), json!(value), confidence(t), src.clone(), at));
                     }
                 }
                 // Run-level outcomes that are facts in their own right.
@@ -193,9 +237,7 @@ impl AccountState {
                 }
             }
             if let Some(last) = run.traces.last() {
-                let at = DateTime::parse_from_rfc3339(&last.ts)
-                    .ok()
-                    .map(|d| d.with_timezone(&Utc));
+                let at = parse_ts(&last.ts);
                 let src = Source {
                     run_id: last.run_id.clone(),
                     task_type: task_type.clone(),
@@ -218,7 +260,8 @@ impl AccountState {
         let window = Duration::minutes(max_age_minutes);
         let mut state = Self::empty(now, max_age_minutes);
         for (key, value, conf, src, at) in obs {
-            let fresh = now - at <= window;
+            let superseded = key == "sanity.current" && spent_at.is_some_and(|spent| at <= spent);
+            let fresh = now - at <= window && !superseded;
             let confirmed = fresh
                 && state.facts.get(&key).is_some_and(|prev| {
                     prev.value == value

@@ -40,7 +40,8 @@ pub enum Objective {
         #[serde(default)]
         start_one: bool,
     },
-    /// Spend sanity on the only supported stage (fixed 1-7), at most `max_runs` times.
+    /// Spend sanity on the only supported stage (fixed 1-7), at most `max_runs` times. One plan
+    /// contains at most one battle; further battles need a new sanity reading and a new approval.
     SpendSanity { max_runs: u32 },
 }
 

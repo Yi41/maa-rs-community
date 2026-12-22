@@ -1,13 +1,14 @@
-//! `maa-agent` CLI: `schema` · `state` · `plan` · `run`.
+//! `maa-agent` CLI: `schema` · `state` · `plan` · `run` · `diagnose`.
 //!
 //! `plan` is read-only. `run` re-derives state and plan and refuses unless the plan hash
 //! equals the one the human approved with `--approve`; consuming steps additionally need the
-//! human to run the printed `maa policy grant` commands first.
+//! human to run the printed `maa policy grant` commands first. `diagnose` only reads a trace.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use maa_agent::diagnose::{diagnose, sanitize, write_sample, RunEvidence};
 use maa_agent::execute::{collect_state, execute, ExecOptions};
 use maa_agent::{plan, validate, AccountState, GoalSpec};
 use maa_mcp::WsBackend;
@@ -54,6 +55,21 @@ enum Cmd {
         ai_key_file: Option<PathBuf>,
         #[arg(long, default_value_t = 900)]
         step_timeout_secs: u64,
+    },
+    /// Diagnose one recorded run from the daemon or from a file. Read-only.
+    Diagnose {
+        /// Ask the daemon for this run (`trace.query`).
+        #[arg(long, required_unless_present = "trace", conflicts_with = "trace")]
+        run_id: Option<String>,
+        /// Read a trace.jsonl or a saved trace.query JSON instead (offline).
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        /// Also write a redacted regression-sample candidate into this directory.
+        #[arg(long)]
+        sample_out: Option<PathBuf>,
+        /// Allow --sample-out to point into a testdata directory.
+        #[arg(long, requires = "sample_out")]
+        confirm_testdata: bool,
     },
 }
 
@@ -146,6 +162,30 @@ fn main() {
             if report.stopped_reason.is_some() {
                 std::process::exit(1);
             }
+        }
+        Cmd::Diagnose {
+            run_id,
+            trace,
+            sample_out,
+            confirm_testdata,
+        } => {
+            let evidence = match (trace, run_id) {
+                (Some(p), _) => RunEvidence::from_path(p).unwrap_or_else(|e| die(e)),
+                (None, Some(id)) => {
+                    RunEvidence::from_daemon(&backend(&cli), id).unwrap_or_else(|e| die(e.message))
+                }
+                (None, None) => die("pass --run-id or --trace"),
+            };
+            let d = diagnose(&evidence);
+            if let Some(dir) = sample_out {
+                let path =
+                    write_sample(&evidence, &d, dir, *confirm_testdata).unwrap_or_else(|e| die(e));
+                eprintln!("wrote candidate for human review: {}", path.display());
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&sanitize(&json!(d))).unwrap_or_default()
+            );
         }
     }
 }

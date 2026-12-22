@@ -2987,6 +2987,299 @@ fn run_fight_inspect_body(
     fight_completed_outcome(sink, "fight_ready")
 }
 
+/// Where `SanityInspect` publishes its reading; the agent projects sanity from this node only.
+const SANITY_NODE: &str = "SanityOcr";
+
+/// Strict `current/max` reading for `SanityInspect`.
+///
+/// Tighter than the pre-battle guard (`fight_parse_sanity_pair`), which takes the first usable
+/// line: here *every* line containing a slash must be confident, well formed and agree. One bad
+/// line makes the whole reading unknown. `current > max` is valid (overflow after a refill).
+fn sanity_parse_strict(lines: &[OcrRegion]) -> Result<(u64, u64, OcrRegion), &'static str> {
+    fn number(raw: &str) -> Option<u64> {
+        let s = raw.trim();
+        let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let leading_zero = s.len() > 1 && s.starts_with('0');
+        (digits && !leading_zero)
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    }
+    let mut found: Option<(u64, u64, OcrRegion)> = None;
+    for line in lines.iter().filter(|l| l.text.contains('/')) {
+        if !fight_line_score_ok(line) {
+            return Err("low_confidence");
+        }
+        // `split_once` leaves a second slash in the right half, where `number` rejects it.
+        let pair = line
+            .text
+            .split_once('/')
+            .and_then(|(a, b)| Some((number(a)?, number(b)?)));
+        let Some((current, max)) = pair else {
+            return Err("malformed_pair");
+        };
+        if max == 0 {
+            return Err("zero_max");
+        }
+        match &found {
+            Some((c, m, _)) if (*c, *m) != (current, max) => return Err("conflicting_pairs"),
+            Some(_) => {}
+            None => found = Some((current, max, line.clone())),
+        }
+    }
+    found.ok_or("no_pair")
+}
+
+/// Read-only sanity slice: one capture, zero clicks, nothing spent.
+///
+/// The only sanity ROI measured on a real device is the one on the fixed 1-7 detail page, so
+/// that page must be confirmed (start button and stage title) on the same frame first. Any other
+/// surface, the lobby included, fails closed: no lobby coordinates are guessed.
+pub fn run_sanity_inspect(
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let chain = "SanityInspect";
+    let resolver = TaskResolver::new(ctx.resources);
+    let mut sink = TraceSink::new(on_trace);
+    if let Err((node, detail)) = fight_validate_resource(&resolver) {
+        let obs = fight_unknown_obs(detail.clone());
+        return fight_error_outcome(
+            ctx,
+            &mut sink,
+            chain,
+            &node,
+            "",
+            obs,
+            "resource_incomplete",
+            detail,
+            MaaCode::ResourceError,
+            "resource_incomplete",
+        );
+    }
+    if let Some(reason) = check_boundary_and_cancel(ctx) {
+        return fight_cancel_outcome(&sink, reason);
+    }
+    let frame = match fight_capture_frame(ctx, &mut sink, chain, "StartButton1") {
+        Ok(f) => f,
+        Err(out) => return *out,
+    };
+    match sanity_inspect_frame(ctx, &resolver, &mut sink, chain, &frame) {
+        Ok(()) => fight_completed_outcome(&sink, "sanity_inspected"),
+        Err(out) => *out,
+    }
+}
+
+fn sanity_inspect_frame(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    frame: &Frame,
+) -> Result<(), Box<RunOutcome>> {
+    let frame_id = frame.id.clone();
+    match fight_watch_popups(ctx, resolver, frame) {
+        FightWatch::Clear => {}
+        FightWatch::Matched(node, obs) => {
+            let detail = format!("dangerous popup `{node}` matched during read-only SanityInspect");
+            return Err(Box::new(fight_blocked_outcome(
+                ctx, sink, chain, &node, &frame_id, obs, detail,
+            )));
+        }
+        FightWatch::Fatal(node, obs, msg) => {
+            let detail = format!("dangerous watch node `{node}` observation failed: {msg}");
+            return Err(Box::new(fight_blocked_outcome(
+                ctx, sink, chain, &node, &frame_id, obs, detail,
+            )));
+        }
+    }
+
+    // 1) Safe surface: the stage detail page.
+    let start_task = match resolver.resolve("StartButton1") {
+        Ok(t) => t,
+        Err(e) => {
+            let detail = format!("node `StartButton1` unavailable: {e}");
+            let obs = fight_unknown_obs(detail.clone());
+            return Err(Box::new(fight_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "StartButton1",
+                &frame_id,
+                obs,
+                "resource_incomplete",
+                detail,
+                MaaCode::ResourceError,
+                "resource_incomplete",
+            )));
+        }
+    };
+    let (start_obs, start_fatal) = fight_observe(ctx, "StartButton1", &start_task, frame);
+    sanity_check_fatal(
+        ctx,
+        sink,
+        chain,
+        "StartButton1",
+        &frame_id,
+        &start_obs,
+        start_fatal,
+    )?;
+    if !start_obs.result.matched || !fight_obs_confident(&start_obs) {
+        let detail = format!(
+            "unknown_surface: SanityInspect reads only the 1-7 detail page; {}",
+            summarize_obs(&start_obs)
+        );
+        return Err(Box::new(fight_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            start_obs,
+            detail,
+        )));
+    }
+    let candidates = fight_candidates("StartButton1", &start_obs);
+    fight_emit_matched(
+        ctx,
+        sink,
+        chain,
+        "StartButton1",
+        &frame_id,
+        start_obs,
+        "stage_detail_confirmed".to_string(),
+        Some("FightStageTitle"),
+        candidates,
+    );
+
+    // 2) The stage whose layout was measured.
+    let title_roi = fight_roi_from_array(FIGHT_STAGE_TITLE_ROI);
+    let (mut title_obs, title_fatal) = fight_ocr_read(ctx, &[FIGHT_FIXED_STAGE], title_roi, frame);
+    sanity_check_fatal(
+        ctx,
+        sink,
+        chain,
+        "FightStageTitle",
+        &frame_id,
+        &title_obs,
+        title_fatal,
+    )?;
+    let Some((_, score, rect)) = fight_stage_match_line(&title_obs) else {
+        title_obs.result.matched = false;
+        let detail = format!(
+            "fixed_stage_mismatch: expected stage `{FIGHT_FIXED_STAGE}`; {}",
+            summarize_obs(&title_obs)
+        );
+        return Err(Box::new(fight_blocked_outcome(
+            ctx,
+            sink,
+            chain,
+            "FightStageTitle",
+            &frame_id,
+            title_obs,
+            detail,
+        )));
+    };
+    title_obs.result.matched = true;
+    title_obs.result.score = Some(score);
+    title_obs.result.rect = Some(rect);
+    let candidates = fight_candidates("FightStageTitle", &title_obs);
+    fight_emit_matched(
+        ctx,
+        sink,
+        chain,
+        "FightStageTitle",
+        &frame_id,
+        title_obs,
+        format!("fixed_stage_ok: {FIGHT_FIXED_STAGE}"),
+        Some(SANITY_NODE),
+        candidates,
+    );
+
+    // 3) The reading itself. Values are published only when the strict parser accepts them.
+    let sanity_roi = fight_roi_from_array(FIGHT_SANITY_ROI);
+    let (mut obs, fatal) = fight_ocr_read(ctx, &[], sanity_roi, frame);
+    sanity_check_fatal(ctx, sink, chain, SANITY_NODE, &frame_id, &obs, fatal)?;
+    let regions = obs
+        .result
+        .ocr
+        .as_ref()
+        .map(|o| o.regions.clone())
+        .unwrap_or_default();
+    let (current, max, line) = match sanity_parse_strict(&regions) {
+        Ok(v) => v,
+        Err(why) => {
+            let detail = format!(
+                "sanity_unreadable ({why}): OCR gave no trustworthy reading; {}",
+                summarize_obs(&obs)
+            );
+            return Err(Box::new(fight_error_outcome(
+                ctx,
+                sink,
+                chain,
+                SANITY_NODE,
+                &frame_id,
+                obs,
+                "sanity_unreadable",
+                detail,
+                MaaCode::InvalidState,
+                "sanity_unreadable",
+            )));
+        }
+    };
+    obs.result.matched = true;
+    obs.result.score = Some(line.score);
+    obs.result.threshold = Some(FIGHT_OCR_MIN_SCORE);
+    obs.result.rect = Some(line.rect);
+    if let Some(ocr) = obs.result.ocr.as_mut() {
+        // The score of the line actually used, not an average over unrelated lines.
+        ocr.confidence = Some(line.score);
+    }
+    if let Some(p) = obs.params.as_object_mut() {
+        p.insert("currentSanity".to_string(), json!(current));
+        p.insert("maxSanity".to_string(), json!(max));
+        p.insert("minOcrScore".to_string(), json!(FIGHT_OCR_MIN_SCORE));
+    }
+    let candidates = fight_candidates(SANITY_NODE, &obs);
+    fight_emit_matched(
+        ctx,
+        sink,
+        chain,
+        SANITY_NODE,
+        &frame_id,
+        obs,
+        format!("sanity_read: {current}/{max}"),
+        None,
+        candidates,
+    );
+    Ok(())
+}
+
+fn sanity_check_fatal(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    node: &str,
+    frame_id: &str,
+    obs: &Observation,
+    fatal: Option<FatalObservation>,
+) -> Result<(), Box<RunOutcome>> {
+    let Some(f) = fatal else {
+        return Ok(());
+    };
+    Err(Box::new(fight_error_outcome(
+        ctx,
+        sink,
+        chain,
+        node,
+        frame_id,
+        obs.clone(),
+        &f.reason_code,
+        f.message,
+        f.code,
+        &f.reason_code,
+    )))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FightStage {
     Detail,
@@ -7826,6 +8119,65 @@ mod tests {
         assert_eq!(FIGHT_RETURN_MAX_WAIT_MS, 10_000);
         assert_eq!(FIGHT_OCR_MIN_SCORE, 0.80);
         assert_eq!(FIGHT_NAV_MAX_ATTEMPTS, 3);
+    }
+
+    #[test]
+    fn sanity_inspect_parser_accepts_only_one_trustworthy_pair() {
+        let line = |text: &str, score: f64| OcrRegion {
+            text: text.to_string(),
+            score,
+            rect: Rect::new(0, 0, 10, 10),
+        };
+        let read = |lines: &[OcrRegion]| sanity_parse_strict(lines).map(|(c, m, _)| (c, m));
+        for (text, want) in [
+            ("60/201", (60, 201)),
+            (" 60 / 201 ", (60, 201)),
+            ("0/135", (0, 135)),
+            // Overflow after a refill is legitimate.
+            ("250/135", (250, 135)),
+        ] {
+            assert_eq!(read(&[line(text, 0.99)]), Ok(want), "{text:?}");
+        }
+        assert_eq!(read(&[line("60/0", 0.99)]), Err("zero_max"));
+        for bad in [
+            "60/201/9",
+            "6a0/201",
+            "60/2o1",
+            "/201",
+            "60/",
+            "60//201",
+            "6 0/201",
+            "060/201",
+            "-60/201",
+            "６０/201",
+        ] {
+            assert_eq!(read(&[line(bad, 0.99)]), Err("malformed_pair"), "{bad:?}");
+        }
+        assert_eq!(
+            read(&[line("60/99999999999999999999999", 0.99)]),
+            Err("malformed_pair"),
+            "overflow is not a number"
+        );
+        for none in ["60 201", "60", ""] {
+            assert_eq!(read(&[line(none, 0.99)]), Err("no_pair"), "{none:?}");
+        }
+        assert_eq!(read(&[]), Err("no_pair"));
+        assert_eq!(read(&[line("60/201", 0.79)]), Err("low_confidence"));
+        assert_eq!(read(&[line("60/201", f64::NAN)]), Err("low_confidence"));
+        assert_eq!(
+            read(&[line("60/201", 0.99), line("80/201", 0.99)]),
+            Err("conflicting_pairs")
+        );
+        assert_eq!(
+            read(&[line("60/201", 0.99), line("6a/201", 0.99)]),
+            Err("malformed_pair"),
+            "one bad line spoils the reading"
+        );
+        assert_eq!(
+            read(&[line("理智", 0.99), line("60/201", 0.99)]),
+            Ok((60, 201)),
+            "lines without a slash are irrelevant"
+        );
     }
 
     #[test]

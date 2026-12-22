@@ -148,7 +148,8 @@ fn catalog() -> Value {
     let mall_inspect = maa_types::task::task_policy_metadata("MallInspect").unwrap();
     let mall_buy = maa_types::task::task_policy_metadata("MallBuyCredit").unwrap();
     let infrast_inspect = maa_types::task::task_policy_metadata("InfrastInspect").unwrap();
-    json!([
+    let sanity_inspect = maa_types::task::task_policy_metadata("SanityInspect").unwrap();
+    let mut entries = json!([
         {
             "type": "StartUp",
             "display_name": "开始唤醒 / StartUp",
@@ -305,7 +306,25 @@ fn catalog() -> Value {
                 "description": "M2 InfrastInspect slice accepts an empty params object"
             },
         }
-    ])
+    ]);
+    // Appended separately so the literal above stays clear of the json! recursion limit.
+    if let Some(list) = entries.as_array_mut() {
+        list.push(json!({
+            "type": "SanityInspect",
+            "display_name": "理智读取 / SanityInspect（只读，仅 1-7 关卡详情页，零点击零消耗）",
+            "implemented": true,
+            "policy_capability": sanity_inspect.capability,
+            "consuming": sanity_inspect.consuming,
+            "irreversible": sanity_inspect.irreversible,
+            "params_schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+                "description": "SanityInspect slice accepts an empty params object"
+            },
+        }));
+    }
+    entries
 }
 
 fn discover_doc(core: &CoreService) -> Value {

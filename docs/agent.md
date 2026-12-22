@@ -42,11 +42,31 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 
 | 事实 | 来源任务 | 说明 |
 | --- | --- | --- |
-| `sanity.current` / `sanity.max` | 未来的只读 `SanityInspect` | **没有只读来源**。`FightStart` 的 `FightSanityGuard.currentSanity` 只是开战前读数，**不会**投影为 `sanity.current`（`FightStart.produces_facts` 为空）；因此即使一次 `FightStart` 已完成，`sanity.current` 仍为 Unknown/Stale，`spend_sanity` 继续 blocked，`verify.resource_verified` 在无更新观测时保持 false，执行器不会自动继续下一局（ADR-007 P0-1） |
+| `sanity.current` / `sanity.max` | `SanityInspect`（`sanity_inspected`） | 只认成功运行中 `SanityOcr` 节点、置信度 ≥0.80 的读数。`FightStart` 的 `currentSanity` 是开战前读数，**不会**投影。早于最近一次 `FightStart`（无论成败）的 `sanity.current` 一律视为 Stale |
 | `credit.balance` / `mall.purchasable` | `MallInspect` | |
 | `recruit.tags` / `recruit.manual_review_required` | `RecruitInspect` | |
 | `infrast.rooms` | `InfrastInspect` | |
 | `mail.claimable` | `MailInspect`（`MailWithoutAward` / `mail_present`） | |
 | `fight.ready` | `FightInspect`（`fight_ready`） | |
 
-每个事实都带 `source{run_id, seq, frame_id, observed_at}`、`confidence` 和 `status`（Confirmed / Observed / Stale / Unknown）。默认 30 分钟以外的观测视为 Stale。`state.rs` 仅允许任务类型为 `SanityInspect` 的 trace 产出 `sanity.current` / `sanity.max`；`FightStart` 的 `currentSanity` / `maxSanity` 参数会被忽略，避免把开战前读数误当成战后当前理智。
+每个事实都带 `source{run_id, seq, frame_id, observed_at}`、`confidence` 和 `status`（Confirmed / Observed / Stale / Unknown）。默认 30 分钟以外的观测视为 Stale。
+
+## 理智：先读，再规划
+
+> 状态：源码与离线测试骨架，**待 Win11 编译和真机只读验证**。
+
+1. 人工停在 **1-7 关卡详情页**，运行一次 `SanityInspect`（空参数、零点击、`sanity:inspect` 默认 AutoAllow）。大厅没有实测过的理智坐标，在大厅或其他界面运行会直接失败，不会猜。
+2. 30 分钟内执行 `maa-agent plan`。理智为 Observed / Confirmed 时，`spend_sanity` 解除阻塞；Unknown / Stale 仍然阻塞。
+3. 一份计划最多一局 1-7（消耗 6），后面跟一次 `SanityInspect` 用来核验。`max_runs` 大于 1 时，下一局需要重新读取、重新规划、重新批准。
+4. 核验允许自然回复：每 6 分钟 1 点，再加 1 点边界误差。回复量足以抵消消耗时，结果保持未核验。
+
+**已知限制**：消耗类 grant 绑定签发它的人类租约和 epoch，而 `maa-agent run` 使用自己的 `ai` 租约，因此 `FightStart` 会被 daemon 拒绝，计划在该步暂停。`plan` / `validate` 可用；校验结果会给出 `consuming_grant_lease_binding` 警告。放开它需要改授权模型，见 ADR-007 §6。
+
+## 诊断一次运行
+
+```bash
+cargo run -p maa-agent -- diagnose --run-id <run_id>
+cargo run -p maa-agent -- diagnose --trace testdata/fault_runs/startup_fail_trace.json
+```
+
+只读。字段说明、脱敏范围和回归样例候选见 [`trace-diagnosis.md`](trace-diagnosis.md)。

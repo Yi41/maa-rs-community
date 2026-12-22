@@ -6,6 +6,8 @@
 //!   freshly projected state. Unknown facts pause; they are never guessed.
 //! - Uses the AI lease only, so a human lease always wins (`lease_held`) and the daemon's
 //!   AI allowlist and policy (Ask for consuming capabilities) still apply.
+//! - A battle's sanity spend is only marked verified once a later `SanityInspect` has read the
+//!   account again; until then no further battle may start.
 //! - Deterministic command ids per (plan, step, method) make retries idempotent.
 
 use std::time::{Duration, Instant};
@@ -42,7 +44,8 @@ fn cmd_id(plan: &str, step: &str, method: &str) -> String {
     hex::encode(&Sha256::digest(format!("{plan}/{step}/{method}").as_bytes())[..16])
 }
 
-/// Projects state from the daemon: newest completed runs of fact-producing task types.
+/// Projects state from the daemon: newest completed runs of fact-producing task types, plus the
+/// newest battle in any state, which outdates sanity readings taken before it.
 pub fn collect_state(
     backend: &dyn Backend,
     max_age_minutes: i64,
@@ -55,7 +58,9 @@ pub fn collect_state(
         let produces = crate::catalog::spec(&ty).is_some_and(|s| !s.produces_facts.is_empty());
         // trace.runs is newest first; two runs per type are enough for Confirmed/Observed.
         let n = per_type.get(&ty).copied().unwrap_or(0);
-        if !produces || n >= 2 || r["status"] != "completed" {
+        let fact_run = produces && n < 2 && r["status"] == "completed";
+        let newest_battle = n == 0 && crate::catalog::spends_sanity(&ty);
+        if !fact_run && !newest_battle {
             continue;
         }
         per_type.insert(ty, n + 1);
@@ -128,6 +133,15 @@ fn wait_run(backend: &dyn Backend, run_id: &str, opts: &ExecOptions) -> Value {
     }
 }
 
+struct UnverifiedSpend {
+    /// Index into `plan.steps`.
+    step: usize,
+    /// Index into `report.steps`.
+    report: usize,
+    summary: Value,
+    before: AccountState,
+}
+
 fn report_only(step: &Step, outcome: Outcome, reason: impl Into<String>) -> StepReport {
     StepReport {
         step: step.id.clone(),
@@ -185,6 +199,9 @@ pub fn execute(
     report.started = true;
     let mut state = collect_state(backend, opts.max_age_minutes)
         .unwrap_or_else(|_| AccountState::empty(chrono::Utc::now(), opts.max_age_minutes));
+
+    // The last sanity spend still waiting for an independent reading.
+    let mut unverified: Option<UnverifiedSpend> = None;
 
     for (idx, step) in plan.steps.iter().enumerate() {
         if let Some(b) = &step.blocked {
@@ -267,6 +284,22 @@ pub fn execute(
             }
         }
         let r = verify(step, &summary, &before, &state);
+        if r.outcome == Outcome::Achieved && step.task_type == "SanityInspect" {
+            if let Some(u) = unverified.take() {
+                let checked = verify(&plan.steps[u.step], &u.summary, &u.before, &state);
+                let battle = &mut report.steps[u.report];
+                battle.resource_changes = checked.resource_changes;
+                battle.resource_verified = checked.resource_verified;
+            }
+        }
+        if step.spends.contains_key("sanity") && !r.resource_verified {
+            unverified = Some(UnverifiedSpend {
+                step: idx,
+                report: report.steps.len(),
+                summary: summary.clone(),
+                before: before.clone(),
+            });
+        }
         // A sanity spend is only verified by a newer independent observation after the
         // battle. Without one, never auto-continue into another sanity-spending step.
         let later_sanity_spend = plan

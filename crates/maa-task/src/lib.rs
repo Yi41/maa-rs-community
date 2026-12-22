@@ -9770,3 +9770,142 @@ mod tests {
         assert!(!RECRUIT_KNOWN_TAGS.contains(&"公开招募"));
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn region(text: impl Into<String>, score: f64) -> OcrRegion {
+        OcrRegion {
+            text: text.into(),
+            score,
+            rect: Rect::new(0, 0, 100, 40),
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn fight_text_is_fixed_stage_only_accepts_fixed_stage_and_known_prefixes(
+            text in any::<String>(),
+        ) {
+            if fight_text_is_fixed_stage(&text) {
+                let norm: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                prop_assert!(norm.ends_with(FIGHT_FIXED_STAGE));
+                let prefix = &norm[..norm.len() - FIGHT_FIXED_STAGE.len()];
+                prop_assert!(prefix.is_empty() || FIGHT_STAGE_OCR_PREFIXES.contains(&prefix));
+            }
+        }
+
+        #[test]
+        fn fight_text_is_fixed_stage_accepts_known_prefixes_with_whitespace(
+            prefix in prop::sample::select(
+                std::iter::once("")
+                    .chain(FIGHT_STAGE_OCR_PREFIXES.iter().copied())
+                    .collect::<Vec<_>>()
+            ),
+            ws in "[ \\t\\n]{0,3}",
+        ) {
+            let text = format!("{prefix}{ws}1{ws}-{ws}7");
+            prop_assert!(fight_text_is_fixed_stage(&text), "{:?}", text);
+        }
+
+        #[test]
+        fn fight_text_is_fixed_stage_rejects_unknown_prefix(prefix in "[A-Za-z0-9]{1,6}") {
+            prop_assume!(!FIGHT_STAGE_OCR_PREFIXES.contains(&prefix.as_str()));
+            let candidate = format!("{}1-7", prefix);
+            prop_assert!(!fight_text_is_fixed_stage(&candidate));
+        }
+
+        #[test]
+        fn fight_parse_cost_accepts_positive_cost_with_whitespace(
+            n in 1u64..=1_000_000u64,
+            sign in prop::sample::select(vec!['-', '−']),
+            ws in "[ \\t]{0,2}",
+        ) {
+            let text = format!("{ws}{sign}{ws}{n}{ws}");
+            prop_assert_eq!(fight_parse_cost(&[region(text, 0.80)]), Some(n));
+        }
+
+        #[test]
+        fn fight_parse_cost_ignores_low_score_or_non_cost_lines(
+            n in 1u64..=1_000_000u64,
+            low in 0.0f64..0.7999,
+            noise in "[^\\-−\\n]{0,8}",
+        ) {
+            let lines = vec![
+                region(format!("-{n}"), low),
+                region(noise, 0.99),
+            ];
+            prop_assert_eq!(fight_parse_cost(&lines), None);
+        }
+
+        #[test]
+        fn fight_parse_cost_fails_closed_on_conflicts_and_malformed_lines(
+            n1 in 1u64..=1_000_000u64,
+            n2 in 1u64..=1_000_000u64,
+            tail in "[A-Za-z_/]{1,4}",
+        ) {
+            prop_assume!(n1 != n2);
+            let conflict = vec![region(format!("-{n1}"), 0.99), region(format!("−{n2}"), 0.99)];
+            prop_assert_eq!(fight_parse_cost(&conflict), None);
+            prop_assert_eq!(fight_parse_cost(&[region(format!("-0{n1}"), 0.99)]), None);
+            prop_assert_eq!(fight_parse_cost(&[region(format!("--{n1}"), 0.99)]), None);
+            prop_assert_eq!(
+                fight_parse_cost(&[region(format!("-{n1}{tail}"), 0.99)]),
+                None
+            );
+        }
+
+        #[test]
+        fn sanity_parse_strict_roundtrips_valid_pairs_including_overflow(
+            current in 0u64..=9999u64,
+            max in 1u64..=9999u64,
+            ws in "[ \\t]{0,2}",
+            noise in prop::collection::vec("[^/]{0,10}", 0..4),
+        ) {
+            let mut lines: Vec<OcrRegion> = noise
+                .into_iter()
+                .map(|text| region(text, 0.95))
+                .collect();
+            lines.push(region(format!("{ws}{current}{ws}/{ws}{max}{ws}"), 0.80));
+            let (got_current, got_max, matched) = sanity_parse_strict(&lines).unwrap();
+            prop_assert_eq!((got_current, got_max), (current, max));
+            prop_assert!(matched.text.contains('/'));
+        }
+
+        #[test]
+        fn sanity_parse_strict_fails_closed_on_bad_pairs(
+            current in 0u64..=9999u64,
+            max in 1u64..=9999u64,
+            other_max in 1u64..=9999u64,
+        ) {
+            prop_assume!(max != other_max);
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("{current}/{max}"), 0.79)]).map(|(c, m, _)| (c, m)),
+                Err("low_confidence")
+            );
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("0{current}/{max}"), 0.99)]).map(|(c, m, _)| (c, m)),
+                Err("malformed_pair")
+            );
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("{current}/{max}/{max}"), 0.99)]).map(|(c, m, _)| (c, m)),
+                Err("malformed_pair")
+            );
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("{current}/0{max}"), 0.99)]).map(|(c, m, _)| (c, m)),
+                Err("malformed_pair")
+            );
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("{current}/0"), 0.99)]).map(|(c, m, _)| (c, m)),
+                Err("zero_max")
+            );
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("{current}/{max}"), 0.99), region(format!("{current}/{other_max}"), 0.99)]).map(|(c, m, _)| (c, m)),
+                Err("conflicting_pairs")
+            );
+            prop_assert_eq!(sanity_parse_strict(&[region("no pair", 0.99)]).map(|(c, m, _)| (c, m)), Err("no_pair"));
+        }
+    }
+}

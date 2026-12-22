@@ -20,3 +20,4 @@ thiserror.workspace = true
 jsonschema = "0.26"
 image.workspace = true
 tempfile.workspace = true
+proptest.workspace = true

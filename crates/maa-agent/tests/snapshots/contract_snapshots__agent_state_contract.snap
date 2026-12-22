@@ -1,0 +1,32 @@
+---
+source: crates/maa-agent/tests/contract_snapshots.rs
+expression: snapshot
+---
+{
+  "facts": {
+    "sanity.current": {
+      "confidence": 0.97,
+      "source": {
+        "has_frame_id": true,
+        "has_run_id": true,
+        "seq": 1,
+        "task_type": "SanityInspect"
+      },
+      "status": "confirmed",
+      "value": 120
+    },
+    "sanity.max": {
+      "confidence": 0.97,
+      "source": {
+        "has_frame_id": true,
+        "has_run_id": true,
+        "seq": 1,
+        "task_type": "SanityInspect"
+      },
+      "status": "confirmed",
+      "value": 201
+    }
+  },
+  "max_age_minutes": 30,
+  "schema": "maa-rs/agent-state/1"
+}

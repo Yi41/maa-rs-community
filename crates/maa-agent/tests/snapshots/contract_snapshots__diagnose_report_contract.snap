@@ -1,0 +1,70 @@
+---
+source: crates/maa-agent/tests/contract_snapshots.rs
+expression: report
+---
+{
+  "actions": [],
+  "comparison": null,
+  "conclusion": "failed",
+  "eliminated": [
+    {
+      "reason": "blocked_node",
+      "score": 0.97,
+      "seq": 42,
+      "target": "FightSanityGuard"
+    }
+  ],
+  "failure_class": {
+    "evidence": [
+      {
+        "field": "decision.reason_code",
+        "value": "blocked_node"
+      },
+      {
+        "field": "decision.reason",
+        "value": "blocked_node: sanity_unreadable: stage sanity cost OCR missing"
+      },
+      {
+        "field": "run_summary.error.category",
+        "value": "control"
+      },
+      {
+        "field": "run_summary.error.message",
+        "value": "blocked_node: sanity_unreadable: stage sanity cost OCR missing"
+      }
+    ],
+    "mode": "recognition",
+    "seq": 42
+  },
+  "first_failed": {
+    "attempt": 1,
+    "node": "FightSanityGuard",
+    "seq": 42
+  },
+  "last_successful": {
+    "attempt": 1,
+    "node": "FightStageTitle",
+    "seq": 41
+  },
+  "missing_evidence": [],
+  "root_cause": {
+    "category": "popup_or_unknown_surface",
+    "frame_id": "<normalized>",
+    "ocr_text": "55/135",
+    "reason": "blocked_node: sanity_unreadable: stage sanity cost OCR missing",
+    "reason_code": "blocked_node",
+    "roi": {
+      "h": 55,
+      "w": 190,
+      "x": 1080,
+      "y": 15
+    },
+    "score": 0.97,
+    "source": "trace",
+    "threshold": null
+  },
+  "run_id": "<normalized>",
+  "schema": "maa-rs/trace-diagnosis/1",
+  "suggested_recovery": "人工处理公告/更新/登录界面；本程序不会自动更新、重启或切号",
+  "task_type": "FightStart"
+}

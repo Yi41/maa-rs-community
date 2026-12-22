@@ -1,0 +1,54 @@
+---
+source: crates/maa-agent/tests/contract_snapshots.rs
+expression: traces
+---
+[
+  {
+    "action": null,
+    "attempt": 1,
+    "chain": "FightStart",
+    "decision": {
+      "next": "FightSanityGuard",
+      "outcome": "matched",
+      "reason_code": "matched"
+    },
+    "node": "FightStageTitle",
+    "observation": {
+      "algorithm": "OcrDetect",
+      "result": {
+        "matched": true,
+        "ocr": {
+          "confidence": 0.99,
+          "text": "1-7"
+        },
+        "score": 0.99
+      }
+    },
+    "seq": 41,
+    "task_type": "FightStart"
+  },
+  {
+    "action": null,
+    "attempt": 1,
+    "chain": "FightStart",
+    "decision": {
+      "next": null,
+      "outcome": "error",
+      "reason_code": "blocked_node"
+    },
+    "node": "FightSanityGuard",
+    "observation": {
+      "algorithm": "OcrDetect",
+      "result": {
+        "matched": false,
+        "ocr": {
+          "confidence": 0.97,
+          "text": "55/135"
+        },
+        "score": 0.97
+      }
+    },
+    "seq": 42,
+    "task_type": "FightStart"
+  }
+]

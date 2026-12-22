@@ -393,6 +393,14 @@ fn popup_frame(vendor: &Path, id: &str, rel: &str, x: u32, y: u32) -> Frame {
     fight_frame(vendor, id, false, &[(rel, x, y)])
 }
 
+/// Real OCR popup sample: 「任务失败」 drawn in the `FightMissionFailed` ROI `[36,226,482,269]`.
+fn mission_failed_frame(_vendor: &Path, id: &str) -> Frame {
+    let w = 1280u32;
+    let mut rgba = base_rgba();
+    paste_testdata(&mut rgba, w, "fight_mission_failed_roi.png", 36, 226);
+    Frame::new(id, w, 720, rgba)
+}
+
 // ------------------------------------------------------------------ stop helper
 
 struct BlockState {
@@ -683,6 +691,86 @@ fn fight_catalog_inspect_budget_and_hard_redlines_with_grant() {
         .find(|g| g.id == grant_id)
         .expect("grant remains visible for audit");
     assert_eq!(g.used_count, 0, "blocked popups must not consume grant");
+}
+
+#[test]
+fn fight_mission_failed_ocr_watch_blocks_without_click() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![
+        detail_frame(&vendor, "mf0"),
+        start2_frame(&vendor, "mf1"),
+        start2_frame(&vendor, "mf1b"),
+        prts1_frame(&vendor, "mf2"),
+        mission_failed_frame(&vendor, "mf3"),
+    ]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    grant_fight_start(&core, &mut sess, 10);
+    let run_id = start_task(&core, &mut sess, "FightStart");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(25)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "failed", "{q}");
+    assert_eq!(q["failure"]["category"], "popup_or_unknown_surface", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(
+        nodes,
+        vec![
+            "FightStageTitle",
+            "FightSanityGuard",
+            "StartButton1",
+            "StartButton2",
+            "PRTS1",
+            "FightMissionFailed"
+        ]
+    );
+    let last = rows.last().unwrap();
+    assert_eq!(last["decision"]["reason_code"], "blocked_node", "{last}");
+    assert!(
+        last.get("action").is_none() || last["action"].is_null(),
+        "{last}"
+    );
+    assert_eq!(
+        last["observation"]["result"]["ocr"]["text"], "任务失败",
+        "OCR watch must record the matched text: {last}"
+    );
+    assert!(
+        last["observation"]["result"]["score"]
+            .as_f64()
+            .unwrap_or_default()
+            >= 0.9,
+        "real OCR sample should match strongly: {last}"
+    );
+    assert_eq!(
+        last["stages"]["dispatch_status"], "not_sent",
+        "blocked popup must not dispatch: {last}"
+    );
+    assert_eq!(
+        ctrl.clicks().len(),
+        2,
+        "only StartButton1 + StartButton2 may be clicked"
+    );
+    assert!(
+        ctrl.clicks()
+            .iter()
+            .all(|(x, y)| *x >= 1000.0 && *y >= 350.0 && *y <= 690.0),
+        "no ClickCorner/retry/medicine/stone clicks: {:?}",
+        ctrl.clicks()
+    );
+    let policy = core.policy().status(500);
+    assert!(
+        policy
+            .recent_audit
+            .iter()
+            .all(|a| a.capability != "fight:start"
+                || a.decision != "allowed"
+                || a.used_count.is_none_or(|u| u <= 2)),
+        "blocked mission-failed popup must not consume further fight:start budget"
+    );
 }
 
 #[test]

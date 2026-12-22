@@ -238,7 +238,7 @@ pub const CATALOG: &[TaskSpec] = &[
         produces_facts: &["sanity.current", "sanity.max"],
         max_actions: 0,
         max_seconds: 60,
-        scope_note: "zero clicks; reads sanity on an already-open 1-7 detail page, fails anywhere else (lobby included)",
+        scope_note: "zero clicks; reads sanity on an already-open 1-7 detail page or lobby; fails on any other surface",
     },
     TaskSpec {
         task_type: "AwardInspect",

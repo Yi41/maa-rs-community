@@ -1733,6 +1733,11 @@ const FIGHT_CLOSE_ANNO_MAX_ATTEMPTS: u32 = 1;
 const FIGHT_NAV_SETTLE_MS: u64 = 1_800;
 const FIGHT_STAGE_TITLE_ROI: [i32; 4] = [890, 65, 110, 45];
 const FIGHT_SANITY_ROI: [i32; 4] = [1080, 15, 190, 55];
+const LOBBY_SANITY_ROI: [i32; 4] = [700, 125, 200, 150];
+const LOBBY_TERMINAL_ROI: [i32; 4] = [844, 58, 268, 272];
+const LOBBY_INFRAST_ROI: [i32; 4] = [930, 540, 230, 180];
+const LOBBY_TERMINAL_TEMPLATE: &str = "UiTheme/Default/Terminal.png";
+const LOBBY_INFRAST_TEMPLATE: &str = "UiTheme/Default/EnterInfrast.png";
 const FIGHT_SANITY_COST_ROI: [i32; 4] = [1180, 675, 95, 42];
 const FIGHT_LAST_BATTLE_STAGE_ROI: [i32; 4] = [1180, 550, 90, 75];
 
@@ -2990,50 +2995,101 @@ fn run_fight_inspect_body(
 /// Where `SanityInspect` publishes its reading; the agent projects sanity from this node only.
 const SANITY_NODE: &str = "SanityOcr";
 
+fn sanity_number(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let leading_zero = s.len() > 1 && s.starts_with('0');
+    (digits && !leading_zero)
+        .then(|| s.parse::<u64>().ok())
+        .flatten()
+}
+
 /// Strict `current/max` reading for `SanityInspect`.
 ///
 /// Tighter than the pre-battle guard (`fight_parse_sanity_pair`), which takes the first usable
 /// line: here *every* line containing a slash must be confident, well formed and agree. One bad
 /// line makes the whole reading unknown. `current > max` is valid (overflow after a refill).
+///
+/// Two measured layouts are accepted:
+/// - detail page: one line `current/max` (e.g. `177/201`);
+/// - lobby: `current` on a line above `理智/max` (e.g. `172` above `理智/201`) in the same ROI.
+///   The current number must be a single confident pure-digit line above and horizontally
+///   overlapping the slash line; ambiguity, missing numbers, low confidence and extra slashes
+///   fail closed. No digits are ever scraped out of arbitrary labels.
 fn sanity_parse_strict(lines: &[OcrRegion]) -> Result<(u64, u64, OcrRegion), &'static str> {
-    fn number(raw: &str) -> Option<u64> {
-        let s = raw.trim();
-        let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        let leading_zero = s.len() > 1 && s.starts_with('0');
-        (digits && !leading_zero)
-            .then(|| s.parse::<u64>().ok())
-            .flatten()
-    }
     let mut found: Option<(u64, u64, OcrRegion)> = None;
+    let mut saw_slash = false;
     for line in lines.iter().filter(|l| l.text.contains('/')) {
+        saw_slash = true;
         if !fight_line_score_ok(line) {
             return Err("low_confidence");
         }
-        // `split_once` leaves a second slash in the right half, where `number` rejects it.
-        let pair = line
-            .text
-            .split_once('/')
-            .and_then(|(a, b)| Some((number(a)?, number(b)?)));
-        let Some((current, max)) = pair else {
+        if line.text.matches('/').count() != 1 {
+            return Err("malformed_pair");
+        }
+        let Some((left_raw, right_raw)) = line.text.split_once('/') else {
+            return Err("malformed_pair");
+        };
+        let left = left_raw.trim();
+        let Some(max) = sanity_number(right_raw) else {
             return Err("malformed_pair");
         };
         if max == 0 {
             return Err("zero_max");
         }
+        let pair = if let Some(current) = sanity_number(left) {
+            (current, max)
+        } else if left == "理智" {
+            let slash_y = line.rect.y;
+            let mut candidates: Vec<&OcrRegion> = Vec::new();
+            for cand in lines {
+                if std::ptr::eq(cand, line) {
+                    continue;
+                }
+                let text = cand.text.trim();
+                if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let overlap = std::cmp::min(cand.rect.x + cand.rect.w, line.rect.x + line.rect.w)
+                    - std::cmp::max(cand.rect.x, line.rect.x);
+                let above = cand.rect.y < slash_y && cand.rect.y + cand.rect.h <= slash_y + 8;
+                if overlap > 0 && above {
+                    if !fight_line_score_ok(cand) {
+                        return Err("low_confidence");
+                    }
+                    candidates.push(cand);
+                }
+            }
+            match candidates.as_slice() {
+                [] => return Err("missing_current"),
+                [one] => {
+                    let Some(current) = sanity_number(&one.text) else {
+                        return Err("malformed_pair");
+                    };
+                    (current, max)
+                }
+                _ => return Err("ambiguous_current"),
+            }
+        } else {
+            return Err("malformed_pair");
+        };
         match &found {
-            Some((c, m, _)) if (*c, *m) != (current, max) => return Err("conflicting_pairs"),
+            Some((c, m, _)) if (*c, *m) != pair => return Err("conflicting_pairs"),
             Some(_) => {}
-            None => found = Some((current, max, line.clone())),
+            None => found = Some((pair.0, pair.1, line.clone())),
         }
+    }
+    if !saw_slash {
+        return Err("no_pair");
     }
     found.ok_or("no_pair")
 }
 
 /// Read-only sanity slice: one capture, zero clicks, nothing spent.
 ///
-/// The only sanity ROI measured on a real device is the one on the fixed 1-7 detail page, so
-/// that page must be confirmed (start button and stage title) on the same frame first. Any other
-/// surface, the lobby included, fails closed: no lobby coordinates are guessed.
+/// Two surfaces have measured layouts: the fixed 1-7 detail page (start button + stage title)
+/// and the lobby (Terminal + Infrast anchors). Each must be confirmed on the same frame before
+/// OCR values are accepted. Any other surface fails closed: no coordinates are guessed.
 pub fn run_sanity_inspect(
     ctx: &EngineContext<'_>,
     on_trace: &mut dyn FnMut(NodeTrace),
@@ -3093,7 +3149,7 @@ fn sanity_inspect_frame(
         }
     }
 
-    // 1) Safe surface: the stage detail page.
+    // 1) Safe surface: either the measured 1-7 detail page or the measured lobby.
     let start_task = match resolver.resolve("StartButton1") {
         Ok(t) => t,
         Err(e) => {
@@ -3123,10 +3179,126 @@ fn sanity_inspect_frame(
         &start_obs,
         start_fatal,
     )?;
-    if !start_obs.result.matched || !fight_obs_confident(&start_obs) {
+
+    if start_obs.result.matched && fight_obs_confident(&start_obs) {
+        let candidates = fight_candidates("StartButton1", &start_obs);
+        fight_emit_matched(
+            ctx,
+            sink,
+            chain,
+            "StartButton1",
+            &frame_id,
+            start_obs,
+            "stage_detail_confirmed".to_string(),
+            Some("FightStageTitle"),
+            candidates,
+        );
+
+        // 2) The stage whose layout was measured.
+        let title_roi = fight_roi_from_array(FIGHT_STAGE_TITLE_ROI);
+        let (mut title_obs, title_fatal) =
+            fight_ocr_read(ctx, &[FIGHT_FIXED_STAGE], title_roi, frame);
+        sanity_check_fatal(
+            ctx,
+            sink,
+            chain,
+            "FightStageTitle",
+            &frame_id,
+            &title_obs,
+            title_fatal,
+        )?;
+        let Some((_, score, rect)) = fight_stage_match_line(&title_obs) else {
+            title_obs.result.matched = false;
+            let detail = format!(
+                "fixed_stage_mismatch: expected stage `{FIGHT_FIXED_STAGE}`; {}",
+                summarize_obs(&title_obs)
+            );
+            return Err(Box::new(fight_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                "FightStageTitle",
+                &frame_id,
+                title_obs,
+                detail,
+            )));
+        };
+        title_obs.result.matched = true;
+        title_obs.result.score = Some(score);
+        title_obs.result.rect = Some(rect);
+        let candidates = fight_candidates("FightStageTitle", &title_obs);
+        fight_emit_matched(
+            ctx,
+            sink,
+            chain,
+            "FightStageTitle",
+            &frame_id,
+            title_obs,
+            format!("fixed_stage_ok: {FIGHT_FIXED_STAGE}"),
+            Some(SANITY_NODE),
+            candidates,
+        );
+
+        // 3) The reading itself. Values are published only when the strict parser accepts them.
+        sanity_read_and_emit(
+            ctx,
+            sink,
+            chain,
+            &frame_id,
+            frame,
+            fight_roi_from_array(FIGHT_SANITY_ROI),
+            "detail",
+        )?;
+        return Ok(());
+    }
+
+    // Not the detail page: require two independent lobby anchors before touching OCR numbers.
+    let (terminal_obs, terminal_fatal) = sanity_observe_lobby_anchor(
+        ctx,
+        "TerminalDefault",
+        LOBBY_TERMINAL_TEMPLATE,
+        LOBBY_TERMINAL_ROI,
+        frame,
+    );
+    sanity_check_fatal(
+        ctx,
+        sink,
+        chain,
+        "TerminalDefault",
+        &frame_id,
+        &terminal_obs,
+        terminal_fatal,
+    )?;
+    let (infra_obs, infra_fatal) = sanity_observe_lobby_anchor(
+        ctx,
+        "InfrastDefault",
+        LOBBY_INFRAST_TEMPLATE,
+        LOBBY_INFRAST_ROI,
+        frame,
+    );
+    sanity_check_fatal(
+        ctx,
+        sink,
+        chain,
+        "InfrastDefault",
+        &frame_id,
+        &infra_obs,
+        infra_fatal,
+    )?;
+
+    if !terminal_obs.result.matched
+        || !fight_obs_confident(&terminal_obs)
+        || !infra_obs.result.matched
+        || !fight_obs_confident(&infra_obs)
+    {
+        let (node, obs) = if !terminal_obs.result.matched || !fight_obs_confident(&terminal_obs) {
+            ("TerminalDefault", terminal_obs)
+        } else {
+            ("InfrastDefault", infra_obs)
+        };
         let detail = format!(
-            "unknown_surface: SanityInspect reads only the 1-7 detail page; {}",
-            summarize_obs(&start_obs)
+            "unknown_surface: SanityInspect reads only the 1-7 detail page or lobby; {node}: {}",
+            summarize_obs(&obs)
         );
         return Err(Box::new(fight_blocked_outcome(
             ctx,
@@ -3134,71 +3306,177 @@ fn sanity_inspect_frame(
             chain,
             "UnknownSurface",
             &frame_id,
-            start_obs,
+            obs,
             detail,
         )));
     }
-    let candidates = fight_candidates("StartButton1", &start_obs);
+
+    let candidates = fight_candidates("TerminalDefault", &terminal_obs);
     fight_emit_matched(
         ctx,
         sink,
         chain,
-        "StartButton1",
+        "TerminalDefault",
         &frame_id,
-        start_obs,
-        "stage_detail_confirmed".to_string(),
-        Some("FightStageTitle"),
+        terminal_obs,
+        "lobby_terminal_confirmed".to_string(),
+        Some("InfrastDefault"),
         candidates,
     );
-
-    // 2) The stage whose layout was measured.
-    let title_roi = fight_roi_from_array(FIGHT_STAGE_TITLE_ROI);
-    let (mut title_obs, title_fatal) = fight_ocr_read(ctx, &[FIGHT_FIXED_STAGE], title_roi, frame);
-    sanity_check_fatal(
-        ctx,
-        sink,
-        chain,
-        "FightStageTitle",
-        &frame_id,
-        &title_obs,
-        title_fatal,
-    )?;
-    let Some((_, score, rect)) = fight_stage_match_line(&title_obs) else {
-        title_obs.result.matched = false;
-        let detail = format!(
-            "fixed_stage_mismatch: expected stage `{FIGHT_FIXED_STAGE}`; {}",
-            summarize_obs(&title_obs)
-        );
-        return Err(Box::new(fight_blocked_outcome(
-            ctx,
-            sink,
-            chain,
-            "FightStageTitle",
-            &frame_id,
-            title_obs,
-            detail,
-        )));
-    };
-    title_obs.result.matched = true;
-    title_obs.result.score = Some(score);
-    title_obs.result.rect = Some(rect);
-    let candidates = fight_candidates("FightStageTitle", &title_obs);
+    let candidates = fight_candidates("InfrastDefault", &infra_obs);
     fight_emit_matched(
         ctx,
         sink,
         chain,
-        "FightStageTitle",
+        "InfrastDefault",
         &frame_id,
-        title_obs,
-        format!("fixed_stage_ok: {FIGHT_FIXED_STAGE}"),
+        infra_obs,
+        "lobby_infrast_confirmed".to_string(),
         Some(SANITY_NODE),
         candidates,
     );
+    sanity_read_and_emit(
+        ctx,
+        sink,
+        chain,
+        &frame_id,
+        frame,
+        fight_roi_from_array(LOBBY_SANITY_ROI),
+        "lobby",
+    )
+}
 
-    // 3) The reading itself. Values are published only when the strict parser accepts them.
-    let sanity_roi = fight_roi_from_array(FIGHT_SANITY_ROI);
+/// Match a lobby anchor by its exact resource-relative template path.
+///
+/// The generic node resolver falls back to basename matching, where short names like
+/// `Default/Terminal.png` can collide with another directory's `Terminal.png`. Lobby
+/// confirmation must bind the measured templates explicitly.
+fn sanity_observe_lobby_anchor(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    template_rel: &str,
+    roi_arr: [i32; 4],
+    frame: &Frame,
+) -> (Observation, Option<FatalObservation>) {
+    let started = Instant::now();
+    let roi = fight_roi_from_array(roi_arr);
+    let mut params = serde_json::Map::new();
+    params.insert("templates".to_string(), json!([template_rel]));
+    params.insert("thresholds".to_string(), json!([FIGHT_OCR_MIN_SCORE]));
+    params.insert("method".to_string(), json!("Ccoeff"));
+    let mut result = ObserveResult {
+        matched: false,
+        score: None,
+        threshold: Some(FIGHT_OCR_MIN_SCORE),
+        rect: None,
+        ocr: None,
+        alternatives: vec![],
+        error: None,
+    };
+    let paths = ctx.resources.resolve_template_paths(template_rel);
+    let path = if paths.iter().any(|p| p.ends_with(template_rel)) {
+        paths.into_iter().find(|p| p.ends_with(template_rel))
+    } else {
+        None
+    };
+    let Some(path) = path else {
+        let msg = format!("template `{template_rel}` not found for lobby anchor `{name}`");
+        result.error = Some(msg.clone());
+        let obs = Observation {
+            algorithm: "MatchTemplate".to_string(),
+            roi: Some(roi),
+            params: Value::Object(params),
+            result,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+        return (
+            obs,
+            Some(FatalObservation {
+                code: MaaCode::ResourceError,
+                reason_code: "resource_incomplete".to_string(),
+                message: msg,
+            }),
+        );
+    };
+    let key = path.to_string_lossy().to_string();
+    match ctx.templates.get_or_load(&key, &path) {
+        Ok(tpl) => {
+            let opts = TemplateMatchOptions::default();
+            match match_template_ex(frame, Some(roi), &tpl, FIGHT_OCR_MIN_SCORE, &opts) {
+                Ok(m) => {
+                    result.matched = m.matched;
+                    result.score = Some(m.score);
+                    result.rect = m.rect;
+                    result.alternatives.push(Alternative {
+                        name: template_rel.to_string(),
+                        score: m.score,
+                        matched: m.matched,
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("vision error: {}", e.message);
+                    result.error = Some(msg.clone());
+                    let obs = Observation {
+                        algorithm: "MatchTemplate".to_string(),
+                        roi: Some(roi),
+                        params: Value::Object(params),
+                        result,
+                        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    };
+                    return (
+                        obs,
+                        Some(FatalObservation {
+                            code: MaaCode::VisionError,
+                            reason_code: "recognition_error".to_string(),
+                            message: msg,
+                        }),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            let msg = format!("template load error: {}", e.message);
+            result.error = Some(msg.clone());
+            let obs = Observation {
+                algorithm: "MatchTemplate".to_string(),
+                roi: Some(roi),
+                params: Value::Object(params),
+                result,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+            return (
+                obs,
+                Some(FatalObservation {
+                    code: MaaCode::VisionError,
+                    reason_code: "recognition_error".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+    }
+    (
+        Observation {
+            algorithm: "MatchTemplate".to_string(),
+            roi: Some(roi),
+            params: Value::Object(params),
+            result,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        },
+        None,
+    )
+}
+
+fn sanity_read_and_emit(
+    ctx: &EngineContext<'_>,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    frame_id: &str,
+    frame: &Frame,
+    sanity_roi: Rect,
+    layout: &str,
+) -> Result<(), Box<RunOutcome>> {
     let (mut obs, fatal) = fight_ocr_read(ctx, &[], sanity_roi, frame);
-    sanity_check_fatal(ctx, sink, chain, SANITY_NODE, &frame_id, &obs, fatal)?;
+    sanity_check_fatal(ctx, sink, chain, SANITY_NODE, frame_id, &obs, fatal)?;
     let regions = obs
         .result
         .ocr
@@ -3217,7 +3495,7 @@ fn sanity_inspect_frame(
                 sink,
                 chain,
                 SANITY_NODE,
-                &frame_id,
+                frame_id,
                 obs,
                 "sanity_unreadable",
                 detail,
@@ -3238,6 +3516,7 @@ fn sanity_inspect_frame(
         p.insert("currentSanity".to_string(), json!(current));
         p.insert("maxSanity".to_string(), json!(max));
         p.insert("minOcrScore".to_string(), json!(FIGHT_OCR_MIN_SCORE));
+        p.insert("sanityLayout".to_string(), json!(layout));
     }
     let candidates = fight_candidates(SANITY_NODE, &obs);
     fight_emit_matched(
@@ -3245,9 +3524,9 @@ fn sanity_inspect_frame(
         sink,
         chain,
         SANITY_NODE,
-        &frame_id,
+        frame_id,
         obs,
-        format!("sanity_read: {current}/{max}"),
+        format!("sanity_read: {current}/{max} ({layout})"),
         None,
         candidates,
     );
@@ -8503,6 +8782,77 @@ mod tests {
             read(&[line("理智", 0.99), line("60/201", 0.99)]),
             Ok((60, 201)),
             "lines without a slash are irrelevant"
+        );
+
+        let rect_line = |text: &str, score: f64, x: i32, y: i32, w: i32, h: i32| OcrRegion {
+            text: text.to_string(),
+            score,
+            rect: Rect::new(x, y, w, h),
+        };
+        let lobby = vec![
+            rect_line("172", 0.999, 42, 3, 155, 97),
+            rect_line("十", 0.844, 19, 38, 42, 46),
+            rect_line("理智/201", 0.999, 76, 103, 111, 39),
+        ];
+        assert_eq!(read(&lobby), Ok((172, 201)));
+        assert_eq!(
+            read(&[
+                rect_line("250", 0.99, 42, 3, 100, 80),
+                rect_line("理智/135", 0.99, 76, 90, 100, 30),
+            ]),
+            Ok((250, 135)),
+            "lobby overflow above max is valid"
+        );
+        assert_eq!(
+            read(&[
+                rect_line("172", 0.79, 42, 3, 155, 97),
+                rect_line("理智/201", 0.99, 76, 103, 111, 39),
+            ]),
+            Err("low_confidence"),
+            "low-confidence current makes the lobby reading unknown"
+        );
+        assert_eq!(
+            read(&[
+                rect_line("172", 0.99, 42, 3, 155, 97),
+                rect_line("理智/201", 0.79, 76, 103, 111, 39),
+            ]),
+            Err("low_confidence"),
+            "low-confidence slash line makes the lobby reading unknown"
+        );
+        assert_eq!(
+            read(&[rect_line("理智/201", 0.99, 76, 103, 111, 39)]),
+            Err("missing_current")
+        );
+        assert_eq!(
+            read(&[
+                rect_line("172", 0.99, 42, 3, 100, 80),
+                rect_line("173", 0.99, 42, 3, 100, 80),
+                rect_line("理智/201", 0.99, 76, 103, 111, 39),
+            ]),
+            Err("ambiguous_current")
+        );
+        assert_eq!(
+            read(&[
+                rect_line("172", 0.99, 300, 3, 100, 80),
+                rect_line("理智/201", 0.99, 76, 103, 111, 39),
+            ]),
+            Err("missing_current"),
+            "a number elsewhere in the ROI is not accepted as current sanity"
+        );
+        assert_eq!(
+            read(&[
+                rect_line("172", 0.99, 42, 3, 155, 97),
+                rect_line("理智/201", 0.99, 76, 103, 111, 39),
+                rect_line("理智/202", 0.99, 76, 150, 111, 39),
+            ]),
+            Err("conflicting_pairs")
+        );
+        assert_eq!(
+            read(&[
+                rect_line("172", 0.99, 42, 3, 155, 97),
+                rect_line("理智/201/9", 0.99, 76, 103, 111, 39),
+            ]),
+            Err("malformed_pair")
         );
     }
 

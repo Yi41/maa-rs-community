@@ -130,13 +130,36 @@ fn detail_page_is_read_without_a_click() {
 }
 
 #[test]
+fn lobby_page_is_read_without_a_click() {
+    let Some(root) = vendor() else { return };
+    let template = |rel: &str| root.join("template").join(rel);
+    let parts = [
+        (template("UiTheme/Default/Terminal.png"), 900, 150),
+        (template("UiTheme/Default/EnterInfrast.png"), 935, 570),
+        (repo("testdata/lobby_sanity_roi.png"), 700, 125),
+    ];
+    let (q, clicks) = inspect(&root, screen("s-lobby", &parts));
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    assert_eq!(q["run_summary"]["reason"], "sanity_inspected");
+    let rows = q["traces"].as_array().unwrap();
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(nodes, ["TerminalDefault", "InfrastDefault", "SanityOcr"]);
+    assert!(rows.iter().all(|r| r["action"].is_null()));
+    let params = &rows[2]["observation"]["params"];
+    assert_eq!(params["currentSanity"], 172);
+    assert_eq!(params["maxSanity"], 201);
+    assert_eq!(params["sanityLayout"], "lobby");
+    assert_eq!(clicks, 0);
+}
+
+#[test]
 fn every_other_surface_fails_closed_without_a_click() {
     let Some(root) = vendor() else { return };
     let template = |rel: &str| root.join("template").join(rel);
     let cases = [
         ("blank", vec![], "UnknownSurface"),
         (
-            "lobby",
+            "lobby anchor only",
             vec![(template("UiTheme/Default/Terminal.png"), 900, 170)],
             "UnknownSurface",
         ),

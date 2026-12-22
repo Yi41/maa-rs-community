@@ -61,15 +61,11 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 
 `Award` 是低风险奖励领取（非消耗型），task_engine 的 `input:tap` / `input:swipe` 保持 AutoAllow；`FightStart` / `RecruitStart` / `MallBuyCredit` 等消耗型任务仍必须 Ask，授权绑定当前 lease/epoch，不能使用 `any` / `persistent`。`AwardInspect` 的只读结果不会触发或解锁 `Award`。
 
-## 大厅理智：未实现
-
-TODO：待提供遮 UID 的 1280×720 大厅截图后补。在此之前不猜坐标，大厅运行 `SanityInspect` 会失败。
-
 ## 理智：先读，再规划
 
-> 状态：**已实现并通过离线测试与 Win11 1-7 详情页真机只读验证**：`run-1797909510422-01` 读取 `117/201`、零点击，`maa-agent state` 投影 `observed`；`plan --goal examples/agent/spend-sanity.json` 中 `spend_sanity` 解除阻塞（`plan_hash=38177872d8daba5a0902ed9a6b1765d6516015fef9aace77d773fe4caaf85336`）。`maa-agent run` 未在真机执行，Agent 未执行 `FightStart`；未验证 grant 实际审批执行；大厅理智读取未做（无实测 ROI）。
+> 状态：**已实现并通过离线测试与 Win11 1-7 详情页 / 大厅真机只读验证**：1-7 详情页 `run-1797909510422-01` 读取 `117/201`、零点击；大厅 `run-1797947120868-01` 读取 `201/201`、零点击（3 条 trace 全 `action=null`，经 `TerminalDefault` + `InfrastDefault` 双锚点确认）。`maa-agent state` 均投影 `observed`；`plan --goal examples/agent/spend-sanity.json` 解除阻塞（大厅 `plan_hash=12edc922b2803ec96801aaa6463ccd387c6ab5134248e64371da94bd76ccdbe4`）。`maa-agent run` 未在真机执行，Agent 未执行 `FightStart`；未验证 Agent grant 实际审批执行。
 
-1. 人工停在 **1-7 关卡详情页**，运行一次 `SanityInspect`（空参数、零点击、`sanity:inspect` 默认 AutoAllow）。大厅没有实测过的理智坐标，在大厅或其他界面运行会直接失败，不会猜。
+1. 人工停在 **1-7 关卡详情页或大厅**，运行一次 `SanityInspect`（空参数、零点击、`sanity:inspect` 默认 AutoAllow）。其他界面会直接失败，不会猜。
 2. 30 分钟内执行 `maa-agent plan`。理智为 Observed / Confirmed 时，`spend_sanity` 解除阻塞；Unknown / Stale 仍然阻塞。
 3. 一份计划最多一局 1-7（消耗 6），后面跟一次 `SanityInspect` 用来核验。`max_runs` 大于 1 时，下一局需要重新读取、重新规划、重新批准。
 4. 核验允许自然回复：每 6 分钟 1 点，再加 1 点边界误差。回复量足以抵消消耗时，结果保持未核验。

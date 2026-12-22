@@ -293,7 +293,7 @@ pub fn plan(goal: &GoalSpec, state: &AccountState) -> Plan {
                     if fit.is_none() {
                         b.block(
                             &id,
-                            "sanity.current unknown or stale: open the 1-7 detail page, run SanityInspect, then plan again; the floor cannot be guaranteed without a fresh reading (ADR-007 P0-1)".into(),
+                            "sanity.current unknown or stale: open the 1-7 detail page or lobby, run SanityInspect, then plan again; the floor cannot be guaranteed without a fresh reading (ADR-007 P0-1)".into(),
                         );
                     } else {
                         b.push(

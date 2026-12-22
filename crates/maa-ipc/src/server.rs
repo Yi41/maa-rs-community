@@ -312,7 +312,7 @@ fn catalog() -> Value {
     if let Some(list) = entries.as_array_mut() {
         list.push(json!({
             "type": "SanityInspect",
-            "display_name": "理智读取 / SanityInspect（只读，仅 1-7 关卡详情页，零点击零消耗）",
+            "display_name": "理智读取 / SanityInspect（只读，1-7 关卡详情页或大厅，零点击零消耗）",
             "implemented": true,
             "policy_capability": sanity_inspect.capability,
             "consuming": sanity_inspect.consuming,

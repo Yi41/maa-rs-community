@@ -1,0 +1,7 @@
+# Offline link check config for repository docs.
+# External URLs and mailto links are intentionally skipped (no network/rate limits);
+# local relative file links are checked.
+offline = true
+no_progress = true
+exclude_path = ["artifacts", "target", "vendor", "node_modules"]
+exclude = ["^https?://", "^mailto:"]

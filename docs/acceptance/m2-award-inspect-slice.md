@@ -1,6 +1,6 @@
 # M2：AwardInspect 只读切片
 
-> 状态：**骨架，待 Win11 编译和真机只读验证**。编写时没有编译，也没有运行测试。
+> 状态：**已实现，通过离线测试、全量门禁与 Win11 真机只读验证**。真机零点击完成日常/周常页面读取，大厅与过渡帧 fail-closed；未执行 `Award` 领取、未在领取弹窗打开时测试、未捕获列表/按钮未加载完成的精确帧。日期 2026-12-22。本记录只包含脱敏统计与结论，不含凭据、截图或账号信息。
 
 ## 范围
 
@@ -27,15 +27,24 @@
 
 ## 已知限制
 
-- “不可领取”的依据是**没看到按钮**，资源里没有能证明“已全部领完”的模板。列表还在加载时可能误报 `false`，真机要重点看这一项。
-- `Award` 领奖任务的权限没有变：它原本就是默认自动放行，不是 Ask。`AwardInspect` 的结果不会触发或解锁它。
+- “不可领取”的依据是**没看到按钮**，资源里没有能证明“已全部领完”的模板。列表还在加载时可能误报 `false`；本轮已测到 150ms 过渡帧会因标签页模板分数不足（`WeeklyTask 0.7131 < 0.8`）直接 `failed`，但未捕获“页头已确认、列表/按钮尚未加载”的精确状态，仍列为真机待补验项。
+- `Award` 是低风险奖励领取（非消耗型），`source=task_engine` 的 `input:tap/swipe` 保持 AutoAllow；`AwardInspect` 的结果不会触发或解锁它。`FightStart` / `RecruitStart` / `MallBuyCredit` 等消耗型任务仍必须 Ask，授权绑定当前 lease/epoch，不能用 `any` / `persistent`。
+- `AwardInspect` 不导航，只读当前已打开的任务页；在计划中它排在 `StartUp` 之前，若与其它需要大厅的目标同用，后续 `StartUp` 会离开任务页。
 
-## 待 Win11 验证
+## 真机只读验证结果（2026-12-22）
 
-| 场景 | 期望 |
-| --- | --- |
-| 日常标签，有可领取奖励 | `completed / award_inspected`，`claimable=true`，`section=other` |
-| 周常标签，有可领取奖励 | `claimable=true`，`section=weekly` |
-| 两个标签，都没有可领取奖励 | `claimable=false`，记录 `buttonScore` 用来核对 0.15 余量 |
-| 刚进入页面、列表未加载完 | 记录结果，确认是否会误报 `false` |
-| 大厅、其他页面、领取弹窗打开时 | `failed`，零点击 |
+环境：Win11 + MuMu `127.0.0.1:16384`，1280×720，国服，隔离 `maad`，未开启 `--direct-input`；导航由人工/ADB 完成，Agent 零点击。
+
+| 场景 | run id | 结果 |
+| --- | --- | --- |
+| 大厅运行 `AwardInspect` | `run-1797920831951-01` | `failed / blocked_node / UnknownSurface`，1 条 trace `action=null`，零点击 |
+| 日常任务页，有可领取奖励 | `run-1797920875660-03` | `completed / award_inspected`，`claimable=true`，`section=other`，`pageScore=0.95097`，`buttonScore=0.97388`，零点击 |
+| 周常任务页，无可领取奖励 | `run-1797920906648-04` | `completed / award_inspected`，`claimable=false`，`section=weekly`，`pageScore=0.91375`，`buttonScore=0.11898`，零点击 |
+| 点击任务页后 150ms，过渡帧 | `run-1797920973772-06` | `failed / UnknownSurface`（`WeeklyTask 0.7131 < 0.8`），未误报 `claimable=false`，零点击 |
+| 点击后 450ms / 250ms，页面已加载 | `run-1797920947306-05` / `run-1797920995636-07` | `completed`，`claimable=true`，`section=other`，零点击 |
+| 点击后立即启动，仍截到大厅 | `run-1797920849276-02` | `failed / UnknownSurface`，未误报 `false`，零点击 |
+
+- `maa-agent state`：`award.claimable=true` confirmed、`award.section=other` confirmed（source `run-1797920995636-07`，带 confidence/status）。
+- `maa-agent plan --goal`（`check_task_rewards`）：仅一步 `s01 AwardInspect`（`award:inspect`，`read_only`，`needs_approval=false`），无领奖步骤；`plan_hash=8eda34b060fc10abc001abb621984b4381a87df33dce371688cccaba686dff28`，`verdict.ok=true`。
+- 真实 `maa-mcp` stdio 冒烟：`maa_agent_state` / `maa_agent_plan` / `maa_agent_diagnose` 均只读成功，`plan.executed=false`，调用前后队列/租约/grant/Policy 不变。
+- 本轮仍未验证：领取弹窗打开、列表/按钮未加载完成的精确帧、真机 `Award` 领取。

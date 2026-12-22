@@ -818,6 +818,7 @@ const ID_DIGITS: usize = 7;
 const PATH_KEYS: &[&str] = &["trace_file", "summary_file", "path", "crop_path"];
 /// Identifiers the trace needs intact; they are generated, never read from the screen.
 const ID_KEYS: &[&str] = &[
+    "schema",
     "run_id",
     "baseline_run_id",
     "frame_id",
@@ -843,10 +844,41 @@ fn prev_is_word(s: &str, i: usize) -> bool {
         .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Absolute Unix roots that are real filesystem paths, not prose or schema ids such as
+/// `maa-rs/trace-diagnosis/1` or `人工处理公告/更新/登录界面`.
+const UNIX_PATH_ROOTS: &[&str] = &[
+    "/home/",
+    "/users/",
+    "/root/",
+    "/tmp/",
+    "/private/",
+    "/var/",
+    "/etc/",
+    "/opt/",
+    "/mnt/",
+    "/media/",
+    "/srv/",
+    "/workspace/",
+];
+
+fn is_unix_path(rest: &str) -> bool {
+    UNIX_PATH_ROOTS.iter().any(|root| {
+        rest.get(..root.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(root))
+            && rest
+                .as_bytes()
+                .get(root.len())
+                .is_some_and(|b| !b.is_ascii_whitespace())
+    })
+}
+
 fn path_kind_at(s: &str, i: usize) -> Option<PathKind> {
     let rest = &s[i..];
     let bytes = rest.as_bytes();
     if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"file://") {
+        if prev_is_word(s, i) {
+            return None;
+        }
         return Some(PathKind::FileUrl);
     }
     if bytes.len() >= 3
@@ -865,22 +897,11 @@ fn path_kind_at(s: &str, i: usize) -> Option<PathKind> {
     {
         return Some(PathKind::Unc);
     }
-    // `60/201/9` or a date: game text, and exactly what a failed reading looks like.
-    let between_digits = s[..i].ends_with(|c: char| c.is_ascii_digit())
-        && bytes.get(1).is_some_and(u8::is_ascii_digit);
-    if bytes.first() == Some(&b'/')
-        && !between_digits
-        && bytes
-            .get(1)
-            .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'/')
-    {
-        let word_end = rest
-            .find(char::is_whitespace)
-            .map(|n| i + n)
-            .unwrap_or(s.len());
-        if s[i + 1..word_end].contains('/') {
-            return Some(PathKind::Unix);
-        }
+    // Only a known absolute Unix root at a non-word boundary is a path. This keeps readings
+    // (`60/201`), dates (`2026/12/21`), schema ids (`maa-rs/...`) and Chinese slash prompts
+    // intact. `/home/...` after `saved:` or CJK text is still recognised.
+    if bytes.first() == Some(&b'/') && !prev_is_word(s, i) && is_unix_path(rest) {
+        return Some(PathKind::Unix);
     }
     None
 }
@@ -1036,6 +1057,8 @@ fn mask_value(v: &Value) -> Value {
                         Value::Null
                     } else if ID_KEYS.contains(&k.as_str()) {
                         v.clone()
+                    } else if maa_types::redact::is_sensitive_key(k) {
+                        Value::String(maa_types::redact::REDACTED.to_string())
                     } else {
                         mask_value(v)
                     };
@@ -1049,9 +1072,10 @@ fn mask_value(v: &Value) -> Value {
     }
 }
 
-/// Secret redaction by key and text first, then paths and account-like ids.
+/// Redacts each field value once: sensitive keys, then secrets, paths and account-like ids in
+/// free text. Keys that carry generated identifiers (including `schema`) are kept verbatim.
 pub fn sanitize(v: &Value) -> Value {
-    mask_value(&maa_types::redact_value(v))
+    mask_value(v)
 }
 
 // ------------------------------------------------------------------ regression candidate

@@ -143,6 +143,9 @@ fn masking_removes_secrets_paths_and_ids_but_keeps_game_text() {
         "ATION1-7",
         "开始行动",
         "score 0.9707 < 0.9900",
+        "maa-rs/trace-diagnosis/1",
+        "maa-rs/regression-candidate/1",
+        "人工处理公告/更新/登录界面；本程序不会自动更新、重启或切号",
     ] {
         assert_eq!(mask_text(keep), keep);
     }
@@ -191,6 +194,39 @@ fn masking_removes_secrets_paths_and_ids_but_keeps_game_text() {
 }
 
 #[test]
+fn sanitize_keeps_schema_and_chinese_prompt_but_redacts_real_leaks() {
+    let v = sanitize(&json!({
+        "schema": "maa-rs/trace-diagnosis/1",
+        "suggested_recovery": "人工处理公告/更新/登录界面；本程序不会自动更新、重启或切号",
+        "expected": {"schema": "maa-rs/regression-candidate/1"},
+        "reason": "ai_write_key=sk-ai-secret-123 MAA_RS_AI_WRITE_KEY=sk-env-secret-456 access_token=tok-access-secret-789 C:\\Users\\Alice Smith\\AppData\\x.png saved:/home/Alice Smith/x.png \\\\server\\share\\file name.txt file:///Users/Alice Smith/x.png uid 123456789",
+    }));
+    assert_eq!(v["schema"], "maa-rs/trace-diagnosis/1");
+    assert_eq!(
+        v["suggested_recovery"],
+        "人工处理公告/更新/登录界面；本程序不会自动更新、重启或切号"
+    );
+    assert_eq!(v["expected"]["schema"], "maa-rs/regression-candidate/1");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(reason.contains("***"), "{reason}");
+    assert!(reason.contains("<path>"), "{reason}");
+    assert!(reason.contains("<id>"), "{reason}");
+    for leak in [
+        "sk-ai-secret-123",
+        "sk-env-secret-456",
+        "tok-access-secret-789",
+        "Alice",
+        "AppData",
+        "server",
+        "share",
+        "x.png",
+        "123456789",
+    ] {
+        assert!(!v.to_string().contains(leak), "leaked {leak}: {v}");
+    }
+}
+
+#[test]
 fn completed_run_with_unverified_action_does_not_say_no_recovery() {
     let mut ev = load(UNKNOWN);
     ev.traces.truncate(1);
@@ -229,6 +265,16 @@ fn sample_candidate_is_redacted_and_keeps_the_trace_query_shape() {
         );
     }
     assert_eq!(v["status"], "candidate_needs_human_review");
+    assert_eq!(
+        v["schema"],
+        maa_agent::diagnose::SAMPLE_SCHEMA_ID,
+        "sample schema id must stay intact"
+    );
+    assert_eq!(
+        v["expected"]["schema"],
+        maa_agent::diagnose::DIAGNOSIS_SCHEMA_ID,
+        "expected diagnosis schema id must stay intact"
+    );
     let shape = json!({
         "schema_version": 1, "query": {},
         "run_summary": v["run_summary"], "traces": v["traces"],
@@ -254,6 +300,12 @@ fn samples_never_land_in_testdata_or_overwrite_without_a_human() {
     let out = root.path().join("out");
     let path = write_sample(&ev, &d, &out, false).unwrap();
     assert!(path.ends_with("run-1797000000001-01.candidate.json"));
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written["schema"], maa_agent::diagnose::SAMPLE_SCHEMA_ID);
+    assert_eq!(
+        written["expected"]["schema"],
+        maa_agent::diagnose::DIAGNOSIS_SCHEMA_ID
+    );
     assert!(
         write_sample(&ev, &d, &out, false).is_err(),
         "never overwrites"

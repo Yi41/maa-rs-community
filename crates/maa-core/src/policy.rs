@@ -543,6 +543,9 @@ impl PolicyStore {
         let mut decision = if redline_always || redline_markers {
             hard_redline_decision(request, audit_id)
         } else {
+            // `Award` is low-risk reward claiming (not consuming): its task_engine taps/swipes
+            // stay AutoAllow. Consuming tasks (FightStart/RecruitStart/MallBuyCredit) still
+            // default to Ask, with grants bound to the active lease and epoch.
             let safe_task_input = request.source == "task_engine"
                 && matches!(request.capability.as_str(), "input:tap" | "input:swipe")
                 && matches!(request.task_type.as_deref(), Some("StartUp" | "Award"));

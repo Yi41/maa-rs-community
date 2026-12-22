@@ -3,7 +3,7 @@
 本索引把仓库里的文档串成一条可读的线：**项目是什么 → 怎么设计 → 协议 / 数据长什么样 → 验证做到哪一步 → 还剩什么没做 → 发布前要核对什么**。
 
 > **事实口径（全文通用）**：只写实际执行过的验证；没执行的明确标为「未实现 / 未验证」。不使用「1:1 复刻」「全功能覆盖」这类说法。
-> 真机环境只有 Windows 11 + MuMu（1280×720）。真机已验证 `StartUp`、`Award`、`Mail` 无红点早退、`FightInspect` / `FightStart`（含 hardening 复验）、`SanityInspect`（1-7 详情页只读，`run-1797909510422-01`，`117/201`，零点击）、`RecruitInspect` / `RecruitStart`、`MallInspect` / `MallBuyCredit`、`InfrastInspect` 与通用控制 / Policy；`maa-agent` 的 `state` / `plan` 只读验证通过（真机未执行 `run` / `FightStart`、未验证 grant 实际审批执行、未做大厅理智读取）。带红点 `MailClaim` 与通用 `Fight` / `Recruit` / `Mall` / `Infrast` 完整闭包未验证或未实现。CI 已在 GitHub Actions 实际执行（[`50962296070`](https://github.com/Yi41/maa-rs-community/actions/runs/50962296070)，Linux / Windows / Tauri 编译三个 job 通过），但真机、GUI 交互与 PC Window Surface 不在 hosted CI 范围内。
+> 真机环境只有 Windows 11 + MuMu（1280×720）。真机已验证 `StartUp`、`Award`、`Mail` 无红点早退、`FightInspect` / `FightStart`（含 hardening 复验）、`SanityInspect`（1-7 详情页只读，`run-1797909510422-01`，`117/201`，零点击）、`RecruitInspect` / `RecruitStart`、`MallInspect` / `MallBuyCredit`、`InfrastInspect`（含通知字段 `run-1797921085626-08`）与通用控制 / Policy；`maa-agent` 的 `state` / `plan` / `AwardInspect` / `maa_agent_*` MCP 冒烟与 `diagnose` 真机只读验证通过（日常 `run-1797920875660-03` `claimable=true`、周常 `run-1797920906648-04` `claimable=false`，均零点击；真机未执行 `run` / `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`、未验证 grant 实际审批执行、未做大厅理智读取、未在领取弹窗打开时测 `AwardInspect`）。带红点 `MailClaim` 与通用 `Fight` / `Recruit` / `Mall` / `Infrast` 完整闭包未验证或未实现。CI 已在 GitHub Actions 实际执行（[`50968871943`](https://github.com/Yi41/maa-rs-community/actions/runs/50968871943)，Linux / Windows / Tauri 编译三个 job 通过），但真机、GUI 交互与 PC Window Surface 不在 hosted CI 范围内。
 
 如果你只读三份文档：本页 → [`../README.md`](../README.md) → [`STATUS.md`](STATUS.md)。
 
@@ -66,7 +66,7 @@
 | [`acceptance/m1-b-suite-a.md`](acceptance/m1-b-suite-a.md) | Suite A：识别链路 + 预启动不重启 daemon + GUI 不关 | PASS |
 | [`acceptance/m1-b-suite-b.md`](acceptance/m1-b-suite-b.md) | Suite B：关闭 GUI 不中断任务、进程与降级 | PASS |
 | [`acceptance/m2-award-slice.md`](acceptance/m2-award-slice.md) | M2 日常任务覆盖扫描 + `Award` 最小垂直切片 | 扫描完成；切片 Win11 真机 PASS（CLI 43 trace + GUI） |
-| [`acceptance/m2-award-inspect-slice.md`](acceptance/m2-award-inspect-slice.md) | `AwardInspect` 只读任务奖励切片 | 骨架；待 Win11 编译和真机只读验证 |
+| [`acceptance/m2-award-inspect-slice.md`](acceptance/m2-award-inspect-slice.md) | `AwardInspect` 只读任务奖励切片 | 已实现；Win11 任务页只读 PASS（日常/周常/失败关闭，零点击），未真机领取 |
 | [`acceptance/m2-matrix.md`](acceptance/m2-matrix.md) | 任务静态语义矩阵（Verified / Implemented / Mapped / Unsupported）与测试对齐 | 通用 `Fight` / `Recruit` / `Mall` / `Infrast` Unsupported；`Mission`→`Award`；B1–B6 切片与 Fight hardening 同步记录 |
 | [`acceptance/m2-mail-coverage.md`](acceptance/m2-mail-coverage.md) | Mail B0 覆盖扫描与最小计划（归档） | 历史扫描归档；当前实现与真机结论见 `m2-mail-slice.md` |
 | [`acceptance/m2-mail-slice.md`](acceptance/m2-mail-slice.md) | Mail B1 最小切片（`MailInspect` / `MailClaim`） | 离线/回放 PASS；无红点大厅早退真机 PASS；带红点 Ask / 单次领取待补验（2026-12-22 复核仍无红点） |
@@ -91,7 +91,7 @@
 | [`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md) | P2 工程化：`maa-replay` 离线回放 / 差分 / lint、session 持久化与重启降级、`diag-bundle`、`hash-manifest` / `release-check`、M2 矩阵、合规、安全补测 | 采纳；CI 已在 GitHub Actions 执行；`hash-manifest --check` 通过（24 个受控文件）；真机 OCR 黄金样例已固化并纳入 `hash-manifest` |
 | [`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) | 统一 Policy / Capability Kernel（`deny/ask/auto_allow/auto_deny`、带 scope + budget + conditions + audit 的自动授权与撤销、`Admission::admit` 顺序）、`trace.query.failure` 失败诊断摘要 + 脱敏诊断包 `diagnosis.export`、默认全部关闭的 P1 ADB 自愈 / 通知 / 定时 | 采纳；离线验证通过（policy 8 / failure 2 / automation 2 / policy_diag 5 等）；P0-SEC 写一致性 / CoopGrant / 审计已在 Win11 真机验证（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)）；P1 自动化定时真机未验证 |
 | [`adr/ADR-006-runtime-surface.md`](adr/ADR-006-runtime-surface.md) | Runtime Surface 抽象（阶段 0 审计 + 阶段 1 实现）：`RuntimeProvider` / `SurfaceSession` / `FrameSource` / `InputSink` / `Supervisor` / `SurfaceLifecycle`；ADB / MuMu 内部迁入，默认 provider 仍为 `adb`，`core.connect` 仅新增可选 `provider` 与只读 `surface` 字段 | 采纳（阶段 1）；PC Window Surface 仅在 `feature/pc-surface-poc` PoC，未合入 `main`；VideoSurface 仅预留；多分辨率归一化未做 |
-| [`adr/ADR-007-agent-layer.md`](adr/ADR-007-agent-layer.md) | 目标驱动 Agent 层（`GoalSpec` → `AccountState` → 确定性 `plan` / `validate` → 审批门槛 → `execute` / `verify`）；`SanityInspect` 只读切片、`maa-agent diagnose`、消耗类 grant 绑定 / lease / epoch / kill switch 语义不变 | 采纳（MVP）；离线/CI 与 Win11 1-7 详情页只读 PASS（`run-1797909510422-01`，`117/201`，零点击；`state`/`plan` 验证）；真机未执行 `run` / `FightStart`、未验证 grant 实际审批执行、未做大厅理智读取 |
+| [`adr/ADR-007-agent-layer.md`](adr/ADR-007-agent-layer.md) | 目标驱动 Agent 层（`GoalSpec` → `AccountState` → 确定性 `plan` / `validate` → 审批门槛 → `execute` / `verify`）；`SanityInspect` / `AwardInspect` / 基建通知字段只读切片、`maa-agent diagnose`、MCP 只读 `maa_agent_*`、消耗类 grant 绑定 / lease / epoch / kill switch 语义不变 | 采纳（MVP）；离线/门禁/CI 与 Win11 只读 PASS（1-7 `117/201`、零点击，`state`/`plan`/MCP 冒烟/diagnose；`AwardInspect` 日常`true`/周常`false`/大厅与过渡帧失败关闭）；真机未执行 `run` / `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`、未验证 grant 实际审批执行、未做大厅理智读取、未在领取弹窗打开时测 `AwardInspect` |
 | [`adr/ADR-008-ai-consuming-grant.md`](adr/ADR-008-ai-consuming-grant.md) | AI 执行消耗类动作的授权流程：三种方案对比、不可放松的条件、接口草案与测试计划 | **草案，未实现**；建议默认维持“人类执行、Agent 只规划” |
 
 ## 7. 合规、发布与风险

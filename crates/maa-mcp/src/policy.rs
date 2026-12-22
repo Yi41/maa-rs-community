@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-/// Task types that consume in-game resources or are irreversible. None of them is supported
-/// by the M2 slice (the daemon rejects them anyway); the gateway refuses them up front unless
-/// `--allow-consuming` was given, so the refusal is explicit and audited.
+/// Task types that consume in-game resources or are irreversible. The daemon's task metadata
+/// marks `FightStart`, `RecruitStart` and `MallBuyCredit` as consuming/irreversible, alongside
+/// the legacy aggregate names; the gateway refuses all of them up front unless
+/// `--allow-consuming` was given, so the refusal is explicit and audited. Policy defaults,
+/// Ask decisions and lease/epoch/grant binding in the daemon still apply unchanged.
 pub const CONSUMING_TASK_TYPES: &[&str] = &[
     "Fight",
     "Recruit",
@@ -18,6 +20,9 @@ pub const CONSUMING_TASK_TYPES: &[&str] = &[
     "Copilot",
     "SSSCopilot",
     "Reclamation",
+    "FightStart",
+    "RecruitStart",
+    "MallBuyCredit",
 ];
 
 #[derive(Debug, Clone, Default, Serialize)]

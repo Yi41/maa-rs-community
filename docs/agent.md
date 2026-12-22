@@ -1,6 +1,6 @@
 # maa-agent：目标驱动的日常管家（MVP 框架）
 
-> 状态：**MVP 框架已编译，离线测试与 Win11 只读真机 `state` / `plan` / `SanityInspect` 验证通过**（ADR-007；CI [`50962296070`](https://github.com/Yi41/maa-rs-community/actions/runs/50962296070) 全绿；真机未执行 `run`、未执行 `FightStart`、未验证 grant 实际审批执行、未做大厅理智读取）。不改变 daemon 的任何行为；所有写操作仍受租约、Policy 和 kill switch 约束。
+> 状态：**MVP 框架已编译，离线测试、门禁、CI（基线 [`50968871943`](https://github.com/Yi41/maa-rs-community/actions/runs/50968871943)）与 Win11 只读真机验证通过**（ADR-007）：`SanityInspect`（1-7 详情页 `117/201`、零点击，`run-1797909510422-01`）、`AwardInspect`（日常 `run-1797920875660-03` `claimable=true`/`section=other`，周常 `run-1797920906648-04` `claimable=false`/`section=weekly`，大厅与过渡帧失败关闭，均零点击）、`InfrastInspect` 通知字段（`run-1797921085626-08` `notificationVisible=true`、`notificationScore=0.95389`）、`state` / `plan` 与真实 MCP stdio 冒烟。**未验证**：真机未执行 `run` / `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`；未在领取弹窗打开时测 `AwardInspect`；未测基建无通知图标；未捕获任务列表未加载完成的精确帧；未验证 grant 实际审批执行；未做大厅理智读取。不改变 daemon 的任何行为；所有写操作仍受租约、Policy 和 kill switch 约束。
 
 ## 用法
 
@@ -55,9 +55,11 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 
 ## 任务奖励：只看不领
 
-> 状态：**骨架，待 Win11 编译和真机只读验证**。
+> 状态：**已实现并通过离线测试、门禁与 Win11 任务页真机只读验证**。真机结果：日常页 `run-1797920875660-03`（`completed / award_inspected`，`claimable=true`、`section=other`、`pageScore=0.95097`、`buttonScore=0.97388`）、周常无奖励页 `run-1797920906648-04`（`claimable=false`、`section=weekly`、`pageScore=0.91375`、`buttonScore=0.11898`）、大厅 `run-1797920831951-01` 失败关闭（`UnknownSurface`，1 条 trace `action=null`）、150ms 过渡帧 `run-1797920973772-06` 失败关闭（`WeeklyTask 0.7131 < 0.8`，未误报 `claimable=false`），全部零点击；`maa-agent state` 投影 `award.claimable` / `award.section` 为 confirmed（带 source/confidence），`plan --goal`（`check_task_rewards`）只生成一步只读 `AwardInspect`，不生成领奖步骤。**未验证**：领取弹窗打开时的 fail-closed、列表/按钮尚未加载完成时的精确帧、`Award` 真机领取。
 
 目标 `check_task_rewards` 生成一步 `AwardInspect`：人工先打开任务页，切片读取当前标签后结束。看到可领取也**不会**增加领奖步骤；要领奖须另写 `claim_task_rewards`。两者写在同一目标里时，`AwardInspect` 排在 `StartUp` 之前，因为后者会离开任务页。
+
+`Award` 是低风险奖励领取（非消耗型），task_engine 的 `input:tap` / `input:swipe` 保持 AutoAllow；`FightStart` / `RecruitStart` / `MallBuyCredit` 等消耗型任务仍必须 Ask，授权绑定当前 lease/epoch，不能使用 `any` / `persistent`。`AwardInspect` 的只读结果不会触发或解锁 `Award`。
 
 ## 大厅理智：未实现
 
@@ -80,7 +82,7 @@ TODO：待提供遮 UID 的 1280×720 大厅截图后补。在此之前不猜坐
 
 ## 从 MCP 使用
 
-`maa_agent_state` / `maa_agent_plan` / `maa_agent_diagnose` 提供同样的只读能力，见 [`mcp.md`](mcp.md) §5。执行仍只能由人用命令行批准。
+`maa_agent_state` / `maa_agent_plan` / `maa_agent_diagnose` 提供同样的只读能力，见 [`mcp.md`](mcp.md) §5。已通过离线 mock 测试与 Win11 真实 stdio 冒烟（15 个默认工具、3 个 `maa_agent_*` 均 `readOnlyHint=true`、`plan.executed=false`，调用前后队列/租约/grant/Policy 不变）。执行仍只能由人用命令行批准。
 
 ## 诊断一次运行
 
@@ -89,4 +91,4 @@ cargo run -p maa-agent -- diagnose --run-id <run_id>
 cargo run -p maa-agent -- diagnose --trace testdata/fault_runs/startup_fail_trace.json
 ```
 
-只读。字段说明、脱敏范围和回归样例候选见 [`trace-diagnosis.md`](trace-diagnosis.md)。
+只读，并带 `failure_class` 失败分类与最近成功运行的 `comparison` 对比。已通过离线/脱敏测试与 Win11 只读真机诊断：失败 run `run-1797920831951-01` 归为 `unknown_surface`、与 `run-1797920995636-07` 对比 `common_steps=0`；完成 run `run-1797920875660-03` 结论 `completed`、对比 `common_steps=2`。`schema`（`maa-rs/trace-diagnosis/1`）与中文斜杠提示不会被脱敏误伤；默认不写 `testdata`，`--sample-out` 的 `expected.schema` 保持完整。字段说明、脱敏范围和回归样例候选见 [`trace-diagnosis.md`](trace-diagnosis.md)。

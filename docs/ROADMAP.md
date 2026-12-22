@@ -98,10 +98,10 @@
 
 ### 4.1a Agent 层
 
-- **待验证**：`AwardInspect`、`InfrastInspect` 通知字段、MCP 只读 Agent 工具、`diagnose` 分类与对比，均为骨架，待 Win11 编译和真机只读验证。
-- **缺导航**：`InfrastInspect` / `RecruitInspect` / `MallInspect` 要求已停在各自页面，而计划从大厅开始。前置条件：每个页面各有一条经真机确认的安全导航。验收：`daily-safe.json` 真机 `run` 走完只读步骤。
+- **只读切片已验证**：`AwardInspect`（日常有奖励/周常无奖励/大厅与过渡帧失败关闭，零点击）、`InfrastInspect` 通知字段（`run-1797921085626-08`，`notificationVisible=true`）、MCP 只读 Agent 工具（真实 stdio 冒烟）、`diagnose` 分类与成功对比，已通过离线/门禁/CI 与 Win11 只读验证。**未验证**：真机未执行 `run` / `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`；未在领取弹窗打开时测 `AwardInspect`；未测基建无通知图标；未捕获列表未加载完成的精确帧；未验证 grant 实际审批执行；未做大厅理智读取。
+- **缺导航**：`InfrastInspect` / `RecruitInspect` / `MallInspect` 要求已停在各自页面，计划以 `StartUp` 回大厅为前提，真机 `run` 预计停在这些只读步骤。前置条件：每个页面各有一条经真机确认的安全导航。验收：`daily-safe.json` 真机 `run` 走完只读步骤。
 - **大厅理智**：待提供遮 UID 的 1280×720 大厅截图后补。验收：大厅读数与画面一致，零点击。
-- **AI 执行消耗动作**：只有草案，见 [`adr/ADR-008-ai-consuming-grant.md`](adr/ADR-008-ai-consuming-grant.md)；默认不做。
+- **AI 执行消耗动作**：只有设计草案（未采纳），见 [`adr/ADR-008-ai-consuming-grant.md`](adr/ADR-008-ai-consuming-grant.md)；默认建议仍由人类主导执行，AI 只规划 / 核验 / 诊断，消耗型任务保持 Ask 并绑定 lease/epoch。
 
 ### 4.2 Policy / 无人值守真机收尾
 

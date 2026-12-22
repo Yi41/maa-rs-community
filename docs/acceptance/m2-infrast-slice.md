@@ -1,6 +1,7 @@
 # M2 B5 Infrast（基建）最小切片验收记录
 
-- 当前状态：仅 `InfrastInspect`（`infrast:inspect`）只读切片离线实现 + 离线/回放测试 + 全量离线门禁 PASS，Win11 真机只读验收 PASS；**`InfrastShift`（`infrast:shift`）与通用 `Infrast` 未实现**。
+- 当前状态：仅 `InfrastInspect`（`infrast:inspect`）只读切片离线实现 + 离线/回放测试 + 全量离线门禁 PASS，Win11 真机只读验收 PASS（含通知图标字段：`run-1797921085626-08` `notificationVisible=true`、`notificationScore=0.95389`、零点击；`maa-agent state` 中 `infrast.notification_visible` 为 observed；未测无通知图标场景）；**`InfrastShift`（`infrast:shift`）与通用 `Infrast` 未实现**。
+- 边界补充：`InfrastInspect` 不自行导航，计划以 `StartUp` 回大厅为前提，真机 `run` 预计停在只读步骤；通知字段只表示是否看到右上角通知图标，不代表有可收物品。
 - **消耗记录**：零资源消耗、零基建写操作（仅只读识别；导航两次单点均已 revoke，未点击红点/通知/收获/换班/进驻总览）。
 - 边界：仅新增 `InfrastInspect`；通用 `Infrast` 仍显式 `unsupported / task:consuming`，不改变 `Mission -> Award` 映射；不改 OCR/视觉栈、既有 JSON-RPC/schema 必选字段、CI/LICENSE/NOTICE。
 

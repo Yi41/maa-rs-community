@@ -12,7 +12,7 @@
 | 受控写 | `--allow-write` | 设置 `MAA_RS_AI_WRITE_KEY` | 只读工具，加上 `maa_task_append/start/pause/resume/stop` `maa_screenshot` `maa_release_control` |
 | **直写** | `--allow-write --direct-write` | `--direct-input`，加上 AI 写密钥 | 受控写工具，加上 `maa_tap` `maa_swipe` |
 | 附加：配置修改 | `--allow-config-patch` | `--ai-allow-config-patch` | 加上 `maa_config_patch` |
-| 附加：消耗型任务 | `--allow-consuming` | —— | 不新增工具，只是 `maa_task_append` 不再在网关这一层拒绝 Fight 等任务类型（M2 中 daemon 仍会以 unsupported 拒绝） |
+| 附加：消耗型任务 | `--allow-consuming` | —— | 不新增工具，只是 `maa_task_append` 不再在网关这一层拒绝 `Fight` / `Recruit` / `Mall` / `Infrast` 等旧聚合名及 `FightStart` / `RecruitStart` / `MallBuyCredit` 等消耗型任务；daemon 的 Ask、预算与 lease/epoch 绑定仍会拦截实际执行 |
 
 **两把钥匙**：直写和配置修改都必须让网关进程和 daemon 进程**各自用启动参数**开启。只开一边，daemon 会返回 `direct_input_disabled` 或 `write_denied`。
 
@@ -65,7 +65,7 @@ MCP 客户端配置示例（stdio）：
 | 结构化错误 | 网关 | `isError:true`，`structuredContent.error = {code, message, reason_code, data}`；P0-SEC 起 `data.error_code` 为规范码（如 `ERR_HUMAN_LEASE_ACTIVE`、`ERR_STALE_EPOCH`、`ERR_POLICY_DENY_HARD_REDLINE`、`ERR_COMMAND_ID_CONFLICT`、`ERR_ACTION_OUTCOME_UNKNOWN`），旧 `reason_code` 保留兼容 |
 | 单写 executor / CoopGrant（P0-SEC） | daemon `DeviceWriteExecutor` + `CoopStore` | 直写与任务动作经同一个 `DeviceWriteExecutor` 线性化点（ledger/stop barrier/kill latch/Policy 两阶段预算）；人类 GUI 持 active lease 时 AI 直写直接 `ERR_HUMAN_LEASE_ACTIVE`。CoopGrant 只能人类 GUI 在 GUI/`control.coop_grant` 显式开启（短 TTL、绑定 lease/epoch、最多 `max_actions`），MCP 网关不暴露 `control.coop_grant/coop_revoke` 给 AI；`maa_kill_switch`/daemon kill switch 会清除 CoopGrant 并锁存 executor。`input.*` 仍只返回 `dispatch_status`（`accepted`/`unknown`）+ `verification:"unknown"`，不伪造效果确认 |
 | 不伪造验证 | daemon | `input.*` 只返回 `dispatch_status:"accepted"` 和 `verification:"unknown"`，需要模型自行 observe 确认效果 |
-| Policy / 能力内核（daemon） | `PolicyStore` + `Admission::admit` | 默认 `input:tap/swipe`、`task:consuming`、`config:write`、`device:reconnect` 为 `ask`（`policy_approval_required`）；只读/安全任务控制为有界 `auto_allow`。只有人类租约能 `policy.grant/revoke`，AI 调用一律 `write_denied`；`control.kill_switch` 同时撤销 `ai/client/automation/any` 授权。网关**不**暴露 `policy.grant/revoke`、`automation.configure`；只暴露只读 `maa_policy_status`、`maa_automation_status`、`maa_diagnosis_export`（导出脱敏诊断包，不含像素与凭据） |
+| Policy / 能力内核（daemon） | `PolicyStore` + `Admission::admit` | 默认 `input:tap/swipe`、`task:consuming`、`config:write`、`device:reconnect` 为 `ask`（`policy_approval_required`）；只读/安全任务控制为有界 `auto_allow`。**`Award` 是低风险奖励领取（非消耗型），`source=task_engine` 且 `task_type` 为 `StartUp` 或 `Award` 的 `input:tap/swipe` 保持 AutoAllow；`FightStart` / `RecruitStart` / `MallBuyCredit` 等消耗型任务仍必须 Ask，授权绑定当前 lease/epoch，不能使用 `any` / `persistent`。** 只有人类租约能 `policy.grant/revoke`，AI 调用一律 `write_denied`；`control.kill_switch` 同时撤销 `ai/client/automation/any` 授权。网关**不**暴露 `policy.grant/revoke`、`automation.configure`；只暴露只读 `maa_policy_status`、`maa_automation_status`、`maa_diagnosis_export`（导出脱敏诊断包，不含像素与凭据） |
 
 ## 4. 资源
 
@@ -73,7 +73,7 @@ MCP 客户端配置示例（stdio）：
 
 ## 5. 只读 Agent 工具
 
-> 状态：**骨架，待 Win11 编译和真机只读验证**。
+> 状态：**已实现，通过离线/门禁测试与 Win11 真实 stdio 只读冒烟**。默认只读模式列出 15 个工具，其中 `maa_agent_state` / `maa_agent_plan` / `maa_agent_diagnose` 均标 `readOnlyHint=true`、`destructiveHint=false`，无 `maa_agent_run`；三工具调用成功且 `plan.executed=false`，调用前后任务队列、current_run、grants、policy_version、lease/epoch、`direct_input=false`、`kill_switch=false` 均未变化。
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
@@ -83,9 +83,11 @@ MCP 客户端配置示例（stdio）：
 
 - **只能读**：这三个工具只能调用 `trace.runs` 和 `trace.query`，其他方法在网关内直接拒绝（`agent_tools_read_only`）。即使网关以 `--allow-write` 启动也一样。
 - **没有执行工具**：不提供 `run`，也不能签发授权。计划由人审查后，用 `maa-agent run --approve <plan_hash>` 执行。
+- **消耗型任务前置拒绝**：网关的 `CONSUMING_TASK_TYPES` 包含 `FightStart` / `RecruitStart` / `MallBuyCredit` 及旧聚合名；仅 `--allow-write` 时 `maa_task_append` 对这些类型返回 `consuming_action_disabled` 且不入队，只读工具与 `maa_agent_*` 不受影响；显式 `--allow-consuming` 也不绕过 daemon 的 Ask、预算和 lease/epoch 绑定。
 - **读文件默认关闭**：`trace_file` 需要启动时指定 `--trace-dir <目录>`。只接受该目录下的 `.json` / `.jsonl` 相对路径，拒绝 `..`、绝对路径、指向目录外的符号链接和超过 16 MiB 的文件。
 - **不写文件**：MCP 侧不能生成回归样例，需要时用 `maa-agent diagnose --sample-out`。
 - **输出上限 48 KiB**：超出时缩短列表和长文本，并标记 `truncated: true`。
+- **脱敏**：诊断输出按字段值做一次脱敏；真路径/密钥（`C:\...`、UNC、`/home/`、`/Users/`、`file://`、带空格/前缀贴连路径、`ai_write_key=`、`MAA_RS_AI_WRITE_KEY=`、`access_token=`）被替换，`schema`（`maa-rs/trace-diagnosis/1`）与中文斜杠提示保持不变。
 - 自然语言到 GoalSpec 的转换由客户端的模型完成，网关不做。
 
 ## 6. 传输

@@ -213,6 +213,54 @@ fn arguments_cannot_smuggle_control_or_unknown_fields() {
 }
 
 #[test]
+fn consuming_task_types_need_allow_consuming_even_with_allow_write() {
+    let (core, ctrl, _t) = connected(false, false);
+    let s = gateway(&core, write_policy(), Some(AI_KEY));
+    init(&s);
+    for ty in [
+        "FightStart",
+        "RecruitStart",
+        "MallBuyCredit",
+        "Fight",
+        "Recruit",
+        "Mall",
+        "Infrast",
+    ] {
+        assert!(
+            maa_mcp::policy::CONSUMING_TASK_TYPES.contains(&ty),
+            "{ty} missing from consuming list"
+        );
+        assert_eq!(
+            reason(&s, "maa_task_append", json!({"type": ty})),
+            "consuming_action_disabled",
+            "{ty}"
+        );
+    }
+    assert!(core.task_list().is_empty(), "refused tasks are not queued");
+    // Low-risk reward claiming is not in the consuming list; the daemon policy still governs
+    // the action when the task runs.
+    ok(
+        &s,
+        "maa_task_append",
+        json!({"type": "Award", "params": {}}),
+    );
+    assert_eq!(core.task_list().len(), 1);
+    // Read-only tools and maa_agent_* previews stay available without --allow-consuming.
+    let names = tool_names(&s);
+    for name in [
+        "maa_status",
+        "maa_agent_state",
+        "maa_agent_plan",
+        "maa_agent_diagnose",
+    ] {
+        assert!(names.iter().any(|n| n == name), "missing {name}");
+    }
+    ok(&s, "maa_status", json!({}));
+    ok(&s, "maa_agent_state", json!({}));
+    assert!(ctrl.clicks().is_empty());
+}
+
+#[test]
 fn controlled_write_is_idempotent_and_runs_a_task() {
     let (core, _c, _t) = connected(false, false);
     let s = gateway(&core, write_policy(), Some(AI_KEY));

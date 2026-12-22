@@ -1,6 +1,6 @@
 # M2：AwardInspect 只读切片
 
-> 状态：**已实现，通过离线测试、全量门禁与 Win11 真机只读验证**。真机零点击完成日常/周常页面读取，大厅与过渡帧 fail-closed；未执行 `Award` 领取、未在领取弹窗打开时测试、未捕获列表/按钮未加载完成的精确帧。日期 2026-12-22。本记录只包含脱敏统计与结论，不含凭据、截图或账号信息。
+> 状态：**已实现，通过离线测试、全量门禁与 Win11 真机只读验证**。真机零点击完成日常/周常页面读取，大厅、过渡帧与领取弹窗打开场景均 fail-closed（不误判可领取、不点击）；未执行 `Award` 领取、未捕获列表/按钮未加载完成的精确帧。日期 2026-12-22。本记录只包含脱敏统计与结论，不含凭据、截图或账号信息。
 
 ## 范围
 
@@ -43,8 +43,9 @@
 | 点击任务页后 150ms，过渡帧 | `run-1797920973772-06` | `failed / UnknownSurface`（`WeeklyTask 0.7131 < 0.8`），未误报 `claimable=false`，零点击 |
 | 点击后 450ms / 250ms，页面已加载 | `run-1797920947306-05` / `run-1797920995636-07` | `completed`，`claimable=true`，`section=other`，零点击 |
 | 点击后立即启动，仍截到大厅 | `run-1797920849276-02` | `failed / UnknownSurface`，未误报 `false`，零点击 |
+| **领取弹窗打开时**（“获得物资”奖励弹窗） | `run-1797929382399-01` | `failed / blocked_node / UnknownSurface`，1 条 trace：`WeeklyTask.png` 得分 `0.41414 < 0.8`，`action=null`、`dispatch_status=not_sent`，零点击；未误报 `claimable=true`，未关闭/确认弹窗；不猜测弹窗下是否残留任务页 |
 
 - `maa-agent state`：`award.claimable=true` confirmed、`award.section=other` confirmed（source `run-1797920995636-07`，带 confidence/status）。
 - `maa-agent plan --goal`（`check_task_rewards`）：仅一步 `s01 AwardInspect`（`award:inspect`，`read_only`，`needs_approval=false`），无领奖步骤；`plan_hash=8eda34b060fc10abc001abb621984b4381a87df33dce371688cccaba686dff28`，`verdict.ok=true`。
 - 真实 `maa-mcp` stdio 冒烟：`maa_agent_state` / `maa_agent_plan` / `maa_agent_diagnose` 均只读成功，`plan.executed=false`，调用前后队列/租约/grant/Policy 不变。
-- 本轮仍未验证：领取弹窗打开、列表/按钮未加载完成的精确帧、真机 `Award` 领取。
+- 本轮仍未验证：页头已确认但列表/按钮尚未加载完成的精确帧、真机 `Award` 领取（领取弹窗场景已于 `run-1797929382399-01` 以 `UnknownSurface` 零点击失败关闭）。

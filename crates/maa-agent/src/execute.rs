@@ -28,6 +28,58 @@ pub struct ExecOptions {
     pub poll: Duration,
     pub step_timeout: Duration,
     pub max_age_minutes: i64,
+    /// EXPERIMENTAL ADR-008 opt-in; false keeps consuming steps on the default human-led path.
+    pub allow_ai_consuming: bool,
+}
+
+/// A grant visible in `policy.status` that could authorize this consuming step under the
+/// active AI lease. The daemon remains the authority for the actual lease/epoch binding,
+/// budget, expiry, conditions and hard redlines; this only prevents starting a task when
+/// there is clearly no grant to use.
+fn has_usable_ai_grant(status: &Value, capability: &str, task_type: &str) -> bool {
+    let now = chrono::Utc::now();
+    status["grants"].as_array().is_some_and(|grants| {
+        grants.iter().any(|g| {
+            if g["capability"].as_str() != Some(capability)
+                || g["subject"].as_str() != Some("ai")
+                || g["revoked"].as_bool() == Some(true)
+                || !matches!(
+                    g["effect"].as_str(),
+                    Some("auto_allow" | "AutoAllow") | None
+                )
+            {
+                return false;
+            }
+            let allowed_types = g["conditions"]["allowed_task_types"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if !allowed_types.is_empty() && !allowed_types.contains(&task_type) {
+                return false;
+            }
+            if let Some(exp) = g["expires_at"].as_str() {
+                if chrono::DateTime::parse_from_rfc3339(exp)
+                    .ok()
+                    .is_some_and(|t| t.with_timezone(&chrono::Utc) <= now)
+                {
+                    return false;
+                }
+            } else if g["scope"].as_str() == Some("time_window") {
+                return false;
+            }
+            if let Some(id) = g["id"].as_str() {
+                if let Some(rem) = status["remaining"].get(id).filter(|v| v.is_object()) {
+                    if rem["count"].as_u64() == Some(0) || rem["daily_count"].as_u64() == Some(0) {
+                        return false;
+                    }
+                    if rem["cost_units"].as_f64().is_some_and(|v| v <= 0.0) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,6 +268,9 @@ pub fn execute(
 
     // The last sanity spend still waiting for an independent reading.
     let mut unverified: Option<UnverifiedSpend> = None;
+    // Experimental awaiting-grant pause keeps the AI lease alive so a human CLI can sign a
+    // grant bound to the current AI lease/epoch and then re-run the exact same plan hash.
+    let mut keep_lease = false;
 
     for (idx, step) in plan.steps.iter().enumerate() {
         if let Some(b) = &step.blocked {
@@ -267,6 +322,82 @@ pub fn execute(
                 break;
             }
             continue;
+        }
+        // ADR-008 experimental consuming gate. Default (agent flag off): existing path is
+        // unchanged unless the daemon advertises the experiment; then the agent refuses before
+        // any task write. Explicit opt-in requires both the daemon flag and a usable grant;
+        // with no grant it pauses with zero writes and keeps the AI lease for human signing.
+        if crate::catalog::spec(&step.task_type).is_some_and(|s| s.consuming) {
+            let control = backend.call("control.status", json!({}));
+            let daemon_allows = control
+                .as_ref()
+                .ok()
+                .is_some_and(|c| c["allow_ai_consuming"] == true);
+            if !opts.allow_ai_consuming && daemon_allows {
+                let why = format!(
+                    "ai_consuming_disabled: daemon has --allow-ai-consuming but maa-agent run was not started with --allow-ai-consuming; zero actions for {}",
+                    step.task_type
+                );
+                report
+                    .steps
+                    .push(report_only(step, Outcome::Paused, why.clone()));
+                report.stopped_reason = Some(why);
+                break;
+            }
+            if opts.allow_ai_consuming {
+                if let Err(e) = &control {
+                    let why = format!(
+                        "ai_consuming_disabled: cannot verify daemon flag for {} ({}); zero actions",
+                        step.task_type,
+                        e.reason_code().unwrap_or("control_status_failed")
+                    );
+                    report
+                        .steps
+                        .push(report_only(step, Outcome::Paused, why.clone()));
+                    report.stopped_reason = Some(why);
+                    break;
+                }
+                if !daemon_allows {
+                    let why = format!(
+                        "ai_consuming_disabled: daemon was not started with --allow-ai-consuming; zero actions for {}",
+                        step.task_type
+                    );
+                    report
+                        .steps
+                        .push(report_only(step, Outcome::Paused, why.clone()));
+                    report.stopped_reason = Some(why);
+                    break;
+                }
+                let policy = backend.call("policy.status", json!({"audit_limit": 1}));
+                match policy {
+                    Ok(status)
+                        if has_usable_ai_grant(&status, &step.capability, &step.task_type) => {}
+                    Ok(_) => {
+                        let why = format!(
+                            "awaiting_ai_grant: no usable `{}` grant for subject=ai bound to the current AI lease/epoch; human must sign a short-TTL single-use grant, then re-run with the same --approve hash (AI lease kept active)",
+                            step.capability
+                        );
+                        report
+                            .steps
+                            .push(report_only(step, Outcome::Paused, why.clone()));
+                        report.stopped_reason = Some(why);
+                        keep_lease = true;
+                        break;
+                    }
+                    Err(e) => {
+                        let why = format!(
+                            "ai_consuming_grant_check_failed: policy.status failed ({}) for {}; zero actions",
+                            e.reason_code().unwrap_or(&e.message),
+                            step.task_type
+                        );
+                        report
+                            .steps
+                            .push(report_only(step, Outcome::Paused, why.clone()));
+                        report.stopped_reason = Some(why);
+                        break;
+                    }
+                }
+            }
         }
         let appended = session.write(
             &plan.plan_hash,
@@ -378,7 +509,9 @@ pub fn execute(
             break;
         }
     }
-    let _ = session.write(&plan.plan_hash, "end", "control.release", json!({}));
+    if !keep_lease {
+        let _ = session.write(&plan.plan_hash, "end", "control.release", json!({}));
+    }
     report.final_state = Some(state);
     report
 }

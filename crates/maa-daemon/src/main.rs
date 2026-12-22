@@ -57,6 +57,11 @@ struct Args {
     /// Let the `ai` owner call `config.patch`. Off by default; independent of --direct-input.
     #[arg(long)]
     ai_allow_config_patch: bool,
+    /// EXPERIMENTAL (ADR-008): allow a human CLI to sign a consuming grant bound to the active
+    /// `ai` lease/epoch, and allow `maa-agent run --allow-ai-consuming` to consume under it.
+    /// Off by default; no RPC can enable it at runtime.
+    #[arg(long)]
+    allow_ai_consuming: bool,
 }
 
 /// `<state_dir>/session.json`: the restart boundary, written at start and on clean exit.
@@ -129,6 +134,31 @@ fn apply_ai_policy(core: &CoreService, args: &Args, ai_key: Option<&str>) {
             "Internal",
             &format!("cannot apply AI policy: {e}"),
             None,
+        );
+    }
+    if let Err(e) = core.set_ai_consuming_policy(args.allow_ai_consuming) {
+        fail(
+            EXIT_INTERNAL,
+            "Internal",
+            &format!("cannot apply AI consuming policy: {e}"),
+            None,
+        );
+    }
+    if args.allow_ai_consuming {
+        eprintln!(
+            "{}",
+            json!({
+                "warning": "AI_CONSUMING_EXPERIMENT_ENABLED",
+                "allow_ai_consuming": true,
+                "ai_key_configured": ai_key.is_some(),
+                "note": "default remains human-led; human CLI must sign a short-TTL single-use grant bound to the active AI lease/epoch",
+            })
+        );
+        core.push_log(
+            "warn",
+            "maad",
+            "AI consuming experiment enabled by start flag",
+            json!({"allow_ai_consuming": true, "ai_key_configured": ai_key.is_some()}),
         );
     }
     if args.direct_input || args.ai_allow_config_patch {

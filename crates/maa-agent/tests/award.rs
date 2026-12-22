@@ -295,6 +295,7 @@ fn final_state_never_keeps_the_reading_from_before_a_claim() {
             poll: Duration::from_millis(1),
             step_timeout: Duration::from_millis(200),
             max_age_minutes: 30,
+            allow_ai_consuming: false,
         };
         let r = execute(&p, &v, &daemon, &opts);
         let expected = if lose_start {

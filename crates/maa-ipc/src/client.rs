@@ -208,6 +208,27 @@ where
 }
 
 /// CLI and --replace only. Never forward the local writer secret to a custom endpoint.
+/// Experimental ADR-008 proof used only by the human CLI for `policy.grant` / `policy.revoke`
+/// while an explicitly-enabled daemon reports an active `ai` lease. The human key proves the
+/// caller; the daemon binds consuming grants to the current AI lease/epoch without rotating it.
+fn ai_lease_grant_proof(
+    status: &Value,
+    writer_token: &str,
+    command: Option<&str>,
+) -> Option<Value> {
+    if status["owner"] != "ai" || status["allow_ai_consuming"] != true {
+        return None;
+    }
+    let epoch = status["epoch"].as_u64()?;
+    Some(json!({
+        "epoch": epoch,
+        "human_write_key": writer_token,
+        "command_id": command
+            .map(str::to_owned)
+            .unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>())),
+    }))
+}
+
 pub async fn local_write(
     path: &std::path::Path,
     url: &str,
@@ -222,6 +243,13 @@ pub async fn local_write(
     if url != writer.ws_url || !url.starts_with("ws://127.0.0.1:") {
         return Err(ClientError::Transport("writer endpoint mismatch".into()));
     }
+    if !take && matches!(method, "policy.grant" | "policy.revoke") {
+        let status = call_once(url, token, "control.status", json!({})).await?;
+        if let Some(proof) = ai_lease_grant_proof(&status, &writer.token, command) {
+            params["_control"] = proof;
+            return call_once(url, token, method, params).await;
+        }
+    }
     let mut p = json!({"owner":"cli","write_key":writer.token});
     if take {
         let status = call_once(url, token, "control.status", json!({})).await?;
@@ -235,4 +263,27 @@ pub async fn local_write(
         .unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>())));
     params["_control"] = lease;
     call_once(url, token, method, params).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_lease_grant_proof_requires_flag_active_ai_owner_and_epoch() {
+        let on = json!({"owner":"ai","epoch":4,"allow_ai_consuming":true});
+        let proof = ai_lease_grant_proof(&on, "human-secret", Some("fixed-id")).unwrap();
+        assert_eq!(proof["epoch"], 4);
+        assert_eq!(proof["human_write_key"], "human-secret");
+        assert_eq!(proof["command_id"], "fixed-id");
+
+        let off = json!({"owner":"ai","epoch":4,"allow_ai_consuming":false});
+        assert!(ai_lease_grant_proof(&off, "human-secret", None).is_none());
+        let human_owner = json!({"owner":"cli","epoch":4,"allow_ai_consuming":true});
+        assert!(ai_lease_grant_proof(&human_owner, "human-secret", None).is_none());
+        let no_epoch = json!({"owner":"ai","allow_ai_consuming":true});
+        assert!(ai_lease_grant_proof(&no_epoch, "human-secret", None).is_none());
+        let random = ai_lease_grant_proof(&on, "human-secret", None).unwrap();
+        assert_eq!(random["command_id"].as_str().unwrap().len(), 32);
+    }
 }

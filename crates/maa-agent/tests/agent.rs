@@ -564,6 +564,8 @@ struct Script {
     outcomes: BTreeMap<&'static str, (&'static str, &'static str, Value)>,
     kill: bool,
     lease_held: bool,
+    allow_ai_consuming: bool,
+    policy_status: Option<Value>,
 }
 
 struct MockDaemon {
@@ -634,7 +636,18 @@ impl Backend for MockDaemon {
                 }
                 Ok(json!({"lease_id": "L-ai", "epoch": 7}))
             }
-            "control.status" => Ok(json!({"kill_switch": self.script.kill})),
+            "control.status" => {
+                let mut st = json!({"kill_switch": self.script.kill});
+                if self.script.allow_ai_consuming {
+                    st["allow_ai_consuming"] = json!(true);
+                }
+                Ok(st)
+            }
+            "policy.status" => Ok(self
+                .script
+                .policy_status
+                .clone()
+                .unwrap_or_else(|| json!({"grants": [], "remaining": {}}))),
             "task.append" => {
                 let mut runs = self.runs.lock().unwrap();
                 let id = format!("run-{:02}", runs.len() + 1);
@@ -678,6 +691,7 @@ fn opts(hash: &str) -> ExecOptions {
         poll: Duration::from_millis(1),
         step_timeout: Duration::from_millis(200),
         max_age_minutes: 30,
+        allow_ai_consuming: false,
     }
 }
 
@@ -967,4 +981,212 @@ fn shipped_example_goals_parse_and_plan() {
         let v = validate(&g, &st, &p);
         assert!(v.ok, "{:?}", v.violations);
     }
+}
+
+fn single_fight_plan() -> Plan {
+    Plan {
+        schema: "maa-rs/agent-plan/1",
+        goal_digest: "goal".into(),
+        state_digest: "state".into(),
+        plan_hash: "hash".into(),
+        steps: vec![Step {
+            id: "s01".into(),
+            task_type: "FightStart".into(),
+            params: json!({"max_runs": 1}),
+            depends_on: vec![],
+            capability: "fight:start".into(),
+            risk: Risk::HighRisk,
+            needs_approval: true,
+            spends: BTreeMap::from([("sanity".to_string(), 6)]),
+            when: vec![],
+            checkpoint: false,
+            blocked: None,
+            rationale: "single fight for experimental consuming gate".into(),
+        }],
+        budget: Budget {
+            max_actions: 40,
+            max_seconds: 300,
+            spends: BTreeMap::from([("sanity".to_string(), 6)]),
+        },
+        notes: vec![],
+    }
+}
+
+fn ok_verdict() -> Verdict {
+    Verdict {
+        ok: true,
+        plan_hash: "hash".into(),
+        violations: vec![],
+        warnings: vec![],
+        approvals: vec![],
+    }
+}
+
+fn future_grant() -> Value {
+    let exp = (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
+    json!({
+        "grants": [{
+            "id": "g1",
+            "capability": "fight:start",
+            "subject": "ai",
+            "scope": "time_window",
+            "effect": "auto_allow",
+            "revoked": false,
+            "expires_at": exp,
+            "conditions": {"allowed_task_types": ["FightStart"]}
+        }],
+        "remaining": {"g1": {"count": 1, "cost_units": null, "daily_count": null}}
+    })
+}
+
+#[test]
+fn experimental_consuming_without_grant_pauses_zero_writes_and_keeps_ai_lease() {
+    let plan = single_fight_plan();
+    let verdict = ok_verdict();
+    let d = MockDaemon::new(Script {
+        allow_ai_consuming: true,
+        ..Script::default()
+    });
+    let mut o = opts("hash");
+    o.allow_ai_consuming = true;
+    let r = execute(&plan, &verdict, &d, &o);
+    assert!(d.appended().is_empty(), "no consuming task may be appended");
+    let methods = d.methods();
+    assert!(!methods
+        .iter()
+        .any(|m| m == "task.append" || m == "task.start"));
+    assert!(
+        !methods.iter().any(|m| m == "control.release"),
+        "awaiting-grant pause keeps the AI lease for the human-signed grant"
+    );
+    assert!(methods.iter().any(|m| m == "policy.status"));
+    assert!(!methods
+        .iter()
+        .any(|m| m == "policy.grant" || m == "control.coop_grant" || m == "control.takeover"));
+    assert_eq!(r.steps.len(), 1);
+    assert_eq!(r.steps[0].outcome, Outcome::Paused);
+    assert!(r
+        .stopped_reason
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with("awaiting_ai_grant"));
+}
+
+#[test]
+fn experimental_consuming_with_matching_grant_runs_one_battle_and_releases() {
+    let plan = single_fight_plan();
+    let verdict = ok_verdict();
+    let d = MockDaemon::new(Script {
+        allow_ai_consuming: true,
+        policy_status: Some(future_grant()),
+        outcomes: [(
+            "FightStart",
+            (
+                "completed",
+                "fight_completed",
+                json!({"currentSanity": 60, "maxSanity": 135}),
+            ),
+        )]
+        .into(),
+        ..Script::default()
+    });
+    let mut o = opts("hash");
+    o.allow_ai_consuming = true;
+    let r = execute(&plan, &verdict, &d, &o);
+    assert_eq!(d.appended(), ["FightStart"]);
+    assert!(r.stopped_reason.is_none(), "{:?}", r.stopped_reason);
+    assert_eq!(r.steps[0].outcome, Outcome::Achieved);
+    let methods = d.methods();
+    assert!(methods.iter().any(|m| m == "control.release"));
+    assert!(
+        !methods
+            .iter()
+            .any(|m| m == "policy.grant" || m == "control.coop_grant" || m == "control.takeover"),
+        "the agent never signs grants or takes over the lease"
+    );
+}
+
+#[test]
+fn experimental_consuming_requires_both_daemon_and_agent_flags() {
+    let plan = single_fight_plan();
+    let verdict = ok_verdict();
+
+    // Agent flag on, daemon flag off: pause with zero task writes.
+    let d = MockDaemon::new(Script::default());
+    let mut o = opts("hash");
+    o.allow_ai_consuming = true;
+    let r = execute(&plan, &verdict, &d, &o);
+    assert!(d.appended().is_empty());
+    assert!(!d.methods().iter().any(|m| m == "task.append"));
+    assert!(r
+        .stopped_reason
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with("ai_consuming_disabled"));
+
+    // Daemon flag on, agent flag off: pause with zero task writes even if a grant exists.
+    let d = MockDaemon::new(Script {
+        allow_ai_consuming: true,
+        policy_status: Some(future_grant()),
+        ..Script::default()
+    });
+    let r = execute(&plan, &verdict, &d, &opts("hash"));
+    assert!(d.appended().is_empty());
+    assert!(!d.methods().iter().any(|m| m == "task.append"));
+    assert!(r
+        .stopped_reason
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with("ai_consuming_disabled"));
+}
+
+#[test]
+fn experimental_expired_or_wrong_task_grant_pauses_zero_writes() {
+    let plan = single_fight_plan();
+    let verdict = ok_verdict();
+    let expired = json!({
+        "grants": [{
+            "id": "g1", "capability": "fight:start", "subject": "ai",
+            "scope": "time_window", "effect": "auto_allow", "revoked": false,
+            "expires_at": (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339(),
+            "conditions": {"allowed_task_types": ["FightStart"]}
+        }],
+        "remaining": {}
+    });
+    let d = MockDaemon::new(Script {
+        allow_ai_consuming: true,
+        policy_status: Some(expired),
+        ..Script::default()
+    });
+    let mut o = opts("hash");
+    o.allow_ai_consuming = true;
+    let r = execute(&plan, &verdict, &d, &o);
+    assert!(d.appended().is_empty());
+    assert!(r
+        .stopped_reason
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with("awaiting_ai_grant"));
+
+    let wrong_type = json!({
+        "grants": [{
+            "id": "g1", "capability": "fight:start", "subject": "ai",
+            "scope": "time_window", "effect": "auto_allow", "revoked": false,
+            "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339(),
+            "conditions": {"allowed_task_types": ["RecruitStart"]}
+        }],
+        "remaining": {}
+    });
+    let d = MockDaemon::new(Script {
+        allow_ai_consuming: true,
+        policy_status: Some(wrong_type),
+        ..Script::default()
+    });
+    let r = execute(&plan, &verdict, &d, &o);
+    assert!(d.appended().is_empty());
+    assert!(r
+        .stopped_reason
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with("awaiting_ai_grant"));
 }

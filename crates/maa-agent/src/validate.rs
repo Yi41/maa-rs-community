@@ -94,7 +94,7 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                 step: Some(s.id.clone()),
                 code: "consuming_grant_lease_binding",
                 message: format!(
-                    "`{}` grants bind the human lease holder and epoch that issued them; this agent runs under its own `ai` lease, so the daemon refuses the step and the run pauses there",
+                    "`{}` grants bind the human lease holder and epoch that issued them; by default this agent runs under its own `ai` lease, so the daemon refuses the step and the run pauses there. Experimental ADR-008: both daemon and `maa-agent run` must pass --allow-ai-consuming and a human CLI must sign a grant bound to the active AI lease/epoch",
                     s.capability
                 ),
             });

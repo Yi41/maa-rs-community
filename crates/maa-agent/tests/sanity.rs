@@ -369,6 +369,7 @@ fn run_scenario(
         poll: Duration::from_millis(1),
         step_timeout: Duration::from_millis(200),
         max_age_minutes: 30,
+        allow_ai_consuming: false,
     };
     let report = execute(&p, &v, &daemon, &opts);
     let appended = daemon.appended.lock().unwrap().clone();

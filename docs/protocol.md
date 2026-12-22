@@ -119,7 +119,7 @@
 | `control.coop_revoke` | 控制（无需租约） | `{}` | 新增（P0-SEC）。立即撤销当前 CoopGrant（仅降权），返回 `{ok, revoked}`。 |
 | `control.coop_status` | 只读 | `{}` | 新增（P0-SEC）。返回当前 `CoopGrant` 或 `null`。 |
 
-- `control.status` 新增字段：`ai_write_enabled`、`direct_input`、`ai_config_patch`、`kill_switch`、`coop_grant`（当前 CoopGrant 或 `null`）、`policy_version`、`write_executor`（`stop_generation/kill_switch_latched/in_flight_unknown/dispatched_total/rejected_total/ledger_entries/recent[]` 审计快照，脱敏）；`core.status` 新增 `write_executor`、`coop_grant`、`in_flight_unknown`；`task.stop` 新增 `in_flight_unknown`。
+- `control.status` 新增字段：`ai_write_enabled`、`direct_input`、`ai_config_patch`、`allow_ai_consuming`（实验启动开关，默认 false，kill switch 后 false）、`kill_switch`、`coop_grant`（当前 CoopGrant 或 `null`）、`policy_version`、`write_executor`（`stop_generation/kill_switch_latched/in_flight_unknown/dispatched_total/rejected_total/ledger_entries/recent[]` 审计快照，脱敏）；`core.status` 新增 `write_executor`、`coop_grant`、`in_flight_unknown`；`task.stop` 新增 `in_flight_unknown`。
 - AI allowlist = 基础列表（不变）+ `--direct-input` 时的 `input.*` + `--ai-allow-config-patch` 时的 `config.patch`。这些开关只能由 daemon 启动参数设置（`set_ai_policy` 在首个租约之后调用返回 `policy_after_lease`）。
 - MCP 网关见 [`docs/mcp.md`](mcp.md)。
 
@@ -128,8 +128,8 @@
 | 方法 | 类别 | 参数 | 语义 |
 | --- | --- | --- | --- |
 | `policy.status` | 只读 | `{audit_limit?}`（1..=256，默认 50） | `PolicyStatus`（`schemas/policy-status.schema.json`）：`capabilities`（能力→默认模式）、`grants[]`（含 `policy_version`/`revoked`/已有 `used_count`）、`remaining{grant_id→{count,cost_units}}`、`recent_audit[]`（新→旧，已脱敏；P0-SEC 增加 `actor_kind/lease_holder/epoch/policy_version/used_count`）、`policy_version`、`persistent_file`、`persistent_retained`、`max_grants=64`。不返回任何凭据 |
-| `policy.grant` | 写（`WRITES`） | `GrantRequest`（`schemas/grant-request.schema.json`）：`capability, subject, scope, effect, budget{count?,cost_units?,resource_kind?,cooldown_ms?,daily_limit?}, conditions{min_resources?,allowed_hours_utc?,allowed_task_types?,allowed_interfaces?}, reason?, ttl_seconds?, run_id?` | 需要持有租约；AI 调用一律 `write_denied`（不能自我提权）。创建有界授权并返回 `AutoGrant`；`once` 强制 `count=1`；`time_window` 必填 `ttl_seconds∈1..=604800`；活跃授权上限 64；`persistent` 原子写入 `state_dir/policy.json`（≤64 KiB，仅持久授权） |
-| `policy.revoke` | 写（`WRITES`） | `{grant_id}` | 需要租约且非 AI。立即置 `revoked=true` 并写 `grant_revoked` 审计（`persistent` 落盘保留 `revoked:true`，重启不复活）；未知/已撤销 id 返回 `-32000 InvalidParams`（`grant_not_found`） |
+| `policy.grant` | 写（`WRITES`） | `GrantRequest`（`schemas/grant-request.schema.json`）：`capability, subject, scope, effect, budget{count?,cost_units?,resource_kind?,cooldown_ms?,daily_limit?}, conditions{min_resources?,allowed_hours_utc?,allowed_task_types?,allowed_interfaces?}, reason?, ttl_seconds?, run_id?` | 需要持有租约；AI 调用一律 `write_denied`（不能自我提权）。创建有界授权并返回 `AutoGrant`；`once` 强制 `count=1`；`time_window` 必填 `ttl_seconds∈1..=604800`；活跃授权上限 64；`persistent` 原子写入 `state_dir/policy.json`（≤64 KiB，仅持久授权）。**实验（ADR-008，daemon `--allow-ai-consuming`，默认关闭）**：AI 持有 active 租约时，人类 CLI 可提交 `_control: {"epoch": <当前 AI epoch>, "human_write_key": "<人类写密钥>", "command_id": ...}`（不轮换 AI 租约）签发绑定当前 AI lease/epoch 的 grant；消耗型 grant 必须 `subject=ai`；`authorized_by` 记为 `cli`；AI key、错误 epoch、kill switch 均拒绝 |
+| `policy.revoke` | 写（`WRITES`） | `{grant_id}` | 需要租约且非 AI（实验开启且 AI 持租约时允许相同人类写密钥证明路径，不轮换租约）。立即置 `revoked=true` 并写 `grant_revoked` 审计（`persistent` 落盘保留 `revoked:true`，重启不复活）；未知/已撤销 id 返回 `-32000 InvalidParams`（`grant_not_found`） |
 | `diagnosis.export` | 只读 + Policy `export_bundle` | `{run_id?, out?}` | 先过 Policy（`capability="export_bundle", actor="read_client", source="diagnosis_export"`，默认 `auto_allow`），再生成脱敏诊断包目录（缺省 `state_dir/diagnostics/diagnostic-<run>-<ms>/`，11 个文件，含 SHA-256 `manifest.json`，**不含截图像素与凭据**）；返回 `{schema_version, bundle_dir, run_id, file_count, redacted:true, screenshot_pixels_included:false, manifest}`；缺失 run 等错误为 `-32000` + 字符串码（如 `run_not_found`） |
 | `automation.status` | 只读 | `{}` | 默认关闭配置快照：`{schema_version, config, last_result, defaults{reconnect_enabled:false, notifications_enabled:false, schedules:false}, read_only_status_endpoint:"not_implemented"}` |
 | `automation.configure` | 写（`WRITES`） | `{config: AutomationConfig}`（`schemas/automation-config.schema.json`） | 需要租约；Policy 能力 `config:write`（默认 `ask`，需人类先授权）。校验 `schedules≤8`、id 合法唯一、启用项仅 `StartUp`/`Award`、UTC `HH:MM`、webhook 仅 `http://` 回环/私有字面 IP（无 `@/?/#`）。按需创建/撤销 `subject="automation"` 的 persistent 授权并落盘 `state_dir/automation.json`；返回同 `automation.status` |
@@ -140,7 +140,7 @@
 - `observe.screenshot` 先过 Policy `capture`（默认 `auto_allow`）。
 - `trace.query` 响应追加可选 `failure: FailureReport`（见 §4.3），旧客户端可忽略。
 - 幂等：`command_id` replay 命中缓存直接返回缓存结果，**不重复扣 Policy 预算**；同 id 不同参数 → `command_id_conflict`。
-- AI 允许列表不变（见 §4.2b）；`policy.grant/revoke` 与 `automation.configure` 不对 AI 开放。MCP 网关新增只读工具 `maa_policy_status`、`maa_automation_status`、`maa_diagnosis_export`，见 [`mcp.md`](mcp.md)。
+- AI 允许列表不变（见 §4.2b）；`policy.grant/revoke` 与 `automation.configure` 不对 AI 开放（实验 human-key proof 仍要求人类写密钥，AI 证明仍 `write_denied`）。MCP 网关新增只读工具 `maa_policy_status`、`maa_automation_status`、`maa_diagnosis_export`，见 [`mcp.md`](mcp.md)。
 
 ### 4.3 `TraceQueryResult` / `RunSummary` 字段（AI 自足契约）
 

@@ -26,6 +26,10 @@ struct Authority {
     direct_input: bool,
     /// Daemon start flag `--ai-allow-config-patch`: adds `config.patch` to the AI allowlist.
     ai_config_patch: bool,
+    /// EXPERIMENTAL daemon start flag `--allow-ai-consuming`: lets a human CLI sign a
+    /// consuming grant bound to the active `ai` lease/epoch, and lets an explicitly enabled
+    /// `maa-agent run --allow-ai-consuming` consume under that lease. Off by default.
+    allow_ai_consuming: bool,
     /// Kill switch tripped: direct input off, AI lease revoked, AI can no longer acquire.
     /// Only a daemon restart clears it; there is no RPC that re-enables anything.
     killed: bool,
@@ -123,6 +127,18 @@ impl CoreService {
         Ok(())
     }
 
+    /// EXPERIMENTAL: enable the ADR-008 human-signed consuming grant path for an active `ai`
+    /// lease. Like `set_ai_policy`, this is a daemon-start flag only and must be set before
+    /// the first lease; no RPC can turn it on at runtime.
+    pub fn set_ai_consuming_policy(&self, allow: bool) -> Result<(), &'static str> {
+        let mut g = self.admission.0.lock().map_err(|_| "closed")?;
+        if g.epoch != 0 || !g.owner.is_empty() {
+            return Err("policy_after_lease");
+        }
+        g.allow_ai_consuming = allow;
+        Ok(())
+    }
+
     /// Best-effort context for direct Rust callers (RPC paths pass `AdmittedWrite`).
     pub fn local_write_context(
         &self,
@@ -168,6 +184,7 @@ impl CoreService {
             "ai_write_enabled": g.ai.is_some() && !g.killed,
             "direct_input": g.direct_input && !g.killed,
             "ai_config_patch": g.ai_config_patch && !g.killed,
+            "allow_ai_consuming": g.allow_ai_consuming && !g.killed,
             "kill_switch": g.killed,
             "coop_grant": coop,
             "policy_version": self.policy.version(),
@@ -635,6 +652,58 @@ impl CoreService {
             g.cache
                 .insert(id.to_string(), (fingerprint, result.clone()));
             return Ok(result);
+        }
+
+        // EXPERIMENTAL ADR-008 path: while an `ai` lease is active, a human CLI may sign or
+        // revoke a grant bound to that AI lease/epoch without taking over the lease. The proof
+        // must carry the human write key (`human_write_key`), never the AI key; AI owners still
+        // hit the `policy.grant`/`policy.revoke` refusal below, and PolicyStore still binds every
+        // consuming grant to the exact lease holder + epoch supplied by the handler.
+        if matches!(method, "policy.grant" | "policy.revoke") {
+            let human_ok = proof
+                .get("human_write_key")
+                .and_then(Value::as_str)
+                .map(digest)
+                .is_some_and(|d| g.key.is_some_and(|k| k == d));
+            if human_ok && g.allow_ai_consuming && g.owner == "ai" {
+                if g.killed {
+                    return Err("kill_switch_engaged");
+                }
+                if Some(g.epoch) != proof["epoch"].as_u64() {
+                    return Err("stale_or_missing_lease");
+                }
+                let id = field(proof, "command_id")?;
+                let fingerprint = digest(&json!([method, params]).to_string());
+                if let Some((fp, result)) = g.cache.get(id) {
+                    return if fp == &fingerprint {
+                        Ok(result.clone())
+                    } else {
+                        Err("command_id_conflict")
+                    };
+                }
+                if g.closed || self.is_shutdown_requested() {
+                    return Err("closed");
+                }
+                if g.cache.len() >= 4096 {
+                    return Err("renew_lease");
+                }
+                let ctx = AdmittedWrite {
+                    method: method.to_string(),
+                    actor_kind: "human_cli".to_string(),
+                    lease_holder: "ai".to_string(),
+                    lease_id: g.lease.clone(),
+                    epoch: g.epoch,
+                    command_id: id.to_string(),
+                    capability: String::new(),
+                    policy_version: self.policy.version(),
+                    coop_grant_id: None,
+                    direct,
+                };
+                let result = run(&ctx);
+                g.cache
+                    .insert(id.to_string(), (fingerprint, result.clone()));
+                return Ok(result);
+            }
         }
 
         let exact_lease = !g.lease.is_empty()

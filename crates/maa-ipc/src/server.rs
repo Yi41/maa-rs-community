@@ -730,15 +730,37 @@ fn execute(
             let request: GrantRequest = serde_json::from_value(params)
                 .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid grant: {e}")))?;
             let active = core.status().current_run.map(|r| r.run_id);
-            let owner = ctx
-                .map(|c| c.lease_holder.clone())
-                .filter(|o| !o.is_empty())
-                .or_else(|| {
-                    core.control_status()
-                        .ok()
-                        .and_then(|c| c["owner"].as_str().map(str::to_string))
-                })
-                .unwrap_or_else(|| "human".into());
+            // Experimental ADR-008: ctx.actor_kind == human_cli with lease_holder == "ai" means
+            // a human CLI signed under the active AI lease. Keep the human-facing authorizer
+            // ("cli") while binding the consuming grant to the AI lease holder ("ai") + epoch.
+            let ai_lease_grant =
+                ctx.is_some_and(|c| c.actor_kind == "human_cli" && c.lease_holder == "ai");
+            let owner = if ai_lease_grant {
+                "cli".to_string()
+            } else {
+                ctx.map(|c| c.lease_holder.clone())
+                    .filter(|o| !o.is_empty())
+                    .or_else(|| {
+                        core.control_status()
+                            .ok()
+                            .and_then(|c| c["owner"].as_str().map(str::to_string))
+                    })
+                    .unwrap_or_else(|| "human".into())
+            };
+            let binding_holder = if ai_lease_grant {
+                "ai".to_string()
+            } else {
+                owner.clone()
+            };
+            if binding_holder == "ai"
+                && maa_core::policy::is_consuming_capability(&request.capability)
+                && request.subject != "ai"
+            {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    "an ai-lease-bound consuming grant requires subject=ai",
+                ));
+            }
             let epoch = ctx
                 .map(|c| c.epoch)
                 .or_else(|| core.control_status().ok().and_then(|c| c["epoch"].as_u64()));
@@ -749,7 +771,7 @@ fn execute(
                     &owner,
                     active.as_deref(),
                     epoch.map(|epoch| maa_core::GrantLeaseBinding {
-                        lease_holder: owner.clone(),
+                        lease_holder: binding_holder,
                         epoch,
                     }),
                 )
@@ -760,15 +782,19 @@ fn execute(
             let m = parse_params_obj(&params)?;
             let id = opt_str(&m, "grant_id")?
                 .ok_or_else(|| RpcError::new(INVALID_PARAMS, "missing grant_id"))?;
-            let owner = ctx
-                .map(|c| c.lease_holder.clone())
-                .filter(|o| !o.is_empty())
-                .or_else(|| {
-                    core.control_status()
-                        .ok()
-                        .and_then(|c| c["owner"].as_str().map(str::to_string))
-                })
-                .unwrap_or_else(|| "human".into());
+            let owner =
+                if ctx.is_some_and(|c| c.actor_kind == "human_cli" && c.lease_holder == "ai") {
+                    "cli".to_string()
+                } else {
+                    ctx.map(|c| c.lease_holder.clone())
+                        .filter(|o| !o.is_empty())
+                        .or_else(|| {
+                            core.control_status()
+                                .ok()
+                                .and_then(|c| c["owner"].as_str().map(str::to_string))
+                        })
+                        .unwrap_or_else(|| "human".into())
+                };
             core.policy()
                 .revoke(id, &owner)
                 .map_err(|e| maa_error_to_rpc(&e))

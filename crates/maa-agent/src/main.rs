@@ -58,6 +58,11 @@ enum Cmd {
         ai_key_file: Option<PathBuf>,
         #[arg(long, default_value_t = 900)]
         step_timeout_secs: u64,
+        /// EXPERIMENTAL (ADR-008): permit consuming steps under the AI lease when the daemon
+        /// was started with --allow-ai-consuming and a human signed a matching grant. Off by
+        /// default; consuming steps stay paused/refused.
+        #[arg(long)]
+        allow_ai_consuming: bool,
     },
     /// Diagnose one recorded run from the daemon or from a file. Read-only.
     Diagnose {
@@ -139,6 +144,7 @@ fn main() {
             approve,
             ai_key_file,
             step_timeout_secs,
+            allow_ai_consuming,
         } => {
             let goal = read_goal(goal);
             let key = match ai_key_file {
@@ -159,6 +165,7 @@ fn main() {
                 poll: Duration::from_millis(500),
                 step_timeout: Duration::from_secs(*step_timeout_secs),
                 max_age_minutes: cli.max_age_minutes,
+                allow_ai_consuming: *allow_ai_consuming,
             };
             let report = execute(&p, &v, &b, &opts);
             println!(

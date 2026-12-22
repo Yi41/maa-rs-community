@@ -3259,6 +3259,7 @@ fn sanity_inspect_frame(
         LOBBY_TERMINAL_TEMPLATE,
         LOBBY_TERMINAL_ROI,
         frame,
+        FIGHT_OCR_MIN_SCORE,
     );
     sanity_check_fatal(
         ctx,
@@ -3275,6 +3276,7 @@ fn sanity_inspect_frame(
         LOBBY_INFRAST_TEMPLATE,
         LOBBY_INFRAST_ROI,
         frame,
+        FIGHT_OCR_MIN_SCORE,
     );
     sanity_check_fatal(
         ctx,
@@ -3357,17 +3359,18 @@ fn sanity_observe_lobby_anchor(
     template_rel: &str,
     roi_arr: [i32; 4],
     frame: &Frame,
+    min_score: f64,
 ) -> (Observation, Option<FatalObservation>) {
     let started = Instant::now();
     let roi = fight_roi_from_array(roi_arr);
     let mut params = serde_json::Map::new();
     params.insert("templates".to_string(), json!([template_rel]));
-    params.insert("thresholds".to_string(), json!([FIGHT_OCR_MIN_SCORE]));
+    params.insert("thresholds".to_string(), json!([min_score]));
     params.insert("method".to_string(), json!("Ccoeff"));
     let mut result = ObserveResult {
         matched: false,
         score: None,
-        threshold: Some(FIGHT_OCR_MIN_SCORE),
+        threshold: Some(min_score),
         rect: None,
         ocr: None,
         alternatives: vec![],
@@ -3402,7 +3405,7 @@ fn sanity_observe_lobby_anchor(
     match ctx.templates.get_or_load(&key, &path) {
         Ok(tpl) => {
             let opts = TemplateMatchOptions::default();
-            match match_template_ex(frame, Some(roi), &tpl, FIGHT_OCR_MIN_SCORE, &opts) {
+            match match_template_ex(frame, Some(roi), &tpl, min_score, &opts) {
                 Ok(m) => {
                     result.matched = m.matched;
                     result.score = Some(m.score);
@@ -3464,6 +3467,255 @@ fn sanity_observe_lobby_anchor(
         },
         None,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Read-only lobby navigation shared by Inspect slices
+// ---------------------------------------------------------------------------
+
+/// Read-only Inspect tasks may take a short, strictly observed navigation path from the lobby
+/// to their target page. Every dispatch uses the task's own `*:inspect` capability (never
+/// `input:tap`, never a consuming capability), is preceded by positive surface confirmation,
+/// and stops at this many navigation clicks.
+const NAV_MAX_ATTEMPTS: u32 = 3;
+const NAV_TERMINAL_LOBBY_NODE: &str = "TerminalDefault";
+const NAV_INFRAST_LOBBY_NODE: &str = "InfrastDefault";
+const NAV_RECRUIT_ENTRY_NODE: &str = "RecruitDefault";
+const NAV_MALL_ENTRY_NODE: &str = "MallDefault";
+const NAV_TASK_ENTRY_NODE: &str = "TaskDefault";
+const NAV_INFRAST_CAPABILITY: &str = "infrast:inspect";
+const NAV_RECRUIT_CAPABILITY: &str = "recruit:inspect";
+const NAV_MALL_CAPABILITY: &str = "mall:inspect";
+const NAV_AWARD_CAPABILITY: &str = "award:inspect";
+const NAV_RECRUIT_ENTRY_MIN_SCORE: f64 = 0.75;
+const NAV_RECRUIT_OVERVIEW_NODE: &str = "RecruitFlag";
+const NAV_RECRUIT_SLOT_NODE: &str = "RecruitOverviewSlot";
+const NAV_RECRUIT_SLOT_TEXT: &str = "开始招募干员";
+/// Measured from the real CN recruit-overview frame (`nav1.png`): the first slot's
+/// "开始招募干员" caption. OCR's matched rect center is inside that slot card.
+const NAV_RECRUIT_SLOT_ROI: [i32; 4] = [200, 305, 260, 80];
+/// Real page transitions show a loading/animation screen after a safe navigation click.
+/// Wait briefly before the first post-click capture, then allow a bounded number of
+/// capture-only polls while a transition settles; unknown static frames still fail closed
+/// without any further click.
+const NAV_POST_CLICK_SETTLE_MS: u64 = 800;
+const NAV_TRANSITION_MAX_POLLS: u32 = 10;
+const NAV_TRANSITION_POLL_MS: u64 = 350;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecruitNavPending {
+    None,
+    LobbyToOverview,
+    OverviewToTags,
+}
+
+#[derive(Debug, Clone)]
+enum LobbyProbe {
+    Confirmed {
+        terminal_score: Option<f64>,
+        infrast_score: Option<f64>,
+    },
+    NotLobby,
+    Fatal {
+        detail: String,
+    },
+}
+
+/// Positive lobby confirmation requires both measured anchors (`Terminal` + `EnterInfrast`).
+/// Missing template / vision error is a fatal observation, never silently treated as lobby.
+fn nav_probe_lobby(ctx: &EngineContext<'_>, frame: &Frame) -> LobbyProbe {
+    let (terminal, terminal_fatal) = sanity_observe_lobby_anchor(
+        ctx,
+        NAV_TERMINAL_LOBBY_NODE,
+        LOBBY_TERMINAL_TEMPLATE,
+        LOBBY_TERMINAL_ROI,
+        frame,
+        FIGHT_OCR_MIN_SCORE,
+    );
+    if let Some(f) = terminal_fatal {
+        return LobbyProbe::Fatal {
+            detail: format!(
+                "lobby anchor `{NAV_TERMINAL_LOBBY_NODE}` failed: {}",
+                f.message
+            ),
+        };
+    }
+    let (infrast, infrast_fatal) = sanity_observe_lobby_anchor(
+        ctx,
+        NAV_INFRAST_LOBBY_NODE,
+        LOBBY_INFRAST_TEMPLATE,
+        LOBBY_INFRAST_ROI,
+        frame,
+        FIGHT_OCR_MIN_SCORE,
+    );
+    if let Some(f) = infrast_fatal {
+        return LobbyProbe::Fatal {
+            detail: format!(
+                "lobby anchor `{NAV_INFRAST_LOBBY_NODE}` failed: {}",
+                f.message
+            ),
+        };
+    }
+    if terminal.result.matched && infrast.result.matched {
+        LobbyProbe::Confirmed {
+            terminal_score: terminal.result.score,
+            infrast_score: infrast.result.score,
+        }
+    } else {
+        LobbyProbe::NotLobby
+    }
+}
+
+fn nav_validate_entry_node(
+    resolver: &TaskResolver,
+    node: &str,
+    template: &str,
+    roi: [i32; 4],
+) -> Result<(), (String, String)> {
+    let task = resolver.resolve(node).map_err(|e| {
+        (
+            node.to_string(),
+            format!("resource node `{node}` unavailable: {e}"),
+        )
+    })?;
+    let same = task.algorithm == "MatchTemplate"
+        && task.action == "ClickSelf"
+        && task.roi == Some(roi)
+        && task.templates.iter().any(|t| t == template);
+    if !same {
+        return Err((
+            node.to_string(),
+            format!("structural mismatch: navigation node `{node}` no longer matches the read-only navigation contract"),
+        ));
+    }
+    Ok(())
+}
+
+fn nav_validate_common(
+    resolver: &TaskResolver,
+    entry_node: &str,
+    entry_template: &str,
+    entry_roi: [i32; 4],
+) -> Result<(), (String, String)> {
+    nav_validate_entry_node(
+        resolver,
+        NAV_TERMINAL_LOBBY_NODE,
+        "Default/Terminal.png",
+        LOBBY_TERMINAL_ROI,
+    )?;
+    nav_validate_entry_node(
+        resolver,
+        NAV_INFRAST_LOBBY_NODE,
+        "Default/EnterInfrast.png",
+        LOBBY_INFRAST_ROI,
+    )?;
+    if entry_node != NAV_INFRAST_LOBBY_NODE {
+        nav_validate_entry_node(resolver, entry_node, entry_template, entry_roi)?;
+    }
+    Ok(())
+}
+
+fn nav_observe_node(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    node: &str,
+    frame: &Frame,
+) -> (Observation, Option<FatalObservation>) {
+    // Lobby entries are standard UiTheme templates. Resolve their exact resource-relative
+    // paths instead of the generic basename fallback (which can collide across themes).
+    let exact = match node {
+        NAV_TERMINAL_LOBBY_NODE => Some((
+            LOBBY_TERMINAL_TEMPLATE,
+            LOBBY_TERMINAL_ROI,
+            FIGHT_OCR_MIN_SCORE,
+        )),
+        NAV_INFRAST_LOBBY_NODE => Some((
+            LOBBY_INFRAST_TEMPLATE,
+            LOBBY_INFRAST_ROI,
+            FIGHT_OCR_MIN_SCORE,
+        )),
+        NAV_RECRUIT_ENTRY_NODE => Some((
+            "UiTheme/Default/Recruit.png",
+            [925, 425, 200, 150],
+            NAV_RECRUIT_ENTRY_MIN_SCORE,
+        )),
+        NAV_MALL_ENTRY_NODE => Some((
+            "UiTheme/Default/Mall.png",
+            [772, 407, 186, 171],
+            FIGHT_OCR_MIN_SCORE,
+        )),
+        NAV_TASK_ENTRY_NODE => Some((
+            "UiTheme/Default/Task.png",
+            [700, 530, 230, 190],
+            FIGHT_OCR_MIN_SCORE,
+        )),
+        _ => None,
+    };
+    if let Some((template_rel, roi, min_score)) = exact {
+        return sanity_observe_lobby_anchor(ctx, node, template_rel, roi, frame, min_score);
+    }
+    let task = match resolver.resolve(node) {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = format!("navigation node `{node}` unavailable: {e}");
+            return (
+                mall_unknown_obs(msg.clone()),
+                Some(FatalObservation {
+                    code: MaaCode::ResourceError,
+                    reason_code: "resource_incomplete".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+    };
+    mall_observe(ctx, node, &task, frame)
+}
+
+fn nav_recruit_slot_task(resolver: &TaskResolver) -> Result<ResolvedTask, (String, String)> {
+    let mut slot = resolver.resolve(NAV_RECRUIT_OVERVIEW_NODE).map_err(|e| {
+        (
+            NAV_RECRUIT_SLOT_NODE.to_string(),
+            format!("resource node `{NAV_RECRUIT_OVERVIEW_NODE}` unavailable for slot anchor: {e}"),
+        )
+    })?;
+    if slot.algorithm != "OcrDetect" {
+        return Err((
+            NAV_RECRUIT_SLOT_NODE.to_string(),
+            "structural mismatch: recruit overview flag is not OcrDetect".to_string(),
+        ));
+    }
+    slot.text = vec![NAV_RECRUIT_SLOT_TEXT.to_string()];
+    slot.roi = Some(NAV_RECRUIT_SLOT_ROI);
+    slot.action = "ClickSelf".to_string();
+    slot.ocr_replace.clear();
+    slot.replace_full = false;
+    slot.full_match = false;
+    Ok(slot)
+}
+
+fn nav_mark_obs(obs: &mut Observation, navigation: &str, attempt: u32, lobby: &LobbyProbe) {
+    if let Value::Object(map) = &mut obs.params {
+        map.insert("navigation".to_string(), json!(navigation));
+        map.insert("navigationAttempt".to_string(), json!(attempt));
+        if let LobbyProbe::Confirmed {
+            terminal_score,
+            infrast_score,
+        } = lobby
+        {
+            map.insert("lobbyTerminalScore".to_string(), json!(terminal_score));
+            map.insert("lobbyInfrastScore".to_string(), json!(infrast_score));
+        }
+    }
+}
+
+fn nav_mark_page_obs(obs: &mut Observation, attempts: u32) {
+    if attempts == 0 {
+        return;
+    }
+    if let Value::Object(map) = &mut obs.params {
+        map.insert("navigatedFrom".to_string(), json!("lobby"));
+        map.insert("navigationAttempts".to_string(), json!(attempts));
+    }
 }
 
 fn sanity_read_and_emit(
@@ -5065,6 +5317,13 @@ fn recruit_validate_resource(resolver: &TaskResolver) -> Result<(), (String, Str
             }
         }
     }
+    nav_validate_common(
+        resolver,
+        NAV_RECRUIT_ENTRY_NODE,
+        "Default/Recruit.png",
+        [925, 425, 200, 150],
+    )?;
+    nav_recruit_slot_task(resolver)?;
     Ok(())
 }
 
@@ -5305,12 +5564,12 @@ fn recruit_execute_action(
     obs: Observation,
     task: &ResolvedTask,
     frame_size: (i32, i32),
+    input_capability: &str,
     success_reason: String,
     next: Option<&str>,
     candidates: Vec<Candidate>,
 ) -> Result<ActionRecord, Box<RunOutcome>> {
-    let action_out =
-        execute_action_resolved(ctx, task, &obs, frame_size, Some(RECRUIT_INPUT_CAPABILITY));
+    let action_out = execute_action_resolved(ctx, task, &obs, frame_size, Some(input_capability));
     let rec = action_out.record;
     let cancel = ctx.cancel.load(Ordering::SeqCst);
     if !rec.ok {
@@ -5423,44 +5682,65 @@ fn recruit_observe_flag_and_page(
     resolver: &TaskResolver,
     chain: &str,
     sink: &mut TraceSink<'_>,
+    allow_nav: bool,
 ) -> Result<(Frame, String), Box<RunOutcome>> {
-    let frame = recruit_capture_frame(ctx, sink, chain, "FromRecruitTagsPage")?;
-    let frame_id = frame.id.clone();
-    match recruit_watch_popups(ctx, resolver, &frame) {
-        RecruitWatch::Matched(node, obs) => {
-            let detail = if node == "RecruitNow" || node == "RecruitNowConfirm" {
-                format!(
-                    "expedite_detected: dangerous node `{node}` matched; zero action dispatched"
-                )
-            } else {
-                format!("dangerous popup `{node}` matched; zero action dispatched")
-            };
-            return Err(Box::new(recruit_blocked_outcome(
-                ctx, sink, chain, &node, &frame_id, obs, detail,
-            )));
+    let mut frame = recruit_capture_frame(ctx, sink, chain, "FromRecruitTagsPage")?;
+    let mut attempts: u32 = 0;
+    let mut transition_polls: u32 = 0;
+    let mut pending_nav = RecruitNavPending::None;
+    loop {
+        let frame_id = frame.id.clone();
+        match recruit_watch_popups(ctx, resolver, &frame) {
+            RecruitWatch::Matched(node, obs) => {
+                let detail = if node == "RecruitNow" || node == "RecruitNowConfirm" {
+                    format!(
+                        "expedite_detected: dangerous node `{node}` matched; zero action dispatched"
+                    )
+                } else {
+                    format!("dangerous popup `{node}` matched; zero action dispatched")
+                };
+                return Err(Box::new(recruit_blocked_outcome(
+                    ctx, sink, chain, &node, &frame_id, obs, detail,
+                )));
+            }
+            RecruitWatch::Fatal(node, obs, msg) => {
+                return Err(Box::new(recruit_blocked_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    &node,
+                    &frame_id,
+                    obs,
+                    format!("dangerous watch node `{node}` observation failed: {msg}"),
+                )));
+            }
+            RecruitWatch::Clear => {}
         }
-        RecruitWatch::Fatal(node, obs, msg) => {
-            return Err(Box::new(recruit_blocked_outcome(
-                ctx,
-                sink,
-                chain,
-                &node,
-                &frame_id,
-                obs,
-                format!("dangerous watch node `{node}` observation failed: {msg}"),
-            )));
-        }
-        RecruitWatch::Clear => {}
-    }
-    // Real CN tag-selection pages do not carry the overview-only `公开招募`
-    // header; `招募时限` is the actual page fingerprint. Requiring both made
-    // the synthetic fixture pass while rejecting every real tag page.
-    let node = "FromRecruitTagsPage";
-    let task = match resolver.resolve(node) {
-        Ok(t) => t,
-        Err(e) => {
-            let detail = format!("node `{node}` unavailable: {}", e);
-            let obs = recruit_unknown_obs(detail.clone());
+        // Real CN tag-selection pages do not carry the overview-only `公开招募`
+        // header; `招募时限` is the actual page fingerprint. Requiring both made
+        // the synthetic fixture pass while rejecting every real tag page.
+        let node = "FromRecruitTagsPage";
+        let task = match resolver.resolve(node) {
+            Ok(t) => t,
+            Err(e) => {
+                let detail = format!("node `{node}` unavailable: {}", e);
+                let obs = recruit_unknown_obs(detail.clone());
+                return Err(Box::new(recruit_error_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    node,
+                    &frame_id,
+                    obs,
+                    "resource_incomplete",
+                    detail,
+                    MaaCode::ResourceError,
+                    "resource_incomplete",
+                )));
+            }
+        };
+        let (mut obs, fatal) = recruit_observe(ctx, node, &task, &frame);
+        if let Some(f) = fatal {
             return Err(Box::new(recruit_error_outcome(
                 ctx,
                 sink,
@@ -5468,58 +5748,236 @@ fn recruit_observe_flag_and_page(
                 node,
                 &frame_id,
                 obs,
-                "resource_incomplete",
-                detail,
-                MaaCode::ResourceError,
-                "resource_incomplete",
+                &f.reason_code,
+                f.message,
+                f.code,
+                &f.reason_code,
             )));
         }
-    };
-    let (obs, fatal) = recruit_observe(ctx, node, &task, &frame);
-    if let Some(f) = fatal {
-        return Err(Box::new(recruit_error_outcome(
-            ctx,
-            sink,
-            chain,
-            node,
-            &frame_id,
-            obs,
-            &f.reason_code,
-            f.message,
-            f.code,
-            &f.reason_code,
-        )));
+        if obs.result.matched {
+            nav_mark_page_obs(&mut obs, attempts);
+            let summary = summarize_obs(&obs);
+            let candidates = recruit_candidates(node, &obs);
+            recruit_emit_matched(
+                ctx,
+                sink,
+                chain,
+                node,
+                &frame_id,
+                obs,
+                format!("recruitment_page_ready: {node} ({summary})"),
+                Some("RecruitTags"),
+                candidates,
+            );
+            return Ok((frame, frame_id));
+        }
+        if !allow_nav || attempts >= NAV_MAX_ATTEMPTS {
+            let detail = if attempts > 0 {
+                format!(
+                    "unknown_surface: expected recruitment `{node}` after {attempts} navigation attempt(s); {}; {}",
+                    summarize_obs(&obs),
+                    unmatched_reason(&obs).1
+                )
+            } else {
+                format!(
+                    "unknown_surface: expected recruitment `{node}`; {}; {}",
+                    summarize_obs(&obs),
+                    unmatched_reason(&obs).1
+                )
+            };
+            return Err(Box::new(recruit_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                "UnknownSurface",
+                &frame_id,
+                obs,
+                detail,
+            )));
+        }
+        let lobby = nav_probe_lobby(ctx, &frame);
+        let frame_size = (frame.width as i32, frame.height as i32);
+        match lobby {
+            LobbyProbe::Confirmed { .. } => {
+                if pending_nav == RecruitNavPending::LobbyToOverview
+                    && transition_polls < NAV_TRANSITION_MAX_POLLS
+                {
+                    transition_polls += 1;
+                    if sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS).is_err() {
+                        return Err(Box::new(recruit_cancel_outcome(sink, "stopped")));
+                    }
+                    frame = recruit_capture_frame(ctx, sink, chain, "FromRecruitTagsPage")?;
+                    continue;
+                }
+                let (mut entry_obs, entry_fatal) =
+                    nav_observe_node(ctx, resolver, NAV_RECRUIT_ENTRY_NODE, &frame);
+                if entry_fatal.is_some() || !entry_obs.result.matched {
+                    let detail = format!(
+                        "unknown_surface: lobby confirmed but safe `{NAV_RECRUIT_ENTRY_NODE}` entry did not match; zero navigation click"
+                    );
+                    return Err(Box::new(recruit_blocked_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "UnknownSurface",
+                        &frame_id,
+                        obs,
+                        detail,
+                    )));
+                }
+                let Ok(entry_task) = resolver.resolve(NAV_RECRUIT_ENTRY_NODE) else {
+                    let detail = format!(
+                        "unknown_surface: `{NAV_RECRUIT_ENTRY_NODE}` unavailable after validation"
+                    );
+                    return Err(Box::new(recruit_blocked_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "UnknownSurface",
+                        &frame_id,
+                        obs,
+                        detail,
+                    )));
+                };
+                nav_mark_obs(
+                    &mut entry_obs,
+                    "lobby_to_recruit_overview",
+                    attempts + 1,
+                    &lobby,
+                );
+                let candidates = recruit_candidates(NAV_RECRUIT_ENTRY_NODE, &entry_obs);
+                recruit_execute_action(
+                    ctx,
+                    sink,
+                    chain,
+                    NAV_RECRUIT_ENTRY_NODE,
+                    &frame_id,
+                    entry_obs,
+                    &entry_task,
+                    frame_size,
+                    NAV_RECRUIT_CAPABILITY,
+                    format!(
+                        "navigation_clicked: lobby -> recruit overview (attempt {})",
+                        attempts + 1
+                    ),
+                    Some(NAV_RECRUIT_OVERVIEW_NODE),
+                    candidates,
+                )?;
+                pending_nav = RecruitNavPending::LobbyToOverview;
+                transition_polls = 0;
+            }
+            LobbyProbe::NotLobby => {
+                let (flag_obs, flag_fatal) =
+                    nav_observe_node(ctx, resolver, NAV_RECRUIT_OVERVIEW_NODE, &frame);
+                if flag_fatal.is_some() || !flag_obs.result.matched {
+                    if attempts > 0 && transition_polls < NAV_TRANSITION_MAX_POLLS {
+                        transition_polls += 1;
+                        if sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS).is_err() {
+                            return Err(Box::new(recruit_cancel_outcome(sink, "stopped")));
+                        }
+                        frame = recruit_capture_frame(ctx, sink, chain, "FromRecruitTagsPage")?;
+                        continue;
+                    }
+                    let detail = format!(
+                        "unknown_surface: neither lobby anchors nor recruit overview `{NAV_RECRUIT_OVERVIEW_NODE}` confirmed; zero navigation click; {}",
+                        summarize_obs(&flag_obs)
+                    );
+                    return Err(Box::new(recruit_blocked_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "UnknownSurface",
+                        &frame_id,
+                        obs,
+                        detail,
+                    )));
+                }
+                if pending_nav == RecruitNavPending::OverviewToTags
+                    && transition_polls < NAV_TRANSITION_MAX_POLLS
+                {
+                    transition_polls += 1;
+                    if sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS).is_err() {
+                        return Err(Box::new(recruit_cancel_outcome(sink, "stopped")));
+                    }
+                    frame = recruit_capture_frame(ctx, sink, chain, "FromRecruitTagsPage")?;
+                    continue;
+                }
+                let slot_task = match nav_recruit_slot_task(resolver) {
+                    Ok(t) => t,
+                    Err((_, detail)) => {
+                        return Err(Box::new(recruit_blocked_outcome(
+                            ctx,
+                            sink,
+                            chain,
+                            "UnknownSurface",
+                            &frame_id,
+                            obs,
+                            detail,
+                        )));
+                    }
+                };
+                let (mut slot_obs, slot_fatal) =
+                    mall_observe(ctx, NAV_RECRUIT_SLOT_NODE, &slot_task, &frame);
+                if slot_fatal.is_some() || !slot_obs.result.matched {
+                    let detail = format!(
+                        "unknown_surface: recruit overview confirmed but safe slot caption `{NAV_RECRUIT_SLOT_TEXT}` was not found; zero navigation click; {}",
+                        summarize_obs(&slot_obs)
+                    );
+                    return Err(Box::new(recruit_blocked_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        "UnknownSurface",
+                        &frame_id,
+                        slot_obs,
+                        detail,
+                    )));
+                }
+                nav_mark_obs(
+                    &mut slot_obs,
+                    "recruit_overview_to_tags",
+                    attempts + 1,
+                    &lobby,
+                );
+                let candidates = recruit_candidates(NAV_RECRUIT_SLOT_NODE, &slot_obs);
+                recruit_execute_action(
+                    ctx,
+                    sink,
+                    chain,
+                    NAV_RECRUIT_SLOT_NODE,
+                    &frame_id,
+                    slot_obs,
+                    &slot_task,
+                    frame_size,
+                    NAV_RECRUIT_CAPABILITY,
+                    format!(
+                        "navigation_clicked: recruit overview -> tags (attempt {})",
+                        attempts + 1
+                    ),
+                    Some(node),
+                    candidates,
+                )?;
+                pending_nav = RecruitNavPending::OverviewToTags;
+                transition_polls = 0;
+            }
+            LobbyProbe::Fatal { detail } => {
+                return Err(Box::new(recruit_blocked_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    "UnknownSurface",
+                    &frame_id,
+                    obs,
+                    format!("unknown_surface: {detail}; zero navigation click"),
+                )));
+            }
+        }
+        attempts += 1;
+        if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
+            return Err(Box::new(recruit_cancel_outcome(sink, "stopped")));
+        }
+        frame = recruit_capture_frame(ctx, sink, chain, "FromRecruitTagsPage")?;
     }
-    if !obs.result.matched {
-        let detail = format!(
-            "unknown_surface: expected recruitment `{node}`; {}; {}",
-            summarize_obs(&obs),
-            unmatched_reason(&obs).1
-        );
-        return Err(Box::new(recruit_blocked_outcome(
-            ctx,
-            sink,
-            chain,
-            "UnknownSurface",
-            &frame_id,
-            obs,
-            detail,
-        )));
-    }
-    let summary = summarize_obs(&obs);
-    let candidates = recruit_candidates(node, &obs);
-    recruit_emit_matched(
-        ctx,
-        sink,
-        chain,
-        node,
-        &frame_id,
-        obs,
-        format!("recruitment_page_ready: {node} ({summary})"),
-        Some("RecruitTags"),
-        candidates,
-    );
-    Ok((frame, frame_id))
 }
 
 fn recruit_observe_and_parse_tags(
@@ -5672,7 +6130,7 @@ fn run_recruit_inspect_body(
     chain: &str,
     sink: &mut TraceSink<'_>,
 ) -> RunOutcome {
-    let (frame, frame_id) = match recruit_observe_flag_and_page(ctx, resolver, chain, sink) {
+    let (frame, frame_id) = match recruit_observe_flag_and_page(ctx, resolver, chain, sink, true) {
         Ok(v) => v,
         Err(out) => return *out,
     };
@@ -5696,7 +6154,7 @@ fn run_recruit_start_body(
     chain: &str,
     sink: &mut TraceSink<'_>,
 ) -> RunOutcome {
-    let (frame, frame_id) = match recruit_observe_flag_and_page(ctx, resolver, chain, sink) {
+    let (frame, frame_id) = match recruit_observe_flag_and_page(ctx, resolver, chain, sink, false) {
         Ok(v) => v,
         Err(out) => return *out,
     };
@@ -5786,6 +6244,7 @@ fn run_recruit_start_body(
             direct_confirm_obs,
             &confirm_task,
             frame_size,
+            RECRUIT_INPUT_CAPABILITY,
             format!("recruit_started: single slot confirmed ({confirm_summary})"),
             None,
             confirm_candidates,
@@ -5855,6 +6314,7 @@ fn run_recruit_start_body(
         start_obs,
         &start_task,
         frame_size,
+        RECRUIT_INPUT_CAPABILITY,
         format!("start_recruit_clicked: {start_summary}; awaiting RecruitConfirm"),
         Some("RecruitConfirm"),
         start_candidates,
@@ -5930,6 +6390,7 @@ fn run_recruit_start_body(
                 confirm_obs,
                 &confirm_task,
                 frame_size,
+                RECRUIT_INPUT_CAPABILITY,
                 format!("recruit_started: single slot confirmed ({confirm_summary})"),
                 None,
                 confirm_candidates,
@@ -6074,6 +6535,12 @@ fn mall_validate_resource(resolver: &TaskResolver) -> Result<(), (String, String
             }
         }
     }
+    nav_validate_common(
+        resolver,
+        NAV_MALL_ENTRY_NODE,
+        "Default/Mall.png",
+        [772, 407, 186, 171],
+    )?;
     Ok(())
 }
 
@@ -6314,12 +6781,12 @@ fn mall_execute_action(
     obs: Observation,
     task: &ResolvedTask,
     frame_size: (i32, i32),
+    input_capability: Option<&str>,
     success_reason: String,
     next: Option<&str>,
     candidates: Vec<Candidate>,
 ) -> Result<ActionRecord, Box<RunOutcome>> {
-    let action_out =
-        execute_action_resolved(ctx, task, &obs, frame_size, Some(MALL_INPUT_CAPABILITY));
+    let action_out = execute_action_resolved(ctx, task, &obs, frame_size, input_capability);
     let rec = action_out.record;
     let cancel = ctx.cancel.load(Ordering::SeqCst);
     if !rec.ok {
@@ -6442,8 +6909,12 @@ fn mall_observe_credit_store(
     chain: &str,
     sink: &mut TraceSink<'_>,
     mode: MallMode,
+    first_frame: Option<Frame>,
 ) -> Result<MallStoreState, Box<RunOutcome>> {
-    let frame = mall_capture_frame(ctx, sink, chain, "CreditStoreOcr")?;
+    let frame = match first_frame {
+        Some(frame) => frame,
+        None => mall_capture_frame(ctx, sink, chain, "CreditStoreOcr")?,
+    };
     let frame_id = frame.id.clone();
     match mall_watch_popups(ctx, resolver, &frame) {
         MallWatch::Matched(node, obs) => {
@@ -6756,7 +7227,157 @@ fn run_mall_inspect_body(
     chain: &str,
     sink: &mut TraceSink<'_>,
 ) -> RunOutcome {
-    match mall_observe_credit_store(ctx, resolver, chain, sink, MallMode::Inspect) {
+    let mut frame = match mall_capture_frame(ctx, sink, chain, "CreditStoreOcr") {
+        Ok(f) => f,
+        Err(out) => return *out,
+    };
+    let mut attempts: u32 = 0;
+    let mut transition_polls: u32 = 0;
+    let mut credit_tab_clicks: u32 = 0;
+    while let Ok(page_task) = resolver.resolve("CreditStoreOcr") {
+        let (mut page_obs, page_fatal) = mall_observe(ctx, "CreditStoreOcr", &page_task, &frame);
+        if page_fatal.is_some() {
+            break;
+        }
+        if page_obs.result.matched {
+            // `信用交易所` tab text is visible on both the mall landing page and the credit
+            // store itself. Only treat it as the target page when the credit balance ROI is
+            // readable; otherwise click the confirmed tab once to enter the credit store.
+            let mut balance_ready = false;
+            let mut balance_observe_fatal = false;
+            if let Ok(mut balance_task) = resolver.resolve("CreditShop-CreditOcr") {
+                balance_task.is_ascii = false;
+                balance_task.ocr_replace.clear();
+                balance_task.replace_full = false;
+                balance_task.full_match = false;
+                balance_task.text = (0..=9).map(|d| d.to_string()).collect();
+                let (balance_obs, balance_fatal) =
+                    mall_observe(ctx, "CreditShop-CreditOcr", &balance_task, &frame);
+                if balance_fatal.is_some() {
+                    balance_observe_fatal = true;
+                } else {
+                    let text = balance_obs
+                        .result
+                        .ocr
+                        .as_ref()
+                        .map(|o| o.text.clone())
+                        .unwrap_or_default();
+                    balance_ready = mall_parse_credit(&text).is_some();
+                }
+            }
+            if balance_observe_fatal
+                || balance_ready
+                || credit_tab_clicks >= 1
+                || attempts >= NAV_MAX_ATTEMPTS
+            {
+                break;
+            }
+            if let Value::Object(map) = &mut page_obs.params {
+                map.insert("navigation".to_string(), json!("mall_home_to_credit_store"));
+                map.insert("navigationAttempt".to_string(), json!(attempts + 1));
+            }
+            let frame_id = frame.id.clone();
+            let frame_size = (frame.width as i32, frame.height as i32);
+            let candidates = mall_candidates("CreditStoreOcr", &page_obs);
+            if let Err(out) = mall_execute_action(
+                ctx,
+                sink,
+                chain,
+                "CreditStoreOcr",
+                &frame_id,
+                page_obs,
+                &page_task,
+                frame_size,
+                Some(NAV_MALL_CAPABILITY),
+                format!(
+                    "navigation_clicked: mall store home -> credit store (attempt {})",
+                    attempts + 1
+                ),
+                Some("CreditShop-CreditOcr"),
+                candidates,
+            ) {
+                return *out;
+            }
+            attempts += 1;
+            credit_tab_clicks += 1;
+            transition_polls = 0;
+            if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
+                return mall_cancel_outcome(sink, "stopped");
+            }
+            frame = match mall_capture_frame(ctx, sink, chain, "CreditStoreOcr") {
+                Ok(f) => f,
+                Err(out) => return *out,
+            };
+            continue;
+        }
+        match mall_watch_popups(ctx, resolver, &frame) {
+            MallWatch::Clear => {}
+            _ => break,
+        }
+        let lobby = nav_probe_lobby(ctx, &frame);
+        match lobby {
+            LobbyProbe::Confirmed { .. } => {
+                if attempts >= NAV_MAX_ATTEMPTS {
+                    break;
+                }
+                let (mut entry_obs, entry_fatal) =
+                    nav_observe_node(ctx, resolver, NAV_MALL_ENTRY_NODE, &frame);
+                if entry_fatal.is_some() || !entry_obs.result.matched {
+                    break;
+                }
+                let Ok(entry_task) = resolver.resolve(NAV_MALL_ENTRY_NODE) else {
+                    break;
+                };
+                nav_mark_obs(&mut entry_obs, "lobby_to_mall", attempts + 1, &lobby);
+                let frame_id = frame.id.clone();
+                let frame_size = (frame.width as i32, frame.height as i32);
+                let candidates = mall_candidates(NAV_MALL_ENTRY_NODE, &entry_obs);
+                if let Err(out) = mall_execute_action(
+                    ctx,
+                    sink,
+                    chain,
+                    NAV_MALL_ENTRY_NODE,
+                    &frame_id,
+                    entry_obs,
+                    &entry_task,
+                    frame_size,
+                    Some(NAV_MALL_CAPABILITY),
+                    format!(
+                        "navigation_clicked: lobby -> credit store (attempt {})",
+                        attempts + 1
+                    ),
+                    Some("CreditStoreOcr"),
+                    candidates,
+                ) {
+                    return *out;
+                }
+                attempts += 1;
+                if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
+                    return mall_cancel_outcome(sink, "stopped");
+                }
+                frame = match mall_capture_frame(ctx, sink, chain, "CreditStoreOcr") {
+                    Ok(f) => f,
+                    Err(out) => return *out,
+                };
+            }
+            LobbyProbe::NotLobby => {
+                if attempts > 0 && transition_polls < NAV_TRANSITION_MAX_POLLS {
+                    transition_polls += 1;
+                    if sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS).is_err() {
+                        return mall_cancel_outcome(sink, "stopped");
+                    }
+                    frame = match mall_capture_frame(ctx, sink, chain, "CreditStoreOcr") {
+                        Ok(f) => f,
+                        Err(out) => return *out,
+                    };
+                    continue;
+                }
+                break;
+            }
+            LobbyProbe::Fatal { .. } => break,
+        }
+    }
+    match mall_observe_credit_store(ctx, resolver, chain, sink, MallMode::Inspect, Some(frame)) {
         Ok(_) => mall_completed_outcome(sink, "mall_inspected"),
         Err(out) => *out,
     }
@@ -6768,10 +7389,11 @@ fn run_mall_buy_body(
     chain: &str,
     sink: &mut TraceSink<'_>,
 ) -> RunOutcome {
-    let state = match mall_observe_credit_store(ctx, resolver, chain, sink, MallMode::BuyCredit) {
-        Ok(s) => s,
-        Err(out) => return *out,
-    };
+    let state =
+        match mall_observe_credit_store(ctx, resolver, chain, sink, MallMode::BuyCredit, None) {
+            Ok(s) => s,
+            Err(out) => return *out,
+        };
     if state.sold_out_obs.result.matched {
         return mall_blocked_outcome(
             ctx,
@@ -6820,6 +7442,7 @@ fn run_mall_buy_body(
         state.buy_obs,
         &state.buy_task,
         frame_size,
+        Some(MALL_INPUT_CAPABILITY),
         format!("credit_purchase_clicked: {buy_summary}; awaiting CreditShop-Bought"),
         Some("CreditShop-Bought"),
         buy_candidates,
@@ -7108,6 +7731,12 @@ fn infrast_validate_resource(resolver: &TaskResolver) -> Result<(), (String, Str
             }
         }
     }
+    nav_validate_common(
+        resolver,
+        NAV_INFRAST_LOBBY_NODE,
+        "Default/EnterInfrast.png",
+        LOBBY_INFRAST_ROI,
+    )?;
     Ok(())
 }
 
@@ -7161,59 +7790,146 @@ pub fn run_infrast_inspect(
     if let Some(reason) = check_boundary_and_cancel(ctx) {
         return mall_cancel_outcome(&sink, reason);
     }
-    let frame = match mall_capture_frame(ctx, &mut sink, chain, "InfrastEnteredFlag") {
+    let mut frame = match mall_capture_frame(ctx, &mut sink, chain, "InfrastEnteredFlag") {
         Ok(f) => f,
         Err(out) => return *out,
     };
-    let frame_id = frame.id.clone();
-    match infrast_watch_popups(ctx, &resolver, &frame) {
-        MallWatch::Matched(node, obs) => {
-            let detail = format!(
-                "hard_redline_popup_detected: dangerous node `{node}` matched; zero action dispatched"
-            );
-            return mall_blocked_outcome(ctx, &mut sink, chain, &node, &frame_id, obs, detail);
+    let page_node = "InfrastEnteredFlag";
+    let mut attempts: u32 = 0;
+    let mut transition_polls: u32 = 0;
+    let mut frame_id;
+    let mut page_obs;
+    loop {
+        frame_id = frame.id.clone();
+        match infrast_watch_popups(ctx, &resolver, &frame) {
+            MallWatch::Matched(node, obs) => {
+                let detail = format!(
+                    "hard_redline_popup_detected: dangerous node `{node}` matched; zero action dispatched"
+                );
+                return mall_blocked_outcome(ctx, &mut sink, chain, &node, &frame_id, obs, detail);
+            }
+            MallWatch::Fatal(node, obs, msg) => {
+                return mall_blocked_outcome(
+                    ctx,
+                    &mut sink,
+                    chain,
+                    &node,
+                    &frame_id,
+                    obs,
+                    format!("dangerous watch node `{node}` observation failed: {msg}"),
+                );
+            }
+            MallWatch::Clear => {}
         }
-        MallWatch::Fatal(node, obs, msg) => {
-            return mall_blocked_outcome(
+
+        let page_task =
+            match mall_resolve_or_error(ctx, &resolver, &mut sink, chain, page_node, &frame_id) {
+                Ok(t) => t,
+                Err(out) => return *out,
+            };
+        let (mut current_obs, page_fatal) = mall_observe(ctx, page_node, &page_task, &frame);
+        if let Some(f) = page_fatal {
+            return mall_error_outcome(
                 ctx,
                 &mut sink,
                 chain,
-                &node,
+                page_node,
                 &frame_id,
-                obs,
-                format!("dangerous watch node `{node}` observation failed: {msg}"),
+                current_obs,
+                &f.reason_code,
+                f.message,
+                f.code,
+                &f.reason_code,
             );
         }
-        MallWatch::Clear => {}
-    }
-
-    let page_node = "InfrastEnteredFlag";
-    let page_task =
-        match mall_resolve_or_error(ctx, &resolver, &mut sink, chain, page_node, &frame_id) {
-            Ok(t) => t,
-            Err(out) => return *out,
-        };
-    let (mut page_obs, page_fatal) = mall_observe(ctx, page_node, &page_task, &frame);
-    if let Some(f) = page_fatal {
-        return mall_error_outcome(
-            ctx,
-            &mut sink,
-            chain,
-            page_node,
-            &frame_id,
-            page_obs,
-            &f.reason_code,
-            f.message,
-            f.code,
-            &f.reason_code,
-        );
+        if current_obs.result.matched {
+            nav_mark_page_obs(&mut current_obs, attempts);
+            page_obs = current_obs;
+            break;
+        }
+        let lobby = nav_probe_lobby(ctx, &frame);
+        match lobby {
+            LobbyProbe::Confirmed { .. } => {
+                if attempts >= NAV_MAX_ATTEMPTS {
+                    page_obs = current_obs;
+                    break;
+                }
+                let (mut entry_obs, entry_fatal) =
+                    nav_observe_node(ctx, &resolver, NAV_INFRAST_LOBBY_NODE, &frame);
+                if entry_fatal.is_some() || !entry_obs.result.matched {
+                    page_obs = current_obs;
+                    break;
+                }
+                let Ok(entry_task) = resolver.resolve(NAV_INFRAST_LOBBY_NODE) else {
+                    page_obs = current_obs;
+                    break;
+                };
+                nav_mark_obs(&mut entry_obs, "lobby_to_infrast", attempts + 1, &lobby);
+                let frame_size = (frame.width as i32, frame.height as i32);
+                let candidates = mall_candidates(NAV_INFRAST_LOBBY_NODE, &entry_obs);
+                if let Err(out) = mall_execute_action(
+                    ctx,
+                    &mut sink,
+                    chain,
+                    NAV_INFRAST_LOBBY_NODE,
+                    &frame_id,
+                    entry_obs,
+                    &entry_task,
+                    frame_size,
+                    Some(NAV_INFRAST_CAPABILITY),
+                    format!(
+                        "navigation_clicked: lobby -> infrast (attempt {})",
+                        attempts + 1
+                    ),
+                    Some(page_node),
+                    candidates,
+                ) {
+                    return *out;
+                }
+                attempts += 1;
+                if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
+                    return mall_cancel_outcome(&sink, "stopped");
+                }
+                frame = match mall_capture_frame(ctx, &mut sink, chain, page_node) {
+                    Ok(f) => f,
+                    Err(out) => return *out,
+                };
+            }
+            LobbyProbe::NotLobby => {
+                if attempts > 0 && transition_polls < NAV_TRANSITION_MAX_POLLS {
+                    transition_polls += 1;
+                    if sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS).is_err() {
+                        return mall_cancel_outcome(&sink, "stopped");
+                    }
+                    frame = match mall_capture_frame(ctx, &mut sink, chain, page_node) {
+                        Ok(f) => f,
+                        Err(out) => return *out,
+                    };
+                    continue;
+                }
+                page_obs = current_obs;
+                break;
+            }
+            LobbyProbe::Fatal { .. } => {
+                page_obs = current_obs;
+                break;
+            }
+        }
     }
     if !page_obs.result.matched {
-        let detail = format!(
-            "unknown_surface: expected infrast overview `{page_node}`; {}; {}",
-            summarize_obs(&page_obs),
-            unmatched_reason(&page_obs).1
-        );
+        let detail = if attempts > 0 {
+            format!(
+                "unknown_surface: expected infrast overview `{page_node}` after {attempts} navigation attempt(s); {}; {}",
+                summarize_obs(&page_obs),
+                unmatched_reason(&page_obs).1
+            )
+        } else {
+            format!(
+                "unknown_surface: expected infrast overview `{page_node}`; {}; {}",
+                summarize_obs(&page_obs),
+                unmatched_reason(&page_obs).1
+            )
+        };
         return mall_blocked_outcome(
             ctx,
             &mut sink,
@@ -7409,14 +8125,35 @@ fn award_validate_resource(resolver: &TaskResolver) -> Result<(), (String, Strin
             ));
         }
     }
+    nav_validate_common(
+        resolver,
+        NAV_TASK_ENTRY_NODE,
+        "Default/Task.png",
+        [700, 530, 230, 190],
+    )?;
     Ok(())
 }
 
-/// Read-only award slice: one capture, zero clicks, nothing claimed.
+fn award_target_visible(ctx: &EngineContext<'_>, resolver: &TaskResolver, frame: &Frame) -> bool {
+    for (node, _, _) in AWARD_TAB_NODES {
+        let Ok(task) = resolver.resolve(node) else {
+            continue;
+        };
+        let (obs, fatal) = mall_observe(ctx, node, &task, frame);
+        if fatal.is_none() && template_presence(&obs) == Presence::Visible {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read-only award slice: capture and, only when the lobby is positively confirmed by both
+/// anchors, follow the safe `TaskDefault` entry to the mission page. It never clicks a claim
+/// button or leaves the page; an already-open mission page takes zero clicks.
 ///
-/// The operator opens the mission page first; this slice does not navigate. It answers for the
-/// tab that is open and for nothing else: "claimable" means the "collect all" button is visible,
-/// "not claimable" means it is clearly absent, and a score in between fails the run.
+/// It answers for the tab that is open and for nothing else: "claimable" means the "collect
+/// all" button is visible, "not claimable" means it is clearly absent, and a score in between
+/// fails the run.
 pub fn run_award_inspect(
     ctx: &EngineContext<'_>,
     on_trace: &mut dyn FnMut(NodeTrace),
@@ -7442,10 +8179,83 @@ pub fn run_award_inspect(
     if let Some(reason) = check_boundary_and_cancel(ctx) {
         return mall_cancel_outcome(&sink, reason);
     }
-    let frame = match mall_capture_frame(ctx, &mut sink, chain, AWARD_TAB_NODES[0].0) {
+    let mut frame = match mall_capture_frame(ctx, &mut sink, chain, AWARD_TAB_NODES[0].0) {
         Ok(f) => f,
         Err(out) => return *out,
     };
+    let mut attempts: u32 = 0;
+    let mut transition_polls: u32 = 0;
+    loop {
+        if award_target_visible(ctx, &resolver, &frame) {
+            break;
+        }
+        match infrast_watch_popups(ctx, &resolver, &frame) {
+            MallWatch::Clear => {}
+            _ => break,
+        }
+        let lobby = nav_probe_lobby(ctx, &frame);
+        match lobby {
+            LobbyProbe::Confirmed { .. } => {
+                if attempts >= NAV_MAX_ATTEMPTS {
+                    break;
+                }
+                let (mut entry_obs, entry_fatal) =
+                    nav_observe_node(ctx, &resolver, NAV_TASK_ENTRY_NODE, &frame);
+                if entry_fatal.is_some() || !entry_obs.result.matched {
+                    break;
+                }
+                let Ok(entry_task) = resolver.resolve(NAV_TASK_ENTRY_NODE) else {
+                    break;
+                };
+                nav_mark_obs(&mut entry_obs, "lobby_to_award", attempts + 1, &lobby);
+                let frame_id = frame.id.clone();
+                let frame_size = (frame.width as i32, frame.height as i32);
+                let candidates = mall_candidates(NAV_TASK_ENTRY_NODE, &entry_obs);
+                if let Err(out) = mall_execute_action(
+                    ctx,
+                    &mut sink,
+                    chain,
+                    NAV_TASK_ENTRY_NODE,
+                    &frame_id,
+                    entry_obs,
+                    &entry_task,
+                    frame_size,
+                    Some(NAV_AWARD_CAPABILITY),
+                    format!(
+                        "navigation_clicked: lobby -> mission page (attempt {})",
+                        attempts + 1
+                    ),
+                    Some(AWARD_TAB_NODES[0].0),
+                    candidates,
+                ) {
+                    return *out;
+                }
+                attempts += 1;
+                if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
+                    return mall_cancel_outcome(&sink, "stopped");
+                }
+                frame = match mall_capture_frame(ctx, &mut sink, chain, AWARD_TAB_NODES[0].0) {
+                    Ok(f) => f,
+                    Err(out) => return *out,
+                };
+            }
+            LobbyProbe::NotLobby => {
+                if attempts > 0 && transition_polls < NAV_TRANSITION_MAX_POLLS {
+                    transition_polls += 1;
+                    if sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS).is_err() {
+                        return mall_cancel_outcome(&sink, "stopped");
+                    }
+                    frame = match mall_capture_frame(ctx, &mut sink, chain, AWARD_TAB_NODES[0].0) {
+                        Ok(f) => f,
+                        Err(out) => return *out,
+                    };
+                    continue;
+                }
+                break;
+            }
+            LobbyProbe::Fatal { .. } => break,
+        }
+    }
     match award_inspect_frame(ctx, &resolver, &mut sink, chain, &frame) {
         Ok(()) => mall_completed_outcome(&sink, "award_inspected"),
         Err(out) => *out,

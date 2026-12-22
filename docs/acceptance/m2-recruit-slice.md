@@ -66,3 +66,8 @@ cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15
 - 高资/资深/稀有标签 grant 下阻断、加急 `RecruitNow`/`RecruitNowConfirm`、刷新耗尽/刷新确认/未知弹窗 fail-closed：真机槽位 2 为普通标签且界面干净，未触发，仍由第 2 节离线压测覆盖。
 - `StartRecruit` 旧布局点击 in-flight `task.stop` 产生 Unknown 与 `maa-replay` 回放：真机走 `RecruitConfirm` 单次点击未触发，仍由第 2 节离线与回放覆盖。
 - 上游通用 `Recruit`（多槽位循环、自动选标签、计时调节、刷新策略、加急/停止招募）仍未实现；高资/资深/加急/刷新确认等硬红线继续保持 fail-closed，永不 `auto_allow`。
+## 2026-12-22 大厅自动只读导航补验
+
+- `RecruitInspect` 可从已确认大厅经 `RecruitDefault` 进入公开招募总览，再通过 `RecruitFlag` 与安全槽位文案 `开始招募干员`（`RecruitOverviewSlot`，从真机 `nav1.png` 测量 ROI）进入标签页；导航点击使用 `recruit:inspect`，不使用 `input:*`，不点击开始招募/刷新/加急/确认；目标页已在前台时零点击。
+- 过渡保护：点击后 800ms 首次抓帧，若仍在过渡页则最多 10 次仅抓帧轮询（350ms/次），不重复点击旧页面；总导航点击最多 3 次；未知界面、低置信度、危险弹窗零点击 fail-closed。真实 CN 大厅 `Recruit.png` 模板匹配分数约 `0.7728`（vendor 模板右上角为黑色块），仅对 `RecruitDefault` 使用 0.75 专用阈值，其余入口/大厅锚点仍为 0.80；离线低置信度入口测试零点击。
+- Win11 真机（MuMu 127.0.0.1:16384 / 1280×720）从大厅单独运行 `RecruitInspect`：`run-1797957236831-01`，`completed / recruit_inspected`，4 条 trace：`RecruitDefault`、`RecruitOverviewSlot` 两次导航点击、`FromRecruitTagsPage`、`RecruitTags`；2 次导航点击、零招募开始/确认点击，Policy 审计仅 `recruit:inspect`；截图 `artifacts/windows-m2-a-verify/after-recruit-final.png`。

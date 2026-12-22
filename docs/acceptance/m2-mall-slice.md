@@ -49,3 +49,8 @@
 - 脱敏诊断包：对 `run-1797877000468-03`（只读）、`run-1797876942324-01`（未授权）、`run-1797876955939-02`（授权购买）执行 `diagnosis.export`，均 `redacted=true`、`screenshot_pixels_included=false`、11 文件、0 PNG，扫描 0 泄漏（daemon token / `write_key` / `Bearer `）。
 - 清理：`control.kill_switch` + `daemon.shutdown`；`maad` 进程 0、`daemon*.json` 残留 0、持久化 `policy.json` 有效 grants=0。
 - 证据目录：`artifacts/windows-m2-mall/`（`adb-1..adb-6.png`、`post_dismiss` 截图、`diag_start/`、`pre_restart_runs/`、`daemon*.log`；均 gitignored）。
+## 2026-12-22 大厅自动只读导航补验
+
+- `MallInspect` 可从已确认大厅经 `MallDefault` 进入采购中心；若落地页是商店首页，`信用交易所` 页签文本与 `CreditStoreOcr` 会匹配，但信用余额 ROI 尚不可读时，仅再点击一次已确认的 `信用交易所` 页签（`CreditStoreOcr`，使用 `mall:inspect`）进入信用商店，随后重新确认 `CreditStoreOcr` 与 `CreditShop-CreditOcr` 余额。所有导航点击仅使用 `mall:inspect`，不使用 `input:*`，不点击领取信用/购买/刷新/加急；目标页已在前台时零点击。
+- Win11 真机（MuMu 127.0.0.1:16384 / 1280×720）从大厅单独运行 `MallInspect`：`run-1797957258559-01`，`completed / mall_inspected`，4 条 trace：`MallDefault` 与 `CreditStoreOcr` 共 2 次导航点击、`CreditStoreOcr` 页签确认、`CreditShop-CreditOcr` 读取余额 `119`；零购买点击，Policy 审计仅 `mall:inspect`；截图 `artifacts/windows-m2-a-verify/after-mall-final.png`。
+- 离线：`inspect_nav` 新增商店首页 → `信用交易所` 页签场景（2 次点击、无消费能力）；原信用商店真机购买记录保持有效。

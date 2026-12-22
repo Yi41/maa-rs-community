@@ -11,7 +11,7 @@
 | M0 | 工程骨架 + 资源 / 识别底座 | 已关闭（[`acceptance/m0-report.md`](acceptance/m0-report.md)） |
 | M1-A | 核心引擎 + `StartUp` 真机闭环 | 已关闭（[`acceptance/m1-a-report.md`](acceptance/m1-a-report.md)） |
 | M1-B | 最小 GUI 真机验证 | 已关闭（[`acceptance/m1-b-report.md`](acceptance/m1-b-report.md)） |
-| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award`、`AwardInspect`（含领取弹窗 fail-closed）、`SanityInspect`（1-7 详情页 + 大厅只读）、`FightInspect` / `FightStart`（固定 1-7 + hardening + CLI 单次 grant 复验 + 离线失败弹窗守卫）、`RecruitInspect` / `RecruitStart`（单槽位）、`MallInspect` / `MallBuyCredit`（单次）、`InfrastInspect`（含通知/无通知字段）、`MailInspect`（自然红点只读）与未授权 `MailClaim` Ask 拒绝均已在 Win11 真机验证，证据见 [`acceptance/`](acceptance/)；普通低价值邮件单次授权领取、`*Inspect` 自动页面导航、通用 `Fight` / `Recruit` / `Mall` / `Infrast`（含 `InfrastShift`）完整闭包及其余日常任务未开始 |
+| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award`、`AwardInspect`（含领取弹窗 fail-closed）、`SanityInspect`（1-7 详情页 + 大厅只读）、`FightInspect` / `FightStart`（固定 1-7 + hardening + CLI 单次 grant 复验 + 离线失败弹窗守卫）、`RecruitInspect` / `RecruitStart`（单槽位）、`MallInspect` / `MallBuyCredit`（单次）、`InfrastInspect`（含通知/无通知字段）、`MailInspect`（自然红点只读）与未授权 `MailClaim` Ask 拒绝均已在 Win11 真机验证，证据见 [`acceptance/`](acceptance/)；普通低价值邮件单次授权领取、通用 `Fight` / `Recruit` / `Mall` / `Infrast`（含 `InfrastShift`）完整闭包及其余日常任务未开始；`InfrastInspect` / `RecruitInspect` / `MallInspect` / `AwardInspect` 大厅自动只读导航已于 2026-12-22 补齐并真机 PASS |
 | P0-SEC | 写一致性与安全边界 | 已完成（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)） |
 | P1 | MCP 网关 + Policy | 主体已完成；loopback HTTP/SSE 与部分真机项未做 |
 | P2 | 工程化 / 可复现构建 / 合规 | 主体已完成；真机 OCR 黄金样例已固化并接入 `xtask replay --ocr` / `xtask ocr-golden`（真实 `StartUp` 139 条 trace 回放 `identical=true`），macOS、打包未做 |
@@ -28,7 +28,7 @@
 
 ### 1.2 `Recruit`（公开招募）
 
-- **已完成**：`RecruitInspect`（`recruit:inspect`）与 `RecruitStart`（`recruit:start`）**单槽位最小切片**已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)）：标签选择页只读识别 5 个普通标签与推荐组合，`RecruitStart` 默认 Ask、人工 session 授权后仅点击 `RecruitConfirm` 蓝勾 1 次完成单槽位确认；高资/资深/稀有标签、加急、刷新确认/耗尽、未知弹窗与付费/消耗红线均 fail-closed。
+- **已完成**：`RecruitInspect`（`recruit:inspect`）与 `RecruitStart`（`recruit:start`）**单槽位最小切片**已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)）：`RecruitInspect` 2026-12-22 起支持从大厅经公开招募总览与安全槽位导航到标签页（`run-1797957236831-01`，2 次导航点击，零招募点击）；标签选择页只读识别 5 个普通标签与推荐组合，`RecruitStart` 默认 Ask、人工 session 授权后仅点击 `RecruitConfirm` 蓝勾 1 次完成单槽位确认；高资/资深/稀有标签、加急、刷新确认/耗尽、未知弹窗与付费/消耗红线均 fail-closed。
 - **剩余目标**：上游通用 `Recruit` 仍**未实现**（`task.append` 显式 `unsupported_capability` / `task:consuming`）；需补齐多槽位循环、自动选标签与组合策略、计时调节、刷新策略、加急/停止招募与招募完成领取流程。
 - **前置条件**：标签 combo 规则表与稀有标签二次保护；许可/加急/刷新等消耗边界单独评审；OCR 对上游 `ocrReplace`、计时/许可数量字段的受控支持评估（冻结 OCR 视觉栈不随任务改动）。
 - **验收**：单槽位真机 PASS 已由 `acceptance/m2-recruit-slice.md` 记录；通用闭包还需真机覆盖多槽位选择、标签组合与计时、候选耗尽/加急拦截落到明确 `reason_code`，并维持硬红线永不 `auto_allow`。
@@ -36,7 +36,7 @@
 
 ### 1.3 `Infrast`（基建）
 
-- **已完成**：`InfrastInspect`（`infrast:inspect`）**基建概览只读切片**已真机 PASS（[`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)）：只读匹配 `InfrastEnteredFlag` 并识别 `dorm` / `office` / `reception` / `processing` 等房间模板，零点击/零换班、`infrast:inspect` 单次预算计数；通知字段有图标 `run-1797921085626-08` `notificationVisible=true` / `0.95389`，无图标 `run-1797930301012-03` `notificationVisible=false` / `0.198393`，均零点击；危险弹窗与未知页面 fail-closed。Inspect 不自行导航，计划以 `StartUp` 回大厅为前提。
+- **已完成**：`InfrastInspect`（`infrast:inspect`）**基建概览只读切片**已真机 PASS（[`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)）：只读匹配 `InfrastEnteredFlag` 并识别 `dorm` / `office` / `reception` / `processing` 等房间模板，零点击/零换班、`infrast:inspect` 单次预算计数；通知字段有图标 `run-1797921085626-08` `notificationVisible=true` / `0.95389`，无图标 `run-1797930301012-03` `notificationVisible=false` / `0.198393`，均零点击；危险弹窗与未知页面 fail-closed。2026-12-22 起支持从大厅经 `InfrastDefault` 自动只读导航到基建概览（`run-1797957296637-01`，1 次导航点击）；计划仍以 `StartUp` 回大厅为前提。
 - **剩余目标**：`InfrastShift`（`infrast:shift`）与上游通用 `Infrast` 仍**未实现**（`task.append` 显式 `unsupported_capability` / `task:consuming`）；`custom_infrast` 明确不支持；制造站/贸易站/发电站纯色多目标识别、干员与状态识别、单房间/多房间换班、`InfrastNotification`/`InfrastReward` 一键收获链均未实现。
 - **前置条件**：真机固化房间入口与干员列表筛选/选择/确认稳定节点集，确认无费/无误撤换班路径；`RGBCount` 多目标或等价识别评估；`custom_infrast` 排班文件解析失败时显式 `unsupported`。
 - **验收**：`InfrastInspect` 真机 PASS 已由 `acceptance/m2-infrast-slice.md` 记录；`InfrastShift` 需在节点稳定且无风险时另行实现，默认 Ask、单次授权并在结束后立即 `policy.revoke`；后续换班真机需覆盖确认无异常干员撤换与资源变动。
@@ -44,7 +44,7 @@
 
 ### 1.4 `Mall`（信用商店）
 
-- **已完成**：`MallInspect`（`mall:inspect`）与 `MallBuyCredit`（`mall:buy_credit`）**信用商店最小切片**已真机 PASS（[`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)）：总览页只读信用点/商品/购买按钮/售罄/信用不足状态，零点击；`MallBuyCredit` 默认 Ask、人工 session 授权后仅对普通商品“聚酯”单次点击 `CreditShop-BuyIt`，信用点 `679→629`，源石/合成玉/凭证/付费/加急/刷新与未知弹窗均 fail-closed。
+- **已完成**：`MallInspect`（`mall:inspect`）与 `MallBuyCredit`（`mall:buy_credit`）**信用商店最小切片**已真机 PASS（[`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)）：总览页只读信用点/商品/购买按钮/售罄/信用不足状态，零点击；`MallBuyCredit` 默认 Ask、人工 session 授权后仅对普通商品“聚酯”单次点击 `CreditShop-BuyIt`，信用点 `679→629`，源石/合成玉/凭证/付费/加急/刷新与未知弹窗均 fail-closed；`MallInspect` 2026-12-22 起支持从大厅自动只读导航（含已确认的信用交易所页签，`run-1797957258559-01`，2 次导航点击，零购买点击）。
 - **剩余目标**：上游通用 `Mall` 仍**未实现**（`task.append` 显式 `unsupported_capability` / `task:consuming`）；需补齐自动选品与优先级规则、价格/折扣 OCR、每日信用领取、刷新与多物品循环购买。
 - **前置条件**：`CreditShop-DiscountOcr` / `CreditShop-ProductName` 等特殊 OCR 字段评估（冻结 OCR 视觉栈不随任务改动）；刷新/加急等消耗边界单独评审；避免误买加急许可/招聘许可等高价值或敏感商品。
 - **验收**：单次信用点购买真机 PASS 已由 `acceptance/m2-mall-slice.md` 记录；通用闭包还需真机覆盖多商品筛选、购买清单与刷新/不足拦截落到明确 `reason_code`，并维持非信用/付费硬红线永不 `auto_allow`。
@@ -99,7 +99,7 @@
 ### 4.1a Agent 层
 
 - **只读切片已验证**：`SanityInspect`（1-7 详情页 `117/201` + 大厅 `201/201`，均零点击）、`AwardInspect`（日常有奖励 / 周常无奖励 / 大厅 / 150ms 过渡帧 / 领取弹窗 `run-1797929382399-01` 全部符合预期，异常场景 fail-closed，零点击）、`InfrastInspect` 通知字段（有通知 `true` / 无通知 `false`，均零点击）、`MailInspect` 自然红点 `mail_present` 只读、未授权 `MailClaim` Ask 拒绝、MCP 只读 Agent 工具（真实 stdio 冒烟）、`diagnose` 分类与成功对比，已通过离线/门禁/CI 与 Win11 只读验证。**未验证/待补**：`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`；未捕获任务列表/按钮未加载完成的精确帧；普通低价值邮件单次授权领取待补验；Agent 使用 `ai` 租约不能复用人类租约下签发的消耗类 grant（lease/epoch 绑定不变；人类 CLI 单次 grant `FightStart` 已真机验证）。
-- **缺导航**：所有 `*Inspect` 切片不自行导航，计划以 `StartUp` 回大厅为前提；`InfrastInspect` / `RecruitInspect` / `MallInspect` 要求已停在各自页面，真机 `run` 预计停在这些只读步骤。前置条件：每个页面各有一条经真机确认的安全导航。验收：`daily-safe.json` 真机 `run` 走完只读步骤。
+- **大厅只读导航已补**：`InfrastInspect` / `RecruitInspect` / `MallInspect` / `AwardInspect` 可从已确认大厅自动只读导航（各自 `*:inspect` 能力，零消耗/零领取/零购买/零招募开始；目标页已在前台零点击，异常 fail-closed）。真机 `run-1797957296637-01` / `run-1797957236831-01` / `run-1797957258559-01` / `run-1797957278853-01` 均 PASS；离线 `crates/maa-ipc/tests/inspect_nav.rs` 9 tests PASS。计划仍以 `StartUp` 回大厅为前提；`SanityInspect` 仍要求 1-7 详情页或大厅。
 - **AI 执行消耗动作**：只有设计草案（未采纳），见 [`adr/ADR-008-ai-consuming-grant.md`](adr/ADR-008-ai-consuming-grant.md)；默认建议仍由人类主导执行，AI 只规划 / 核验 / 诊断，消耗型任务保持 Ask 并绑定 lease/epoch。`Award` 为低风险奖励领取（非消耗型），`source=task_engine` 的 `input:tap/swipe` 保持 AutoAllow。
 
 ### 4.2 Policy / 无人值守真机收尾

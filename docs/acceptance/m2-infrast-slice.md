@@ -40,3 +40,8 @@
   - **无通知**（`run-1797930301012-03`）：`completed / infrast_inspected`，1 条 `InfrastEnteredFlag` trace，`action=null`、`dispatch_status=not_sent`；`notificationVisible=false`、`notificationScore=0.19839`（低于阈值，未把无角标概览误报为有通知）；`roomsDetected=["office","reception","processing"]`，其余显式 `unsupported_feature`；零点击。
 - 清理：`control.kill_switch` + `daemon.shutdown`；`maad` 进程 0、`daemon*.json` 残留 0、持久化 `policy.json` 有效 grants=0。
 - 证据目录：`artifacts/windows-m2-infrast/`（`precheck.png`、`nav-home.png`、`nav-infrast.png`、`catalog.json`、`policy-after-inspect.json`、`control-after-inspect.json`、`diag/`、`daemon*.log`；均 gitignored）。
+## 2026-12-22 大厅自动只读导航补验
+
+- `InfrastInspect` 可从已确认大厅经 `InfrastDefault`（`EnterInfrast` 模板）只读导航到基建概览；导航点击使用 `infrast:inspect`（AutoAllow），不使用 `input:*`、不换班、不领取；目标页已在前台时零点击。
+- 未知界面、低置信度、单锚点、危险弹窗零点击 fail-closed；导航点击最多 3 次，点击后 800ms 等待 + 最多 10 次仅抓帧轮询（350ms/次）；过渡静态加载画面不额外点击。
+- Win11 真机（MuMu 127.0.0.1:16384 / 1280×720）从大厅单独运行 `InfrastInspect`：`run-1797957296637-01`，`completed / infrast_inspected`，2 条 trace：`InfrastDefault` 1 次导航点击、`InfrastEnteredFlag`；零换班/零领取，Policy 审计仅 `infrast:inspect`；截图 `artifacts/windows-m2-a-verify/after-infrast-final.png`。

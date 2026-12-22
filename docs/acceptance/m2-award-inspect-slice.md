@@ -49,3 +49,9 @@
 - `maa-agent plan --goal`（`check_task_rewards`）：仅一步 `s01 AwardInspect`（`award:inspect`，`read_only`，`needs_approval=false`），无领奖步骤；`plan_hash=8eda34b060fc10abc001abb621984b4381a87df33dce371688cccaba686dff28`，`verdict.ok=true`。
 - 真实 `maa-mcp` stdio 冒烟：`maa_agent_state` / `maa_agent_plan` / `maa_agent_diagnose` 均只读成功，`plan.executed=false`，调用前后队列/租约/grant/Policy 不变。
 - 本轮仍未验证：页头已确认但列表/按钮尚未加载完成的精确帧、真机 `Award` 领取（领取弹窗场景已于 `run-1797929382399-01` 以 `UnknownSurface` 零点击失败关闭）。
+## 2026-12-22 大厅自动只读导航补验
+
+- `AwardInspect` 可从已确认大厅（`TerminalDefault` + `InfrastDefault` 双锚点）经已确认的 `TaskDefault` 入口只读导航到任务页；导航点击使用 `award:inspect`（AutoAllow），不使用 `input:*` 或任何消耗能力，不点击领取。
+- 目标页已在前台时零点击；未知界面、低置信度、单锚点或危险弹窗（含 `OfflineConfirm`）零点击 fail-closed；导航点击最多 3 次，点击后 800ms 等待 + 最多 10 次仅抓帧轮询（350ms/次）。
+- Win11 真机（MuMu 127.0.0.1:16384 / 1280×720）从大厅单独运行 `AwardInspect`：`run-1797957278853-01`，`completed / award_inspected`，3 条 trace：`TaskDefault` 1 次导航点击、`WeeklyTask`、`AwardClaimState`；`claimable=true`，未领奖，Policy 审计仅 `award:inspect`；截图 `artifacts/windows-m2-a-verify/after-award-final.png`。
+- 离线：`crates/maa-ipc/tests/inspect_nav.rs` 9 tests PASS（含四任务大厅导航正向、目标页在前台零点击、错误/低置信度入口零点击、未知弹窗/单锚点零点击、3 次重试上限）。原有「任务页只读 / 领取弹窗 fail-closed」证据保持有效。

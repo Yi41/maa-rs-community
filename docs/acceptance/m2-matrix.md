@@ -1,6 +1,6 @@
 # M2 静态语义与测试矩阵
 
-> 事实来源：[`testdata/m2_matrix.json`](../../testdata/m2_matrix.json)。`crates/maa-ipc/tests/observe_ux.rs::m2_matrix_agrees_with_task_append` 会核对矩阵与 `task.append` / `task.catalog` 的实际行为，两者不一致时测试失败。2026-12-22 同步 B1–B6 切片状态：`SanityInspect` 1-7 详情页与大厅只读真机 PASS、`AwardInspect` 任务页只读（含领取弹窗打开 fail-closed）、`InfrastInspect` 通知/无通知字段、`FightStart` hardening 与 CLI 单次复验 + 离线 `FightMissionFailed` 等守卫、`MailInspect` 自然红点只读与 `MailClaim` 未授权 Ask 拒绝。`maa-agent run` 真机执行、低价值普通邮件单次授权领取、任务列表未加载完成帧仍标为未验证。
+> 事实来源：[`testdata/m2_matrix.json`](../../testdata/m2_matrix.json)。`crates/maa-ipc/tests/observe_ux.rs::m2_matrix_agrees_with_task_append` 会核对矩阵与 `task.append` / `task.catalog` 的实际行为，两者不一致时测试失败。2026-12-22 同步 B1–B6 切片状态：`SanityInspect` 1-7 详情页与大厅只读真机 PASS、`AwardInspect` 任务页只读（含领取弹窗打开 fail-closed）、`InfrastInspect` 通知/无通知字段、`FightStart` hardening 与 CLI 单次复验 + 离线 `FightMissionFailed` 等守卫、`MailInspect` 自然红点只读与 `MailClaim` 未授权 Ask 拒绝。`maa-agent run` 真机执行、低价值普通邮件单次授权领取、任务列表未加载完成帧仍标为未验证。2026-12-22 更新：`InfrastInspect` / `RecruitInspect` / `MallInspect` / `AwardInspect` 已支持从已确认大厅自动只读导航（仅各自 `*:inspect` 点击，零消耗/零领取/零购买/零招募开始；目标页已在前台零点击，异常 fail-closed），真机 `run-1797957296637-01` / `run-1797957236831-01` / `run-1797957258559-01` / `run-1797957278853-01` 均 PASS。
 
 | 任务 | 状态 | 证据 | 阻塞项 |
 | --- | --- | --- | --- |

@@ -290,6 +290,18 @@ struct Daemon {
     history: Mutex<Vec<RunTraces>>,
     upcoming: Mutex<Vec<RunTraces>>,
     appended: Mutex<Vec<String>>,
+    kill_after_battle: bool,
+    fail_runs_after_battle: bool,
+}
+
+impl Daemon {
+    fn battle_started(&self) -> bool {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.summary["task_type"] == "FightStart")
+    }
 }
 
 impl Backend for Daemon {
@@ -297,7 +309,9 @@ impl Backend for Daemon {
         let history = || self.history.lock().unwrap();
         Ok(match method {
             "control.acquire" => json!({"lease_id": "L", "epoch": 2}),
-            "control.status" => json!({"kill_switch": false}),
+            "control.status" => {
+                json!({"kill_switch": self.kill_after_battle && self.battle_started()})
+            }
             "control.release" | "task.stop" => json!({}),
             "task.append" => {
                 let task = params["type"].as_str().unwrap().to_string();
@@ -308,7 +322,12 @@ impl Backend for Daemon {
                 json!({"task_id": 1})
             }
             "task.start" => json!({"run_id": history().last().unwrap().summary["run_id"]}),
-            "trace.runs" => history().iter().rev().map(|r| r.summary.clone()).collect(),
+            "trace.runs" => {
+                if self.fail_runs_after_battle && self.battle_started() {
+                    return Err(BackendError::transport("test trace.runs failure"));
+                }
+                history().iter().rev().map(|r| r.summary.clone()).collect()
+            }
             "trace.query" => {
                 let runs = history();
                 let run = runs
@@ -322,7 +341,12 @@ impl Backend for Daemon {
     }
 }
 
-fn run_plan(after_battle: RunTraces) -> (maa_agent::execute::Report, Vec<String>) {
+fn run_scenario(
+    battle_status: &str,
+    after_battle: RunTraces,
+    kill_after_battle: bool,
+    fail_runs_after_battle: bool,
+) -> (maa_agent::execute::Report, Vec<String>) {
     let before = reading("r1", 60, 10);
     let g = spend(3);
     let st = project(std::slice::from_ref(&before));
@@ -332,10 +356,12 @@ fn run_plan(after_battle: RunTraces) -> (maa_agent::execute::Report, Vec<String>
         history: Mutex::new(vec![before]),
         upcoming: Mutex::new(vec![
             run_of("r2", "StartUp", "completed", "completed", vec![]),
-            battle("r3", "completed", 3),
+            battle("r3", battle_status, 3),
             after_battle,
         ]),
         appended: Mutex::new(vec![]),
+        kill_after_battle,
+        fail_runs_after_battle,
     };
     let opts = ExecOptions {
         approved_hash: p.plan_hash.clone(),
@@ -347,6 +373,10 @@ fn run_plan(after_battle: RunTraces) -> (maa_agent::execute::Report, Vec<String>
     let report = execute(&p, &v, &daemon, &opts);
     let appended = daemon.appended.lock().unwrap().clone();
     (report, appended)
+}
+
+fn run_plan(after_battle: RunTraces) -> (maa_agent::execute::Report, Vec<String>) {
+    run_scenario("completed", after_battle, false, false)
 }
 
 #[test]
@@ -381,4 +411,64 @@ fn unreadable_sanity_after_the_battle_leaves_it_unverified() {
     assert_eq!(report.steps[2].outcome, Outcome::Failed);
     assert!(report.stopped_reason.is_some());
     assert_eq!(report.final_state.unwrap().int("sanity.current"), None);
+}
+
+#[test]
+fn failed_timeout_kill_and_refresh_failure_never_leave_stale_sanity_usable() {
+    // Failed FightStart.
+    let (report, appended) = run_scenario("failed", reading("r4", 55, 1), false, false);
+    assert_eq!(appended, ["StartUp", "FightStart"]);
+    assert_eq!(
+        report.final_state.as_ref().unwrap().int("sanity.current"),
+        None
+    );
+
+    // Timeout while waiting for FightStart.
+    let (report, appended) = run_scenario("running", reading("r4", 55, 1), false, false);
+    assert_eq!(appended, ["StartUp", "FightStart"]);
+    assert_eq!(
+        report.final_state.as_ref().unwrap().int("sanity.current"),
+        None
+    );
+
+    // Kill switch engaged after FightStart but before the next step.
+    let (report, appended) = run_scenario("completed", reading("r4", 55, 1), true, false);
+    assert_eq!(appended, ["StartUp", "FightStart"]);
+    assert_eq!(
+        report.stopped_reason.as_deref(),
+        Some("kill_switch_engaged")
+    );
+    assert_eq!(
+        report.final_state.as_ref().unwrap().int("sanity.current"),
+        None
+    );
+
+    // State refresh itself fails after a failed FightStart.
+    let (report, appended) = run_scenario("failed", reading("r4", 55, 1), false, true);
+    assert_eq!(appended, ["StartUp", "FightStart"]);
+    assert_eq!(
+        report.final_state.as_ref().unwrap().int("sanity.current"),
+        None
+    );
+}
+
+#[test]
+fn mismatched_sanity_spend_stops_with_explicit_reason() {
+    for (after, expected) in [
+        (48, "sanity_spend_mismatch: 60→48"),
+        (60, "sanity_spend_mismatch: 60→60"),
+    ] {
+        let (report, appended) = run_plan(reading("r4", after, 1));
+        assert_eq!(appended, ["StartUp", "FightStart", "SanityInspect"]);
+        assert_eq!(report.stopped_reason.as_deref(), Some(expected));
+        let fight = &report.steps[1];
+        assert!(!fight.resource_verified);
+        assert_eq!(
+            fight.resource_changes,
+            [("sanity".to_string(), Some(60), Some(after))]
+        );
+        assert!(fight.reason.contains("无法核验/需复核"), "{}", fight.reason);
+        let report_text = serde_json::to_string(&report).unwrap();
+        assert!(!report_text.contains("多扣"), "{report_text}");
+    }
 }

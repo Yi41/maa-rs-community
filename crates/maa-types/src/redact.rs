@@ -95,8 +95,7 @@ fn redact_key_snippets(input: &str, key: &str) -> String {
         };
         let kstart = i + pos;
         let kend = kstart + key.len();
-        let before_ok = kstart == 0
-            || !(bytes[kstart - 1].is_ascii_alphanumeric() || bytes[kstart - 1] == b'_');
+        let before_ok = kstart == 0 || !bytes[kstart - 1].is_ascii_alphanumeric();
         // Skip an optional closing quote for `"key": ...` style.
         let mut p = kend;
         if p < bytes.len() && bytes[p] == b'"' {
@@ -196,5 +195,28 @@ mod tests {
         let s3 = format!("write_key={token} lease_id=lease-secret");
         let r3 = redact_text(&s3);
         assert!(!r3.contains(token) && !r3.contains("lease-secret"), "{r3}");
+    }
+
+    #[test]
+    fn redacts_prefixed_write_key_and_token_names() {
+        for text in [
+            "ai_write_key=sk-ai-secret-123",
+            "MAA_RS_AI_WRITE_KEY=sk-env-secret-456",
+            "access_token=tok-access-secret-789",
+        ] {
+            let r = redact_text(text);
+            assert!(r.contains("***"), "{r}");
+            for secret in [
+                "sk-ai-secret-123",
+                "sk-env-secret-456",
+                "tok-access-secret-789",
+            ] {
+                assert!(!r.contains(secret), "{r}");
+            }
+            assert!(
+                r.starts_with(text.split('=').next().unwrap()),
+                "keeps the key name: {r}"
+            );
+        }
     }
 }

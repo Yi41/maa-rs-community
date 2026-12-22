@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::plan::{Condition, Plan, Step};
-use crate::state::{AccountState, RunTraces};
+use crate::state::{AccountState, Fact, FactStatus, RunTraces};
 use crate::validate::Verdict;
 use crate::verify::{verify, Outcome, StepReport};
 
@@ -79,6 +79,18 @@ pub fn collect_state(
         chrono::Utc::now(),
         max_age_minutes,
     ))
+}
+
+/// A consuming step may have spent sanity even when the state re-read fails. Never leave the
+/// pre-consumption reading usable: mark it stale (or unknown when there was no reading).
+fn invalidate_sanity_current(state: &mut AccountState) {
+    let fact = state
+        .facts
+        .entry("sanity.current".into())
+        .or_insert_with(Fact::unknown);
+    if matches!(fact.status, FactStatus::Observed | FactStatus::Confirmed) {
+        fact.status = FactStatus::Stale;
+    }
 }
 
 fn holds(c: &Condition, s: &AccountState) -> Option<bool> {
@@ -278,11 +290,20 @@ pub fn execute(
             let _ = session.write(&plan.plan_hash, &step.id, "task.stop", json!({}));
         }
         let before = state.clone();
-        if step.checkpoint {
+        if step.spends.contains_key("sanity") {
+            // A consuming step can have spent sanity regardless of its outcome (failed, timeout,
+            // stopped/kill switch). Always re-read state; if that fails, make the old reading
+            // unusable so the next step cannot rely on it.
+            match collect_state(backend, opts.max_age_minutes) {
+                Ok(s) => state = s,
+                Err(_) => invalidate_sanity_current(&mut state),
+            }
+        } else if step.checkpoint {
             if let Ok(s) = collect_state(backend, opts.max_age_minutes) {
                 state = s;
             }
         }
+        let mut sanity_mismatch = None;
         let r = verify(step, &summary, &before, &state);
         if r.outcome == Outcome::Achieved && step.task_type == "SanityInspect" {
             if let Some(u) = unverified.take() {
@@ -290,6 +311,17 @@ pub fn execute(
                 let battle = &mut report.steps[u.report];
                 battle.resource_changes = checked.resource_changes;
                 battle.resource_verified = checked.resource_verified;
+                if !battle.resource_verified {
+                    if let Some((_, Some(b), Some(a))) = battle
+                        .resource_changes
+                        .iter()
+                        .find(|(resource, _, _)| resource == "sanity")
+                    {
+                        battle.reason =
+                            format!("{} (无法核验/需复核: sanity {b}→{a})", battle.reason);
+                        sanity_mismatch = Some(format!("sanity_spend_mismatch: {b}→{a}"));
+                    }
+                }
             }
         }
         if step.spends.contains_key("sanity") && !r.resource_verified {
@@ -324,6 +356,10 @@ pub fn execute(
         };
         let outcome = r.outcome;
         report.steps.push(r);
+        if let Some(reason) = sanity_mismatch {
+            report.stopped_reason = Some(reason);
+            break;
+        }
         if stop {
             report.stopped_reason = Some(format!("{}: {:?} ({why})", step.id, outcome));
             break;

@@ -1,6 +1,6 @@
 # M2：SanityInspect 只读切片
 
-> 状态：**源码与测试骨架，未编译、未真机**。对应 ADR-007 P0-1。
+> 状态：**已实现；离线测试、CI 与 Win11 真机只读切片均通过**。对应 ADR-007 P0-1。CI：[`50962296070`](https://github.com/Yi41/maa-rs-community/actions/runs/50962296070)。真机未执行 `FightStart`、未验证 grant 实际审批执行、未做大厅理智读取。
 
 ## 范围
 
@@ -17,11 +17,13 @@
 
 `sanity` 仍是硬红线标记。豁免只针对任务名 `SanityInspect` 本身（与 `FightInspect` 等现有任务相同）；`resource_kind=sanity` 和其他含 sanity 的任务名仍被拒绝。
 
-## 待 Win11 验证
+## 验证记录
 
-| 项 | 期望 |
+| 项 | 结果 |
 | --- | --- |
-| 1-7 详情页 | `completed / sanity_inspected`，读数与画面一致，`dispatched_total=0` |
-| 大厅、终端页、其他关卡详情页 | `failed / blocked_node`，零点击 |
-| 理智溢出（`current > max`） | 正常读取 |
-| 刷完一局返回详情页后再读 | 数值下降 6，允许自然回复差值 |
+| 1-7 详情页（真机只读） | **PASS**：`run-1797909510422-01`（`completed / sanity_inspected`），`SanityOcr` 输出 `currentSanity=117` / `maxSanity=201`，3 条 trace 全部 `action=null`，零点击；`maa-agent state` 投影 `sanity.current/max` 为 `observed`（带 `source{run_id, seq, frame_id, observed_at}` 与 `confidence≈0.99999`）。 |
+| `maa-agent plan`（真机只读） | **PASS**：`plan --goal examples/agent/spend-sanity.json`，`plan_hash=38177872d8daba5a0902ed9a6b1765d6516015fef9aace77d773fe4caaf85336`；`spend_sanity` 不再 blocked，计划为 `StartUp → FightStart`（消耗 6、条件 `sanity>=26`、`needs_approval`）`→ SanityInspect`，注明只规划 1/3 局，`verdict.ok=true`，仅生成 `fight:start` 人工 grant 草案并给出 `consuming_grant_lease_binding` 警告。 |
+| 离线/门禁 | `cargo fmt` / `clippy -D warnings` / `cargo test --workspace --locked` / `xtask schemas --check` / `hash-manifest --check` 与 GUI/node 检查通过；CI `50962296070` 的 `linux` / `windows` / `desktop-windows` 全部通过。 |
+| 大厅、终端页、其他关卡详情页 | 离线/逻辑 fail-closed（无实测大厅 ROI）；大厅真机未验证。 |
+| 理智溢出（`current > max`） | 离线解析单测通过；真机未单独验证溢出读数。 |
+| 刷完一局返回详情页后再读 | 真机未执行 `FightStart`；离线核验测试覆盖消耗 6 与自然回复差值（含 `84→79`、`60→55`），grant 实际审批执行未验证。 |

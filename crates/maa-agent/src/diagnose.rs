@@ -242,7 +242,12 @@ fn action_reports(rows: &[&NodeTrace]) -> Vec<ActionReport> {
         .collect()
 }
 
-fn recovery(ev: &RunEvidence, conclusion: Conclusion, uncertain_action: bool) -> String {
+fn recovery(
+    ev: &RunEvidence,
+    conclusion: Conclusion,
+    uncertain_action: bool,
+    action_unverified: bool,
+) -> String {
     if let Some(f) = ev.failure.as_ref().filter(|f| f.category != "none") {
         return f.suggested_action.clone();
     }
@@ -264,6 +269,9 @@ fn recovery(ev: &RunEvidence, conclusion: Conclusion, uncertain_action: bool) ->
         Conclusion::Stopped => "Check the current screen before starting another run",
         Conclusion::Unknown => {
             "Collect the missing evidence first; do not assume the run succeeded"
+        }
+        Conclusion::Completed if action_unverified => {
+            "Verify with a read-only observe.screenshot or the next Inspect; the action was accepted but not visually confirmed"
         }
         Conclusion::Completed => "No recovery needed",
     }
@@ -320,6 +328,7 @@ pub fn diagnose(ev: &RunEvidence) -> Diagnosis {
             missing.push(format!("action_unverified:seq={}:{}", a.seq, a.node));
         }
     }
+    let action_unverified = missing.iter().any(|m| m.starts_with("action_unverified:"));
 
     // --- conclusion
     let status = ev.summary.as_ref().map(|s| s.status.as_str());
@@ -427,7 +436,7 @@ pub fn diagnose(ev: &RunEvidence) -> Diagnosis {
         first_failed: first_failed.map(node_ref),
         root_cause,
         eliminated,
-        suggested_recovery: recovery(ev, conclusion, uncertain_action),
+        suggested_recovery: recovery(ev, conclusion, uncertain_action, action_unverified),
         actions,
         missing_evidence: missing,
     }
@@ -450,47 +459,175 @@ const ID_KEYS: &[&str] = &[
     "finished_at",
 ];
 
-fn looks_like_path(token: &str) -> bool {
-    let t = token.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '\\');
-    let drive = t.as_bytes().get(1) == Some(&b':')
-        && t.as_bytes()[0].is_ascii_alphabetic()
-        && matches!(t.as_bytes().get(2), Some(b'\\' | b'/'));
-    let unix = t.starts_with('/') && t.matches('/').count() >= 2;
-    drive || unix || t.starts_with("\\\\")
+#[derive(Clone, Copy)]
+enum PathKind {
+    FileUrl,
+    Windows,
+    Unc,
+    Unix,
 }
 
-/// Secrets (shared redactor), absolute paths and long digit runs removed from free text.
+fn prev_is_word(s: &str, i: usize) -> bool {
+    s[..i]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn path_kind_at(s: &str, i: usize) -> Option<PathKind> {
+    let rest = &s[i..];
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"file://") {
+        return Some(PathKind::FileUrl);
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && !prev_is_word(s, i)
+    {
+        return Some(PathKind::Windows);
+    }
+    if bytes.len() >= 3
+        && bytes[0] == b'\\'
+        && bytes[1] == b'\\'
+        && !bytes[2].is_ascii_whitespace()
+        && bytes[2] != b'\\'
+    {
+        return Some(PathKind::Unc);
+    }
+    if bytes.first() == Some(&b'/')
+        && bytes
+            .get(1)
+            .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'/')
+    {
+        let word_end = rest
+            .find(char::is_whitespace)
+            .map(|n| i + n)
+            .unwrap_or(s.len());
+        if s[i + 1..word_end].contains('/') {
+            return Some(PathKind::Unix);
+        }
+    }
+    None
+}
+
+fn consume_path_word(s: &str, start: usize) -> usize {
+    let mut p = start;
+    while p < s.len() {
+        let c = s[p..].chars().next().unwrap();
+        if c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '<' | '>' | '|' | ',' | ';' | ')' | ']' | '}'
+            )
+        {
+            break;
+        }
+        p += c.len_utf8();
+    }
+    p
+}
+
+fn ends_with_file_extension(chunk: &str) -> bool {
+    let Some(dot) = chunk.rfind('.') else {
+        return false;
+    };
+    if dot == 0 || dot + 1 >= chunk.len() {
+        return false;
+    }
+    let ext = &chunk[dot + 1..];
+    ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn is_path_continuation(chunk: &str) -> bool {
+    chunk.contains('/') || chunk.contains('\\') || ends_with_file_extension(chunk)
+}
+
+fn skip_spaces(s: &str, mut p: usize) -> usize {
+    while p < s.len() && s.as_bytes()[p] == b' ' {
+        p += 1;
+    }
+    p
+}
+
+fn lookahead_has_path_separator(s: &str, from: usize) -> bool {
+    let mut p = from;
+    for _ in 0..2 {
+        p = skip_spaces(s, p);
+        if p >= s.len() {
+            return false;
+        }
+        let end = consume_path_word(s, p);
+        if end == p {
+            return false;
+        }
+        let chunk = &s[p..end];
+        if chunk.contains('/') || chunk.contains('\\') {
+            return true;
+        }
+        p = end;
+    }
+    false
+}
+
+fn consume_path(s: &str, start: usize, _kind: PathKind) -> usize {
+    let mut end = consume_path_word(s, start);
+    loop {
+        let p = skip_spaces(s, end);
+        if p == end || p >= s.len() {
+            break;
+        }
+        if ends_with_file_extension(&s[start..end]) {
+            break;
+        }
+        let next_end = consume_path_word(s, p);
+        if next_end == p {
+            break;
+        }
+        let next_chunk = &s[p..next_end];
+        if is_path_continuation(next_chunk) || lookahead_has_path_separator(s, next_end) {
+            end = next_end;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// Secrets (shared redactor), paths (including spaces and prefix-attached paths) and long digit
+/// runs removed from free text.
 pub fn mask_text(input: &str) -> String {
     let safe = maa_types::redact_text(input);
     let mut out = String::with_capacity(safe.len());
-    for token in safe.split_inclusive(char::is_whitespace) {
-        let word = token.trim_end();
-        if looks_like_path(word) {
-            out.push_str("<path>");
-            out.push_str(&token[word.len()..]);
-            continue;
-        }
-        let mut digits = String::new();
-        for c in token.chars() {
-            if c.is_ascii_digit() {
-                digits.push(c);
+    let mut i = 0usize;
+    while i < safe.len() {
+        if let Some(kind) = path_kind_at(&safe, i) {
+            let end = consume_path(&safe, i, kind);
+            if end > i {
+                out.push_str("<path>");
+                i = end;
                 continue;
             }
-            flush_digits(&mut out, &mut digits);
-            out.push(c);
         }
-        flush_digits(&mut out, &mut digits);
+        let c = safe[i..].chars().next().unwrap();
+        if c.is_ascii_digit() {
+            let mut j = i;
+            while j < safe.len() && safe.as_bytes()[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j - i >= ID_DIGITS {
+                out.push_str("<id>");
+            } else {
+                out.push_str(&safe[i..j]);
+            }
+            i = j;
+            continue;
+        }
+        out.push(c);
+        i += c.len_utf8();
     }
     out
-}
-
-fn flush_digits(out: &mut String, digits: &mut String) {
-    if digits.len() >= ID_DIGITS {
-        out.push_str("<id>");
-    } else {
-        out.push_str(digits);
-    }
-    digits.clear();
 }
 
 fn mask_value(v: &Value) -> Value {

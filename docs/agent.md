@@ -1,6 +1,6 @@
 # maa-agent：目标驱动的日常管家（MVP 框架）
 
-> 状态：**MVP 框架已编译并通过 Win11 离线测试与只读真机 `state` / `plan` 验证**（ADR-007；真机未执行 `run`）。不改变 daemon 的任何行为；所有写操作仍受租约、Policy 和 kill switch 约束。
+> 状态：**MVP 框架已编译，离线测试与 Win11 只读真机 `state` / `plan` / `SanityInspect` 验证通过**（ADR-007；CI [`50962296070`](https://github.com/Yi41/maa-rs-community/actions/runs/50962296070) 全绿；真机未执行 `run`、未执行 `FightStart`、未验证 grant 实际审批执行、未做大厅理智读取）。不改变 daemon 的任何行为；所有写操作仍受租约、Policy 和 kill switch 约束。
 
 ## 用法
 
@@ -53,12 +53,14 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 
 ## 理智：先读，再规划
 
-> 状态：源码与离线测试骨架，**待 Win11 编译和真机只读验证**。
+> 状态：**已实现并通过离线测试与 Win11 1-7 详情页真机只读验证**：`run-1797909510422-01` 读取 `117/201`、零点击，`maa-agent state` 投影 `observed`；`plan --goal examples/agent/spend-sanity.json` 中 `spend_sanity` 解除阻塞（`plan_hash=38177872d8daba5a0902ed9a6b1765d6516015fef9aace77d773fe4caaf85336`）。真机未执行 `FightStart`，未验证 grant 实际审批执行，大厅理智读取未做（无实测 ROI）。
 
 1. 人工停在 **1-7 关卡详情页**，运行一次 `SanityInspect`（空参数、零点击、`sanity:inspect` 默认 AutoAllow）。大厅没有实测过的理智坐标，在大厅或其他界面运行会直接失败，不会猜。
 2. 30 分钟内执行 `maa-agent plan`。理智为 Observed / Confirmed 时，`spend_sanity` 解除阻塞；Unknown / Stale 仍然阻塞。
 3. 一份计划最多一局 1-7（消耗 6），后面跟一次 `SanityInspect` 用来核验。`max_runs` 大于 1 时，下一局需要重新读取、重新规划、重新批准。
 4. 核验允许自然回复：每 6 分钟 1 点，再加 1 点边界误差。回复量足以抵消消耗时，结果保持未核验。
+5. 任何消耗理智的步骤（`FightStart`）结束后，无论 `completed` / `failed` / 超时 / 战后 kill switch，执行器都会重新采集状态；若采集失败或仍没有更新观测，`sanity.current` 降为 Stale/Unknown，旧读数不可再用，也不会自动继续下一局。
+6. 核验后理智变化仍不匹配（如 `60→48` 或 `60→60`）时，`stopped_reason` 写入 `sanity_spend_mismatch: before→after`，步骤文案标“无法核验/需复核”，不推断“多扣”，CLI 以非零退出码停止；`60→55`（消耗 6 + 自然回复 1）仍视为正常。核验后的新读数会更新 state，但计划立即停止。
 
 **已知限制**：消耗类 grant 绑定签发它的人类租约和 epoch，而 `maa-agent run` 使用自己的 `ai` 租约，因此 `FightStart` 会被 daemon 拒绝，计划在该步暂停。`plan` / `validate` 可用；校验结果会给出 `consuming_grant_lease_binding` 警告。放开它需要改授权模型，见 ADR-007 §6。
 

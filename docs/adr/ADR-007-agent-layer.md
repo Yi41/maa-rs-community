@@ -1,16 +1,16 @@
 # ADR-007：目标驱动 Agent 层（`maa-agent`）——可行性评估与总体框架
 
-- 状态：**框架已搭建并通过 Win11 离线测试与只读真机 `state` / `plan` 验证（真机未执行 `run`）**；对应《产品愿景与发展建议》中的"自然语言日常管家 MVP"。
+- 状态：**框架与只读切片已编译，通过 Win11 离线测试、CI（[`50962296070`](https://github.com/Yi41/maa-rs-community/actions/runs/50962296070)）与只读真机 `SanityInspect` / `state` / `plan` 验证（真机未执行 `run`、未执行 `FightStart`、未验证 grant 实际审批执行、未做大厅理智读取）**；对应《产品愿景与发展建议》中的"自然语言日常管家 MVP"。
 - 非官方社区重写，AGPL-3.0。本 ADR 不把任何概念功能描述为现有能力。
 
 ## 1. 可行性评估
 
 | 愿景能力 | 结论 | 依据（现有底座） | 缺口 |
 | --- | --- | --- | --- |
-| 自然语言日常管家（MVP） | **可行，本 ADR 落地框架** | Policy 内核（Ask、预算、TTL、撤销、kill switch）；`TASK_POLICY_METADATA` 的 `consuming/irreversible`；`*Inspect` 把识别结果写进 `NodeTrace.observation.params`，带 run/seq/帧/时间/分数；MCP 网关已能承载 LLM | 理智只读读取（`SanityInspect`）已有源码骨架，只支持 1-7 详情页，待 Win11 编译和真机验证；大厅读取没有实测 ROI。消耗类步骤还受 §6 的授权绑定限制 |
+| 自然语言日常管家（MVP） | **可行，本 ADR 落地框架** | Policy 内核（Ask、预算、TTL、撤销、kill switch）；`TASK_POLICY_METADATA` 的 `consuming/irreversible`；`*Inspect` 把识别结果写进 `NodeTrace.observation.params`，带 run/seq/帧/时间/分数；MCP 网关已能承载 LLM | 理智只读读取（`SanityInspect`）已通过 Win11 1-7 详情页真机只读（`run-1797909510422-01`，117/201，零点击）与 CI；大厅读取没有实测 ROI，真机未执行 `FightStart` / 未验证 grant 实际审批执行。消耗类步骤还受 §6 的授权绑定限制 |
 | 账号数字孪生 | **部分可行**：只覆盖已有 Inspect 能读出的少数字段 | 本 ADR 的 `AccountState` 已经带来源、时间、置信度和 Confirmed/Observed/Stale/Unknown 状态 | 干员、养成、库存、活动商店没有任何读取切片 |
 | 预算 / 禁区 / 审批 | **可行** | 复用 daemon 的 `policy.grant`（AI 不能自批）；Agent 只生成授权草案 | —— |
-| Trace 自动诊断与回归样例 | **可行，只读骨架已提交** | `trace.query` 的 `failure`、`Stages`、`xtask replay`、诊断包 | `maa-agent diagnose` 待编译验证；样例只生成候选，由人工审查后入库（见 [`../trace-diagnosis.md`](../trace-diagnosis.md)） |
+| Trace 自动诊断与回归样例 | **可行，只读工具已实现** | `trace.query` 的 `failure`、`Stages`、`xtask replay`、诊断包 | `maa-agent diagnose` 已编译并通过离线/脱敏测试与 CI；样例只生成候选，由人工审查后入库（见 [`../trace-diagnosis.md`](../trace-diagnosis.md)） |
 | 声明式工作流 DSL | 可行，但建议在 MVP 之后 | `GoalSpec` 可以演进为 DSL 的"目标层" | 条件、循环、分享包的校验和沙箱 |
 | 自愈视觉 | **暂不可行** | —— | 需要成规模的黄金样例集和人工确认闭环；当前视觉栈冻结 |
 | 实时作战副官 | **暂不可行** | —— | 没有战场状态识别（部署、费用、路线） |
@@ -24,13 +24,13 @@
 | --- | --- | --- | --- |
 | 1 | LLM 放在哪里 | 只负责把自然语言翻译成 `GoalSpec`（`maa-rs/agent-goal/1`），通过 MCP 客户端或任意 LLM 完成；**不进入**规划和执行路径 | 符合"LLM 规划、确定性执行、独立验证"；GoalSpec 里没有坐标和节点名，从结构上杜绝"猜坐标" |
 | 2 | 规划器 | 确定性规则：目标先规范化（排序、去重），同目标加同状态得到同步骤、同 `plan_hash` | 计划可复现、可审查，审批绑定 hash |
-| 3 | 状态 | 从已完成的 `*Inspect` 运行投影；失败运行忽略；超出新鲜窗口标 `Stale` 并视为未知；两次独立运行看到同值才是 `Confirmed`。理智只认成功的 `SanityInspect`；`FightStart` 的 `FightSanityGuard.currentSanity` 是**开战前读数**，不投影；早于最近一次 `FightStart` 的理智读数视为 `Stale` | "看见了什么 / 确认了什么 / 不知道什么"分开；防止把战前读数误当作战后当前理智 |
+| 3 | 状态 | 从已完成的 `*Inspect` 运行投影；失败运行忽略；超出新鲜窗口标 `Stale` 并视为未知；两次独立运行看到同值才是 `Confirmed`。理智只认成功的 `SanityInspect`；`FightStart` 的 `FightSanityGuard.currentSanity` 是**开战前读数**，不投影；早于最近一次 `FightStart` 的理智读数视为 `Stale`。任何消耗理智的步骤结束后（无论完成、失败、超时或战后 kill switch）都无条件重新采集；采集失败时 `sanity.current` 降为 Stale/Unknown，绝不复用旧读数 | "看见了什么 / 确认了什么 / 不知道什么"分开；防止把战前读数误当作战后当前理智 |
 | 4 | 未知状态 | 事前未知：步骤标 `blocked` 并写明原因；运行时未知：执行器 `Paused`，**从不猜** | 文档 §5.3 的硬要求 |
 | 5 | 审批 | 消耗型、不可逆或 daemon 默认 Ask 的步骤生成 `policy.grant` 草案（`subject=ai`、`time_window`、count = 步数）；**由人类执行**，Agent 不能执行 | daemon 已禁止 AI 调用 `policy.grant` |
 | 6 | 执行身份 | `owner=ai` 租约，从不带 `expected_epoch`；人类持有租约时 `lease_held` 直接停 | AI 永远不接管人类 |
 | 7 | 执行门槛 | `--approve <plan_hash>`；run 时重新采集状态并重新规划，hash 不一致就拒绝（状态在预览后变了） | 防止"批准 A，执行 B" |
-| 8 | 判定 | 只有运行完成**且**带有该任务自己的成功原因（如 `mall_purchased`）才算 Achieved；资源变化只有在**新的一次观测**中被看到才算已核验。`FightStart` 之后由独立的 `SanityInspect` 核验，允许自然回复造成的差值；没有新观测时 `resource_verified=false`。一份计划最多一局，不自动续战 | 不把"动作已下发"当成"目标达成"；消费后无新观测不得自动复耗 |
-| 9 | 停止条件 | kill switch、依赖未满足、运行时条件未知、Policy 拒绝、失败、超时（会发 `task.stop`）、需审批的步骤未达成 | 宁可停下也不盲目继续 |
+| 8 | 判定 | 只有运行完成**且**带有该任务自己的成功原因（如 `mall_purchased`）才算 Achieved；资源变化只有在**新的一次观测**中被看到才算已核验。`FightStart` 之后由独立的 `SanityInspect` 核验，允许自然回复造成的差值；没有新观测时 `resource_verified=false`。核验后变化仍不匹配（如 `60→48`、`60→60`）时停止并写入 `stopped_reason = sanity_spend_mismatch: before→after`，文案标“无法核验/需复核”且不推断多扣，CLI 以非零退出码退出；`60→55`（消耗 6 + 自然回复 1）保持正常。一份计划最多一局，不自动续战 | 不把"动作已下发"当成"目标达成"；消费后无新观测或无法核验时不得自动复耗 |
+| 9 | 停止条件 | kill switch、依赖未满足、运行时条件未知、Policy 拒绝、失败、超时（会发 `task.stop`）、需审批的步骤未达成、理智消耗核验不匹配 | 宁可停下也不盲目继续 |
 
 ## 3. 框架
 
@@ -38,7 +38,7 @@
 GoalSpec ──▶ AccountState ──▶ plan() ──▶ validate() ──▶ 人类审查 plan_hash + 授权草案
  (LLM 填写)   (trace 投影)     (确定性)    (硬检查)              │
                                                                ▼
-           report ◀── verify() ◀── checkpoint 重新投影 ◀── execute()（owner=ai，逐步）
+           report ◀── verify() ◀── 消耗/检查点重新投影 ◀── execute()（owner=ai，逐步）
 ```
 
 | 模块 | 文件 | 职责 |
@@ -56,10 +56,10 @@ GoalSpec ──▶ AccountState ──▶ plan() ──▶ validate() ──▶ 
 
 | 优先级 | 项 | 进入下一步的门槛 |
 | --- | --- | --- |
-| **P0-1** | 只读理智切片 `SanityInspect`（零点击，读 `currentSanity/maxSanity`） | **源码骨架已提交，未编译、未真机。** 通过门槛：Win11 编译和测试通过，且 1-7 详情页真机读数正确、大厅等界面明确失败。大厅读取需先有真机截图测得的 ROI，另行提交 |
-| P0-2 | Win11 编译并跑通 `maa-agent` 测试；真机只读运行 `state` / `plan --goal examples/agent/daily-safe.json` | 离线全量测试通过；真机只读计划验证 Ask/blocked 语义（未执行 `run`） |
+| **P0-1** | 只读理智切片 `SanityInspect`（零点击，读 `currentSanity/maxSanity`） | **已通过**：离线测试与 CI（[`50962296070`](https://github.com/Yi41/maa-rs-community/actions/runs/50962296070)）通过；Win11 1-7 详情页真机只读 `run-1797909510422-01` 读取 `117/201`、零点击，`maa-agent state` 投影 `observed`，`plan --goal examples/agent/spend-sanity.json` 解除 `spend_sanity` 阻塞（仍只规划一局并生成人工 grant 草案）。真机未执行 `FightStart`，未验证 grant 实际审批执行；大厅读取无实测 ROI，未做 |
+| P0-2 | 编译并跑通 `maa-agent` 测试；真机只读运行 `state` / `plan --goal examples/agent/daily-safe.json` | **已通过**：离线全量测试与门禁通过；Win11 真机只读 `state` / `plan` 验证 Ask/blocked 语义（未执行 `run`） |
 | P0-3 | MCP 只读工具 `maa_agent_plan`（只预览，不执行） | 模型能自己把自然语言转成 GoalSpec 并拿到计划 |
-| P1 | 失败诊断与回归样例候选（`maa-agent diagnose`） | 骨架已提交；通过门槛：离线测试通过，并用真实失败运行人工核对诊断结论 |
+| P1 | 失败诊断与回归样例候选（`maa-agent diagnose`） | **已编译并通过离线/脱敏测试与 CI**；尚未用真实失败运行完成人工核对；样例只生成候选，由人工审查后入库 |
 | P1 | GoalSpec 演进为声明式工作流（条件、重复、人工确认节点） | Schema 校验 + Policy 检查 |
 | P2 | 扩展数字孪生字段（每加一个字段，必须先有对应的只读 Inspect 切片） | —— |
 

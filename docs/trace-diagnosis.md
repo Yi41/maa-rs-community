@@ -1,6 +1,6 @@
-# Trace 诊断（只读骨架）
+# Trace 诊断（只读）
 
-> 状态：源码与离线测试骨架，**待 Win11 编译验证**。只读取已有记录，不连接设备、不重试、不生成识别规则、不修改资源或坐标。
+> 状态：**已实现并通过离线测试与 CI**（[`50962296070`](https://github.com/Yi41/maa-rs-community/actions/runs/50962296070)）。只读取已有记录，不连接设备、不重试、不生成识别规则、不修改资源或坐标。
 
 ```bash
 # 从 daemon 读取（分页调用现有 trace.query）
@@ -17,17 +17,18 @@ maa-agent diagnose --trace <path> --sample-out <目录>
 
 | 字段 | 含义 |
 | --- | --- |
-| `conclusion` | `completed` / `failed` / `stopped` / `unknown`。摘要写着完成，但缺行、有失败行或有下发结果不明的动作时，结论是 `unknown` |
+| `conclusion` | `completed` / `failed` / `stopped` / `unknown`。摘要写着完成，但缺行、有失败行或有下发结果不明的动作时，结论是 `unknown`。**动作 accepted 但未视觉确认 → 动作标 `unknown` / `missing_evidence` 含 `action_unverified`，run 结论仍为 `completed`**（不把未视觉确认误报为已验证，也不把已完成的 run 误判为失败） |
 | `last_successful` / `first_failed` | 首个失败之前最后成功的节点，以及首个失败节点。普通的候选未匹配不算失败 |
 | `root_cause` | 失败行的原因码、ROI、分数、阈值、OCR 文本；`category` 取自 daemon 的 `failure`，没有就留空 |
 | `eliminated` | 失败那一帧上被淘汰的候选 |
 | `actions` | 每个设备动作：`verified`（后续帧匹配到预期节点）、`failed`、`unknown`。`verified` 不代表服务器已接受 |
-| `suggested_recovery` | 优先使用 daemon 的建议；动作结果不明时，只建议重新截图核对，不建议重放 |
-| `missing_evidence` | 缺少摘要、缺行、序号断开、坏行、失败帧缺失、动作未核验等 |
+| `suggested_recovery` | 优先使用 daemon 的建议；动作结果不明时，只建议重新截图核对，不建议重放；即使 run 结论为 `completed`，只要 `missing_evidence` 含 `action_unverified`，也不会输出 “No recovery needed”，而是提示用只读 `observe.screenshot` 或下一轮 `Inspect` 核实 |
+| `missing_evidence` | 缺少摘要、缺行、序号断开、坏行、失败帧缺失、动作未核验（`action_unverified`）等 |
+| `mask_text` / 脱敏 | 自由文本中 token、密码、`write_key`（含 `ai_write_key` / `MAA_RS_AI_WRITE_KEY` 等带 `_` 前缀关键字）、`access_token`、`lease_id` 均脱敏为 `***`；绝对路径覆盖盘符 `C:\...`、UNC `\\server\share`、`/home/`、`/Users/`、`file://`，支持带空格路径与 `path=C:\...` / `截图C:\...` / `saved:/home/...` 前缀贴连，统一替换为 `<path>`；不影响 `60/201`、`1-7`、`ATION1-7` 等游戏文本 |
 
 ## 回归样例候选
 
 - 文件名 `<run_id>.candidate.json`，状态固定为 `candidate_needs_human_review`。`run_summary` / `traces` 保持 `trace.query` 的结构，可以用 `xtask replay --trace <文件> --lint-only` 检查。
 - 不含截图。复现识别决策仍需要人工审查过的帧。
-- 脱敏：token、密码、`write_key`、`lease_id`、绝对路径、7 位以上连续数字。**OCR 文本中的玩家昵称无法自动识别，入库前必须人工检查。**
+- 脱敏：token、密码、`write_key`（允许 `_` 前缀，如 `ai_write_key` / `MAA_RS_AI_WRITE_KEY`）、`access_token`、`lease_id`、绝对路径（盘符、UNC、`/home/`、`/Users/`、`file://`，支持带空格与 `path=` / `截图` / `saved:` 贴连前缀）、7 位以上连续数字。`60/201`、`1-7`、`ATION1-7` 等游戏文本保持不变。**OCR 文本中的玩家昵称无法自动识别，入库前必须人工检查。**
 - 不覆盖已有文件；路径中含 `testdata` 时默认拒绝，人工确认后加 `--confirm-testdata`。

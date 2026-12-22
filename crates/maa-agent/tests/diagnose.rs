@@ -135,13 +135,82 @@ fn damaged_lines_are_reported_not_skipped_silently() {
 
 #[test]
 fn masking_removes_secrets_paths_and_ids_but_keeps_game_text() {
-    for keep in ["60/201", "1-7", "开始行动", "score 0.9707 < 0.9900"] {
+    for keep in [
+        "60/201",
+        "1-7",
+        "ATION1-7",
+        "开始行动",
+        "score 0.9707 < 0.9900",
+    ] {
         assert_eq!(mask_text(keep), keep);
     }
     assert_eq!(mask_text("uid 123456789 ok"), "uid <id> ok");
     assert_eq!(mask_text("open C:\\Users\\a\\b.png now"), "open <path> now");
     assert_eq!(mask_text("open /home/a/b.png"), "open <path>");
-    assert!(!mask_text("token=abcdef").contains("abcdef"));
+
+    let paths = [
+        (r"C:\Users\Alice Smith\AppData\x.png", "<path>"),
+        (r"\\server\share\file name.txt", "<path>"),
+        ("/home/Alice Smith/x.png", "<path>"),
+        ("/Users/Alice Smith/x.png", "<path>"),
+        ("file:///home/Alice Smith/x.png", "<path>"),
+        (r"path=C:\Users\Alice Smith\AppData\x.png", "path=<path>"),
+        (r"截图C:\Users\Alice Smith\AppData\x.png", "截图<path>"),
+        ("saved:/home/Alice Smith/x.png", "saved:<path>"),
+    ];
+    for (input, expected) in paths {
+        let masked = mask_text(input);
+        assert_eq!(masked, expected, "input: {input}");
+        for leak in ["Alice", "AppData", "server", "share", "x.png"] {
+            assert!(
+                !masked.contains(leak),
+                "leaked {leak} from {input}: {masked}"
+            );
+        }
+    }
+
+    for text in [
+        "ai_write_key=sk-ai-secret-123",
+        "MAA_RS_AI_WRITE_KEY=sk-env-secret-456",
+        "access_token=tok-access-secret-789",
+        "token=abcdef",
+    ] {
+        let masked = mask_text(text);
+        assert!(masked.contains("***"), "{masked}");
+        for leak in [
+            "sk-ai-secret-123",
+            "sk-env-secret-456",
+            "tok-access-secret-789",
+            "abcdef",
+        ] {
+            assert!(!masked.contains(leak), "leaked {leak}: {masked}");
+        }
+    }
+}
+
+#[test]
+fn completed_run_with_unverified_action_does_not_say_no_recovery() {
+    let mut ev = load(UNKNOWN);
+    ev.traces.truncate(1);
+    ev.failure = None;
+    let s = ev.summary.as_mut().unwrap();
+    s.status = "completed".into();
+    s.reason = Some("completed".into());
+    s.trace_count = 1;
+    s.error = None;
+    let d = diagnose(&ev);
+    assert_eq!(d.conclusion, Conclusion::Completed);
+    assert_eq!(d.actions[0].evidence, ActionEvidence::Unknown);
+    assert!(d
+        .missing_evidence
+        .contains(&"action_unverified:seq=7:StartButton1".to_string()));
+    assert!(
+        !d.suggested_recovery.contains("No recovery needed"),
+        "{}",
+        d.suggested_recovery
+    );
+    assert!(d.suggested_recovery.contains("observe.screenshot"));
+    assert!(d.suggested_recovery.contains("Inspect"));
 }
 
 #[test]

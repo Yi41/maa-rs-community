@@ -1,6 +1,6 @@
 # Trace 诊断（只读）
 
-> 状态：**已实现并通过离线测试、门禁、CI（基线 [`50968871943`](https://github.com/Yi41/maa-rs-community/actions/runs/50968871943)）与 Win11 只读真机验证**。只读取已有记录，不连接设备、不重试、不生成识别规则、不修改资源或坐标。真机只读：失败 run `run-1797920831951-01` 归类 `mode=unknown_surface` / `root_cause.category=popup_or_unknown_surface`，与 `run-1797920995636-07` 对比 `common_steps=0`；完成 run `run-1797920875660-03` 结论 `completed`、与成功基线对比 `common_steps=2` 且无 divergence。脱敏回归已修复：`schema` 与中文斜杠提示保持原样，默认不写 `testdata`，`--sample-out` 的 `expected.schema` 保持完整。
+> 状态：**已实现并通过离线测试、门禁、CI（[`51010459140`](https://github.com/Yi41/maa-rs-community/actions/runs/51010459140)）与 Win11 只读真机验证**。只读取已有记录，不连接设备、不重试、不生成识别规则、不修改资源或坐标。真机只读：失败 run `run-1797920831951-01` 归类 `mode=unknown_surface` / `root_cause.category=popup_or_unknown_surface`，与 `run-1797920995636-07` 对比 `common_steps=0`；完成 run `run-1797920875660-03` 结论 `completed`、与成功基线对比 `common_steps=2` 且无 divergence。脱敏回归已修复：`schema` 与中文斜杠提示保持原样，默认不写 `testdata`，`--sample-out` 的 `expected.schema` 保持完整。
 
 ```bash
 # 从 daemon 读取（分页调用现有 trace.query）
@@ -29,7 +29,7 @@ maa-agent diagnose --trace <path> --sample-out <目录>
 | `actions` | 每个设备动作：`verified`（后续帧匹配到预期节点）、`failed`、`unknown`。`verified` 不代表服务器已接受 |
 | `suggested_recovery` | 优先使用 daemon 的建议；动作结果不明时，只建议重新截图核对，不建议重放；即使 run 结论为 `completed`，只要 `missing_evidence` 含 `action_unverified`，也不会输出 “No recovery needed”，而是提示用只读 `observe.screenshot` 或下一轮 `Inspect` 核实 |
 | `missing_evidence` | 缺少摘要、缺行、序号断开、坏行、失败帧缺失、动作未核验（`action_unverified`）等 |
-| `mask_text` / 脱敏 | 自由文本中 token、密码、`write_key`（含 `ai_write_key` / `MAA_RS_AI_WRITE_KEY` 等带 `_` 前缀关键字）、`access_token`、`lease_id` 均脱敏为 `***`；绝对路径覆盖盘符 `C:\...`、UNC `\\server\share`、`/home/`、`/Users/`、`file://`，支持带空格路径与 `path=C:\...` / `截图C:\...` / `saved:/home/...` 前缀贴连，统一替换为 `<path>`；不影响 `60/201`、`60/201/9`、日期、`1-7`、`ATION1-7` 等文本，也不误伤 `maa-rs/...` schema 与 `人工处理公告/更新/登录界面` 等中文斜杠提示。路径停在用户目录时，会多遮后面最多两个词，避免漏出带空格的用户名。`sanitize` 对每个字段值只做一次密钥/路径/长数字脱敏，生成标识字段（含 `schema`）原样保留 |
+| `mask_text` / 脱敏 | 自由文本中 token、密码、`write_key`（含 `ai_write_key` / `MAA_RS_AI_WRITE_KEY` 等带 `_` 前缀关键字）、`access_token`、`lease_id` 均脱敏为 `***`；绝对路径覆盖盘符 `C:\...`、UNC `\\server\share`、`/home/`、`/Users/`、`/c/Users/`、`/Volumes/`、`/run/media/`、`/data/user/`、`file://`，支持带空格路径与 `path=C:\...` / `截图C:\...` / `saved:/home/...` 前缀贴连，统一替换为 `<path>`；不影响 `60/201`、`60/201/9`、日期、`1-7`、`ATION1-7` 等文本，也不误伤 `maa-rs/...` schema 与 `人工处理公告/更新/登录界面` 等中文斜杠提示。路径停在用户目录时，会多遮后面最多两个词，避免漏出带空格的用户名。`sanitize` 对每个字段值只做一次密钥/路径/长数字脱敏，生成标识字段（含 `schema`）原样保留 |
 
 ## 失败分类
 

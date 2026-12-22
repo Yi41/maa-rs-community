@@ -1,13 +1,13 @@
 # ADR-007：目标驱动 Agent 层（`maa-agent`）——可行性评估与总体框架
 
-- 状态：**框架与只读切片已编译，通过离线测试、全量门禁、CI（基线 [`50968871943`](https://github.com/Yi41/maa-rs-community/actions/runs/50968871943)）与 Win11 只读真机验证**：`SanityInspect`（1-7 详情页 `117/201`，零点击）、`AwardInspect`（日常有奖励 / 周常无奖励 / 大厅与过渡帧失败关闭，零点击）、`InfrastInspect` 通知字段、`state` / `plan`、MCP 只读 `maa_agent_*` 真实 stdio 冒烟、`diagnose` 分类与成功对比。**未验证**：真机未执行 `run` / `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`；未在领取弹窗打开时测 `AwardInspect`；未测基建无通知；未捕获列表未加载完成的精确帧；未验证 grant 实际审批执行；未做大厅理智读取；对应《产品愿景与发展建议》中的"自然语言日常管家 MVP"。
+- 状态：**框架与只读切片已编译，通过离线测试、全量门禁、CI（[`51010459140`](https://github.com/Yi41/maa-rs-community/actions/runs/51010459140)）与 Win11 只读真机验证**：`SanityInspect`（1-7 详情页 `117/201`，零点击）、`AwardInspect`（日常有奖励 / 周常无奖励 / 大厅与过渡帧失败关闭，零点击）、`InfrastInspect` 通知字段、`state` / `plan`、MCP 只读 `maa_agent_*` 真实 stdio 冒烟、`diagnose` 分类与成功对比。**未验证**：`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`；未在领取弹窗打开时测 `AwardInspect`；未测基建无通知；未捕获列表未加载完成的精确帧；未验证 grant 实际审批执行；未做大厅理智读取；对应《产品愿景与发展建议》中的"自然语言日常管家 MVP"。
 - 非官方社区重写，AGPL-3.0。本 ADR 不把任何概念功能描述为现有能力。
 
 ## 1. 可行性评估
 
 | 愿景能力 | 结论 | 依据（现有底座） | 缺口 |
 | --- | --- | --- | --- |
-| 自然语言日常管家（MVP） | **可行，本 ADR 落地框架** | Policy 内核（Ask、预算、TTL、撤销、kill switch）；`TASK_POLICY_METADATA` 的 `consuming/irreversible`；`*Inspect` 把识别结果写进 `NodeTrace.observation.params`，带 run/seq/帧/时间/分数；MCP 网关已能承载 LLM | 理智只读读取（`SanityInspect`）已通过 Win11 1-7 详情页真机只读（`run-1797909510422-01`，117/201，零点击）与 CI；大厅读取没有实测 ROI，真机未执行 `FightStart` / 未验证 grant 实际审批执行。消耗类步骤还受 §6 的授权绑定限制 |
+| 自然语言日常管家（MVP） | **可行，本 ADR 落地框架** | Policy 内核（Ask、预算、TTL、撤销、kill switch）；`TASK_POLICY_METADATA` 的 `consuming/irreversible`；`*Inspect` 把识别结果写进 `NodeTrace.observation.params`，带 run/seq/帧/时间/分数；MCP 网关已能承载 LLM | 理智只读读取（`SanityInspect`）已通过 Win11 1-7 详情页真机只读（`run-1797909510422-01`，117/201，零点击）与 CI；大厅读取没有实测 ROI；`maa-agent run` 未在真机执行，Agent 未执行 `FightStart`，未验证 grant 实际审批执行。消耗类步骤还受 §6 的授权绑定限制 |
 | 账号数字孪生 | **部分可行**：只覆盖已有 Inspect 能读出的少数字段 | 本 ADR 的 `AccountState` 已经带来源、时间、置信度和 Confirmed/Observed/Stale/Unknown 状态 | 干员、养成、库存、活动商店没有任何读取切片 |
 | 预算 / 禁区 / 审批 | **可行** | 复用 daemon 的 `policy.grant`（AI 不能自批）；Agent 只生成授权草案 | —— |
 | Trace 自动诊断与回归样例 | **可行，只读工具已实现** | `trace.query` 的 `failure`、`Stages`、`xtask replay`、诊断包 | `maa-agent diagnose` 已编译并通过离线/脱敏测试、门禁与 CI；已用真机只读 run 完成失败分类与成功对比（`run-1797920831951-01` → `unknown_surface`；`run-1797920875660-03` → `completed`、`common_steps=2`）；样例只生成候选，由人工审查后入库，`schema` / `expected.schema` 不被破坏（见 [`../trace-diagnosis.md`](../trace-diagnosis.md)） |
@@ -56,8 +56,8 @@ GoalSpec ──▶ AccountState ──▶ plan() ──▶ validate() ──▶ 
 
 | 优先级 | 项 | 进入下一步的门槛 |
 | --- | --- | --- |
-| **P0-1** | 只读理智切片 `SanityInspect`（零点击，读 `currentSanity/maxSanity`） | **已通过**：离线测试、门禁与 CI（[`50968871943`](https://github.com/Yi41/maa-rs-community/actions/runs/50968871943)）通过；Win11 1-7 详情页真机只读 `run-1797909510422-01` 读取 `117/201`、零点击，`maa-agent state` 投影 `observed`，`plan --goal examples/agent/spend-sanity.json` 解除 `spend_sanity` 阻塞（仍只规划一局并生成人工 grant 草案）。真机未执行 `FightStart`，未验证 grant 实际审批执行；大厅读取无实测 ROI，未做 |
-| P0-2 | 编译并跑通 `maa-agent` 测试；真机只读运行 `state` / `plan --goal examples/agent/daily-safe.json` | **已通过**：离线全量测试与门禁通过；Win11 真机只读 `state` / `plan` 验证 Ask/blocked 语义（未执行 `run`） |
+| **P0-1** | 只读理智切片 `SanityInspect`（零点击，读 `currentSanity/maxSanity`） | **已通过**：离线测试、门禁与 CI（[`51010459140`](https://github.com/Yi41/maa-rs-community/actions/runs/51010459140)）通过；Win11 1-7 详情页真机只读 `run-1797909510422-01` 读取 `117/201`、零点击，`maa-agent state` 投影 `observed`，`plan --goal examples/agent/spend-sanity.json` 解除 `spend_sanity` 阻塞（仍只规划一局并生成人工 grant 草案）。`maa-agent run` 未在真机执行，Agent 未执行 `FightStart`，未验证 grant 实际审批执行；大厅读取无实测 ROI，未做 |
+| P0-2 | 编译并跑通 `maa-agent` 测试；真机只读运行 `state` / `plan --goal examples/agent/daily-safe.json` | **已通过**：离线全量测试与门禁通过；Win11 真机只读 `state` / `plan` 验证 Ask/blocked 语义（`maa-agent run` 未在真机执行） |
 | P0-3 | MCP 只读工具 `maa_agent_state` / `maa_agent_plan` / `maa_agent_diagnose`（只预览，不执行） | **已通过**：离线 mock 测试与 Windows 真实 stdio 冒烟通过；`tools/list` 15 个工具含 3 个 `maa_agent_*`（`readOnlyHint=true`、`destructiveHint=false`，无 `maa_agent_run`），三工具调用成功、`plan.executed=false`，调用前后队列/租约/grant/Policy 无变化。自然语言到 GoalSpec 的转换由客户端模型完成 |
 | P0-4 | 让 `InfrastInspect` / `RecruitInspect` / `MallInspect` 能从大厅安全到达各自页面 | 未开始。现状：计划先以 `StartUp` 回大厅，这三个 Inspect 不自行导航，真机 `run` 预计停在该步 |
 | P1 | 失败诊断与回归样例候选（`maa-agent diagnose`） | **已通过离线/脱敏测试、门禁、CI 与 Win11 真机只读诊断**：失败 run 分类 `unknown_surface` 并与成功基线对比 `common_steps=0`，完成 run 结论 `completed`、`common_steps=2`；`schema` / 中文斜杠提示不被误伤，`--sample-out` 的 `expected.schema` 完整；样例仍只生成候选，由人工审查后入库 |

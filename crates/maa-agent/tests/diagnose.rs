@@ -158,10 +158,17 @@ fn masking_removes_secrets_paths_and_ids_but_keeps_game_text() {
         (r"\\server\share\file name.txt", "<path>"),
         ("/home/Alice Smith/x.png", "<path>"),
         ("/Users/Alice Smith/x.png", "<path>"),
+        ("/c/Users/Alice Smith/AppData/x.png", "<path>"),
+        ("/Volumes/Alice Smith Disk/x.png", "<path>"),
+        ("/run/media/Alice Smith/x.png", "<path>"),
+        ("/data/user/0/com.example/files/x.png", "<path>"),
         ("file:///home/Alice Smith/x.png", "<path>"),
         (r"path=C:\Users\Alice Smith\AppData\x.png", "path=<path>"),
         (r"截图C:\Users\Alice Smith\AppData\x.png", "截图<path>"),
         ("saved:/home/Alice Smith/x.png", "saved:<path>"),
+        ("saved:/c/Users/Alice Smith/AppData/x.png", "saved:<path>"),
+        ("截图/Volumes/Alice Smith Disk/x.png", "截图<path>"),
+        ("saved:/data/user/0/com.example/files/x.png", "saved:<path>"),
     ];
     for (input, expected) in paths {
         let masked = mask_text(input);
@@ -199,7 +206,7 @@ fn sanitize_keeps_schema_and_chinese_prompt_but_redacts_real_leaks() {
         "schema": "maa-rs/trace-diagnosis/1",
         "suggested_recovery": "人工处理公告/更新/登录界面；本程序不会自动更新、重启或切号",
         "expected": {"schema": "maa-rs/regression-candidate/1"},
-        "reason": "ai_write_key=sk-ai-secret-123 MAA_RS_AI_WRITE_KEY=sk-env-secret-456 access_token=tok-access-secret-789 C:\\Users\\Alice Smith\\AppData\\x.png saved:/home/Alice Smith/x.png \\\\server\\share\\file name.txt file:///Users/Alice Smith/x.png uid 123456789",
+        "reason": "ai_write_key=sk-ai-secret-123 MAA_RS_AI_WRITE_KEY=sk-env-secret-456 access_token=tok-access-secret-789 C:\\Users\\Alice Smith\\AppData\\x.png saved:/home/Alice Smith/x.png \\\\server\\share\\file name.txt file:///Users/Alice Smith/x.png /c/Users/Alice Smith/AppData/x.png /Volumes/Alice Smith Disk/x.png /run/media/Alice Smith/x.png /data/user/0/com.example/files/x.png uid 123456789",
     }));
     assert_eq!(v["schema"], "maa-rs/trace-diagnosis/1");
     assert_eq!(
@@ -216,6 +223,10 @@ fn sanitize_keeps_schema_and_chinese_prompt_but_redacts_real_leaks() {
         "sk-env-secret-456",
         "tok-access-secret-789",
         "Alice",
+        "Smith",
+        "Volumes",
+        "run/media",
+        "data/user",
         "AppData",
         "server",
         "share",

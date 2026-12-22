@@ -11,7 +11,7 @@
 | Fight | Unsupported | 静态扫描 87 节点 / 718 边（可执行 83、继承基 6），0 个未解析；[`m2-fight-coverage.md`](m2-fight-coverage.md) | 选关/换队/理智药/碎石/连续代理；通用闭包未实现 |
 | FightInspect | **Verified** | `m2-fight-slice.md`（1-7 详情页只读真机 PASS）；B6 复验 `run-1797884821282-02` | 仅空参数 `{}` |
 | FightStart | **Verified** | `m2-fight-slice.md` + [`m2-fight-coverage.md`](m2-fight-coverage.md)（B2 人工详情页单次 PASS；B6 自动安全导航至固定 1-7、单次、理智 `60→54` ≤30，`run-1797884544886-01`；**Hardening 复验 `run-1797895561201-01`**：14 trace、6 点击、`EndOfAction` 正向确认后 `ClickCorner`、理智 `84→79`（-6 +1 自然回复）、grant 用后立即 revoke，源石/合成玉/加急/招募许可/信用点不变） | 固定 1-7；参数仅 `{}` / `{"max_runs":1}`；无失败/撤退/受控重试/下一关/换队/理智药/碎石/连续代理 |
-| SanityInspect | **Verified** | [`m2-sanity-slice.md`](m2-sanity-slice.md)（1-7 详情页只读真机 PASS：`run-1797909510422-01`，`117/201`，3 条 trace / `action=null`，零点击；`maa-agent state` 投影 `observed`，`plan --goal examples/agent/spend-sanity.json` 解除阻塞；CI [`50968871943`](https://github.com/Yi41/maa-rs-community/actions/runs/50968871943) 全绿） | 仅空参数；仅 1-7 详情页，大厅无实测 ROI、未做大厅理智读取；真机未执行 `FightStart` / 未验证 grant 实际审批执行 |
+| SanityInspect | **Verified** | [`m2-sanity-slice.md`](m2-sanity-slice.md)（1-7 详情页只读真机 PASS：`run-1797909510422-01`，`117/201`，3 条 trace / `action=null`，零点击；`maa-agent state` 投影 `observed`，`plan --goal examples/agent/spend-sanity.json` 解除阻塞；CI [`51010459140`](https://github.com/Yi41/maa-rs-community/actions/runs/51010459140) 全绿） | 仅空参数；仅 1-7 详情页，大厅无实测 ROI、未做大厅理智读取；`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / 未验证 grant 实际审批执行 |
 | Recruit | Unsupported | 静态扫描 43 个节点 | 招募位、许可、标签策略；通用闭包未实现 |
 | RecruitInspect | **Verified** | `m2-recruit-slice.md`（标签选择页只读真机 PASS） | 仅空参数 `{}` |
 | RecruitStart | **Verified** | `m2-recruit-slice.md`（普通标签单槽位单次真机 PASS，许可 `47→46`） | 高资/资深/稀有/加急/刷新 fail-closed |

@@ -2,7 +2,7 @@
 
 - 状态：**设计草案，未实现，未采纳**。本文只供评审；`policy.rs`、`control.rs`、`write.rs`、`coop.rs` 均未改动安全语义。
 - 建议：**默认维持方案 C**（人类主导执行，Agent 只规划、核验、诊断），消耗型任务保持 Ask 并绑定 lease/epoch。A、B 只作为需要显式开启的实验方案。
-- 当前验证边界：离线测试、门禁、CI 与 Win11 只读验证通过；真机未执行 `run` / `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`，未验证 grant 实际审批执行，未做大厅理智读取。MCP 网关已将 `FightStart` / `RecruitStart` / `MallBuyCredit` 及旧聚合名列入消耗型任务前置拒绝（仅 `--allow-write` 时 `consuming_action_disabled` 且不入队），但 daemon 的 Ask/预算/grant 绑定不变。`Award` 是低风险奖励领取（非消耗型），`source=task_engine` 的 `input:tap/swipe` 保持 AutoAllow；`AwardInspect` 结果不会触发或解锁 `Award`。
+- 当前验证边界：离线测试、门禁、CI 与 Win11 只读验证通过；`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`，未验证 grant 实际审批执行，未做大厅理智读取。MCP 网关已将 `FightStart` / `RecruitStart` / `MallBuyCredit` 及旧聚合名列入消耗型任务前置拒绝（仅 `--allow-write` 时 `consuming_action_disabled` 且不入队），但 daemon 的 Ask/预算/grant 绑定不变。`Award` 是低风险奖励领取（非消耗型），`source=task_engine` 的 `input:tap/swipe` 保持 AutoAllow；`AwardInspect` 结果不会触发或解锁 `Award`。
 
 ## 1. 背景
 

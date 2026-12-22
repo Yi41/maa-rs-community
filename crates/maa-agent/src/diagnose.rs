@@ -849,6 +849,10 @@ fn prev_is_word(s: &str, i: usize) -> bool {
 const UNIX_PATH_ROOTS: &[&str] = &[
     "/home/",
     "/users/",
+    "/c/users/",
+    "/volumes/",
+    "/run/media/",
+    "/data/user/",
     "/root/",
     "/tmp/",
     "/private/",

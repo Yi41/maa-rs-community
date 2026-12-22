@@ -39,10 +39,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install system dependencies (OpenCV, libclang)
-        timeout-minutes: 10
+        timeout-minutes: 25
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libopencv-dev libclang-dev clang
+          set -euo pipefail
+          ok=0
+          for attempt in 1 2 3; do
+            if timeout 240 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update \
+              && timeout 360 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y libopencv-dev libclang-dev clang; then
+              ok=1
+              break
+            fi
+            echo "apt attempt ${attempt} failed; retrying after cleanup"
+            sudo dpkg --configure -a || true
+            sleep 10
+          done
+          test "${ok}" = 1
 
       - uses: dtolnay/rust-toolchain@stable
         with:

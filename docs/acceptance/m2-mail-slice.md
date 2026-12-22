@@ -1,6 +1,6 @@
 # M2：Mail 最小垂直切片（B1）
 
-> 状态：**离线实现与全量离线门禁 PASS；真机无红点大厅场景 PASS；2026-12-22 复核时账号主页信封图标无红点、未读邮件 0，`MailClaim` 再次按 `MailWithoutAward` 早退，带红点可领邮件的 Ask 拒绝 / 单次授权领取仍未真机验证**。日期 2026-12-22。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
+> 状态：**离线实现与全量离线门禁 PASS；真机无红点大厅场景 PASS；2026-12-22 自然红点出现后 `MailInspect` 只读命中 `mail_present`、未授权 `MailClaim` 在 `ReceiveMail` 被 Ask 拒绝（零领取点击）均 PASS；带红点邮件的单次人工授权领取仍未真机验证（唯一红点为 200 合成玉的制作组通讯奖励，且 `ReceiveMail` 命中“收取所有邮件”，按不领高价值/活动歧义项与合成玉不变约束未授权）**。日期 2026-12-22。本记录只包含脱敏统计与结论，不含任何凭据、截图或账号信息。
 
 ## 1. 范围与权限拆分
 
@@ -63,6 +63,20 @@ cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15
 - 脱敏诊断包 `diagnosis.export run-1797879516851-01`：`redacted=true`、`screenshot_pixels_included=false`、11 文件、0 PNG；逐文件扫描无 `write_key` / `Bearer ` / token 值 / discovery 内容泄漏（仅 `README.txt` 声明句中出现这些词），`trace.jsonl` 与 `trace.query` 8 行按 `seq/node/reason_code/outcome` 逐行比对全部一致。
 - 清理：`control.kill_switch` → `kill_switch=true`、`direct_input=false`；`shutdown` → `ok=true`；`maad` 进程 0、`daemon*.json` 残留 0、持久化 `policy.json` 有效 `grants=0`。
 - 结论：当前账号没有可领的红点邮件（仅“邮件夹”页签 NEW 角标与公告/检索红点，不属于 `MailClaim` 的 `Mail.png` 可领红点状态）。未进行任何人工代点“收取所有邮件”或跨页签操作；带红点 `MailClaim` 的 Ask 拒绝、人工授权、`ReceiveMail` / `CloseTaskMail*` 单次领取与撤销仍保持**待补验**。
+
+
+### 4.2 2026-12-22 自然红点出现：只读 Inspect 与未授权 Ask 拒绝（PASS，未执行领取）
+
+环境：同一 Win11 + MuMu 12（`127.0.0.1:16384`，1280×720），隔离 daemon（`artifacts\windows-m2-batch3-real\state`，`owner=cli`、`epoch=1`、有效 `grants=0`，`mail:inspect=auto_allow`、`mail:claim=ask`）。大厅信封图标自然出现橙红菱形角标；未制造、删除或修改任何邮件。
+
+| 运行 | 场景与结果 |
+| --- | --- |
+| `MailInspect`（`run-1797947678342-02`） | `completed / mail_present`，5 条 trace：`MailBegin`（`DoNothing`）→ `MailReturnToHome`（`0.99977`，`DoNothing`）→ `Mail`（`0.98579`，`ClickSelf accepted` 1 次导航点击进入邮箱）→ `Mail@LoadingText` unmatched → `ReceiveMail`（`0.95425`，`action=null` 只观察）。零 `mail:claim` 请求、零领取点击；`trace.jsonl` 与 `trace.query` 5 行逐行一致。 |
+| 未授权 `MailClaim`（`run-1797947729634-03`） | `failed / action_failed`，`failed_node=ReceiveMail`，9 条 trace；`ReturnButton` 与 `Mail` 共 2 次导航点击 `accepted`；领奖点击 `ClickSelf` 在派发前失败：`ok=false`、`dispatch_status=failed`、`error=policy_approval_required: explicit approval required; choose once/this_run/session/time_window/persistent`，策略审计 `mail:claim` 为 `decision=ask / reason_code=policy_approval_required`（`actor_kind=human_cli`、`lease_holder=cli`、`epoch=1`、`grant_id=null`）；**零领奖像素点击**。`trace.jsonl` 与 `trace.query` 9 行逐行一致。 |
+
+邮箱画面（gitignored `artifacts\windows-m2-batch4-realtime\mailbox-inspect.png`，仅本地查看，不交付）：`9/100`、`未读邮件 1`；唯一未读可领项为“制作组通讯#72期奖励发放”（200 合成玉），其余 8 封为已读/已领状态；`ReceiveMail` 模板命中的目标 rect 为 `[1030,633,223,64]`（右下“收取所有邮件”按钮），授权后会一次领取全部可领邮件。按“不领活动歧义/高价值项”以及“源石/合成玉/加急必须不变”的约束，**未签发 `mail:claim` grant、未执行授权领取**；带红点人工授权单次领取继续保持**待补验**，待出现普通低价值单封可领邮件时再补。
+
+资源核对（前后均为零领取点击）：大厅 理智 `201/201`、源石 `1192`、合成玉 `30990`、LMD `1909890`；仓库 `depot-after-mail.png` 加急许可 `1`、招聘许可 `53`；信用点沿用最近实测基线 `59`（本次无领取/购买操作）。源石/合成玉/加急均未变化。有效 `grant=0`，任务队列仅 `done`/`failed` 记录。
 
 ### 待有可领邮件时补验
 

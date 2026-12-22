@@ -1,0 +1,14 @@
+{
+  "schema": "maa-rs/agent-goal/1",
+  "note": "刷 1-7，最多 3 次，理智不低于 20（理智未知时会被阻塞，见 ADR-007 P0）",
+  "objectives": [
+    { "kind": "spend_sanity", "max_runs": 3 }
+  ],
+  "constraints": {
+    "sanity_floor": 20,
+    "forbid": ["originium", "sanity_potion", "paid"],
+    "max_actions": 400,
+    "max_minutes": 60,
+    "pause_on_unknown": true
+  }
+}

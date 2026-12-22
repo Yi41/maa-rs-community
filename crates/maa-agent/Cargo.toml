@@ -1,0 +1,27 @@
+[package]
+name = "maa-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Goal-driven agent layer for maad: typed goals, provenance-tracked account state, deterministic planning, validation, approval-gated execution and verification. The LLM only fills GoalSpec; it never drives the device."
+
+[[bin]]
+name = "maa-agent"
+path = "src/main.rs"
+
+[dependencies]
+maa-types.workspace = true
+maa-ipc.workspace = true
+maa-mcp = { path = "../maa-mcp" }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+sha2.workspace = true
+hex.workspace = true
+clap.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

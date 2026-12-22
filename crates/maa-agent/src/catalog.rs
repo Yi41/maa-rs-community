@@ -1,0 +1,232 @@
+//! What the agent knows about each supported task: risk, spending, prerequisites, the state it
+//! produces, and conservative action/time estimates. `consuming`/`irreversible` must agree with
+//! `maa_types::task::TASK_POLICY_METADATA` (enforced by a test), so the agent can never
+//! understate a risk the daemon already knows about.
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Risk {
+    /// Reads the screen; navigation taps only, nothing spent.
+    ReadOnly,
+    /// Writes but spends nothing (claiming rewards).
+    LowWrite,
+    /// Spends a resource or cannot be undone: needs explicit human approval.
+    HighRisk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Spend {
+    /// Resource kind as used in `Constraints::forbid` (`sanity`, `credit`, `recruit_permit` …).
+    pub resource: &'static str,
+    /// Expected amount per run (measured on the supported slice).
+    pub amount: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskSpec {
+    pub task_type: &'static str,
+    pub capability: &'static str,
+    pub risk: Risk,
+    pub consuming: bool,
+    pub irreversible: bool,
+    /// The daemon's default policy for this capability is Ask: a human grant is required even
+    /// when nothing is spent (e.g. `mail:claim`).
+    pub default_ask: bool,
+    /// Run `reason` values that mean this task did what it is for. Empty: any completed run.
+    pub success_reasons: &'static [&'static str],
+    pub spends: &'static [Spend],
+    /// State facts that must be known (not Unknown/Stale) before this task may be planned.
+    pub requires_facts: &'static [&'static str],
+    /// State facts this task refreshes (read by the projector afterwards).
+    pub produces_facts: &'static [&'static str],
+    /// Conservative upper bounds used for plan budgets.
+    pub max_actions: u32,
+    pub max_seconds: u32,
+    pub scope_note: &'static str,
+}
+
+pub const CATALOG: &[TaskSpec] = &[
+    TaskSpec {
+        task_type: "StartUp",
+        capability: "task:start",
+        risk: Risk::LowWrite,
+        consuming: false,
+        irreversible: false,
+        default_ask: false,
+        success_reasons: &[],
+        spends: &[],
+        requires_facts: &[],
+        produces_facts: &[],
+        max_actions: 120,
+        max_seconds: 600,
+        scope_note: "reach the lobby; cold start and account switching are unsupported",
+    },
+    TaskSpec {
+        task_type: "Award",
+        capability: "task:start",
+        risk: Risk::LowWrite,
+        consuming: false,
+        irreversible: false,
+        default_ask: false,
+        success_reasons: &[],
+        spends: &[],
+        requires_facts: &[],
+        produces_facts: &[],
+        max_actions: 60,
+        max_seconds: 300,
+        scope_note: "default reward claim path, empty params",
+    },
+    TaskSpec {
+        task_type: "MailInspect",
+        capability: "mail:inspect",
+        risk: Risk::ReadOnly,
+        consuming: false,
+        irreversible: false,
+        default_ask: false,
+        success_reasons: &[],
+        spends: &[],
+        requires_facts: &[],
+        produces_facts: &["mail.claimable"],
+        max_actions: 10,
+        max_seconds: 120,
+        scope_note: "lobby red-dot check; exits early when no mail",
+    },
+    TaskSpec {
+        task_type: "MailClaim",
+        capability: "mail:claim",
+        risk: Risk::LowWrite,
+        consuming: false,
+        irreversible: false,
+        default_ask: true,
+        success_reasons: &[],
+        spends: &[],
+        requires_facts: &["mail.claimable"],
+        produces_facts: &["mail.claimable"],
+        max_actions: 20,
+        max_seconds: 180,
+        scope_note: "single claim; red-dot path not yet verified on a real device (policy: Ask)",
+    },
+    TaskSpec {
+        task_type: "FightInspect",
+        capability: "fight:inspect",
+        risk: Risk::ReadOnly,
+        consuming: false,
+        irreversible: false,
+        default_ask: false,
+        success_reasons: &["fight_ready"],
+        spends: &[],
+        requires_facts: &[],
+        produces_facts: &["fight.ready"],
+        max_actions: 5,
+        max_seconds: 60,
+        scope_note: "confirms the stage detail page; does NOT read sanity",
+    },
+    TaskSpec {
+        task_type: "FightStart",
+        capability: "fight:start",
+        risk: Risk::HighRisk,
+        consuming: true,
+        irreversible: true,
+        default_ask: true,
+        success_reasons: &["fight_completed"],
+        spends: &[Spend {
+            resource: "sanity",
+            amount: 6,
+        }],
+        requires_facts: &["sanity.current"],
+        // `FightSanityGuard.currentSanity` is a pre-battle read, not a post-battle sanity
+        // observation. Only a future read-only `SanityInspect` may produce `sanity.current`.
+        produces_facts: &[],
+        max_actions: 40,
+        max_seconds: 600,
+        scope_note: "fixed stage 1-7, one battle per run, daemon caps stage cost at 30",
+    },
+    TaskSpec {
+        task_type: "RecruitInspect",
+        capability: "recruit:inspect",
+        risk: Risk::ReadOnly,
+        consuming: false,
+        irreversible: false,
+        default_ask: false,
+        success_reasons: &["recruit_inspected"],
+        spends: &[],
+        requires_facts: &[],
+        produces_facts: &["recruit.tags", "recruit.manual_review_required"],
+        max_actions: 5,
+        max_seconds: 60,
+        scope_note: "reads the current slot's tags on the tag page",
+    },
+    TaskSpec {
+        task_type: "RecruitStart",
+        capability: "recruit:start",
+        risk: Risk::HighRisk,
+        consuming: true,
+        irreversible: true,
+        default_ask: true,
+        success_reasons: &["recruit_started"],
+        spends: &[Spend {
+            resource: "recruit_permit",
+            amount: 1,
+        }],
+        requires_facts: &["recruit.manual_review_required"],
+        produces_facts: &[],
+        max_actions: 10,
+        max_seconds: 120,
+        scope_note: "one slot, ordinary tags only; rare/senior/top tags fail closed",
+    },
+    TaskSpec {
+        task_type: "MallInspect",
+        capability: "mall:inspect",
+        risk: Risk::ReadOnly,
+        consuming: false,
+        irreversible: false,
+        default_ask: false,
+        success_reasons: &["mall_inspected"],
+        spends: &[],
+        requires_facts: &[],
+        produces_facts: &["credit.balance", "mall.purchasable"],
+        max_actions: 10,
+        max_seconds: 120,
+        scope_note: "credit store overview, read-only",
+    },
+    TaskSpec {
+        task_type: "MallBuyCredit",
+        capability: "mall:buy_credit",
+        risk: Risk::HighRisk,
+        consuming: true,
+        irreversible: true,
+        default_ask: true,
+        success_reasons: &["mall_purchased"],
+        // Price varies per item; 50 is the measured ordinary-material price, used as estimate.
+        spends: &[Spend {
+            resource: "credit",
+            amount: 50,
+        }],
+        requires_facts: &["credit.balance", "mall.purchasable"],
+        produces_facts: &["credit.balance", "mall.purchasable"],
+        max_actions: 10,
+        max_seconds: 120,
+        scope_note: "one ordinary item per run with credit only",
+    },
+    TaskSpec {
+        task_type: "InfrastInspect",
+        capability: "infrast:inspect",
+        risk: Risk::ReadOnly,
+        consuming: false,
+        irreversible: false,
+        default_ask: false,
+        success_reasons: &["infrast_inspected"],
+        spends: &[],
+        requires_facts: &[],
+        produces_facts: &["infrast.rooms"],
+        max_actions: 5,
+        max_seconds: 120,
+        scope_note: "base overview room detection; no shifts",
+    },
+];
+
+pub fn spec(task_type: &str) -> Option<&'static TaskSpec> {
+    CATALOG.iter().find(|t| t.task_type == task_type)
+}

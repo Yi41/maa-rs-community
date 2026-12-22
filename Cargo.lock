@@ -950,6 +950,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e20f57f9918e5bd7bc58c22cdd70a6afc7375d4dd9683af5f2b34bd3d2bba619"
 
 [[package]]
+name = "maa-agent"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "hex",
+ "maa-ipc",
+ "maa-mcp",
+ "maa-types",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "maa-cli"
 version = "0.1.0"
 dependencies = [

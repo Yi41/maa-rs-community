@@ -1,0 +1,107 @@
+//! `GoalSpec`: the structured contract between a language model and the agent.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+pub const GOAL_SCHEMA_ID: &str = "maa-rs/agent-goal/1";
+
+/// What the user wants, expressed as outcomes plus limits. No coordinates, no node names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalSpec {
+    /// Must be `maa-rs/agent-goal/1`.
+    pub schema: String,
+    /// Free text kept only for the report; never interpreted by the planner.
+    #[serde(default)]
+    pub note: String,
+    pub objectives: Vec<Objective>,
+    #[serde(default)]
+    pub constraints: Constraints,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Objective {
+    /// Make sure the game is at the lobby (StartUp).
+    EnsureLobby,
+    /// Claim daily/weekly task rewards (Award).
+    ClaimTaskRewards,
+    /// Claim mail rewards if any are present (MailInspect, then MailClaim).
+    ClaimMail,
+    /// Look at the credit store; optionally buy up to `max_purchases` ordinary items with credit.
+    CheckCreditStore {
+        #[serde(default)]
+        max_purchases: u32,
+    },
+    /// Read the base overview (read-only; no shifts).
+    InspectInfrast,
+    /// Read current recruitment tags; optionally start one recruitment with ordinary tags.
+    CheckRecruit {
+        #[serde(default)]
+        start_one: bool,
+    },
+    /// Spend sanity on the only supported stage (fixed 1-7), at most `max_runs` times.
+    SpendSanity { max_runs: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Constraints {
+    /// Never let sanity drop below this value.
+    pub sanity_floor: u32,
+    /// Resource kinds that must never be spent, e.g. `originium`, `sanity_potion`, `paid`,
+    /// `recruit_permit`, `credit`. Anything listed here blocks every step that spends it.
+    pub forbid: Vec<String>,
+    /// Upper bound on dispatched device actions across the whole plan.
+    pub max_actions: u32,
+    /// Upper bound on wall-clock time for the whole plan.
+    pub max_minutes: u32,
+    /// Unknown screens or unknown state always pause; this cannot be turned off.
+    pub pause_on_unknown: bool,
+}
+
+impl Default for Constraints {
+    fn default() -> Self {
+        Self {
+            sanity_floor: 0,
+            forbid: vec!["originium".into(), "sanity_potion".into(), "paid".into()],
+            max_actions: 400,
+            max_minutes: 60,
+            pause_on_unknown: true,
+        }
+    }
+}
+
+/// Resource kinds that are always forbidden regardless of what the goal says (hard redlines).
+pub const ALWAYS_FORBIDDEN: &[&str] = &["originium", "sanity_potion", "paid", "orundum", "gacha"];
+
+impl GoalSpec {
+    pub fn parse(json: &str) -> Result<Self, String> {
+        let g: GoalSpec = serde_json::from_str(json).map_err(|e| format!("invalid goal: {e}"))?;
+        if g.schema != GOAL_SCHEMA_ID {
+            return Err(format!("goal.schema must be `{GOAL_SCHEMA_ID}`"));
+        }
+        if g.objectives.is_empty() {
+            return Err("goal has no objectives".into());
+        }
+        Ok(g)
+    }
+
+    /// Effective prohibitions: the goal's list plus the hard redlines, sorted and deduplicated.
+    pub fn forbidden(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .constraints
+            .forbid
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .chain(ALWAYS_FORBIDDEN.iter().map(|s| s.to_string()))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    pub fn json_schema() -> serde_json::Value {
+        serde_json::to_value(schemars::schema_for!(GoalSpec)).unwrap_or_default()
+    }
+}

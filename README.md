@@ -383,6 +383,7 @@ mkdir -p .cargo && cp config/ort-linux-glibc235.toml .cargo/config.toml
 | 与原版 MAA 的优势和边界 | [`docs/comparison.md`](docs/comparison.md) |
 | 协议、错误码、订阅补发 | [`docs/protocol.md`](docs/protocol.md) · [`docs/schemas.md`](docs/schemas.md) |
 | 让 AI 接入 | [`docs/ai-quickstart.md`](docs/ai-quickstart.md) · [`docs/mcp.md`](docs/mcp.md) |
+| 目标驱动的日常管家（框架） | [`docs/agent.md`](docs/agent.md) · [`ADR-007`](docs/adr/ADR-007-agent-layer.md) |
 | 设计决策 | [`docs/architecture.md`](docs/architecture.md) · [`docs/adr/`](docs/adr/) |
 | 验收证据 | [`docs/acceptance/`](docs/acceptance/) |
 | 给 AI 编码助手交接 | [`AGENTS.md`](AGENTS.md) |

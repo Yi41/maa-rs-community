@@ -1,0 +1,933 @@
+//! maa-agent tests: goal contract, catalog/daemon consistency, provenance projection,
+//! deterministic planning, validation, and the executor's stop conditions.
+//! Uses a scripted in-memory daemon; no device, no vendor/.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use chrono::{Duration as CDuration, Utc};
+use maa_agent::catalog::{spec, Risk, CATALOG};
+use maa_agent::execute::{execute, ExecOptions};
+use maa_agent::goal::{Constraints, Objective, GOAL_SCHEMA_ID};
+use maa_agent::plan::{Budget, Step};
+use maa_agent::state::{FactStatus, RunTraces, KNOWN_FACTS};
+use maa_agent::verify::{verify, Outcome};
+use maa_agent::{plan, validate, AccountState, GoalSpec, Plan, Verdict};
+use maa_mcp::{Backend, BackendError};
+use maa_types::policy::GrantRequest;
+use maa_types::trace::NodeTrace;
+use serde_json::{json, Value};
+
+// ------------------------------------------------------------------ fixtures
+
+fn trace(
+    run: &str,
+    task: &str,
+    seq: u64,
+    node: &str,
+    minutes_ago: i64,
+    params: Value,
+) -> NodeTrace {
+    let ts = (Utc::now() - CDuration::minutes(minutes_ago))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    serde_json::from_value(json!({
+        "seq": seq, "ts": ts, "run_id": run, "task_id": 1, "task_type": task, "chain": task,
+        "node": node, "attempt": 1, "frame_id": format!("{run}-f{seq}"), "stages": null,
+        "observation": {"algorithm": "OcrDetect", "roi": null, "params": params,
+            "result": {"matched": true, "score": 0.97, "threshold": 0.8, "rect": null, "ocr": null, "alternatives": [], "error": null},
+            "elapsed_ms": 1.0},
+        "decision": {"outcome": "matched", "reason_code": "matched", "reason": "ok", "next": null, "candidates": []},
+        "action": null
+    }))
+    .expect("fixture NodeTrace must match the schema")
+}
+
+fn run(id: &str, task: &str, status: &str, reason: &str, traces: Vec<NodeTrace>) -> RunTraces {
+    RunTraces {
+        summary: json!({"run_id": id, "task_type": task, "status": status, "reason": reason}),
+        traces,
+    }
+}
+
+fn state_with(runs: &[RunTraces]) -> AccountState {
+    AccountState::project(runs, Utc::now(), 30)
+}
+
+fn goal(objectives: Vec<Objective>, constraints: Constraints) -> GoalSpec {
+    GoalSpec {
+        schema: GOAL_SCHEMA_ID.into(),
+        note: String::new(),
+        objectives,
+        constraints,
+    }
+}
+
+fn sanity_state(cur: i64) -> AccountState {
+    // Simulates the future read-only SanityInspect slice only; FightStart never feeds sanity.
+    state_with(&[run(
+        "r-s",
+        "SanityInspect",
+        "completed",
+        "sanity_inspected",
+        vec![trace(
+            "r-s",
+            "SanityInspect",
+            1,
+            "SanityOcr",
+            1,
+            json!({"currentSanity": cur, "maxSanity": 135}),
+        )],
+    )])
+}
+
+// ------------------------------------------------------------------ goal
+
+#[test]
+fn goal_contract_is_strict() {
+    let ok = json!({"schema": GOAL_SCHEMA_ID, "objectives": [{"kind": "claim_task_rewards"}]})
+        .to_string();
+    let g = GoalSpec::parse(&ok).unwrap();
+    assert!(
+        g.forbidden().contains(&"originium".to_string()),
+        "hard redlines always apply"
+    );
+    assert!(GoalSpec::parse(
+        &json!({"schema": "x", "objectives": [{"kind": "claim_task_rewards"}]}).to_string()
+    )
+    .is_err());
+    assert!(
+        GoalSpec::parse(&json!({"schema": GOAL_SCHEMA_ID, "objectives": []}).to_string()).is_err()
+    );
+    let smuggle = json!({"schema": GOAL_SCHEMA_ID, "objectives": [{"kind": "claim_task_rewards"}], "tap": [100, 200]});
+    assert!(
+        GoalSpec::parse(&smuggle.to_string()).is_err(),
+        "no coordinates or unknown fields"
+    );
+    let bad_kind = json!({"schema": GOAL_SCHEMA_ID, "objectives": [{"kind": "roguelike"}]});
+    assert!(GoalSpec::parse(&bad_kind.to_string()).is_err());
+    assert!(GoalSpec::json_schema().is_object());
+}
+
+// ------------------------------------------------------------------ catalog
+
+#[test]
+fn catalog_agrees_with_daemon_task_metadata() {
+    for m in maa_types::task::TASK_POLICY_METADATA {
+        if m.task_type == "Mission" {
+            continue; // alias of Award
+        }
+        let s = spec(m.task_type)
+            .unwrap_or_else(|| panic!("{} missing from agent catalog", m.task_type));
+        assert_eq!(s.capability, m.capability, "{}", m.task_type);
+        assert_eq!(s.consuming, m.consuming, "{}", m.task_type);
+        assert_eq!(s.irreversible, m.irreversible, "{}", m.task_type);
+        if m.consuming || m.irreversible {
+            assert!(
+                s.default_ask,
+                "{} spends or is irreversible but is not marked Ask",
+                m.task_type
+            );
+        }
+    }
+    for s in CATALOG {
+        assert!(
+            maa_types::task::task_policy_metadata(s.task_type).is_some(),
+            "{} unknown to the daemon",
+            s.task_type
+        );
+        for f in s.requires_facts.iter().chain(s.produces_facts) {
+            assert!(
+                KNOWN_FACTS.contains(f),
+                "{}: fact `{f}` is never produced",
+                s.task_type
+            );
+        }
+    }
+}
+
+// ------------------------------------------------------------------ state
+
+#[test]
+fn projection_tracks_source_confidence_and_freshness() {
+    let s = state_with(&[
+        run(
+            "r1",
+            "MallInspect",
+            "completed",
+            "mall_inspected",
+            vec![trace(
+                "r1",
+                "MallInspect",
+                3,
+                "CreditShop-CreditOcr",
+                10,
+                json!({"creditBalance": 679, "purchasable": true}),
+            )],
+        ),
+        run(
+            "r2",
+            "MallInspect",
+            "completed",
+            "mall_inspected",
+            vec![trace(
+                "r2",
+                "MallInspect",
+                9,
+                "CreditShop-CreditOcr",
+                2,
+                json!({"creditBalance": 679}),
+            )],
+        ),
+        run(
+            "r3",
+            "FightStart",
+            "completed",
+            "fight_completed",
+            vec![trace(
+                "r3",
+                "FightStart",
+                4,
+                "FightSanityGuard",
+                240,
+                json!({"currentSanity": 60}),
+            )],
+        ),
+        run(
+            "r4",
+            "MallInspect",
+            "failed",
+            "credit_balance_unreadable",
+            vec![trace(
+                "r4",
+                "MallInspect",
+                12,
+                "CreditShop-CreditOcr",
+                1,
+                json!({"creditBalance": 1}),
+            )],
+        ),
+    ]);
+    let credit = s.get("credit.balance");
+    assert_eq!(
+        credit.value,
+        json!(679),
+        "failed runs never overwrite facts"
+    );
+    assert_eq!(
+        credit.status,
+        FactStatus::Confirmed,
+        "same value from two runs"
+    );
+    let src = credit.source.unwrap();
+    assert_eq!(
+        (src.run_id.as_str(), src.seq, src.task_type.as_str()),
+        ("r2", 9, "MallInspect")
+    );
+    assert_eq!(credit.confidence, Some(0.97));
+    assert_eq!(s.get("mall.purchasable").status, FactStatus::Observed);
+    assert_eq!(
+        s.get("sanity.current").status,
+        FactStatus::Unknown,
+        "FightStart pre-battle read is not sanity.current"
+    );
+    assert_eq!(
+        s.int("sanity.current"),
+        None,
+        "sanity stays unknown after FightStart"
+    );
+    assert_eq!(s.get("recruit.tags").status, FactStatus::Unknown);
+}
+
+#[test]
+fn fight_start_does_not_produce_sanity_facts() {
+    let s = state_with(&[
+        run(
+            "r1",
+            "FightStart",
+            "completed",
+            "fight_completed",
+            vec![trace(
+                "r1",
+                "FightStart",
+                1,
+                "FightSanityGuard",
+                1,
+                json!({"currentSanity": 60, "maxSanity": 135}),
+            )],
+        ),
+        run(
+            "r2",
+            "FightStart",
+            "completed",
+            "fight_completed",
+            vec![trace(
+                "r2",
+                "FightStart",
+                2,
+                "FightSanityGuard",
+                240,
+                json!({"currentSanity": 54, "maxSanity": 135}),
+            )],
+        ),
+    ]);
+    assert_eq!(s.get("sanity.current").status, FactStatus::Unknown);
+    assert_eq!(s.get("sanity.max").status, FactStatus::Unknown);
+    assert_eq!(s.int("sanity.current"), None);
+    assert_eq!(s.int("sanity.max"), None);
+    let fight = spec("FightStart").unwrap();
+    assert!(!fight.produces_facts.contains(&"sanity.current"));
+    assert!(!fight.produces_facts.contains(&"sanity.max"));
+    assert!(fight.requires_facts.contains(&"sanity.current"));
+}
+
+#[test]
+fn only_future_sanity_inspect_projects_sanity() {
+    let fresh = state_with(&[run(
+        "r-s",
+        "SanityInspect",
+        "completed",
+        "sanity_inspected",
+        vec![trace(
+            "r-s",
+            "SanityInspect",
+            1,
+            "SanityOcr",
+            1,
+            json!({"currentSanity": 60, "maxSanity": 135}),
+        )],
+    )]);
+    assert_eq!(fresh.get("sanity.current").status, FactStatus::Observed);
+    assert_eq!(fresh.int("sanity.current"), Some(60));
+    assert_eq!(fresh.int("sanity.max"), Some(135));
+    let stale = state_with(&[run(
+        "r-old",
+        "SanityInspect",
+        "completed",
+        "sanity_inspected",
+        vec![trace(
+            "r-old",
+            "SanityInspect",
+            1,
+            "SanityOcr",
+            240,
+            json!({"currentSanity": 60, "maxSanity": 135}),
+        )],
+    )]);
+    assert_eq!(stale.get("sanity.current").status, FactStatus::Stale);
+    assert_eq!(
+        stale.int("sanity.current"),
+        None,
+        "stale facts are not usable"
+    );
+}
+
+#[test]
+fn completed_fight_start_keeps_spend_sanity_blocked_and_resources_unverified() {
+    let st = state_with(&[run(
+        "r-f",
+        "FightStart",
+        "completed",
+        "fight_completed",
+        vec![trace(
+            "r-f",
+            "FightStart",
+            1,
+            "FightSanityGuard",
+            1,
+            json!({"currentSanity": 60, "maxSanity": 135}),
+        )],
+    )]);
+    assert_eq!(st.get("sanity.current").status, FactStatus::Unknown);
+    assert_eq!(st.int("sanity.current"), None);
+
+    let g = goal(
+        vec![Objective::SpendSanity { max_runs: 3 }],
+        Constraints {
+            sanity_floor: 20,
+            ..Constraints::default()
+        },
+    );
+    let p = plan(&g, &st);
+    let fights: Vec<_> = p
+        .steps
+        .iter()
+        .filter(|s| s.task_type == "FightStart")
+        .collect();
+    assert_eq!(
+        fights.len(),
+        1,
+        "unknown sanity plans at most one blocked fight, never a second run"
+    );
+    assert!(fights[0]
+        .blocked
+        .as_deref()
+        .unwrap()
+        .contains("sanity.current unknown"));
+    assert!(
+        !p.budget.spends.contains_key("sanity"),
+        "blocked fight is not budgeted"
+    );
+    let v = validate(&g, &st, &p);
+    assert!(v.ok, "{:?}", v.violations);
+    assert!(v.warnings.iter().any(|w| w.code == "blocked_step"));
+    assert!(v.approvals.iter().all(|a| a.capability != "fight:start"));
+
+    let before = state_with(&[]);
+    let summary = json!({"run_id": "r-f", "task_type": "FightStart", "status": "completed", "reason": "fight_completed"});
+    let report = verify(fights[0], &summary, &before, &st);
+    assert_eq!(report.outcome, Outcome::Achieved);
+    assert!(
+        !report.resource_verified,
+        "no newer independent sanity observation => unverified"
+    );
+    assert_eq!(
+        report.resource_changes,
+        vec![("sanity".to_string(), None, None)]
+    );
+}
+
+#[test]
+fn mail_outcomes_become_facts() {
+    let none = state_with(&[run(
+        "m1",
+        "MailInspect",
+        "completed",
+        "completed",
+        vec![trace(
+            "m1",
+            "MailInspect",
+            1,
+            "MailWithoutAward",
+            1,
+            json!({}),
+        )],
+    )]);
+    assert_eq!(none.bool("mail.claimable"), Some(false));
+    let some = state_with(&[run(
+        "m2",
+        "MailInspect",
+        "completed",
+        "mail_present",
+        vec![trace("m2", "MailInspect", 1, "Mail", 1, json!({}))],
+    )]);
+    assert_eq!(some.bool("mail.claimable"), Some(true));
+}
+
+// ------------------------------------------------------------------ plan / validate
+
+#[test]
+fn plan_is_deterministic_and_order_independent() {
+    let st = sanity_state(100);
+    let a = goal(
+        vec![
+            Objective::InspectInfrast,
+            Objective::ClaimTaskRewards,
+            Objective::CheckCreditStore { max_purchases: 1 },
+        ],
+        Constraints::default(),
+    );
+    let b = goal(
+        vec![
+            Objective::CheckCreditStore { max_purchases: 1 },
+            Objective::ClaimTaskRewards,
+            Objective::InspectInfrast,
+            Objective::InspectInfrast,
+        ],
+        Constraints::default(),
+    );
+    let (pa, pb) = (plan(&a, &st), plan(&b, &st));
+    assert_eq!(pa.plan_hash, pb.plan_hash);
+    let types: Vec<&str> = pa.steps.iter().map(|s| s.task_type.as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            "StartUp",
+            "Award",
+            "InfrastInspect",
+            "MallInspect",
+            "MallBuyCredit"
+        ]
+    );
+    assert_ne!(
+        plan(&a, &sanity_state(99)).plan_hash,
+        pa.plan_hash,
+        "state is part of the hash"
+    );
+}
+
+#[test]
+fn sanity_floor_limits_runs_and_needs_approval() {
+    let g = goal(
+        vec![Objective::SpendSanity { max_runs: 5 }],
+        Constraints {
+            sanity_floor: 20,
+            ..Constraints::default()
+        },
+    );
+    let st = sanity_state(30);
+    let p = plan(&g, &st);
+    let fights: Vec<_> = p
+        .steps
+        .iter()
+        .filter(|s| s.task_type == "FightStart")
+        .collect();
+    assert_eq!(
+        fights.len(),
+        1,
+        "30 - 6 = 24 ≥ 20, a second run would leave 18"
+    );
+    assert!(p.notes.iter().any(|n| n.contains("only 1 of 5")));
+    let v = validate(&g, &st, &p);
+    assert!(v.ok, "{:?}", v.violations);
+    let a = v
+        .approvals
+        .iter()
+        .find(|a| a.capability == "fight:start")
+        .expect("approval draft");
+    assert_eq!(a.grant_request.subject, "ai");
+    assert_eq!(a.grant_request.budget.count, Some(1));
+    let round: GrantRequest =
+        serde_json::from_value(serde_json::to_value(&a.grant_request).unwrap()).unwrap();
+    assert_eq!(round.capability, "fight:start");
+    assert!(a.cli.starts_with("maa policy grant '"));
+}
+
+#[test]
+fn unknown_sanity_blocks_battles_instead_of_guessing() {
+    let g = goal(
+        vec![
+            Objective::ClaimTaskRewards,
+            Objective::SpendSanity { max_runs: 3 },
+        ],
+        Constraints {
+            sanity_floor: 20,
+            ..Constraints::default()
+        },
+    );
+    let st = state_with(&[]);
+    let p = plan(&g, &st);
+    let fight = p
+        .steps
+        .iter()
+        .find(|s| s.task_type == "FightStart")
+        .unwrap();
+    assert!(fight
+        .blocked
+        .as_deref()
+        .unwrap()
+        .contains("sanity.current unknown"));
+    assert!(
+        !p.budget.spends.contains_key("sanity"),
+        "blocked steps are not budgeted"
+    );
+    let v = validate(&g, &st, &p);
+    assert!(v.ok, "the rest of the plan can still run");
+    assert!(v.warnings.iter().any(|w| w.code == "blocked_step"));
+    assert!(v.approvals.iter().all(|a| a.capability != "fight:start"));
+}
+
+#[test]
+fn forbidden_spend_and_budgets_are_fatal() {
+    let st = state_with(&[]);
+    let g = goal(
+        vec![Objective::CheckCreditStore { max_purchases: 2 }],
+        Constraints {
+            forbid: vec!["credit".into()],
+            ..Constraints::default()
+        },
+    );
+    let v = validate(&g, &st, &plan(&g, &st));
+    assert!(!v.ok);
+    assert!(v.violations.iter().any(|i| i.code == "forbidden_spend"));
+    let tight = goal(
+        vec![Objective::ClaimTaskRewards],
+        Constraints {
+            max_actions: 10,
+            max_minutes: 1,
+            ..Constraints::default()
+        },
+    );
+    let v = validate(&tight, &st, &plan(&tight, &st));
+    let codes: Vec<&str> = v.violations.iter().map(|i| i.code).collect();
+    assert!(
+        codes.contains(&"action_budget") && codes.contains(&"time_budget"),
+        "{codes:?}"
+    );
+}
+
+// ------------------------------------------------------------------ executor
+
+#[derive(Default)]
+struct Script {
+    /// task_type -> (status, reason, params on the inspect trace)
+    outcomes: BTreeMap<&'static str, (&'static str, &'static str, Value)>,
+    kill: bool,
+    lease_held: bool,
+}
+
+struct MockDaemon {
+    script: Script,
+    calls: Mutex<Vec<(String, Value)>>,
+    runs: Mutex<Vec<(String, String)>>,
+}
+
+impl MockDaemon {
+    fn new(script: Script) -> Self {
+        Self {
+            script,
+            calls: Mutex::new(Vec::new()),
+            runs: Mutex::new(Vec::new()),
+        }
+    }
+    fn methods(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect()
+    }
+    fn appended(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "task.append")
+            .map(|(_, p)| p["type"].as_str().unwrap().to_string())
+            .collect()
+    }
+    fn outcome(&self, ty: &str) -> (&'static str, &'static str, Value) {
+        self.script
+            .outcomes
+            .get(ty)
+            .cloned()
+            .unwrap_or(("completed", "completed", json!({})))
+    }
+}
+
+impl Backend for MockDaemon {
+    fn call(&self, method: &str, params: Value) -> Result<Value, BackendError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((method.to_string(), params.clone()));
+        if ["task.append", "task.start", "task.stop", "control.release"].contains(&method) {
+            let c = &params["_control"];
+            assert_eq!(c["lease_id"], "L-ai", "{method} must carry the AI lease");
+            assert_eq!(c["epoch"], 7);
+            assert!(c["command_id"].as_str().is_some_and(|s| s.len() == 32));
+        }
+        match method {
+            "control.acquire" => {
+                assert_eq!(params["owner"], "ai");
+                assert!(
+                    params.get("expected_epoch").is_none(),
+                    "the agent never takes over"
+                );
+                if self.script.lease_held {
+                    return Err(BackendError {
+                        code: -32001,
+                        message: "lease_held".into(),
+                        data: Some(json!({"reason_code": "lease_held"})),
+                    });
+                }
+                Ok(json!({"lease_id": "L-ai", "epoch": 7}))
+            }
+            "control.status" => Ok(json!({"kill_switch": self.script.kill})),
+            "task.append" => {
+                let mut runs = self.runs.lock().unwrap();
+                let id = format!("run-{:02}", runs.len() + 1);
+                runs.push((id, params["type"].as_str().unwrap().to_string()));
+                Ok(json!({"task_id": runs.len()}))
+            }
+            "task.start" => Ok(json!({"run_id": self.runs.lock().unwrap().last().unwrap().0})),
+            "trace.runs" => {
+                let runs = self.runs.lock().unwrap();
+                Ok(Value::Array(runs.iter().rev().map(|(id, ty)| {
+                    let (status, reason, _) = self.outcome(ty);
+                    json!({"run_id": id, "task_type": ty, "status": status, "reason": reason})
+                }).collect()))
+            }
+            "trace.query" => {
+                let rid = params["run_id"].as_str().unwrap_or_default().to_string();
+                let ty = self
+                    .runs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(id, _)| *id == rid)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_default();
+                let (status, reason, p) = self.outcome(&ty);
+                Ok(json!({
+                    "run_summary": {"run_id": rid, "task_type": ty, "status": status, "reason": reason},
+                    "traces": [serde_json::to_value(trace(&rid, &ty, 1, "Inspect", 0, p)).unwrap()],
+                }))
+            }
+            "task.stop" | "control.release" => Ok(json!({})),
+            other => panic!("unexpected daemon call {other}"),
+        }
+    }
+}
+
+fn opts(hash: &str) -> ExecOptions {
+    ExecOptions {
+        approved_hash: hash.into(),
+        ai_key: "abcdefghijklmnopqrstuvwxyz0123456789".into(),
+        poll: Duration::from_millis(1),
+        step_timeout: Duration::from_millis(200),
+        max_age_minutes: 30,
+    }
+}
+
+fn prepare(
+    objectives: Vec<Objective>,
+) -> (GoalSpec, AccountState, maa_agent::Plan, maa_agent::Verdict) {
+    let g = goal(objectives, Constraints::default());
+    let st = state_with(&[]);
+    let p = plan(&g, &st);
+    let v = validate(&g, &st, &p);
+    (g, st, p, v)
+}
+
+#[test]
+fn refuses_unapproved_or_invalid_plans_without_touching_the_daemon() {
+    let (_, _, p, v) = prepare(vec![Objective::ClaimTaskRewards]);
+    let d = MockDaemon::new(Script::default());
+    let r = execute(&p, &v, &d, &opts("not-the-hash"));
+    assert!(!r.started);
+    assert!(r.stopped_reason.unwrap().starts_with("plan_not_approved"));
+    assert!(d.methods().is_empty());
+}
+
+#[test]
+fn daily_plan_runs_in_order_with_deterministic_command_ids() {
+    let (_, _, p, v) = prepare(vec![Objective::ClaimTaskRewards, Objective::InspectInfrast]);
+    let script = || Script {
+        outcomes: [(
+            "InfrastInspect",
+            (
+                "completed",
+                "infrast_inspected",
+                json!({"roomsDetected": ["dorm", "office"]}),
+            ),
+        )]
+        .into(),
+        ..Script::default()
+    };
+    let d = MockDaemon::new(script());
+    let r = execute(&p, &v, &d, &opts(&p.plan_hash));
+    assert!(r.stopped_reason.is_none(), "{:?}", r.stopped_reason);
+    assert_eq!(d.appended(), ["StartUp", "Award", "InfrastInspect"]);
+    assert!(r.steps.iter().all(|s| s.outcome == Outcome::Achieved));
+    assert_eq!(
+        r.final_state.unwrap().get("infrast.rooms").value,
+        json!(["dorm", "office"])
+    );
+    let ids = |d: &MockDaemon| {
+        d.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "task.append")
+            .map(|(_, p)| p["_control"]["command_id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let d2 = MockDaemon::new(script());
+    execute(&p, &v, &d2, &opts(&p.plan_hash));
+    assert_eq!(ids(&d), ids(&d2), "retries reuse the same command ids");
+}
+
+#[test]
+fn runtime_conditions_skip_purchases_when_store_says_no() {
+    let (_, _, p, v) = prepare(vec![Objective::CheckCreditStore { max_purchases: 1 }]);
+    let d = MockDaemon::new(Script {
+        outcomes: [(
+            "MallInspect",
+            (
+                "completed",
+                "mall_inspected",
+                json!({"creditBalance": 30, "purchasable": false}),
+            ),
+        )]
+        .into(),
+        ..Script::default()
+    });
+    let r = execute(&p, &v, &d, &opts(&p.plan_hash));
+    assert!(!d.appended().contains(&"MallBuyCredit".to_string()));
+    let buy = r
+        .steps
+        .iter()
+        .find(|s| s.task_type == "MallBuyCredit")
+        .unwrap();
+    assert_eq!(buy.outcome, Outcome::Skipped);
+    assert!(buy.reason.starts_with("condition_false"));
+}
+
+#[test]
+fn policy_refusal_pauses_and_nothing_runs_after_it() {
+    let (_, _, p, v) = prepare(vec![
+        Objective::CheckRecruit { start_one: true },
+        Objective::ClaimTaskRewards,
+    ]);
+    let d = MockDaemon::new(Script {
+        outcomes: [
+            (
+                "RecruitInspect",
+                (
+                    "completed",
+                    "recruit_inspected",
+                    json!({"manualReviewRequired": false, "tags": ["近战位"]}),
+                ),
+            ),
+            (
+                "RecruitStart",
+                ("failed", "permission_or_policy", json!({})),
+            ),
+        ]
+        .into(),
+        ..Script::default()
+    });
+    let r = execute(&p, &v, &d, &opts(&p.plan_hash));
+    let last = r.steps.last().unwrap();
+    assert_eq!(
+        (last.task_type.as_str(), last.outcome),
+        ("RecruitStart", Outcome::Paused)
+    );
+    assert!(r.stopped_reason.is_some());
+}
+
+#[test]
+fn consuming_step_without_its_success_reason_is_not_achieved() {
+    let (_, _, p, v) = prepare(vec![Objective::CheckCreditStore { max_purchases: 2 }]);
+    let d = MockDaemon::new(Script {
+        outcomes: [
+            (
+                "MallInspect",
+                (
+                    "completed",
+                    "mall_inspected",
+                    json!({"creditBalance": 600, "purchasable": true}),
+                ),
+            ),
+            ("MallBuyCredit", ("completed", "completed", json!({}))),
+        ]
+        .into(),
+        ..Script::default()
+    });
+    let r = execute(&p, &v, &d, &opts(&p.plan_hash));
+    let buys: Vec<_> = r
+        .steps
+        .iter()
+        .filter(|s| s.task_type == "MallBuyCredit")
+        .collect();
+    assert_eq!(buys.len(), 1, "stops after the first unconfirmed purchase");
+    assert_eq!(buys[0].outcome, Outcome::NotAchieved);
+    assert!(!buys[0].resource_verified);
+}
+
+#[test]
+fn unverified_sanity_spend_never_auto_continues_to_next_battle() {
+    let fight_step = |id: &str, dep: Option<&str>| Step {
+        id: id.into(),
+        task_type: "FightStart".into(),
+        params: json!({"max_runs": 1}),
+        depends_on: dep.into_iter().map(str::to_owned).collect(),
+        capability: "fight:start".into(),
+        risk: Risk::HighRisk,
+        needs_approval: true,
+        spends: BTreeMap::from([("sanity".to_string(), 6)]),
+        when: vec![],
+        checkpoint: false,
+        blocked: None,
+        rationale: "test double battle plan".into(),
+    };
+    let plan = Plan {
+        schema: "maa-rs/agent-plan/1",
+        goal_digest: "goal".into(),
+        state_digest: "state".into(),
+        plan_hash: "hash".into(),
+        steps: vec![fight_step("s01", None), fight_step("s02", Some("s01"))],
+        budget: Budget {
+            max_actions: 80,
+            max_seconds: 1200,
+            spends: BTreeMap::from([("sanity".to_string(), 12)]),
+        },
+        notes: vec![],
+    };
+    let verdict = Verdict {
+        ok: true,
+        plan_hash: "hash".into(),
+        violations: vec![],
+        warnings: vec![],
+        approvals: vec![],
+    };
+    let d = MockDaemon::new(Script {
+        outcomes: [(
+            "FightStart",
+            (
+                "completed",
+                "fight_completed",
+                json!({"currentSanity": 60, "maxSanity": 135}),
+            ),
+        )]
+        .into(),
+        ..Script::default()
+    });
+    let r = execute(&plan, &verdict, &d, &opts("hash"));
+    assert_eq!(
+        d.appended(),
+        ["FightStart"],
+        "only the first battle is dispatched"
+    );
+    assert_eq!(r.steps.len(), 1);
+    assert_eq!(r.steps[0].outcome, Outcome::Achieved);
+    assert!(!r.steps[0].resource_verified);
+    assert!(
+        r.stopped_reason
+            .as_deref()
+            .unwrap()
+            .contains("sanity_unverified"),
+        "{:?}",
+        r.stopped_reason
+    );
+}
+
+#[test]
+fn kill_switch_and_human_lease_stop_everything() {
+    let (_, _, p, v) = prepare(vec![Objective::ClaimTaskRewards]);
+    let d = MockDaemon::new(Script {
+        kill: true,
+        ..Script::default()
+    });
+    let r = execute(&p, &v, &d, &opts(&p.plan_hash));
+    assert_eq!(r.stopped_reason.as_deref(), Some("kill_switch_engaged"));
+    assert!(d.appended().is_empty());
+
+    let d = MockDaemon::new(Script {
+        lease_held: true,
+        ..Script::default()
+    });
+    let r = execute(&p, &v, &d, &opts(&p.plan_hash));
+    assert!(!r.started);
+    assert_eq!(
+        r.stopped_reason.as_deref(),
+        Some("lease_unavailable: lease_held")
+    );
+}
+
+#[test]
+fn shipped_example_goals_parse_and_plan() {
+    for text in [
+        include_str!("../../../examples/agent/daily-safe.json"),
+        include_str!("../../../examples/agent/spend-sanity.json"),
+    ] {
+        let g = GoalSpec::parse(text).unwrap();
+        let st = state_with(&[]);
+        let p = plan(&g, &st);
+        assert_eq!(p.steps[0].task_type, "StartUp");
+        let v = validate(&g, &st, &p);
+        assert!(v.ok, "{:?}", v.violations);
+    }
+}

@@ -1,0 +1,151 @@
+//! `maa-agent` CLI: `schema` · `state` · `plan` · `run`.
+//!
+//! `plan` is read-only. `run` re-derives state and plan and refuses unless the plan hash
+//! equals the one the human approved with `--approve`; consuming steps additionally need the
+//! human to run the printed `maa policy grant` commands first.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use maa_agent::execute::{collect_state, execute, ExecOptions};
+use maa_agent::{plan, validate, AccountState, GoalSpec};
+use maa_mcp::WsBackend;
+use serde_json::json;
+
+#[derive(Parser)]
+#[command(
+    name = "maa-agent",
+    version,
+    about = "Goal-driven planner/executor for maad (unofficial maa-rs)"
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    daemon_file: Option<PathBuf>,
+    /// Facts older than this are stale (treated as unknown).
+    #[arg(long, global = true, default_value_t = 30)]
+    max_age_minutes: i64,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Print the GoalSpec JSON Schema (give this to the LLM).
+    Schema,
+    /// Project account state from the daemon's recorded runs (read-only).
+    State,
+    /// Preview: plan + validation verdict + approval drafts. Read-only.
+    Plan {
+        #[arg(long)]
+        goal: PathBuf,
+        /// Use a saved state file instead of the daemon (offline preview).
+        #[arg(long)]
+        state: Option<PathBuf>,
+    },
+    /// Execute a previewed plan. Needs the exact plan hash and an AI write key.
+    Run {
+        #[arg(long)]
+        goal: PathBuf,
+        #[arg(long)]
+        approve: String,
+        /// File with the AI write key (else MAA_RS_AI_WRITE_KEY).
+        #[arg(long)]
+        ai_key_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 900)]
+        step_timeout_secs: u64,
+    },
+}
+
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!(
+        "{}",
+        json!({"error": "maa-agent", "message": msg.to_string()})
+    );
+    std::process::exit(2)
+}
+
+fn backend(cli: &Cli) -> WsBackend {
+    // Same resolution as maad / maa / maa-mcp (MAA_RS_DAEMON, then the runtime dir).
+    let path = cli
+        .daemon_file
+        .clone()
+        .unwrap_or_else(maa_ipc::discovery::discovery_path);
+    WsBackend::new(path).unwrap_or_else(|e| die(e))
+}
+
+fn read_goal(p: &Path) -> GoalSpec {
+    let text = std::fs::read_to_string(p).unwrap_or_else(|e| die(format!("read goal: {e}")));
+    GoalSpec::parse(&text).unwrap_or_else(|e| die(e))
+}
+
+fn main() {
+    let cli = Cli::parse();
+    match &cli.cmd {
+        Cmd::Schema => println!(
+            "{}",
+            serde_json::to_string_pretty(&GoalSpec::json_schema()).unwrap_or_default()
+        ),
+        Cmd::State => {
+            let s = collect_state(&backend(&cli), cli.max_age_minutes)
+                .unwrap_or_else(|e| die(e.message));
+            println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+        }
+        Cmd::Plan { goal, state } => {
+            let goal = read_goal(goal);
+            let state: AccountState = match state {
+                Some(p) => {
+                    serde_json::from_str(&std::fs::read_to_string(p).unwrap_or_else(|e| die(e)))
+                        .unwrap_or_else(|e| die(format!("state file: {e}")))
+                }
+                None => collect_state(&backend(&cli), cli.max_age_minutes)
+                    .unwrap_or_else(|e| die(e.message)),
+            };
+            let p = plan(&goal, &state);
+            let v = validate(&goal, &state, &p);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"state": state, "plan": p, "verdict": v}))
+                    .unwrap_or_default()
+            );
+            if !v.ok {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Run {
+            goal,
+            approve,
+            ai_key_file,
+            step_timeout_secs,
+        } => {
+            let goal = read_goal(goal);
+            let key = match ai_key_file {
+                Some(p) => std::fs::read_to_string(p)
+                    .unwrap_or_else(|e| die(e))
+                    .trim()
+                    .to_string(),
+                None => std::env::var("MAA_RS_AI_WRITE_KEY")
+                    .unwrap_or_else(|_| die("MAA_RS_AI_WRITE_KEY not set")),
+            };
+            let b = backend(&cli);
+            let state = collect_state(&b, cli.max_age_minutes).unwrap_or_else(|e| die(e.message));
+            let p = plan(&goal, &state);
+            let v = validate(&goal, &state, &p);
+            let opts = ExecOptions {
+                approved_hash: approve.clone(),
+                ai_key: key,
+                poll: Duration::from_millis(500),
+                step_timeout: Duration::from_secs(*step_timeout_secs),
+                max_age_minutes: cli.max_age_minutes,
+            };
+            let report = execute(&p, &v, &b, &opts);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+            if report.stopped_reason.is_some() {
+                std::process::exit(1);
+            }
+        }
+    }
+}

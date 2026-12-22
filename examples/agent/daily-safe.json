@@ -1,0 +1,18 @@
+{
+  "schema": "maa-rs/agent-goal/1",
+  "note": "完成今天可安全执行的日常：收取奖励、邮件，看一下基建和信用商店；理智至少保留 20；不用源石、理智药、付费项目",
+  "objectives": [
+    { "kind": "ensure_lobby" },
+    { "kind": "claim_task_rewards" },
+    { "kind": "claim_mail" },
+    { "kind": "inspect_infrast" },
+    { "kind": "check_credit_store", "max_purchases": 0 }
+  ],
+  "constraints": {
+    "sanity_floor": 20,
+    "forbid": ["originium", "sanity_potion", "paid", "recruit_permit"],
+    "max_actions": 400,
+    "max_minutes": 60,
+    "pause_on_unknown": true
+  }
+}

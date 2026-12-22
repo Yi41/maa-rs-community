@@ -43,6 +43,7 @@ cargo run -p xtask -- ocr-eval                          # 期望 OCR_EVAL ... ra
 | 发现文件 / `last_error.json` | `crates/maa-ipc/src/discovery.rs` |
 | daemon 进程生命周期 / 退出码 | `crates/maa-daemon/src/main.rs` |
 | 控制 CLI | `crates/maa-cli/src/main.rs` |
+| 目标驱动 Agent 层（GoalSpec→状态投影→确定性规划→校验→审批→执行→核验；LLM 不进执行路径） | `crates/maa-agent/src/{goal,catalog,state,plan,validate,execute,verify}.rs`，测试 `tests/agent.rs`，ADR-007 |
 | MCP 网关（可选，薄转发；权限在 daemon） | `crates/maa-mcp/src/{gateway,policy,server,backend,audit}.rs`，测试 `tests/mcp.rs`，说明 `docs/mcp.md` |
 | 离线回放 / 决策差分 / trace lint | `crates/maa-replay/src/lib.rs`，`xtask replay`；黄金样例 `crates/maa-replay/tests/{golden,award_matrix}.rs` |
 | 诊断包 / 哈希清单 | `xtask/src/{diag_bundle,hash_manifest}.rs`；清单 `docs/release/hash-manifest.json` |

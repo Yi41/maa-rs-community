@@ -13,6 +13,7 @@ members = [
     "crates/maa-cli",
     "crates/maa-desktop-core",
     "crates/maa-mcp",
+    "crates/maa-agent",
     "crates/maa-replay",
     "xtask",
 ]

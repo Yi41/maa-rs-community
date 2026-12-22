@@ -2,18 +2,24 @@
 # Default rules stay enabled; only confirmed benign fixtures / public SHA-256
 # lockfile constants are allowlisted, by exact line shape (never whole dirs
 # such as testdata/). Build/runtime dirs are excluded from repository scans.
+# Note: CI and local commands use --no-git, which scans the current working
+# tree only and does not scan historical git commits (awareness note only;
+# CI behavior is unchanged).
 
 [extend]
 useDefault = true
 
-[allowlist]
-description = "Known non-secret hashes and redaction test fixtures"
+[[allowlists]]
+description = "Build/runtime directories excluded from repository scans"
 paths = [
     '''(^|/)artifacts/''',
     '''(^|/)target/''',
     '''(^|/)vendor/''',
     '''(^|/)node_modules/''',
 ]
+
+[[allowlists]]
+description = "Public SHA-256 constants and command fixture used in tests"
 regexTarget = "line"
 regexes = [
     # Public SHA-256 constants for pinned upstream snapshots / OCR assets.
@@ -21,8 +27,29 @@ regexes = [
     '''.*rec_keys_sha256 = "[0-9a-f]{64}".*''',
     '''.*"rec_keys_sha256": "[0-9a-f]{64}".*''',
     '''.*ExpectedKeysSha256 = "[0-9a-f]{64}".*resource\.lock \[ocr\]\.rec_keys_sha256.*''',
-    # Synthetic secret strings used only to test redaction.
-    '''.*let token = "[0-9a-f]{64}";.*''',
-    '''.*let secret = "[0-9a-f]{64}";.*''',
+    # Synthetic command-id fixture used only to test redaction.
     '''.*r\.command_id = Some\("token=[0-9a-f]{32}"\.into\(\)\);.*''',
+]
+
+[[allowlists]]
+description = "Synthetic redaction token fixture in maa-types unit tests"
+condition = "AND"
+paths = [
+    '''^crates/maa-types/src/redact\.rs$''',
+]
+regexTarget = "line"
+regexes = [
+    '''^[[:space:]]*let token = "[0-9a-f]{64}";[[:space:]]*$''',
+]
+
+[[allowlists]]
+description = "Synthetic redaction secret fixtures in maa-core and maa-ipc tests"
+condition = "AND"
+paths = [
+    '''^crates/maa-core/tests/core_flow\.rs$''',
+    '''^crates/maa-ipc/tests/ipc_a2\.rs$''',
+]
+regexTarget = "line"
+regexes = [
+    '''^[[:space:]]*let secret = "[0-9a-f]{64}";[[:space:]]*$''',
 ]

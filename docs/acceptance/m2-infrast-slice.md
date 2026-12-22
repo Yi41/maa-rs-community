@@ -1,6 +1,6 @@
 # M2 B5 Infrast（基建）最小切片验收记录
 
-- 当前状态：仅 `InfrastInspect`（`infrast:inspect`）只读切片离线实现 + 离线/回放测试 + 全量离线门禁 PASS，Win11 真机只读验收 PASS（含通知图标字段：`run-1797921085626-08` `notificationVisible=true`、`notificationScore=0.95389`、零点击；`maa-agent state` 中 `infrast.notification_visible` 为 observed；未测无通知图标场景）；**`InfrastShift`（`infrast:shift`）与通用 `Infrast` 未实现**。
+- 当前状态：仅 `InfrastInspect`（`infrast:inspect`）只读切片离线实现 + 离线/回放测试 + 全量离线门禁 PASS，Win11 真机只读验收 PASS（含通知图标字段：有通知 `run-1797921085626-08` `notificationVisible=true`、`notificationScore=0.95389`、零点击；无通知 `run-1797930301012-03` `completed / infrast_inspected`、`notificationVisible=false`、`notificationScore=0.19839`、1 条 trace `action=null`、零点击，未误报；`maa-agent state` 中 `infrast.notification_visible` 为 observed 且随最新 run 变为 false）；**`InfrastShift`（`infrast:shift`）与通用 `Infrast` 未实现**。
 - 边界补充：`InfrastInspect` 不自行导航，计划以 `StartUp` 回大厅为前提，真机 `run` 预计停在只读步骤；通知字段只表示是否看到右上角通知图标，不代表有可收物品。
 - **消耗记录**：零资源消耗、零基建写操作（仅只读识别；导航两次单点均已 revoke，未点击红点/通知/收获/换班/进驻总览）。
 - 边界：仅新增 `InfrastInspect`；通用 `Infrast` 仍显式 `unsupported / task:consuming`，不改变 `Mission -> Award` 映射；不改 OCR/视觉栈、既有 JSON-RPC/schema 必选字段、CI/LICENSE/NOTICE。
@@ -35,5 +35,8 @@
   - 输出 `roomsDetected=["dorm","office","reception","processing"]`，`operators/roomShift/customInfrast/productionRooms/..."=unsupported_feature"`；
   - `infrast:inspect` 单次预算审计 `used_count=0 / remaining=63`；`trace.jsonl` 与 `trace.query` 1 行逐行一致；`control.status` `dispatched_total=2` 仅来自导航两次单点（任务本身零派发）、`in_flight_unknown=0`、`rejected_total=0`；
   - 脱敏诊断包 `diagnosis.export`：`redacted=true`、`screenshot_pixels_included=false`、11 文件、0 PNG，扫描无 token/`write_key`/`Bearer ` 泄漏。
+- 真机 `InfrastInspect` 通知图标两种状态（2026-12-22）：
+  - 有通知（`run-1797921085626-08`）：`notificationVisible=true`、`notificationScore=0.95389`、`action=null`、零点击。
+  - **无通知**（`run-1797930301012-03`）：`completed / infrast_inspected`，1 条 `InfrastEnteredFlag` trace，`action=null`、`dispatch_status=not_sent`；`notificationVisible=false`、`notificationScore=0.19839`（低于阈值，未把无角标概览误报为有通知）；`roomsDetected=["office","reception","processing"]`，其余显式 `unsupported_feature`；零点击。
 - 清理：`control.kill_switch` + `daemon.shutdown`；`maad` 进程 0、`daemon*.json` 残留 0、持久化 `policy.json` 有效 grants=0。
 - 证据目录：`artifacts/windows-m2-infrast/`（`precheck.png`、`nav-home.png`、`nav-infrast.png`、`catalog.json`、`policy-after-inspect.json`、`control-after-inspect.json`、`diag/`、`daemon*.log`；均 gitignored）。

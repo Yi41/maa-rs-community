@@ -28,7 +28,7 @@
 | OCR 离线评估 | 95/95 = 100%（门槛 98%） | `cargo run -p xtask -- ocr-eval` |
 | 模板匹配回归 | 54 例对照 cv2 4.11.0 oracle，分数差 ≤ 6e-6 | `testdata/template_fixtures`、`tools/gen_template_fixtures.py` |
 | P0-SEC 离线测试 | 170 tests 通过 | `cargo test -p maa-core` 等 |
-| CI | `linux` / `windows` / `desktop-windows` 三个 job 在 GitHub Actions 通过 | `.github/workflows/ci.yml`；[`51079866733`](https://github.com/Yi41/maa-rs-community/actions/runs/51079866733)（`main` @ `5a1341a`） |
+| CI | `linux` / `windows` / `desktop-windows` 三个 job 在 GitHub Actions 通过 | `.github/workflows/ci.yml`；[`51083196296`](https://github.com/Yi41/maa-rs-community/actions/runs/51083196296)（`main` @ `1fcd896`） |
 
 ---
 
@@ -139,7 +139,7 @@
 | 能力 | 状态 | 验证级别 | 说明 |
 | --- | --- | --- | --- |
 | fmt / clippy（`-D warnings`）/ test | 已实现 | **本机 PASS** | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` |
-| GitHub Actions CI | 已实现并**实际执行** | **CI PASS** | `linux` / `windows` / `desktop-windows` 三 job 通过；[`51079866733`](https://github.com/Yi41/maa-rs-community/actions/runs/51079866733)（`main` @ `5a1341a`）；真机、GUI 交互、PC 窗口不纳入 hosted CI |
+| GitHub Actions CI | 已实现并**实际执行** | **CI PASS** | `linux` / `windows` / `desktop-windows` 三 job 通过；[`51083196296`](https://github.com/Yi41/maa-rs-community/actions/runs/51083196296)（`main` @ `1fcd896`）；真机、GUI 交互、PC 窗口不纳入 hosted CI |
 | `maa-agent`（MVP 框架） | 已实现 | **离线 PASS + 真机只读 PASS** | 离线测试、门禁与 CI 通过；Win11 真机只读：`SanityInspect`（1-7 详情页 `117/201`、大厅 `201/201`，零点击）、`AwardInspect`（日常有奖励 / 周常无奖励 / 大厅与过渡帧失败关闭 / 领取弹窗 `run-1797929382399-01` 失败关闭，均零点击）、`InfrastInspect` 通知字段（有通知 `true` / 无通知 `false`，零点击）、`MailInspect` 自然红点 `mail_present` 只读与未授权 `MailClaim` 在 `ReceiveMail` 被 Ask 拒绝（零领奖点击）、`state` / `plan --goal examples/agent/spend-sanity.json`、MCP `maa_agent_*` 真实 stdio 冒烟、`diagnose` 分类与对比、只读脱敏回归；`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`；未捕获任务列表/按钮未加载完成的精确帧；未做低价值普通邮件单次授权领取；消耗类 grant 在 Agent `ai` 租约下仍未放开（ADR-008 草案，默认人类主导执行）。见 [`agent.md`](agent.md) |
 | `maa-agent diagnose`（trace 诊断） | 已实现 | **离线 PASS + 真机只读 PASS** | 证据不全返回 `unknown`；动作 accepted 未视觉确认 → 动作 `unknown` / `missing_evidence` 含 `action_unverified`，run 结论仍 `completed`，recovery 提示只读 `observe.screenshot` 或下一轮 `Inspect`；路径/密钥自由文本脱敏测试通过，`schema`（如 `maa-rs/trace-diagnosis/1`）与中文斜杠提示不被误伤；真机只读 `run-1797920831951-01` 归类 `unknown_surface` 并与 `run-1797920995636-07` 对比 `common_steps=0`，`run-1797920875660-03` 结论 `completed`、对比 `common_steps=2`；默认不写 `testdata`，`--sample-out` 的 `expected.schema` 保持完整；见 [`trace-diagnosis.md`](trace-diagnosis.md) |
 | `diagnose` 失败分类与成功对比 | 已实现 | **离线 PASS + Win11 真机只读 PASS** | `failure_class`、`comparison`；真机失败 run 分类 `mode=unknown_surface` / `root_cause.category=popup_or_unknown_surface`，与最近成功 run 对比 `common_steps`；见 [`trace-diagnosis.md`](trace-diagnosis.md) |

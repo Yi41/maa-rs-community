@@ -71,3 +71,12 @@ cargo run -p xtask -- schemas --check                    # PASS（schemas OK, 15
 - `RecruitInspect` 可从已确认大厅经 `RecruitDefault` 进入公开招募总览，再通过 `RecruitFlag` 与安全槽位文案 `开始招募干员`（`RecruitOverviewSlot`，从真机 `nav1.png` 测量 ROI）进入标签页；导航点击使用 `recruit:inspect`，不使用 `input:*`，不点击开始招募/刷新/加急/确认；目标页已在前台时零点击。
 - 过渡保护：点击后 800ms 首次抓帧，若仍在过渡页则最多 10 次仅抓帧轮询（350ms/次），不重复点击旧页面；总导航点击最多 3 次；未知界面、低置信度、危险弹窗零点击 fail-closed。真实 CN 大厅 `Recruit.png` 模板匹配分数约 `0.7728`（vendor 模板右上角为黑色块），仅对 `RecruitDefault` 使用 0.75 专用阈值，其余入口/大厅锚点仍为 0.80；离线低置信度入口测试零点击。
 - Win11 真机（MuMu 127.0.0.1:16384 / 1280×720）从大厅单独运行 `RecruitInspect`：`run-1797957236831-01`，`completed / recruit_inspected`，4 条 trace：`RecruitDefault`、`RecruitOverviewSlot` 两次导航点击、`FromRecruitTagsPage`、`RecruitTags`；2 次导航点击、零招募开始/确认点击，Policy 审计仅 `recruit:inspect`；截图 `artifacts/windows-m2-a-verify/after-recruit-final.png`。
+
+## 2026-12-23 真机复验：自然槽位含“新手”稀有标签 fail-closed（未刷新、未消耗许可）
+
+环境：Win11 + MuMu 12 `127.0.0.1:16384`，1280×720，隔离 daemon/state；未签发 `recruit:start` grant，未刷新标签，未加急。
+
+- `RecruitInspect`（`run-1797960214149-01`，`d-recruit-inspect`）：从大厅自动只读导航 `completed / recruit_inspected`，4 条 trace（`RecruitDefault`、`RecruitOverviewSlot`、`FromRecruitTagsPage`、`RecruitTags`），2 次导航点击，许可 `53`，零招募点击。现场槽位 1 标签为 `医疗干员 / 术师干员 / 近战位 / 远程位 / 新手`；返回总览人工查看槽位 1、2 均可用、3/4 未解锁，槽位 2 为 `狙击干员 / 术师干员 / 远程位 / 新手 / 输出`（`d-recruit-overview.png`、`d-recruit-slot2.png`）；两个可用槽位均含稀有标签“新手”。
+- 再次 `RecruitInspect`（`run-1797960409814-01`，`d-recruit-inspect-2`）：`completed / recruit_inspected`，4 条 trace，许可仍 `53`，进入槽位 1 标签页（`d-recruit-slot1-tags.png`）。
+- `RecruitStart` 未授权/无 grant（`run-1797960426758-01`，`d-recruit-rare-failclosed`）：`failed / blocked_node`，`failed_node=RecruitTags`，3 条 trace：`FromRecruitTagsPage` matched → `RecruitTags` 解析 `tags=["近战位","医疗干员","术师干员","新手","远程位"] rareTags=["新手"] manualReviewRequired=true` → `blocked_node: rare_tag_manual_review: ["新手"] present; zero action dispatched`；`accepted=0`、零点击、`grants=0`、许可 `53 → 53` 不变。
+- 结论：本轮自然状态下两个可用槽位均含“新手”（按切片规则属稀有标签，必须人工复核），为遵守不刷新/不加急与不消耗限制，**未执行新的授权 `RecruitStart`**；高资/资深/稀有标签 fail-closed 已获真机正例。普通标签单槽位单次 `RecruitStart` 保持 2026-12-22 真机 PASS（`run-1797875026025-03`，许可 `47→46`），待自然出现无稀有标签槽位时可再复验。源石 `1192`、合成玉 `31490`、加急许可 `1`、信用点 `69` 均未变。

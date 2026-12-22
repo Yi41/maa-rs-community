@@ -54,3 +54,12 @@
 - `MallInspect` 可从已确认大厅经 `MallDefault` 进入采购中心；若落地页是商店首页，`信用交易所` 页签文本与 `CreditStoreOcr` 会匹配，但信用余额 ROI 尚不可读时，仅再点击一次已确认的 `信用交易所` 页签（`CreditStoreOcr`，使用 `mall:inspect`）进入信用商店，随后重新确认 `CreditStoreOcr` 与 `CreditShop-CreditOcr` 余额。所有导航点击仅使用 `mall:inspect`，不使用 `input:*`，不点击领取信用/购买/刷新/加急；目标页已在前台时零点击。
 - Win11 真机（MuMu 127.0.0.1:16384 / 1280×720）从大厅单独运行 `MallInspect`：`run-1797957258559-01`，`completed / mall_inspected`，4 条 trace：`MallDefault` 与 `CreditStoreOcr` 共 2 次导航点击、`CreditStoreOcr` 页签确认、`CreditShop-CreditOcr` 读取余额 `119`；零购买点击，Policy 审计仅 `mall:inspect`；截图 `artifacts/windows-m2-a-verify/after-mall-final.png`。
 - 离线：`inspect_nav` 新增商店首页 → `信用交易所` 页签场景（2 次点击、无消费能力）；原信用商店真机购买记录保持有效。
+
+## 2026-12-23 真机复验：信用点单次购买普通材料（碳素）
+
+环境：Win11 + MuMu 12 `127.0.0.1:16384`，1280×720，隔离 daemon/state；先只读导航并对商品详情做画面确认，再签单次 grant，购后立即 revoke。未修改代码。
+
+- `MallInspect`（`run-1797960287351-01`，`d-mall-inspect`）：从大厅自动只读导航 `completed / mall_inspected`，4 条 trace（`MallDefault`、`CreditStoreOcr`、`CreditStoreOcr`、`CreditShop-CreditOcr`），2 次导航点击；余额 `119/300`，零购买点击，仅 `mall:inspect` 审计。
+- 选品画面（`d-after-mall-inspect.png`、`d-mall-detail.png`）：信用交易所货架含迅使 140、碳素 50（-75%）、源岩 40、加急许可 80、聚酸酯 100 等；人工点开“碳素”详情浮层，确认售价 `50` 信用点、内容“碳素 ×3”、无源石/合成玉/凭证/付费/刷新入口。未购买加急许可（80）或其他高价值/付费项，未点刷新/收取信用。
+- 单次授权购买：`policy.grant` 签发 `capability=mall:buy_credit`、`subject=cli`、`scope=session`、`budget.count=1`（`grant-1797960365391997600-2`）；`MallBuyCredit`（`run-1797960365453-01`，`d-mall-buy`）`completed / mall_purchased`，3 条 trace：`CreditShop-CreditOcr`（余额 119）→ `CreditShop-BuyIt` 仅 1 次 `accepted` 点击 → `CreditShop-Bought` 只读终止（不点收起），`accepted=1`；随后立即 `policy.revoke`：`effective_immediately=true`、`revoked=true`、`policy.status` 无有效 grant（`active=0`）；策略审计 `mall:buy_credit` 2 条含 1 条 `allowed`（无其他能力 allowed）。
+- 消耗与资源：信用点 `119 → 69`（-50，购买普通材料“碳素 ×3”，货架该项显示“售罄”）；理智 `201/201` 不变，源石 `1192` 不变，合成玉 `31490` 不变，LMD `1909890` 不变，加急许可未购买（货架 80 项仍在）、招募许可 `53` 不变，凭证/付费礼包/刷新/加急零触发。证据截图 `d-after-mall-buy.png`（获得物资弹窗）、`d-after-mall-buy-closed.png`（余额 69、碳素售罄）。

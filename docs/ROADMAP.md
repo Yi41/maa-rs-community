@@ -28,7 +28,7 @@
 
 ### 1.2 `Recruit`（公开招募）
 
-- **已完成**：`RecruitInspect`（`recruit:inspect`）与 `RecruitStart`（`recruit:start`）**单槽位最小切片**已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)）：`RecruitInspect` 2026-12-22 起支持从大厅经公开招募总览与安全槽位导航到标签页（`run-1797957236831-01`，2 次导航点击，零招募点击）；标签选择页只读识别 5 个普通标签与推荐组合，`RecruitStart` 默认 Ask、人工 session 授权后仅点击 `RecruitConfirm` 蓝勾 1 次完成单槽位确认；高资/资深/稀有标签、加急、刷新确认/耗尽、未知弹窗与付费/消耗红线均 fail-closed。
+- **已完成**：`RecruitInspect`（`recruit:inspect`）与 `RecruitStart`（`recruit:start`）**单槽位最小切片**已真机 PASS（[`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md)）：`RecruitInspect` 2026-12-22 起支持从大厅经公开招募总览与安全槽位导航到标签页（`run-1797957236831-01`，2 次导航点击，零招募点击）；标签选择页只读识别 5 个普通标签与推荐组合，`RecruitStart` 默认 Ask、人工 session 授权后仅点击 `RecruitConfirm` 蓝勾 1 次完成单槽位确认；高资/资深/稀有标签、加急、刷新确认/耗尽、未知弹窗与付费/消耗红线均 fail-closed。2026-12-23 复验 `RecruitInspect` `run-1797960214149-01` / `run-1797960409814-01` 从大厅只读导航成功；自然槽位 1/2 均含稀有标签“新手”，`RecruitStart` `run-1797960426758-01` 在 `RecruitTags` 以 `rare_tag_manual_review` 零点击 fail-closed，未刷新/未消耗许可（`53→53`）；普通标签单次授权开招仍以 2026-12-22 真机 PASS 为准，待自然无稀有标签槽位再复验。
 - **剩余目标**：上游通用 `Recruit` 仍**未实现**（`task.append` 显式 `unsupported_capability` / `task:consuming`）；需补齐多槽位循环、自动选标签与组合策略、计时调节、刷新策略、加急/停止招募与招募完成领取流程。
 - **前置条件**：标签 combo 规则表与稀有标签二次保护；许可/加急/刷新等消耗边界单独评审；OCR 对上游 `ocrReplace`、计时/许可数量字段的受控支持评估（冻结 OCR 视觉栈不随任务改动）。
 - **验收**：单槽位真机 PASS 已由 `acceptance/m2-recruit-slice.md` 记录；通用闭包还需真机覆盖多槽位选择、标签组合与计时、候选耗尽/加急拦截落到明确 `reason_code`，并维持硬红线永不 `auto_allow`。
@@ -44,7 +44,7 @@
 
 ### 1.4 `Mall`（信用商店）
 
-- **已完成**：`MallInspect`（`mall:inspect`）与 `MallBuyCredit`（`mall:buy_credit`）**信用商店最小切片**已真机 PASS（[`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)）：总览页只读信用点/商品/购买按钮/售罄/信用不足状态，零点击；`MallBuyCredit` 默认 Ask、人工 session 授权后仅对普通商品“聚酯”单次点击 `CreditShop-BuyIt`，信用点 `679→629`，源石/合成玉/凭证/付费/加急/刷新与未知弹窗均 fail-closed；`MallInspect` 2026-12-22 起支持从大厅自动只读导航（含已确认的信用交易所页签，`run-1797957258559-01`，2 次导航点击，零购买点击）。
+- **已完成**：`MallInspect`（`mall:inspect`）与 `MallBuyCredit`（`mall:buy_credit`）**信用商店最小切片**已真机 PASS（[`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)）：总览页只读信用点/商品/购买按钮/售罄/信用不足状态，零点击；`MallBuyCredit` 默认 Ask、人工 session 授权后仅对普通商品“聚酯”单次点击 `CreditShop-BuyIt`，信用点 `679→629`，源石/合成玉/凭证/付费/加急/刷新与未知弹窗均 fail-closed；`MallInspect` 2026-12-22 起支持从大厅自动只读导航（含已确认的信用交易所页签，`run-1797957258559-01`，2 次导航点击，零购买点击）。2026-12-23 复验 `MallInspect` `run-1797960287351-01`（余额 119、2 次导航点击）与单次授权 `MallBuyCredit` `run-1797960365453-01`（普通材料“碳素 ×3”50 信用点，`completed / mall_purchased`、3 条 trace、1 次 accepted 点击、`CreditShop-Bought` 只读终止、grant 立即 revoke `active=0`、信用点 `119→69`），理智/源石/合成玉/招募许可/加急未变。
 - **剩余目标**：上游通用 `Mall` 仍**未实现**（`task.append` 显式 `unsupported_capability` / `task:consuming`）；需补齐自动选品与优先级规则、价格/折扣 OCR、每日信用领取、刷新与多物品循环购买。
 - **前置条件**：`CreditShop-DiscountOcr` / `CreditShop-ProductName` 等特殊 OCR 字段评估（冻结 OCR 视觉栈不随任务改动）；刷新/加急等消耗边界单独评审；避免误买加急许可/招聘许可等高价值或敏感商品。
 - **验收**：单次信用点购买真机 PASS 已由 `acceptance/m2-mall-slice.md` 记录；通用闭包还需真机覆盖多商品筛选、购买清单与刷新/不足拦截落到明确 `reason_code`，并维持非信用/付费硬红线永不 `auto_allow`。

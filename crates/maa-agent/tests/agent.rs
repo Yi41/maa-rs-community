@@ -699,6 +699,28 @@ fn refuses_unapproved_or_invalid_plans_without_touching_the_daemon() {
     assert!(!r.started);
     assert!(r.stopped_reason.unwrap().starts_with("plan_not_approved"));
     assert!(d.methods().is_empty());
+
+    let d = MockDaemon::new(Script::default());
+    let mut bad_hash = v.clone();
+    bad_hash.plan_hash = "different-plan".into();
+    let r = execute(&p, &bad_hash, &d, &opts(&p.plan_hash));
+    assert!(!r.started);
+    assert_eq!(
+        r.stopped_reason.as_deref(),
+        Some("plan_invalid: validator rejected this plan")
+    );
+    assert!(d.methods().is_empty());
+
+    let d = MockDaemon::new(Script::default());
+    let mut rejected = v;
+    rejected.ok = false;
+    let r = execute(&p, &rejected, &d, &opts(&p.plan_hash));
+    assert!(!r.started);
+    assert_eq!(
+        r.stopped_reason.as_deref(),
+        Some("plan_invalid: validator rejected this plan")
+    );
+    assert!(d.methods().is_empty());
 }
 
 #[test]
@@ -796,6 +818,21 @@ fn policy_refusal_pauses_and_nothing_runs_after_it() {
         ("RecruitStart", Outcome::Paused)
     );
     assert!(r.stopped_reason.is_some());
+    assert_eq!(
+        d.appended(),
+        ["StartUp", "Award", "RecruitInspect", "RecruitStart"]
+    );
+    assert!(
+        !d.appended().contains(&"MailClaim".to_string())
+            && !d.appended().contains(&"MallBuyCredit".to_string()),
+        "nothing after the policy-refused consuming step may run"
+    );
+    assert!(
+        d.methods()
+            .iter()
+            .all(|m| m != "policy.grant" && m != "control.coop_grant" && m != "control.takeover"),
+        "the agent cannot mint grants or take over the lease"
+    );
 }
 
 #[test]

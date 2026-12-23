@@ -169,3 +169,10 @@
 2. 「已验证」必须有 `docs/acceptance/*.md` 或 CI 运行记录支撑；没有证据的一律写「已实现未真机」或「未验证」。
 3. 不写「1:1 复刻」「全功能覆盖」；不把 PoC 分支的成果写成 `main` 的能力。
 4. 数字只在本页 §1 维护。
+
+## M5 多局 Fight（feature/daily-mvp，仅离线实现）
+
+- 新增独立默认关闭 `--allow-ai-multi-run`（daemon + `maa-agent run`），仅 `fight:start` 可签发受控 run-scoped `count=N`（2..=5；绑定当前 AI lease/epoch、`plan_id`、`stage=1-7`、`sanity_cost=6`、`sanity_floor`、短 TTL）；`mall:buy_credit`/`recruit:start`/`mail:claim` 仍只允许 count=1。
+- 预算键为 `(grant_id, run_id)`：同 run 换 task_id/多次点击只扣 1，不同 run 各扣 1；Accepted/Unknown 扣 1（Unknown 立即停止不重试），明确零写入失败可 rollback，放弃返还理智不退款；旧 epoch/revoke/kill switch 立即失效。
+- Planner/Validator：`SpendSanity.max_runs` 1..=5，每局独立 `run_id` 与战后 `SanityInspect` checkpoint，失败/超时/Unknown/理智不匹配/floor 立即停止，不碎石/吃药/换队/连续代理。
+- 状态：**离线测试通过（policy/ipc/agent），真机多局与多局失败/Unknown 未验证**；此前单局 1-7 真机验证见 ADR-008 §8，不能外推为多局或全部消耗任务通用。

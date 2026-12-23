@@ -196,26 +196,48 @@ fn a_battle_outdates_every_earlier_reading() {
 }
 
 #[test]
-fn a_fresh_reading_unblocks_exactly_one_battle_and_a_check_after_it() {
+fn a_fresh_reading_plans_multi_run_with_checkpoints_and_floor_gates() {
     let g = spend(3);
     let st = project(&[reading("r1", 100, 1)]);
     let p = plan(&g, &st);
-    assert_eq!(tasks(&p), ["StartUp", "FightStart", "SanityInspect"]);
+    assert_eq!(
+        tasks(&p),
+        [
+            "StartUp",
+            "FightStart",
+            "SanityInspect",
+            "FightStart",
+            "SanityInspect",
+            "FightStart",
+            "SanityInspect"
+        ]
+    );
     assert!(p.steps.iter().all(|s| s.blocked.is_none()));
-    assert_eq!(p.steps[2].depends_on, [p.steps[1].id.clone()]);
+    // Every battle after the first depends on the immediately preceding fresh SanityInspect.
+    for pair in [(1usize, 2usize), (3, 4), (5, 6)] {
+        assert_eq!(p.steps[pair.1].depends_on, [p.steps[pair.0].id.clone()]);
+    }
+    assert_eq!(p.steps[3].depends_on, [p.steps[2].id.clone()]);
+    assert_eq!(p.steps[5].depends_on, [p.steps[4].id.clone()]);
     assert_eq!(
         p.steps[1].params,
         json!({}),
         "no potion, stone or team options"
     );
-    assert_eq!(p.budget.spends["sanity"], 6);
+    assert_eq!(p.budget.spends["sanity"], 18);
     assert_eq!(p.budget.spends.len(), 1, "sanity is the only thing spent");
-    assert!(p.notes.iter().any(|n| n.contains("only 1 of 3")));
     let v = validate(&g, &st, &p);
     assert!(v.ok, "{:?}", v.violations);
     assert_eq!(v.approvals.len(), 1);
     assert_eq!(v.approvals[0].capability, "fight:start");
-    assert_eq!(v.approvals[0].grant_request.budget.count, Some(1));
+    assert_eq!(v.approvals[0].grant_request.budget.count, Some(3));
+    assert_eq!(v.approvals[0].grant_request.max_runs, Some(3));
+    assert_eq!(
+        v.approvals[0].grant_request.plan_id.as_deref(),
+        Some(p.plan_hash.as_str())
+    );
+    assert_eq!(v.approvals[0].grant_request.stage.as_deref(), Some("1-7"));
+    assert_eq!(v.approvals[0].grant_request.sanity_cost, Some(6));
     assert!(v
         .warnings
         .iter()
@@ -292,6 +314,9 @@ struct Daemon {
     appended: Mutex<Vec<String>>,
     kill_after_battle: bool,
     fail_runs_after_battle: bool,
+    allow_ai_consuming: bool,
+    allow_ai_multi_run: bool,
+    policy_status: Value,
 }
 
 impl Daemon {
@@ -309,9 +334,12 @@ impl Backend for Daemon {
         let history = || self.history.lock().unwrap();
         Ok(match method {
             "control.acquire" => json!({"lease_id": "L", "epoch": 2}),
-            "control.status" => {
-                json!({"kill_switch": self.kill_after_battle && self.battle_started()})
-            }
+            "control.status" => json!({
+                "kill_switch": self.kill_after_battle && self.battle_started(),
+                "allow_ai_consuming": self.allow_ai_consuming,
+                "allow_ai_multi_run": self.allow_ai_multi_run,
+            }),
+            "policy.status" => self.policy_status.clone(),
             "control.release" | "task.stop" => json!({}),
             "task.append" => {
                 let task = params["type"].as_str().unwrap().to_string();
@@ -348,7 +376,7 @@ fn run_scenario(
     fail_runs_after_battle: bool,
 ) -> (maa_agent::execute::Report, Vec<String>) {
     let before = reading("r1", 60, 10);
-    let g = spend(3);
+    let g = spend(1);
     let st = project(std::slice::from_ref(&before));
     let p = plan(&g, &st);
     let v = validate(&g, &st, &p);
@@ -362,6 +390,9 @@ fn run_scenario(
         appended: Mutex::new(vec![]),
         kill_after_battle,
         fail_runs_after_battle,
+        allow_ai_consuming: false,
+        allow_ai_multi_run: false,
+        policy_status: json!({}),
     };
     let opts = ExecOptions {
         approved_hash: p.plan_hash.clone(),
@@ -370,6 +401,7 @@ fn run_scenario(
         step_timeout: Duration::from_millis(200),
         max_age_minutes: 30,
         allow_ai_consuming: false,
+        allow_ai_multi_run: false,
     };
     let report = execute(&p, &v, &daemon, &opts);
     let appended = daemon.appended.lock().unwrap().clone();
@@ -472,4 +504,196 @@ fn mismatched_sanity_spend_stops_with_explicit_reason() {
         let report_text = serde_json::to_string(&report).unwrap();
         assert!(!report_text.contains("多扣"), "{report_text}");
     }
+}
+
+type MultiCase = (bool, bool, (bool, bool), fn(&str) -> Value, &'static str);
+
+fn multi_grant(_plan_hash: &str, epoch: u64, plan_id: &str, count: u64) -> Value {
+    json!({
+        "id": "g-multi",
+        "capability": "fight:start",
+        "effect": "auto_allow",
+        "subject": "ai",
+        "scope": "time_window",
+        "lease_holder": "ai",
+        "epoch": epoch,
+        "revoked": false,
+        "expires_at": (Utc::now() + Minutes::minutes(10)).to_rfc3339(),
+        "plan_id": plan_id,
+        "max_runs": count,
+        "sanity_cost": 6,
+        "sanity_floor": 20,
+        "stage": "1-7",
+        "conditions": {"allowed_task_types": ["FightStart"]},
+        "budget": {"count": count}
+    })
+}
+
+fn run_multi(
+    opts_consuming: bool,
+    opts_multi: bool,
+    daemon_flags: (bool, bool),
+    grant: fn(&str) -> Value,
+    upcoming: Vec<RunTraces>,
+) -> (maa_agent::execute::Report, Vec<String>) {
+    let before = reading("r1", 60, 10);
+    let g = spend(2);
+    let st = project(std::slice::from_ref(&before));
+    let p = plan(&g, &st);
+    let v = validate(&g, &st, &p);
+    let mut upcoming = upcoming;
+    upcoming.insert(0, run_of("r2", "StartUp", "completed", "completed", vec![]));
+    let daemon = Daemon {
+        history: Mutex::new(vec![before]),
+        upcoming: Mutex::new(upcoming),
+        appended: Mutex::new(vec![]),
+        kill_after_battle: false,
+        fail_runs_after_battle: false,
+        allow_ai_consuming: daemon_flags.0,
+        allow_ai_multi_run: daemon_flags.1,
+        policy_status: json!({
+            "grants": [grant(&p.plan_hash)],
+            "remaining": {"g-multi": {"count": 2}}
+        }),
+    };
+    let opts = ExecOptions {
+        approved_hash: p.plan_hash.clone(),
+        ai_key: "test-key".into(),
+        poll: Duration::from_millis(1),
+        step_timeout: Duration::from_millis(200),
+        max_age_minutes: 30,
+        allow_ai_consuming: opts_consuming,
+        allow_ai_multi_run: opts_multi,
+    };
+    let report = execute(&p, &v, &daemon, &opts);
+    let appended = daemon.appended.lock().unwrap().clone();
+    (report, appended)
+}
+
+fn two_run_upcoming(second_status: &str) -> Vec<RunTraces> {
+    vec![
+        battle("f1", "completed", 3),
+        reading("s1", 54, 2),
+        battle("f2", second_status, 1),
+        reading("s2", 48, 0),
+    ]
+}
+
+#[test]
+fn multi_run_requires_both_opt_ins_plan_bound_grant_and_runs_each_checkpoint() {
+    let valid: fn(&str) -> Value = |h| multi_grant(h, 2, h, 2);
+    let cases: [MultiCase; 5] = [
+        (true, false, (true, true), valid, "ai_multi_run_disabled"),
+        (true, true, (true, false), valid, "ai_multi_run_disabled"),
+        (
+            true,
+            true,
+            (true, true),
+            |h| multi_grant(h, 1, h, 2),
+            "awaiting_ai_grant",
+        ),
+        (
+            true,
+            true,
+            (true, true),
+            |h| multi_grant(h, 2, "other-plan", 2),
+            "awaiting_ai_grant",
+        ),
+        (
+            true,
+            true,
+            (true, true),
+            |h| multi_grant(h, 2, h, 1),
+            "awaiting_ai_grant",
+        ),
+    ];
+    for (opts_consuming, opts_multi, daemon_flags, grant, code) in cases {
+        let (report, appended) = run_multi(
+            opts_consuming,
+            opts_multi,
+            daemon_flags,
+            grant,
+            two_run_upcoming("completed"),
+        );
+        assert_eq!(appended, ["StartUp"], "zero FightStart writes for {code}");
+        assert!(
+            report
+                .stopped_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains(code),
+            "{}",
+            report.stopped_reason.unwrap_or_default()
+        );
+        assert!(!report
+            .steps
+            .iter()
+            .any(|s| s.run_id.is_some() && s.task_type == "FightStart"));
+    }
+
+    // Default closed: even with a valid multi grant, no task writes without the independent flag.
+    let (report, appended) = run_multi(
+        false,
+        false,
+        (true, true),
+        valid,
+        two_run_upcoming("completed"),
+    );
+    assert_eq!(appended, ["StartUp"]);
+    assert!(report
+        .stopped_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("ai_consuming_disabled"));
+
+    // Valid flags + plan-bound grant: two independent runs, each with its own checkpoint.
+    let (report, appended) = run_multi(
+        true,
+        true,
+        (true, true),
+        valid,
+        two_run_upcoming("completed"),
+    );
+    assert_eq!(
+        appended,
+        [
+            "StartUp",
+            "FightStart",
+            "SanityInspect",
+            "FightStart",
+            "SanityInspect"
+        ],
+        "stopped: {:?}",
+        report.stopped_reason
+    );
+    assert!(
+        report.stopped_reason.is_none(),
+        "{:?}",
+        report.stopped_reason
+    );
+    assert_eq!(report.steps[1].outcome, Outcome::Achieved);
+    assert!(report.steps[1].resource_verified);
+    assert_eq!(report.steps[3].outcome, Outcome::Achieved);
+    assert!(report.steps[3].resource_verified);
+    assert_eq!(
+        report.steps[1].resource_changes,
+        [("sanity".to_string(), Some(60), Some(54))]
+    );
+    assert_eq!(
+        report.steps[3].resource_changes,
+        [("sanity".to_string(), Some(54), Some(48))]
+    );
+    assert_ne!(report.steps[1].run_id, report.steps[3].run_id);
+
+    // Failure of the second run stops immediately; no further run or trailing checkpoint.
+    let (report, appended) = run_multi(true, true, (true, true), valid, two_run_upcoming("failed"));
+    assert_eq!(
+        appended,
+        ["StartUp", "FightStart", "SanityInspect", "FightStart"]
+    );
+    assert!(report
+        .stopped_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("s04"));
 }

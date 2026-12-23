@@ -63,6 +63,10 @@ enum Cmd {
         /// default; consuming steps stay paused/refused.
         #[arg(long)]
         allow_ai_consuming: bool,
+        /// EXPERIMENTAL (ADR-008 M5): independent opt-in for multi-run fight plans (2..=5 runs).
+        /// Requires daemon + agent --allow-ai-consuming and a multi-run plan-bound grant.
+        #[arg(long)]
+        allow_ai_multi_run: bool,
     },
     /// Diagnose one recorded run from the daemon or from a file. Read-only.
     Diagnose {
@@ -145,6 +149,7 @@ fn main() {
             ai_key_file,
             step_timeout_secs,
             allow_ai_consuming,
+            allow_ai_multi_run,
         } => {
             let goal = read_goal(goal);
             let key = match ai_key_file {
@@ -166,6 +171,7 @@ fn main() {
                 step_timeout: Duration::from_secs(*step_timeout_secs),
                 max_age_minutes: cli.max_age_minutes,
                 allow_ai_consuming: *allow_ai_consuming,
+                allow_ai_multi_run: *allow_ai_multi_run,
             };
             let report = execute(&p, &v, &b, &opts);
             println!(

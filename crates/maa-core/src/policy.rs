@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
@@ -44,9 +44,8 @@ pub struct GrantLeaseBinding {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunBindingKey {
-    capability: String,
+    grant_id: String,
     run_id: String,
-    task_id: i32,
 }
 
 #[derive(Clone)]
@@ -122,6 +121,9 @@ pub struct PolicyStore {
     /// newer one under concurrent persists.
     persist_lock: Mutex<PersistState>,
     tmp_seq: AtomicU64,
+    /// Daemon start flag `--allow-ai-multi-run` (default false). Required for AI-bound
+    /// fight:start grants with count 2..=5.
+    allow_ai_multi_run: AtomicBool,
 }
 
 impl PolicyStore {
@@ -176,7 +178,18 @@ impl PolicyStore {
                 last_revision: persist_revision,
             }),
             tmp_seq: AtomicU64::new(0),
+            allow_ai_multi_run: AtomicBool::new(false),
         }
+    }
+
+    /// Daemon-start opt-in for controlled multi-run fight grants (N in 2..=5). There is no
+    /// RPC to flip this at runtime.
+    pub fn set_allow_ai_multi_run(&self, allow: bool) {
+        self.allow_ai_multi_run.store(allow, Ordering::SeqCst);
+    }
+
+    pub fn allow_ai_multi_run(&self) -> bool {
+        self.allow_ai_multi_run.load(Ordering::SeqCst)
     }
 
     pub fn defaults() -> BTreeMap<String, PolicyMode> {
@@ -325,11 +338,57 @@ impl PolicyStore {
                 "an ai-lease-bound consuming grant requires subject=ai",
             ));
         }
-        if ai_run_scoped && request.budget.count.is_some_and(|c| c != 1) {
-            return Err(policy_error(
-                "invalid_budget",
-                "an AI-lease-bound consuming grant is single-run: budget.count must be 1",
-            ));
+        let ai_count = request.budget.count.unwrap_or(1);
+        if ai_run_scoped && ai_count != 1 {
+            if ai_count > 5 {
+                return Err(policy_error(
+                    "invalid_budget",
+                    "multi-run fight grant count must be 1..=5",
+                ));
+            }
+            if !self.allow_ai_multi_run() {
+                return Err(policy_error(
+                    "multi_run_disabled",
+                    "AI multi-run grant requires daemon --allow-ai-multi-run (default false)",
+                ));
+            }
+            if request.capability != "fight:start" {
+                return Err(policy_error(
+                    "invalid_capability",
+                    "multi-run grants are only allowed for fight:start",
+                ));
+            }
+            if request.max_runs != Some(ai_count as u32) {
+                return Err(policy_error(
+                    "multi_run_metadata_required",
+                    "multi-run grant requires max_runs == budget.count",
+                ));
+            }
+            if request
+                .plan_id
+                .as_deref()
+                .is_none_or(|p| p.trim().is_empty())
+            {
+                return Err(policy_error(
+                    "multi_run_metadata_required",
+                    "multi-run grant requires non-empty plan_id",
+                ));
+            }
+            if request.stage.as_deref() != Some("1-7")
+                || request.sanity_cost != Some(6)
+                || request.sanity_floor.is_none()
+            {
+                return Err(policy_error(
+                    "multi_run_metadata_required",
+                    "multi-run grant requires stage=1-7, sanity_cost=6 and sanity_floor",
+                ));
+            }
+            if request.scope == GrantScope::TimeWindow && request.ttl_seconds.unwrap_or(0) > 3600 {
+                return Err(policy_error(
+                    "invalid_time_window",
+                    "multi-run grant requires short TTL <= 3600 seconds",
+                ));
+            }
         }
         if !matches!(
             request.subject.as_str(),
@@ -377,7 +436,7 @@ impl PolicyStore {
         }
         let now = Utc::now();
         let mut budget = request.budget;
-        if request.scope == GrantScope::Once || ai_run_scoped {
+        if request.scope == GrantScope::Once {
             budget.count = Some(1);
         }
         if budget.count.is_none() && budget.daily_limit.is_none() && budget.cost_units.is_none() {
@@ -420,6 +479,11 @@ impl PolicyStore {
             daily_used: BTreeMap::new(),
             last_used_at: None,
             revoked: false,
+            plan_id: request.plan_id.map(|p| redact_reason(&p)),
+            max_runs: request.max_runs,
+            sanity_cost: request.sanity_cost,
+            sanity_floor: request.sanity_floor,
+            stage: request.stage.map(|s| redact_reason(&s)),
         };
         inner.grants.push(grant.clone());
         if let Some(binding) = consuming_binding {
@@ -693,11 +757,10 @@ impl PolicyStore {
                             .get(&grant.id)
                             .is_some_and(|b| b.lease_holder == "ai");
                     let run_key = if run_scoped {
-                        match (request.run_id.as_deref(), request.task_id) {
-                            (Some(rid), Some(tid)) if !rid.is_empty() => Some(RunBindingKey {
-                                capability: request.capability.clone(),
+                        match request.run_id.as_deref() {
+                            Some(rid) if !rid.is_empty() => Some(RunBindingKey {
+                                grant_id: grant.id.clone(),
                                 run_id: rid.to_string(),
-                                task_id: tid,
                             }),
                             _ => None,
                         }
@@ -724,7 +787,7 @@ impl PolicyStore {
                     if run_scoped && run_key.is_none() {
                         denied(
                             "policy_condition_failed",
-                            "AI consuming grant requires run_id and task_id".into(),
+                            "AI consuming grant requires run_id".into(),
                         )
                     } else if run_scoped
                         && run_key.as_ref().is_some_and(|key| {
@@ -2664,5 +2727,142 @@ mod tests {
         p.rollback(rolled.1.unwrap());
         let reloaded = PolicyStore::load(dir.path(), true);
         assert_eq!(reloaded.status(5).grants.len(), 0);
+    }
+
+    #[test]
+    fn multi_run_fight_grant_requires_flag_metadata_and_dedupes_by_grant_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let binding = GrantLeaseBinding {
+            lease_holder: "ai".into(),
+            epoch: 7,
+        };
+        let g = GrantRequest {
+            capability: "fight:start".into(),
+            subject: "ai".into(),
+            scope: GrantScope::TimeWindow,
+            ttl_seconds: Some(300),
+            budget: PolicyBudget {
+                count: Some(3),
+                ..PolicyBudget::default()
+            },
+            plan_id: Some("plan-a".into()),
+            max_runs: Some(3),
+            sanity_cost: Some(6),
+            sanity_floor: Some(20),
+            stage: Some("1-7".into()),
+            ..GrantRequest::default()
+        };
+        let code = |e: maa_types::error::MaaError| {
+            e.context["reason_code"].as_str().unwrap_or("").to_string()
+        };
+        // Independent multi-run opt-in is off by default.
+        let off = p
+            .grant_bound(g.clone(), "human", None, Some(binding.clone()))
+            .unwrap_err();
+        assert_eq!(code(off), "multi_run_disabled");
+        p.set_allow_ai_multi_run(true);
+        // Missing/incorrect metadata fails closed.
+        let mut missing = g.clone();
+        missing.plan_id = None;
+        assert_eq!(
+            code(
+                p.grant_bound(missing, "human", None, Some(binding.clone()))
+                    .unwrap_err()
+            ),
+            "multi_run_metadata_required"
+        );
+        let mut wrong_stage = g.clone();
+        wrong_stage.stage = Some("1-8".into());
+        assert_eq!(
+            code(
+                p.grant_bound(wrong_stage, "human", None, Some(binding.clone()))
+                    .unwrap_err()
+            ),
+            "multi_run_metadata_required"
+        );
+        let mut too_many = g.clone();
+        too_many.budget.count = Some(6);
+        too_many.max_runs = Some(6);
+        assert_eq!(
+            code(
+                p.grant_bound(too_many, "human", None, Some(binding.clone()))
+                    .unwrap_err()
+            ),
+            "invalid_budget"
+        );
+        let mut other_cap = g.clone();
+        other_cap.capability = "recruit:start".into();
+        assert_eq!(
+            code(
+                p.grant_bound(other_cap, "human", None, Some(binding.clone()))
+                    .unwrap_err()
+            ),
+            "invalid_capability"
+        );
+        // AI cannot self-grant, including multi-run.
+        assert!(p
+            .grant_bound(g.clone(), "ai", None, Some(binding.clone()))
+            .is_err());
+        let created = p
+            .grant_bound(g.clone(), "human", None, Some(binding.clone()))
+            .unwrap();
+        assert_eq!(created.budget.count, Some(3));
+        assert_eq!(created.plan_id.as_deref(), Some("plan-a"));
+        let mk = |run: &str, task_id: i32, epoch: u64, holder: &str| PolicyRequest {
+            capability: "fight:start".into(),
+            actor: "ai".into(),
+            source: "task_engine".into(),
+            run_id: Some(run.into()),
+            task_id: Some(task_id),
+            task_type: Some("FightStart".into()),
+            lease_holder: Some(holder.into()),
+            epoch: Some(epoch),
+            ..PolicyRequest::default()
+        };
+        // Same run with a different task_id must not charge a second count.
+        let (d1, t1) = p.reserve(&mk("run-1", 1, 7, "ai"), None).unwrap();
+        assert!(d1.allowed);
+        p.commit(t1.unwrap());
+        let (d1b, t1b) = p.reserve(&mk("run-1", 99, 7, "ai"), None).unwrap();
+        assert!(d1b.allowed, "{}", d1b.reason_code);
+        assert!(t1b.is_none(), "covered run must not reserve another count");
+        // Rollback of a zero-write failure does not spend a run.
+        let (dr, tr) = p.reserve(&mk("run-zero", 2, 7, "ai"), None).unwrap();
+        assert!(dr.allowed);
+        assert!(p.rollback(tr.unwrap()));
+        // Different runs each charge one, up to N=3.
+        for run in ["run-2", "run-3"] {
+            let (d, t) = p.reserve(&mk(run, 1, 7, "ai"), None).unwrap();
+            assert!(d.allowed, "{run}: {}", d.reason_code);
+            p.commit(t.unwrap());
+        }
+        let (over, ot) = p.reserve(&mk("run-4", 1, 7, "ai"), None).unwrap();
+        assert!(!over.allowed);
+        assert_eq!(over.reason_code, "policy_budget_exhausted");
+        assert!(ot.is_none());
+        // Old epoch / human holder cannot use it.
+        for bad in [mk("run-5", 1, 6, "ai"), mk("run-5", 1, 7, "human")] {
+            let d = p.authorize(&bad);
+            assert!(!d.allowed, "{}", d.reason_code);
+        }
+        let st = p.status(10);
+        assert_eq!(st.remaining[&created.id].count, Some(0));
+        // Revoke and kill switch immediately invalidate remaining authorization.
+        p.revoke(&created.id, "human").unwrap();
+        assert!(!p.authorize(&mk("run-6", 1, 7, "ai")).allowed);
+        let g2 = g.clone();
+        let created2 = p.grant_bound(g2, "human", None, Some(binding)).unwrap();
+        assert!(p.authorize(&mk("run-7", 1, 7, "ai")).allowed);
+        p.on_kill_switch();
+        let after = p.authorize(&mk("run-8", 1, 7, "ai"));
+        assert!(!after.allowed);
+        let row = p
+            .status(10)
+            .grants
+            .into_iter()
+            .find(|x| x.id == created2.id)
+            .unwrap();
+        assert!(row.revoked);
     }
 }

@@ -100,6 +100,16 @@ pub struct AutoGrant {
     pub last_used_at: Option<String>,
     #[serde(default)]
     pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanity_cost: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanity_floor: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -120,6 +130,18 @@ pub struct GrantRequest {
     pub ttl_seconds: Option<u64>,
     /// Required for this_run when there is no active run.
     pub run_id: Option<String>,
+    /// Multi-run fight authorization metadata (ADR-008 M5; only valid when the daemon has
+    /// `--allow-ai-multi-run`, capability=fight:start, subject=ai, count=N in 1..=5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanity_cost: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanity_floor: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
 }
 fn default_subject() -> String {
     "human".into()

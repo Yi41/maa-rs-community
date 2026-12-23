@@ -296,6 +296,7 @@ fn final_state_never_keeps_the_reading_from_before_a_claim() {
             step_timeout: Duration::from_millis(200),
             max_age_minutes: 30,
             allow_ai_consuming: false,
+            allow_ai_multi_run: false,
         };
         let r = execute(&p, &v, &daemon, &opts);
         let expected = if lose_start {

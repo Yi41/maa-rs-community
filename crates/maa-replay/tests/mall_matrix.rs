@@ -49,12 +49,21 @@ fn paste_rgb(rgba: &mut [u8], w: u32, image_path: &Path, x: u32, y: u32) {
 fn credit_store_frame(vendor: &Path, id: &str) -> Frame {
     let w = 1280u32;
     let mut rgba = base_rgba();
+    // Detail-overlay fixture matching the M1 mall flow: balance + allowlisted product name +
+    // current credit price + CreditPoint currency icon + BuyIt button.
     paste_rgb(
         &mut rgba,
         w,
-        &testdata("mall_credit_store_roi.png"),
-        1010,
-        125,
+        &testdata("mall_detail_name_roi.png"),
+        176,
+        172,
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &testdata("mall_detail_price_roi.png"),
+        934,
+        180,
     );
     paste_rgb(
         &mut rgba,
@@ -67,8 +76,8 @@ fn credit_store_frame(vendor: &Path, id: &str) -> Frame {
         &mut rgba,
         w,
         &vendor.join("template/Credit/Store/CreditPoint.png"),
-        180,
-        520,
+        904,
+        200,
     );
     paste_rgb(
         &mut rgba,

@@ -150,6 +150,21 @@
       ],
       "default": "auto_allow"
     },
+    "max_runs": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "plan_id": {
+      "description": "Multi-run fight authorization metadata (ADR-008 M5; only valid when the daemon has `--allow-ai-multi-run`, capability=fight:start, subject=ai, count=N in 1..=5).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "reason": {
       "default": "explicit human approval",
       "type": "string"
@@ -161,8 +176,30 @@
         "null"
       ]
     },
+    "sanity_cost": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "sanity_floor": {
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "scope": {
       "$ref": "#/definitions/GrantScope"
+    },
+    "stage": {
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "subject": {
       "default": "human",

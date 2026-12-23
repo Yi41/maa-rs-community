@@ -692,6 +692,7 @@ fn opts(hash: &str) -> ExecOptions {
         step_timeout: Duration::from_millis(200),
         max_age_minutes: 30,
         allow_ai_consuming: false,
+        allow_ai_multi_run: false,
     }
 }
 

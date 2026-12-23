@@ -1,6 +1,6 @@
 # ADR-008：AI 执行消耗类动作的授权流程（实验实现，默认关闭）
 
-- 状态：**实验路径，run_id 级预算已实现并真机单次验证（默认关闭）；默认策略仍是方案 C（人类主导执行，Agent 只规划、核验、诊断）**。方案 A 的最小路径已按显式开关实现，未改变默认行为，也未修改 `GrantLeaseBinding` 语义（消耗类 grant 仍绑定精确的 lease holder + epoch）。2026-12-23 真机：代理指挥快照经唯一一次“开始并放弃”刷新并核对理智全额返还后，AI 在 `ai` lease/epoch 11 下用 `fight:start` grant（`count=1`、run_id 级预算、`used_count=1`、用后立即 revoke）成功完成固定 1-7 单局（`run-1798023537233-12`，理智 `201→195`）；详见 §8。
+- 状态：**实验路径，run_id 级预算已实现并真机单次验证（默认关闭）；默认策略仍是方案 C（人类主导执行，Agent 只规划、核验、诊断）**。方案 A 的最小路径已按显式开关实现，未改变默认行为，也未修改 `GrantLeaseBinding` 语义（消耗类 grant 仍绑定精确的 lease holder + epoch）。2026-12-23 真机：代理指挥快照经唯一一次“开始并放弃”刷新并核对理智全额返还后，AI 在 `ai` lease/epoch 11 下用 `fight:start` grant（`count=1`、run_id 级预算、`used_count=1`、用后立即 revoke）成功完成固定 1-7 单局（`run-1798023537233-12`，理智 `201→195`）；详见 §8。**M5 多局扩展（feature/daily-mvp，仅离线实现与测试）：新增独立默认关闭的 `--allow-ai-multi-run`（daemon 与 `maa-agent run` 两处均需显式开启），`fight:start` 的受控 run-scoped `count=N`（1≤N≤5，绑定 `plan_id`/`stage=1-7`/`sanity_cost=6`/`sanity_floor`/短 TTL），同 `grant_id+run_id` 跨 task_id/点击只扣一次，每局独立 run_id 与战后 `SanityInspect` checkpoint；未做多局真机验证，详见 §9。**
 - 开关：daemon 启动参数 `--allow-ai-consuming`（默认 `false`，运行时无 RPC 可开启）；`maa-agent run --allow-ai-consuming`（默认 `false`）。两者都开启、且人类 CLI 为当前 active `ai` lease/epoch 签发匹配 grant 时，Agent 才能执行消耗步骤。MCP `maa_agent_*` 仍只读，不暴露 run/消耗执行。
 - 当前验证边界：**离线 IPC/Agent 测试通过，且 2026-12-23 已做一次 ADR-008 实验路径真机单次验证**（`crates/maa-ipc/tests/ai_consuming_grant.rs`、`crates/maa-agent/tests/agent.rs`、`crates/maa-ipc/tests/fight_slice.rs` 新增/更新用例，`cargo clippy -D warnings` 通过）。真机仅成功执行固定 1-7 单局 `FightStart`（`run-1798023537233-12`，`completed / fight_completed`，理智 `201→195`）；Agent 尚未真机执行 `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`，也未做第二局真机（第二局拒绝由离线测试覆盖）。此前人类 CLI / GUI 直接执行任务时，单次人类租约 grant 驱动 `FightStart` 已真机验证（`run-1797933103665-03`，`182→177`，`used_count=4/16`，用后立即 revoke）。默认关闭时行为与旧版一致：`ai` 租约下的消耗步骤被 Policy 拒绝/暂停，人类租约下签发的 grant 不能复用；AI 不能自批 grant。MCP 网关仍将 `FightStart` / `RecruitStart` / `MallBuyCredit` 及旧聚合名列入消耗型任务前置拒绝（仅 `--allow-write` 时 `consuming_action_disabled` 且不入队），daemon 的 Ask/预算/grant 绑定不变。`Award` 是低风险奖励领取（非消耗型），`source=task_engine` 的 `input:tap/swipe` 保持 AutoAllow；`AwardInspect` 结果不会触发或解锁 `Award`。
 
@@ -147,7 +147,7 @@
 
 ### 8.1 run_id 级预算与 Agent 预检修复
 
-- 消耗型能力（`fight:start` / `mall:buy_credit` / `recruit:start` 等）的 AI lease 绑定 grant 强制 `budget.count=1`（`count != 1` 返回 `invalid_budget`），绑定当前 active AI lease/epoch 与 `run_id/task_id`。
+- （单局基线 687a3c1）消耗型能力（`fight:start` / `mall:buy_credit` / `recruit:start` 等）的 AI lease 绑定 grant 强制 `budget.count=1`（`count != 1` 返回 `invalid_budget`），绑定当前 active AI lease/epoch 与 `run_id/task_id`；M5 起 `fight:start` 的受控多局 grant 例外规则见 §9（其余能力仍只允许 count=1）。
 - run 的首个消耗设备写分配 reservation；`commit` 时 `used_count += 1` 并记录该 `(capability, run_id, task_id)` 的 run 授权。同一 run/task 内后续设备点击只重新校验条件，不重复扣 count；不同 `run_id` 的第二局因预算耗尽返回 `policy_budget_exhausted`。`revoke` 清除该 grant 的 run 授权，kill switch 清空全部 run 授权；`max_runs=1`、按局限制、硬红线、预算/floor、stop_barrier 保持不变。
 - Agent `has_usable_ai_grant` 要求 grant 的 `lease_holder=ai`、`epoch` 等于当前 `control.acquire` 得到的 AI lease epoch、`subject=ai`、未绑定非空 `run_id`、未 revoke/未过期/预算未耗尽且允许当前 `task_type`；旧 epoch/旧 lease/未绑定 grant 直接暂停 `awaiting_ai_grant`，零 `task.append` / `task.start`。
 - 非实验路径（人类或非 AI lease 绑定 grant）的 Policy 语义与写一致性逻辑未改；`--allow-ai-consuming` 默认仍为 `false`。
@@ -193,3 +193,12 @@
 - 普通（低价值）邮件领取未验；无稀有标签的 `RecruitStart` 成功路径未验；自然弹窗样本待补；`Mall` 详情步骤已实现并离线测试 PASS（自然商品详情真机待验证）。
 - 未执行第二局或多局真机；未做失败/Unknown 结果的真机消耗案例；这些场景仅由离线测试覆盖。
 - 实验路径默认关闭；任何后续真机验证仍须单次、短 TTL、用后立即 revoke，并保持人类 active lease 优先与 AI 不能自批。
+
+## 9. M5 多局 Fight 扩展：受控 run-scoped count=N（feature/daily-mvp，仅离线验证）
+
+- **默认关闭且双开关**：daemon `--allow-ai-consuming` 与 `--allow-ai-multi-run` 均默认 `false`；`maa-agent run` 同样需同时传入 `--allow-ai-consuming` 与 `--allow-ai-multi-run`。任一缺失时，多局计划在消耗步骤前以 `ai_consuming_disabled` / `ai_multi_run_disabled` 暂停，零 `task.append` / `task.start`，且多局缺 grant 暂停时不保留 AI lease。
+- **多局 grant 元数据**：仅 `capability=fight:start`、`subject=ai`、`lease_holder=ai`、当前 AI lease `epoch`、`count=N`（`2..=5`；`N>5` 返回 `invalid_budget`）、`max_runs == count`、`plan_id == 当前 plan_hash`、`stage="1-7"`、`sanity_cost=6`、`sanity_floor` 存在、短 TTL（`time_window` 时 `ttl_seconds<=3600`）才可签发；否则返回 `multi_run_disabled` / `multi_run_metadata_required` / `invalid_capability` / `invalid_budget` / `invalid_time_window`。AI 不能自批，人类 active lease 时 AI `control.acquire` 仍返回 `lease_held`。
+- **预算去重**：`RunBindingKey` 为 `(grant_id, run_id)`。同一 `grant_id + run_id` 无论 `task_id` 是否变化、同一局内有多少次设备点击，最多扣 1 个 count；不同 `run_id` 各扣 1；`Accepted` 与 `Unknown` 均 commit 扣 1（`Unknown` 后立即停止不重试），明确零写入失败可 `rollback`；已 Accepted 的消耗即使游戏内放弃返还理智也不退款；旧 epoch、已 revoke、kill switch 后立即失效。
+- **Planner/Validator**：`SpendSanity.max_runs` 限制 `1..=5`；每局 `FightStart` 后必须紧跟独立的 `SanityInspect` checkpoint，下一局依赖该 checkpoint 且每局都带 `sanity.current >= floor + 6` gate；固定 1-7、每局 6 理智，禁止碎石/吃药/换队/连续代理。每局失败/超时/Unknown/kill switch/理智不匹配均立即停止，不续战。
+- **离线测试**：`crates/maa-core/src/policy.rs::multi_run_fight_grant_requires_flag_metadata_and_dedupes_by_grant_run`（默认关闭、元数据缺失、N>5、非 fight、AI 自批、同 run 换 task_id 不重复扣、rollback、不同 run 扣减、耗尽、旧 epoch、revoke、kill switch）；`crates/maa-ipc/tests/ai_consuming_grant.rs::multi_run_grant_rpc_requires_independent_flag_metadata_and_bounds_runs`（RPC 签发/边界/同 run 去重/revoke）；`crates/maa-agent/tests/sanity.rs`（多局 planner/validator、双开关缺失零写、旧 epoch/不同 plan/count 不足 grant 零 task 写入、两局各自独立 run_id 与战后 checkpoint 核验、第二局失败立即停止）。
+- **未验证**：多局 grant 与多局失败/Unknown 的真实设备场景尚未真机验证；仅完成离线测试。真机仍须人类显式批准 N、每局前重读理智、记录每局 run_id/trace/grant used_count 与资源快照，用后立即 revoke。

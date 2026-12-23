@@ -65,6 +65,20 @@
             "null"
           ]
         },
+        "max_runs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "plan_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reason": {
           "type": "string"
         },
@@ -78,11 +92,33 @@
             "null"
           ]
         },
+        "sanity_cost": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sanity_floor": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "scope": {
           "$ref": "#/definitions/GrantScope"
         },
         "source": {
           "type": "string"
+        },
+        "stage": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "subject": {
           "description": "`human`, `ai`, `client`, `automation`, or `any`.",

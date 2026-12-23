@@ -30,6 +30,8 @@ pub struct ExecOptions {
     pub max_age_minutes: i64,
     /// EXPERIMENTAL ADR-008 opt-in; false keeps consuming steps on the default human-led path.
     pub allow_ai_consuming: bool,
+    /// Independent ADR-008 M5 opt-in for multi-run fight plans (2..=5 runs); default false.
+    pub allow_ai_multi_run: bool,
 }
 
 /// A grant visible in `policy.status` that could authorize this consuming step under the
@@ -41,6 +43,8 @@ fn has_usable_ai_grant(
     capability: &str,
     task_type: &str,
     lease_epoch: u64,
+    plan_hash: &str,
+    multi_battle_plan: bool,
 ) -> bool {
     if lease_epoch == 0 {
         return false;
@@ -87,6 +91,26 @@ fn has_usable_ai_grant(
             let Some(id) = g["id"].as_str() else {
                 return false;
             };
+            let count = g["budget"]["count"].as_u64().unwrap_or(1);
+            if multi_battle_plan {
+                // Multi-run authorization must be explicitly bound to this exact plan, fixed
+                // stage, cost 6, and floor; a legacy count=1 or different-plan grant is not
+                // usable for a multi-battle plan.
+                if g["plan_id"].as_str() != Some(plan_hash)
+                    || g["max_runs"].as_u64() != Some(count)
+                    || !(2..=5).contains(&count)
+                    || g["stage"].as_str() != Some("1-7")
+                    || g["sanity_cost"].as_u64() != Some(6)
+                    || g["sanity_floor"].as_u64().is_none()
+                {
+                    return false;
+                }
+            } else if count > 1 {
+                // A multi-run grant cannot be borrowed by a different plan or single-run plan.
+                if g["plan_id"].as_str() != Some(plan_hash) {
+                    return false;
+                }
+            }
             let Some(rem) = status["remaining"].get(id).filter(|v| v.is_object()) else {
                 return false;
             };
@@ -282,6 +306,12 @@ pub fn execute(
     let mut state = collect_state(backend, opts.max_age_minutes)
         .unwrap_or_else(|_| AccountState::empty(chrono::Utc::now(), opts.max_age_minutes));
 
+    let multi_battle_plan = plan
+        .steps
+        .iter()
+        .filter(|s| s.blocked.is_none() && s.spends.contains_key("sanity"))
+        .count()
+        > 1;
     // The last sanity spend still waiting for an independent reading.
     let mut unverified: Option<UnverifiedSpend> = None;
     // Experimental awaiting-grant pause keeps the AI lease alive so a human CLI can sign a
@@ -361,6 +391,17 @@ pub fn execute(
                 break;
             }
             if opts.allow_ai_consuming {
+                if multi_battle_plan && !opts.allow_ai_multi_run {
+                    let why = format!(
+                        "ai_multi_run_disabled: maa-agent run was not started with --allow-ai-multi-run; zero actions for {}",
+                        step.task_type
+                    );
+                    report
+                        .steps
+                        .push(report_only(step, Outcome::Paused, why.clone()));
+                    report.stopped_reason = Some(why);
+                    break;
+                }
                 if let Err(e) = &control {
                     let why = format!(
                         "ai_consuming_disabled: cannot verify daemon flag for {} ({}); zero actions",
@@ -384,6 +425,21 @@ pub fn execute(
                     report.stopped_reason = Some(why);
                     break;
                 }
+                if multi_battle_plan
+                    && !control
+                        .as_ref()
+                        .is_ok_and(|c| c["allow_ai_multi_run"] == true)
+                {
+                    let why = format!(
+                        "ai_multi_run_disabled: daemon was not started with --allow-ai-multi-run (or cannot confirm it); zero actions for {}",
+                        step.task_type
+                    );
+                    report
+                        .steps
+                        .push(report_only(step, Outcome::Paused, why.clone()));
+                    report.stopped_reason = Some(why);
+                    break;
+                }
                 let policy = backend.call("policy.status", json!({"audit_limit": 1}));
                 match policy {
                     Ok(status)
@@ -392,6 +448,8 @@ pub fn execute(
                             &step.capability,
                             &step.task_type,
                             lease_epoch,
+                            &plan.plan_hash,
+                            multi_battle_plan,
                         ) => {}
                     Ok(_) => {
                         let why = format!(
@@ -402,7 +460,7 @@ pub fn execute(
                             .steps
                             .push(report_only(step, Outcome::Paused, why.clone()));
                         report.stopped_reason = Some(why);
-                        keep_lease = true;
+                        keep_lease = !multi_battle_plan;
                         break;
                     }
                     Err(e) => {
@@ -504,8 +562,18 @@ pub fn execute(
             .iter()
             .skip(idx + 1)
             .any(|next| next.blocked.is_none() && next.spends.contains_key("sanity"));
-        let sanity_unverified_before_next =
-            step.spends.contains_key("sanity") && !r.resource_verified && later_sanity_spend;
+        // In a multi-run plan the immediate post-battle SanityInspect checkpoint is the
+        // independent observation that verifies this spend before the next run may start.
+        let checkpoint_before_next = plan
+            .steps
+            .iter()
+            .skip(idx + 1)
+            .take_while(|next| !next.spends.contains_key("sanity"))
+            .any(|next| next.blocked.is_none() && next.task_type == "SanityInspect");
+        let sanity_unverified_before_next = step.spends.contains_key("sanity")
+            && !r.resource_verified
+            && later_sanity_spend
+            && !checkpoint_before_next;
         let stop = matches!(
             r.outcome,
             Outcome::Failed | Outcome::Uncertain | Outcome::Paused

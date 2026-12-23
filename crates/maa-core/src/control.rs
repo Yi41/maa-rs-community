@@ -30,6 +30,9 @@ struct Authority {
     /// consuming grant bound to the active `ai` lease/epoch, and lets an explicitly enabled
     /// `maa-agent run --allow-ai-consuming` consume under that lease. Off by default.
     allow_ai_consuming: bool,
+    /// EXPERIMENTAL daemon start flag `--allow-ai-multi-run`: permits controlled multi-run
+    /// fight:start grants (N 2..=5) bound to an active AI lease/epoch and plan. Off by default.
+    allow_ai_multi_run: bool,
     /// Kill switch tripped: direct input off, AI lease revoked, AI can no longer acquire.
     /// Only a daemon restart clears it; there is no RPC that re-enables anything.
     killed: bool,
@@ -139,6 +142,16 @@ impl CoreService {
         Ok(())
     }
 
+    pub fn set_ai_multi_run_policy(&self, allow: bool) -> Result<(), &'static str> {
+        let mut g = self.admission.0.lock().map_err(|_| "closed")?;
+        if g.epoch != 0 || !g.owner.is_empty() {
+            return Err("policy_after_lease");
+        }
+        g.allow_ai_multi_run = allow;
+        self.policy.set_allow_ai_multi_run(allow);
+        Ok(())
+    }
+
     /// Best-effort context for direct Rust callers (RPC paths pass `AdmittedWrite`).
     pub fn local_write_context(
         &self,
@@ -185,6 +198,7 @@ impl CoreService {
             "direct_input": g.direct_input && !g.killed,
             "ai_config_patch": g.ai_config_patch && !g.killed,
             "allow_ai_consuming": g.allow_ai_consuming && !g.killed,
+            "allow_ai_multi_run": g.allow_ai_multi_run && !g.killed,
             "kill_switch": g.killed,
             "coop_grant": coop,
             "policy_version": self.policy.version(),

@@ -43,8 +43,9 @@ pub enum Objective {
         #[serde(default)]
         start_one: bool,
     },
-    /// Spend sanity on the only supported stage (fixed 1-7), at most `max_runs` times. One plan
-    /// contains at most one battle; further battles need a new sanity reading and a new approval.
+    /// Spend sanity on the only supported stage (fixed 1-7), at most `max_runs` times (1..=5).
+    /// Every run is planned with a fresh SanityInspect checkpoint and requires an explicit
+    /// daemon/agent `--allow-ai-multi-run` opt-in plus a human-signed multi-run grant.
     SpendSanity { max_runs: u32 },
 }
 
@@ -81,6 +82,8 @@ pub const ALWAYS_FORBIDDEN: &[&str] = &["originium", "sanity_potion", "paid", "o
 
 /// Largest `max_purchases` a goal may ask for; keeps plans (and planning time) bounded.
 pub const MAX_PURCHASES: u32 = 50;
+/// Largest `spend_sanity.max_runs` a goal may ask for (fixed 1-7, 6 sanity/run, floor check each run).
+pub const MAX_SANITY_RUNS: u32 = 5;
 
 impl GoalSpec {
     pub fn parse(json: &str) -> Result<Self, String> {
@@ -96,6 +99,15 @@ impl GoalSpec {
         });
         if too_many {
             return Err(format!("max_purchases must be at most {MAX_PURCHASES}"));
+        }
+        for o in &g.objectives {
+            if let Objective::SpendSanity { max_runs } = o {
+                if !(1..=MAX_SANITY_RUNS).contains(max_runs) {
+                    return Err(format!(
+                        "spend_sanity.max_runs must be within 1..={MAX_SANITY_RUNS}"
+                    ));
+                }
+            }
         }
         Ok(g)
     }

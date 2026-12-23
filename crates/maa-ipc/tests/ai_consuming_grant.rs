@@ -317,7 +317,7 @@ fn human_priority_takeover_rotates_epoch_and_invalidates_ai_grant() {
     )
     .unwrap();
 
-    // Experimental AI-bound consuming grants are fixed to one run; count > 1 is rejected.
+    // Independent multi-run opt-in is off: count > 1 is rejected even with consuming enabled.
     let over = raw(
         &core,
         "policy.grant",
@@ -325,8 +325,7 @@ fn human_priority_takeover_rotates_epoch_and_invalidates_ai_grant() {
         human_ai_proof(epoch, "grant-over-budget"),
     )
     .unwrap_err();
-    assert!(over.to_string().contains("single-run"), "{over}");
-
+    assert!(over.to_string().contains("multi_run_disabled"), "{over}");
     // Human takes over with expected_epoch: human wins, epoch rotates and clears AI lease.
     let human = core
         .acquire(
@@ -395,4 +394,105 @@ fn kill_switch_invalidates_ai_grant_and_refuses_ai_lease() {
         .unwrap_err();
     assert_eq!(err, "kill_switch_engaged");
     assert_eq!(core.control_status().unwrap()["allow_ai_consuming"], false);
+}
+
+#[test]
+fn multi_run_grant_rpc_requires_independent_flag_metadata_and_bounds_runs() {
+    let (core, _res, _state) = fixture_core();
+    core.set_ai_consuming_policy(true).unwrap();
+    core.set_ai_multi_run_policy(true).unwrap();
+    let ai = core
+        .acquire(&json!({"owner":"ai","write_key":AI_KEY}), "ai-lease".into())
+        .unwrap();
+    let epoch = ai["epoch"].as_u64().unwrap();
+    assert_eq!(core.control_status().unwrap()["allow_ai_multi_run"], true);
+
+    // A multi-run grant needs explicit plan/stage/cost/floor metadata.
+    let missing = raw(
+        &core,
+        "policy.grant",
+        grant_request("ai", 2),
+        human_ai_proof(epoch, "grant-missing-meta"),
+    )
+    .unwrap_err();
+    assert!(
+        missing.to_string().contains("multi_run_metadata_required"),
+        "{missing}"
+    );
+    let mut too_many = grant_request("ai", 2);
+    too_many["budget"]["count"] = json!(6);
+    too_many["max_runs"] = json!(6);
+    too_many["plan_id"] = json!("plan-x");
+    too_many["stage"] = json!("1-7");
+    too_many["sanity_cost"] = json!(6);
+    too_many["sanity_floor"] = json!(20);
+    let err = raw(
+        &core,
+        "policy.grant",
+        too_many,
+        human_ai_proof(epoch, "grant-too-many"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("invalid_budget"), "{err}");
+
+    // AI cannot self-grant multi-run either.
+    let mut multi = grant_request("ai", 2);
+    multi["plan_id"] = json!("plan-x");
+    multi["max_runs"] = json!(2);
+    multi["stage"] = json!("1-7");
+    multi["sanity_cost"] = json!(6);
+    multi["sanity_floor"] = json!(20);
+    let self_grant = raw(
+        &core,
+        "policy.grant",
+        multi.clone(),
+        json!({"lease_id": ai["lease_id"], "epoch": epoch, "command_id": "ai-self-multi"}),
+    )
+    .unwrap_err();
+    assert_eq!(self_grant["data"]["reason_code"], "write_denied");
+
+    let signed = raw(
+        &core,
+        "policy.grant",
+        multi,
+        human_ai_proof(epoch, "grant-multi-ok"),
+    )
+    .unwrap();
+    let mgid = signed["id"].as_str().unwrap().to_string();
+    let r1 = core
+        .policy()
+        .authorize(&ai_request_for_run(epoch, "run-m1", 1));
+    assert!(r1.allowed, "{}", r1.reason_code);
+    assert_eq!(r1.grant_id.as_deref(), Some(mgid.as_str()));
+    // Same run with another task_id stays covered without charging again.
+    let r1b = core
+        .policy()
+        .authorize(&ai_request_for_run(epoch, "run-m1", 2));
+    assert!(r1b.allowed, "{}", r1b.reason_code);
+    let r2 = core
+        .policy()
+        .authorize(&ai_request_for_run(epoch, "run-m2", 3));
+    assert!(r2.allowed, "{}", r2.reason_code);
+    let r3 = core
+        .policy()
+        .authorize(&ai_request_for_run(epoch, "run-m3", 4));
+    assert!(!r3.allowed, "third run exceeds count=2");
+    let st = core.policy().status(10);
+    let row = st.grants.iter().find(|g| g.id == mgid).unwrap();
+    assert_eq!(row.used_count, 2);
+    assert_eq!(st.remaining[&mgid].count, Some(0));
+    // Revoking the multi-run grant ends remaining authorization immediately.
+    raw(
+        &core,
+        "policy.revoke",
+        json!({"grant_id": mgid}),
+        human_ai_proof(epoch, "revoke-multi"),
+    )
+    .unwrap();
+    assert!(
+        !core
+            .policy()
+            .authorize(&ai_request_for_run(epoch, "run-m4", 5))
+            .allowed
+    );
 }

@@ -265,22 +265,47 @@ pub fn plan(goal: &GoalSpec, state: &AccountState) -> Plan {
                 }
             }
             Objective::SpendSanity { max_runs } => {
-                // One battle per approved plan: another one needs a fresh sanity reading, a new
-                // plan hash and a new human decision. It never continues on its own.
+                // Multi-run M5: each run is a separate FightStart followed by its own
+                // SanityInspect checkpoint; the next FightStart depends on that fresh reading
+                // and is gated by `sanity.current >= floor + 6`. max_runs is hard-capped at 5.
                 let cost = spec("FightStart").map_or(6, |s| s.spends[0].amount) as i64;
+                let desired = max_runs.min(crate::goal::MAX_SANITY_RUNS);
                 let fit = match state.int("sanity.current") {
                     Some(cur) => {
-                        let fit = ((cur - floor) / cost).clamp(0, i64::from(max_runs.min(1)));
-                        if fit < i64::from(max_runs) {
+                        let fit = ((cur - floor) / cost).clamp(0, i64::from(desired));
+                        if fit < i64::from(desired) {
                             b.notes.push(format!(
-                                "sanity: {cur} known, floor {floor}, cost {cost}/run ⇒ only {fit} of {max_runs} runs planned (at most one battle per plan; re-inspect, re-plan and re-approve for the next)"
+                                "sanity: {cur} known, floor {floor}, cost {cost}/run ⇒ only {fit} of {desired} runs planned; every run re-reads sanity and re-checks floor + cost"
                             ));
                         }
                         Some(fit)
                     }
                     None => None,
                 };
-                if fit.unwrap_or(i64::from(max_runs.min(1))) > 0 {
+                if let Some(fit) = fit {
+                    let mut prev = lobby.clone();
+                    for i in 0..fit {
+                        let id = b.push(
+                            "FightStart",
+                            vec![prev],
+                            vec![Condition::AtLeast {
+                                fact: "sanity.current".into(),
+                                value: floor + cost,
+                            }],
+                            format!(
+                                "run {}/{} on fixed 1-7 (cost {cost}, never below floor {floor}); fresh sanity check required",
+                                i + 1,
+                                fit
+                            ),
+                        );
+                        prev = b.push(
+                            "SanityInspect",
+                            vec![id],
+                            vec![],
+                            "re-read sanity on the detail page before deciding whether another run is legal".into(),
+                        );
+                    }
+                } else {
                     let id = b.push(
                         "FightStart",
                         vec![lobby.clone()],
@@ -288,21 +313,12 @@ pub fn plan(goal: &GoalSpec, state: &AccountState) -> Plan {
                             fact: "sanity.current".into(),
                             value: floor + cost,
                         }],
-                        format!("one 1-7 battle (cost {cost}), never below floor {floor}"),
+                        format!("fixed 1-7 battle (cost {cost}), never below floor {floor}"),
                     );
-                    if fit.is_none() {
-                        b.block(
-                            &id,
-                            "sanity.current unknown or stale: open the 1-7 detail page or lobby, run SanityInspect, then plan again; the floor cannot be guaranteed without a fresh reading (ADR-007 P0-1)".into(),
-                        );
-                    } else {
-                        b.push(
-                            "SanityInspect",
-                            vec![id],
-                            vec![],
-                            "read sanity again on the detail page the battle returns to, so the spend can be verified".into(),
-                        );
-                    }
+                    b.block(
+                        &id,
+                        "sanity.current unknown or stale: open the 1-7 detail page or lobby, run SanityInspect, then plan again; the floor cannot be guaranteed without a fresh reading (ADR-007 P0-1)".into(),
+                    );
                 }
             }
         }

@@ -62,6 +62,10 @@ struct Args {
     /// Off by default; no RPC can enable it at runtime.
     #[arg(long)]
     allow_ai_consuming: bool,
+    /// EXPERIMENTAL (ADR-008 M5): allow controlled AI multi-run fight:start grants (2..=5 runs,
+    /// fixed 1-7, cost 6, bound plan/floor/lease). Requires --allow-ai-consuming. Off by default.
+    #[arg(long)]
+    allow_ai_multi_run: bool,
 }
 
 /// `<state_dir>/session.json`: the restart boundary, written at start and on clean exit.
@@ -141,6 +145,15 @@ fn apply_ai_policy(core: &CoreService, args: &Args, ai_key: Option<&str>) {
             EXIT_INTERNAL,
             "Internal",
             &format!("cannot apply AI consuming policy: {e}"),
+            None,
+        );
+    }
+    if let Err(e) = core.set_ai_multi_run_policy(args.allow_ai_multi_run && args.allow_ai_consuming)
+    {
+        fail(
+            EXIT_INTERNAL,
+            "Internal",
+            &format!("cannot apply AI multi-run policy: {e}"),
             None,
         );
     }

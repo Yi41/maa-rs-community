@@ -46,6 +46,8 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
     let mut warnings = Vec::new();
     let mut by_cap: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut battles = 0usize;
+    let mut last_battle: Option<String> = None;
+    let mut fresh_checkpoint: Option<String> = None;
 
     for s in &plan.steps {
         let Some(c) = spec(&s.task_type) else {
@@ -78,6 +80,43 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
         }
         if s.spends.contains_key("sanity") {
             battles += 1;
+            if battles > crate::goal::MAX_SANITY_RUNS as usize {
+                violations.push(Issue {
+                    step: Some(s.id.clone()),
+                    code: "multi_run_limit",
+                    message: format!("plan has more than {} fights", crate::goal::MAX_SANITY_RUNS),
+                });
+            }
+            if let Some(prev) = &last_battle {
+                let chained = fresh_checkpoint
+                    .as_ref()
+                    .is_some_and(|cp| s.depends_on.contains(cp));
+                if !chained {
+                    violations.push(Issue {
+                        step: Some(s.id.clone()),
+                        code: "auto_continue_forbidden",
+                        message: format!(
+                            "battle {} follows {prev} without a fresh SanityInspect checkpoint dependency; at most one battle may run without a re-read",
+                            s.id
+                        ),
+                    });
+                }
+            }
+            let floor = i64::from(goal.constraints.sanity_floor);
+            let cost = spec(&s.task_type)
+                .and_then(|c| c.spends.iter().find(|x| x.resource == "sanity"))
+                .map_or(6, |x| i64::from(x.amount));
+            let sanity_gate = s.when.iter().any(|w| {
+                matches!(w, crate::plan::Condition::AtLeast { fact, value } if fact == "sanity.current" && *value >= floor + cost)
+            });
+            if !sanity_gate {
+                violations.push(Issue {
+                    step: Some(s.id.clone()),
+                    code: "unknown_state",
+                    message: "every FightStart needs a runtime sanity.current >= floor + 6 gate"
+                        .into(),
+                });
+            }
             // Checked here as well as at run time: an unblocked battle without a usable reading
             // is an invalid plan, not something to discover halfway through.
             if state.int("sanity.current").is_none() {
@@ -88,6 +127,11 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                         .into(),
                 });
             }
+            last_battle = Some(s.id.clone());
+            fresh_checkpoint = None;
+        }
+        if s.task_type == "SanityInspect" && last_battle.is_some() {
+            fresh_checkpoint = Some(s.id.clone());
         }
         if c.consuming {
             warnings.push(Issue {
@@ -127,16 +171,6 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                 .or_default()
                 .push(s.id.clone());
         }
-    }
-
-    if battles > 1 {
-        violations.push(Issue {
-            step: None,
-            code: "auto_continue_forbidden",
-            message: format!(
-                "{battles} battles in one plan; at most one may be approved at a time"
-            ),
-        });
     }
 
     let floor = i64::from(goal.constraints.sanity_floor);
@@ -182,9 +216,15 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
     }
 
     let ttl = u64::from(max_seconds.max(60));
+    let battle_steps = plan
+        .steps
+        .iter()
+        .filter(|s| s.spends.contains_key("sanity") && s.blocked.is_none())
+        .count();
     let approvals = by_cap
         .into_iter()
         .map(|(capability, steps)| {
+            let multi_fight = capability == "fight:start" && battle_steps > 1;
             let grant_request = GrantRequest {
                 capability: capability.clone(),
                 effect: GrantEffect::AutoAllow,
@@ -202,6 +242,11 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                 ),
                 ttl_seconds: Some(ttl),
                 run_id: None,
+                plan_id: multi_fight.then(|| plan.plan_hash.clone()),
+                max_runs: multi_fight.then_some(battle_steps as u32),
+                sanity_cost: multi_fight.then_some(6),
+                sanity_floor: multi_fight.then_some(goal.constraints.sanity_floor),
+                stage: multi_fight.then(|| "1-7".into()),
             };
             let cli = format!(
                 "maa policy grant '{}'",

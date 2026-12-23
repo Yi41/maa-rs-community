@@ -40,3 +40,5 @@
 | 验证状态 unknown | `dispatched_actions_are_never_reported_verified_by_the_engine` | 引擎从不声称"已验证" |
 
 这些都是 fixture 资源加 Mock 帧的**引擎语义**测试，不代表真实游戏界面。
+
+> **M5 多局 Fight（feature/daily-mvp，离线）**：`FightStart` 多局需 daemon 与 Agent 同时显式 `--allow-ai-consuming` + `--allow-ai-multi-run`，并由人类 CLI 签发绑定当前 AI lease/epoch、`plan_id`、`stage=1-7`、`sanity_cost=6`、`sanity_floor` 的短 TTL `fight:start` `count=N`（2..=5）grant；每局独立 run_id + 战后 `SanityInspect` checkpoint，`(grant_id, run_id)` 去重只扣 1。离线测试通过，多局真机与多局失败/Unknown 真机未验证。

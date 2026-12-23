@@ -96,3 +96,11 @@ cargo run -p maa-agent -- diagnose --trace testdata/fault_runs/startup_fail_trac
 ```
 
 只读，并带 `failure_class` 失败分类与最近成功运行的 `comparison` 对比。已通过离线/脱敏测试与 Win11 只读真机诊断：失败 run `run-1797920831951-01` 归为 `unknown_surface`、与 `run-1797920995636-07` 对比 `common_steps=0`；完成 run `run-1797920875660-03` 结论 `completed`、对比 `common_steps=2`。`schema`（`maa-rs/trace-diagnosis/1`）与中文斜杠提示不会被脱敏误伤；默认不写 `testdata`，`--sample-out` 的 `expected.schema` 保持完整。字段说明、脱敏范围和回归样例候选见 [`trace-diagnosis.md`](trace-diagnosis.md)。
+
+## M5 多局 Fight 授权边界（feature/daily-mvp，仅离线验证）
+
+- **默认关闭**：`--allow-ai-consuming=false` 与新增独立 `--allow-ai-multi-run=false` 保持默认；`maa-agent run` 也需同时显式传入两开关，否则多局计划在消耗步骤前零 task 写入暂停（`ai_consuming_disabled` / `ai_multi_run_disabled`）。
+- **Planner/Validator**：`SpendSanity.max_runs` 1..=5；每局固定 1-7、理智成本 6、`sanity.current >= floor + 6` gate，`FightStart` 后必须紧跟独立 `SanityInspect` checkpoint，下一局依赖该 checkpoint；禁止碎石/吃药/换队/连续代理。每局失败、超时、Unknown、kill switch、理智不匹配/未核验、revoke、epoch 变化均立即停止，不续战。
+- **多局 grant 元数据**：仅 `fight:start` 支持 `count=N`（2..=5），必须绑定当前 AI lease/epoch、`plan_id == plan_hash`、`max_runs == count`、`stage="1-7"`、`sanity_cost=6`、`sanity_floor` 与短 TTL；其他消耗能力仍只允许 count=1。AI 不能自批，人类 active lease 优先。
+- **run 级预算去重**：`RunBindingKey=(grant_id, run_id)`；同一 run 内换 `task_id` 或多个设备点击只扣 1；不同 run 各扣 1；Accepted/Unknown 均扣，明确零写入失败可 rollback；已 Accepted 的消耗即使游戏内放弃返还理智也不退款；旧 epoch/revoke/kill switch 立即失效。
+- **离线验证**：`maa-core policy.rs`、`maa-ipc ai_consuming_grant.rs`、`maa-agent sanity.rs` 多局正/负向测试通过。**未验证**：多局 grant 与多局失败/Unknown 的真机场景；不得把单局 1-7 真机验证夸大为多局或全部任务通用。`Award`/`MailClaim`/`MallBuyCredit`/`RecruitStart` 经 AI 真机执行仍未验证。

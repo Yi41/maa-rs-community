@@ -1,8 +1,8 @@
 # ADR-008：AI 执行消耗类动作的授权流程（实验实现，默认关闭）
 
-- 状态：**实验实现，默认关闭；默认策略仍是方案 C（人类主导执行，Agent 只规划、核验、诊断）**。方案 A 的最小路径已按显式开关实现，未改变默认行为，也未修改 `GrantLeaseBinding` 语义（消耗类 grant 仍绑定精确的 lease holder + epoch）。
+- 状态：**实验路径，run_id 级预算已实现并真机单次验证（默认关闭）；默认策略仍是方案 C（人类主导执行，Agent 只规划、核验、诊断）**。方案 A 的最小路径已按显式开关实现，未改变默认行为，也未修改 `GrantLeaseBinding` 语义（消耗类 grant 仍绑定精确的 lease holder + epoch）。2026-12-23 真机：代理指挥快照经唯一一次“开始并放弃”刷新并核对理智全额返还后，AI 在 `ai` lease/epoch 11 下用 `fight:start` grant（`count=1`、run_id 级预算、`used_count=1`、用后立即 revoke）成功完成固定 1-7 单局（`run-1798023537233-12`，理智 `201→195`）；详见 §8。
 - 开关：daemon 启动参数 `--allow-ai-consuming`（默认 `false`，运行时无 RPC 可开启）；`maa-agent run --allow-ai-consuming`（默认 `false`）。两者都开启、且人类 CLI 为当前 active `ai` lease/epoch 签发匹配 grant 时，Agent 才能执行消耗步骤。MCP `maa_agent_*` 仍只读，不暴露 run/消耗执行。
-- 当前验证边界：**离线 IPC/Agent 测试通过**（`crates/maa-ipc/tests/ai_consuming_grant.rs`、`crates/maa-agent/tests/agent.rs` 新增用例，`cargo clippy -D warnings` 通过）。**`maa-agent run` 尚未在真机执行**，Agent 尚未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`；实验路径未真机验证前只按离线证据标注。此前人类 CLI / GUI 直接执行任务时，单次人类租约 grant 驱动 `FightStart` 已真机验证（`run-1797933103665-03`，`182→177`，`used_count=4/16`，用后立即 revoke）。默认关闭时行为与旧版一致：`ai` 租约下的消耗步骤被 Policy 拒绝/暂停，人类租约下签发的 grant 不能复用；AI 不能自批 grant。MCP 网关仍将 `FightStart` / `RecruitStart` / `MallBuyCredit` 及旧聚合名列入消耗型任务前置拒绝（仅 `--allow-write` 时 `consuming_action_disabled` 且不入队），daemon 的 Ask/预算/grant 绑定不变。`Award` 是低风险奖励领取（非消耗型），`source=task_engine` 的 `input:tap/swipe` 保持 AutoAllow；`AwardInspect` 结果不会触发或解锁 `Award`。
+- 当前验证边界：**离线 IPC/Agent 测试通过，且 2026-12-23 已做一次 ADR-008 实验路径真机单次验证**（`crates/maa-ipc/tests/ai_consuming_grant.rs`、`crates/maa-agent/tests/agent.rs`、`crates/maa-ipc/tests/fight_slice.rs` 新增/更新用例，`cargo clippy -D warnings` 通过）。真机仅成功执行固定 1-7 单局 `FightStart`（`run-1798023537233-12`，`completed / fight_completed`，理智 `201→195`）；Agent 尚未真机执行 `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`，也未做第二局真机（第二局拒绝由离线测试覆盖）。此前人类 CLI / GUI 直接执行任务时，单次人类租约 grant 驱动 `FightStart` 已真机验证（`run-1797933103665-03`，`182→177`，`used_count=4/16`，用后立即 revoke）。默认关闭时行为与旧版一致：`ai` 租约下的消耗步骤被 Policy 拒绝/暂停，人类租约下签发的 grant 不能复用；AI 不能自批 grant。MCP 网关仍将 `FightStart` / `RecruitStart` / `MallBuyCredit` 及旧聚合名列入消耗型任务前置拒绝（仅 `--allow-write` 时 `consuming_action_disabled` 且不入队），daemon 的 Ask/预算/grant 绑定不变。`Award` 是低风险奖励领取（非消耗型），`source=task_engine` 的 `input:tap/swipe` 保持 AutoAllow；`AwardInspect` 结果不会触发或解锁 `Award`。
 
 ## 1. 背景
 
@@ -89,7 +89,7 @@
 
 ## 5. 测试计划（实施后对应）
 
-已实现并通过的离线用例见 §7；下表为原始计划，真机项仍待执行时明确标注。
+已实现并通过的离线用例见 §7.3 与 §8.3；下表为原始计划，真机项完成情况见 §8.2。
 
 | 类别 | 用例 |
 | --- | --- |
@@ -100,7 +100,7 @@
 | 停止 | 签发后触发 kill switch、`task.stop` 或撤销，零点击 |
 | 并发 | 签发与人类接管同时发生时，人类优先 |
 | 红线 | 授权存在时，吃药、碎石弹窗仍零点击失败 |
-| 真机 | 固定 1-7 单局，前后理智核对，结束后有效授权为 0 |
+| 真机 | 固定 1-7 单局，前后理智核对，结束后有效授权为 0（2026-12-23 单次 PASS，见 §8.2） |
 
 ## 6. 采纳条件
 
@@ -138,7 +138,58 @@
 
 ### 7.4 尚未验证 / 风险
 
-- **未做真机实验路径验证**（本轮 B 只完成离线；若后续真机使用必须限定单次固定 1-7、理智 ≤30、cost 恰好 6、前后核对资源、用后立即 revoke）。
+- **已做一次真机实验路径验证（2026-12-23，见 §8）**：仅限单次固定 1-7、理智 ≤30、cost 恰好 6、前后核对资源、用后立即 revoke。其余消耗任务（`Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`）经 AI 执行仍未真机验证：普通邮件（低价值）未验、无稀有标签的 `RecruitStart` 成功路径未验、自然弹窗样本待补、`Mall` 详情步骤为 TODO。
 - 人类在 AI 租约存续期间签发 grant 时，授权界面/CLI 必须人工核对任务类型、消耗与保底；daemon 只能比较 `plan_hash` 字符串，不能独立验证其内容。
 - 若 Agent 在 `awaiting_ai_grant` 暂停时进程退出，AI 租约仍由 daemon 保留（无自动过期）；人类可用 `--take-control` 接管、kill switch 或重启 daemon 清除。
 - 实验路径不改变 Policy 硬红线、停止屏障、`command_id` 幂等、`GrantLeaseBinding` 或默认人类主导执行。
+
+## 8. run_id 级预算与真机单次验证（2026-12-23）
+
+### 8.1 run_id 级预算与 Agent 预检修复
+
+- 消耗型能力（`fight:start` / `mall:buy_credit` / `recruit:start` 等）的 AI lease 绑定 grant 强制 `budget.count=1`（`count != 1` 返回 `invalid_budget`），绑定当前 active AI lease/epoch 与 `run_id/task_id`。
+- run 的首个消耗设备写分配 reservation；`commit` 时 `used_count += 1` 并记录该 `(capability, run_id, task_id)` 的 run 授权。同一 run/task 内后续设备点击只重新校验条件，不重复扣 count；不同 `run_id` 的第二局因预算耗尽返回 `policy_budget_exhausted`。`revoke` 清除该 grant 的 run 授权，kill switch 清空全部 run 授权；`max_runs=1`、按局限制、硬红线、预算/floor、stop_barrier 保持不变。
+- Agent `has_usable_ai_grant` 要求 grant 的 `lease_holder=ai`、`epoch` 等于当前 `control.acquire` 得到的 AI lease epoch、`subject=ai`、未绑定非空 `run_id`、未 revoke/未过期/预算未耗尽且允许当前 `task_type`；旧 epoch/旧 lease/未绑定 grant 直接暂停 `awaiting_ai_grant`，零 `task.append` / `task.start`。
+- 非实验路径（人类或非 AI lease 绑定 grant）的 Policy 语义与写一致性逻辑未改；`--allow-ai-consuming` 默认仍为 `false`。
+
+### 8.2 真机一次验证（MuMu 127.0.0.1:16384 / 1280×720 / 国服）
+
+**快照刷新（仅人工 UI，唯一一次，不通过 daemon、不使用 grant）**
+
+- 1-7 详情页初始“代理指挥”为关闭；人工打开为开启（PRTS×1）后正常开始行动，进入战斗立即暂停（敌 2/41）并放弃行动；界面显示“放弃行动将会恢复6理智（全部返还）”，结算页显示“理智返还 6”。仅开始这一次，未吃药/碎石/换队、未等待战斗推进、未重试。
+- 返还核对：理智开战前 `201/201` → 放弃后 `201/201`；源石 `1192→1192`、合成玉 `33590→33590`、LMD `1901530→1901530`、加急许可 `2→2`、招募许可 `53→53`、信用点 `91/300→91/300`。
+- 重新从终端“前往上一次作战”进入 1-7 详情页，确认“代理指挥”已为开启状态（PRTS×1、白底勾选），快照刷新成功。
+
+**AI 单局验证（唯一一次，显式 `--allow-ai-consuming`）**
+
+- 隔离 daemon 以 `--allow-ai-consuming` 启动（默认 `false` 未改）；人类 `SanityInspect`（`run-1798023504589-10`）后释放租约，AI `control.acquire(owner=ai)` 得到 `epoch=11`。
+- 计划：`plan_hash=e8849a34691eb5e50692c2b1cf7bf94df597066685c85e17f0b0ffab428850f1`（`StartUp → FightStart → SanityInspect`，`verdict.ok=true`，`warnings=consuming_grant_lease_binding`）。
+- 人类 CLI 用人类写密钥签发 `grant-1798023525523471900-62`：`capability=fight:start`、`subject=ai`、`lease_holder=ai`、`epoch=11`、`scope=time_window`、`budget.count=1`、TTL 600s（`10:58:45Z` 创建，`11:08:45Z` 到期）。
+- `maa-agent run --approve <plan_hash> --allow-ai-consuming` 执行：`s01 StartUp` `run-1798023533715-11` completed；`s02 FightStart` `run-1798023537233-12` completed / `fight_completed`，14 条 trace，6 次 accepted 点击（导航 2、开始 2、结算返回 2），无重试、无自动吃药/碎石/换队/连续代理；`s03 SanityInspect` `run-1798023634618-13` 读取 `195/201`。`run-1798023537233-12` 于 `10:58:57.233Z` 开始、`11:00:34.401Z` 完成。
+- grant 使用：`used_count=1 / count=1`、`remaining=0`、`daily_used["2026-12-23"]=1`、`last_used_at=10:58:58.131Z`（首个设备写即扣 1，后续同一 run 点击不再扣）；`11:00:42.961Z` 立即 revoke，`revoked=true`、有效 grant 数 `active_grants=0`、`policy_version=8`。未执行第二局真机；第二局拒绝由离线测试覆盖。
+- 资源核对（AI 单局前 → 后）：
+
+| 资源 | 前 | 后 | 结论 |
+| --- | --- | --- | --- |
+| 理智 | 201/201 | 195/201 | -6（本局战斗消耗 6，未发生自然回复抵消） |
+| 源石 | 1192 | 1192 | 不变 |
+| 合成玉 | 33590 | 33590 | 不变 |
+| LMD | 1901530 | 1901602 | +72（1-7 战斗掉落） |
+| 加急许可 | 2 | 2 | 不变 |
+| 招募许可 | 53 | 53 | 不变 |
+| 信用点 | 91/300 | 91/300 | 不变 |
+
+- 唯一一次手动快照刷新未发生异常；该次刷新不消耗理智也未改变源石/合成玉/LMD/加急/许可/信用点；之后 AI 单局无失败、无未知弹窗、无重试。
+
+### 8.3 离线测试（本轮新增/更新）
+
+- `crates/maa-ipc/tests/ai_consuming_grant.rs`：`experimental_human_grant_binds_ai_lease_epoch_and_single_use` 验证 AI lease 绑定、`count=1` 的 run 级预算、同 run 多次点击只扣 1、第二 run `policy_budget_exhausted`、`count>1` 拒绝、缺少 `run_id/task_id` fail-closed；`revoking_mid_run_grant_invalidates_following_clicks` 验证 run 中 revoke 后后续点击失效；`human_priority_takeover_rotates_epoch_and_invalidates_ai_grant`、`kill_switch_invalidates_ai_grant_and_refuses_ai_lease`、`default_off_rejects_human_grant_under_active_ai_lease` 保留。
+- `crates/maa-agent/tests/agent.rs`：`experimental_stale_epoch_or_unbound_grant_zero_task_writes` 验证旧 epoch/旧 lease/未绑定/已 revoke grant 在 Agent 预检直接暂停且零 `task.append` / `task.start`；`experimental_consuming_without_grant_pauses_zero_writes_and_keeps_ai_lease`、`experimental_consuming_with_matching_grant_runs_one_battle_and_releases`、`experimental_consuming_requires_both_daemon_and_agent_flags`、`experimental_expired_or_wrong_task_grant_pauses_zero_writes` 保留。
+- `crates/maa-ipc/tests/fight_slice.rs`：`experimental_ai_run_budget_counts_once_per_run_not_per_click` 验证单局多点击只扣 1 次 run 预算、第二局零额外点击被拒；既有固定 1-7、cost 恰好 6、floor、`max_runs=1`、硬红线/停药碎石等测试保留。
+
+### 8.4 尚未验证 / 待办
+
+- 经 AI 执行的其余消耗任务：`Award`、`MailClaim`、`MallBuyCredit`、`RecruitStart` 未真机验证；只验证了 `FightStart` 固定 1-7 单局。
+- 普通（低价值）邮件领取未验；无稀有标签的 `RecruitStart` 成功路径未验；自然弹窗样本待补；`Mall` 详情步骤为 TODO。
+- 未执行第二局或多局真机；未做失败/Unknown 结果的真机消耗案例；这些场景仅由离线测试覆盖。
+- 实验路径默认关闭；任何后续真机验证仍须单次、短 TTL、用后立即 revoke，并保持人类 active lease 优先与 AI 不能自批。

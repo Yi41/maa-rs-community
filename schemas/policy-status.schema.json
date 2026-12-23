@@ -35,6 +35,14 @@
           ],
           "default": "auto_allow"
         },
+        "epoch": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "expires_at": {
           "type": [
             "string",
@@ -45,6 +53,13 @@
           "type": "string"
         },
         "last_used_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lease_holder": {
+          "description": "Lease holder/epoch binding for consuming grants (in-memory only; never persisted).",
           "type": [
             "string",
             "null"

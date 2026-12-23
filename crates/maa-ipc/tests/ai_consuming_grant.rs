@@ -85,10 +85,16 @@ fn human_ai_proof(epoch: u64, command: &str) -> Value {
 }
 
 fn ai_request(epoch: u64) -> PolicyRequest {
+    ai_request_for_run(epoch, "run-1", 1)
+}
+
+fn ai_request_for_run(epoch: u64, run_id: &str, task_id: i32) -> PolicyRequest {
     PolicyRequest {
         capability: "fight:start".into(),
         actor: "ai".into(),
         source: "task_engine".into(),
+        run_id: Some(run_id.into()),
+        task_id: Some(task_id),
         task_type: Some("FightStart".into()),
         resource_kind: Some("lmd".into()),
         lease_holder: Some("ai".into()),
@@ -175,16 +181,54 @@ fn experimental_human_grant_binds_ai_lease_epoch_and_single_use() {
     let gid = g["id"].as_str().unwrap().to_string();
     assert_eq!(g["authorized_by"], "cli");
     assert_eq!(g["subject"], "ai");
+    assert_eq!(g["lease_holder"], "ai");
+    assert_eq!(g["epoch"], epoch);
     let st = core.policy().status(10);
     assert_eq!(st.grants.len(), 1);
     assert_eq!(core.control_status().unwrap()["epoch"], epoch);
 
-    // Bound to actor ai + lease holder ai + current epoch: allowed once, then budget exhausted.
-    let d1 = core.policy().authorize(&ai_request(epoch));
+    // Bound to actor ai + lease holder ai + current epoch and charged once per task run:
+    // several device writes inside the same run are covered, but the count is charged once.
+    let d1 = core
+        .policy()
+        .authorize(&ai_request_for_run(epoch, "run-1", 1));
     assert!(d1.allowed, "{}", d1.reason_code);
     assert_eq!(d1.grant_id.as_deref(), Some(gid.as_str()));
-    let d2 = core.policy().authorize(&ai_request(epoch));
-    assert!(!d2.allowed, "second use must be refused");
+    assert_eq!(d1.used_count, Some(1));
+    for click in 0..3 {
+        let same = core
+            .policy()
+            .authorize(&ai_request_for_run(epoch, "run-1", 1));
+        assert!(
+            same.allowed,
+            "same-run click {click} must stay covered: {}",
+            same.reason_code
+        );
+        assert_eq!(same.grant_id.as_deref(), Some(gid.as_str()));
+        assert_eq!(
+            same.used_count,
+            Some(1),
+            "run clicks must not charge count again"
+        );
+    }
+    let st_after = core.policy().status(10);
+    let row = st_after.grants.iter().find(|g| g.id == gid).unwrap();
+    assert_eq!(row.used_count, 1, "one run = one committed count");
+    assert_eq!(st_after.remaining[&gid].count, Some(0));
+    // A second run is a second run authorization and must be refused with count=1.
+    let d2 = core
+        .policy()
+        .authorize(&ai_request_for_run(epoch, "run-2", 2));
+    assert!(!d2.allowed, "second run must be refused");
+    assert_eq!(d2.reason_code, "policy_budget_exhausted");
+
+    // Missing run/task binding fails closed for AI-bound consuming grants.
+    let mut unbound = ai_request(epoch);
+    unbound.run_id = None;
+    unbound.task_id = None;
+    let d_unbound = core.policy().authorize(&unbound);
+    assert!(!d_unbound.allowed);
+    assert_eq!(d_unbound.reason_code, "policy_condition_failed");
 
     // A fresh grant can be revoked by the human CLI under the same AI lease.
     let g2 = raw(
@@ -203,7 +247,12 @@ fn experimental_human_grant_binds_ai_lease_epoch_and_single_use() {
     )
     .unwrap();
     assert_eq!(revoked["revoked"], true);
-    assert!(!core.policy().authorize(&ai_request(epoch)).allowed);
+    assert!(
+        !core
+            .policy()
+            .authorize(&ai_request_for_run(epoch, "run-revoked", 9))
+            .allowed
+    );
     let g2_row = core
         .policy()
         .status(10)
@@ -212,6 +261,44 @@ fn experimental_human_grant_binds_ai_lease_epoch_and_single_use() {
         .find(|g| g.id == gid2)
         .unwrap();
     assert!(g2_row.revoked, "revoked grant must not remain active");
+}
+
+#[test]
+fn revoking_mid_run_grant_invalidates_following_clicks() {
+    let (core, _res, _state) = fixture_core();
+    core.set_ai_consuming_policy(true).unwrap();
+    let ai = core
+        .acquire(&json!({"owner":"ai","write_key":AI_KEY}), "ai-lease".into())
+        .unwrap();
+    let epoch = ai["epoch"].as_u64().unwrap();
+    let g = raw(
+        &core,
+        "policy.grant",
+        grant_request("ai", 1),
+        human_ai_proof(epoch, "mid-run-grant"),
+    )
+    .unwrap();
+    let gid = g["id"].as_str().unwrap().to_string();
+    assert!(
+        core.policy()
+            .authorize(&ai_request_for_run(epoch, "run-mid", 3))
+            .allowed
+    );
+    raw(
+        &core,
+        "policy.revoke",
+        json!({"grant_id": gid}),
+        human_ai_proof(epoch, "mid-run-revoke"),
+    )
+    .unwrap();
+    let after = core
+        .policy()
+        .authorize(&ai_request_for_run(epoch, "run-mid", 3));
+    assert!(
+        !after.allowed,
+        "revoked grant must stop remaining clicks in the same run"
+    );
+    assert_eq!(after.reason_code, "policy_approval_required");
 }
 
 #[test]
@@ -225,10 +312,20 @@ fn human_priority_takeover_rotates_epoch_and_invalidates_ai_grant() {
     raw(
         &core,
         "policy.grant",
-        grant_request("ai", 2),
+        grant_request("ai", 1),
         human_ai_proof(epoch, "grant-before-takeover"),
     )
     .unwrap();
+
+    // Experimental AI-bound consuming grants are fixed to one run; count > 1 is rejected.
+    let over = raw(
+        &core,
+        "policy.grant",
+        grant_request("ai", 2),
+        human_ai_proof(epoch, "grant-over-budget"),
+    )
+    .unwrap_err();
+    assert!(over.to_string().contains("single-run"), "{over}");
 
     // Human takes over with expected_epoch: human wins, epoch rotates and clears AI lease.
     let human = core

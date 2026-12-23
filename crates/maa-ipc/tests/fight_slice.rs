@@ -1707,3 +1707,140 @@ fn fight_hardening_params_max_runs_huge_budget_and_lease_rotation() {
         .clone();
     assert!(g2.revoked, "kill switch must revoke consuming grant");
 }
+
+#[test]
+fn experimental_ai_run_budget_counts_once_per_run_not_per_click() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![
+        detail_frame(&vendor, "ai-m0"),
+        start2_frame(&vendor, "ai-m1"),
+        start2_frame(&vendor, "ai-m1b"),
+        prts1_frame(&vendor, "ai-m2"),
+        end_action_frame(&vendor, "ai-m3"),
+        end_action_frame(&vendor, "ai-m3b"),
+        detail_frame(&vendor, "ai-m4"),
+        detail_frame(&vendor, "ai-m5"),
+        detail_frame(&vendor, "ai-m6"),
+        detail_frame(&vendor, "ai-extra-1"),
+        detail_frame(&vendor, "ai-extra-2"),
+    ]));
+    let Some((core, _state)) = build_core(ctrl.clone()) else {
+        return;
+    };
+    core.enable_control(TEST_KEY, Some(AI_KEY)).unwrap();
+    core.set_ai_consuming_policy(true).unwrap();
+    let ai = core
+        .acquire(&json!({"owner":"ai","write_key":AI_KEY}), "ai-lease".into())
+        .unwrap();
+    let epoch = ai["epoch"].as_u64().unwrap();
+    let lease_id = ai["lease_id"].as_str().unwrap().to_string();
+    let mut sess = ConnSession::default();
+    core.connect(&json!({})).unwrap();
+
+    let g = dispatch(
+        &core,
+        &mut ConnSession::default(),
+        "policy.grant",
+        json!({
+            "capability": "fight:start",
+            "subject": "ai",
+            "scope": "time_window",
+            "ttl_seconds": 300,
+            "budget": {"count": 1},
+            "conditions": {"allowed_task_types": ["FightStart"]},
+            "reason": "ai run-budget integration test",
+            "_control": {
+                "epoch": epoch,
+                "human_write_key": TEST_KEY,
+                "command_id": "ai-run-grant"
+            }
+        }),
+    )
+    .0
+    .unwrap();
+    let gid = g["id"].as_str().unwrap().to_string();
+    assert_eq!(g["lease_holder"], "ai");
+    assert_eq!(g["epoch"], epoch);
+
+    let proof = |suffix: &str| {
+        json!({
+            "lease_id": lease_id,
+            "epoch": epoch,
+            "command_id": format!("ai-run-{suffix}")
+        })
+    };
+    let appended = dispatch(
+        &core,
+        &mut sess,
+        "task.append",
+        json!({"type": "FightStart", "params": {"max_runs": 1}, "_control": proof("append-1")}),
+    )
+    .0
+    .unwrap();
+    assert_eq!(appended["task_type"], "FightStart");
+    let started = dispatch(
+        &core,
+        &mut sess,
+        "task.start",
+        json!({"_control": proof("start-1")}),
+    )
+    .0
+    .unwrap();
+    let run1 = started["run_id"].as_str().unwrap().to_string();
+    assert!(core.wait_for_run_finish(&run1, Duration::from_secs(20)));
+    let q1 = read(&core, &mut sess, "trace.query", json!({"run_id": run1})).unwrap();
+    assert_eq!(q1["run_summary"]["status"], "completed", "{q1}");
+    assert_eq!(ctrl.clicks().len(), 3, "Start1 + Start2 + ClickCorner");
+    let st1 = core.policy().status(100);
+    let row = st1.grants.iter().find(|g| g.id == gid).unwrap();
+    assert_eq!(
+        row.used_count, 1,
+        "count=1 must charge one run, not each of the 3 clicks"
+    );
+    assert_eq!(st1.remaining.get(&gid).unwrap().count, Some(0));
+    let allowed_clicks = st1
+        .recent_audit
+        .iter()
+        .filter(|a| a.grant_id.as_deref() == Some(gid.as_str()) && a.decision == "allowed")
+        .count();
+    assert!(
+        allowed_clicks >= 3,
+        "all FightStart clicks should be allowed under the same run grant: {allowed_clicks}"
+    );
+
+    // A second run is a new run and must be refused by the exhausted single-run grant with
+    // zero additional clicks.
+    let appended2 = dispatch(
+        &core,
+        &mut sess,
+        "task.append",
+        json!({"type": "FightStart", "params": {"max_runs": 1}, "_control": proof("append-2")}),
+    )
+    .0
+    .unwrap();
+    assert_eq!(appended2["task_type"], "FightStart");
+    let started2 = dispatch(
+        &core,
+        &mut sess,
+        "task.start",
+        json!({"_control": proof("start-2")}),
+    )
+    .0
+    .unwrap();
+    let run2 = started2["run_id"].as_str().unwrap().to_string();
+    assert!(core.wait_for_run_finish(&run2, Duration::from_secs(20)));
+    let q2 = read(&core, &mut sess, "trace.query", json!({"run_id": run2})).unwrap();
+    assert_eq!(q2["run_summary"]["status"], "failed", "{q2}");
+    assert_eq!(q2["failure"]["category"], "permission_or_policy", "{q2}");
+    assert_eq!(
+        ctrl.clicks().len(),
+        3,
+        "second run must dispatch zero clicks"
+    );
+    let st2 = core.policy().status(100);
+    let row2 = st2.grants.iter().find(|g| g.id == gid).unwrap();
+    assert_eq!(row2.used_count, 1);
+}

@@ -1033,6 +1033,8 @@ fn future_grant() -> Value {
             "effect": "auto_allow",
             "revoked": false,
             "expires_at": exp,
+            "lease_holder": "ai",
+            "epoch": 7,
             "conditions": {"allowed_task_types": ["FightStart"]}
         }],
         "remaining": {"g1": {"count": 1, "cost_units": null, "daily_count": null}}
@@ -1189,4 +1191,73 @@ fn experimental_expired_or_wrong_task_grant_pauses_zero_writes() {
         .as_deref()
         .unwrap_or_default()
         .starts_with("awaiting_ai_grant"));
+}
+
+#[test]
+fn experimental_stale_epoch_or_unbound_grant_zero_task_writes() {
+    let plan = single_fight_plan();
+    let verdict = ok_verdict();
+    let mut stale = future_grant();
+    stale["grants"][0]["epoch"] = json!(6); // MockDaemon acquire returns epoch 7.
+    let mut unbound = future_grant();
+    unbound["grants"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("lease_holder");
+    unbound["grants"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("epoch");
+    let wrong_holder = {
+        let mut v = future_grant();
+        v["grants"][0]["lease_holder"] = json!("cli");
+        v
+    };
+    let consumed = {
+        let mut v = future_grant();
+        v["remaining"]["g1"]["count"] = json!(0);
+        v
+    };
+    let bound_run = {
+        let mut v = future_grant();
+        v["grants"][0]["scope"] = json!("this_run");
+        v["grants"][0]["run_id"] = json!("run-old");
+        v
+    };
+    for (name, status) in [
+        ("stale_epoch", stale),
+        ("unbound", unbound),
+        ("wrong_holder", wrong_holder),
+        ("consumed", consumed),
+        ("bound_old_run", bound_run),
+    ] {
+        let d = MockDaemon::new(Script {
+            allow_ai_consuming: true,
+            policy_status: Some(status),
+            ..Script::default()
+        });
+        let mut o = opts("hash");
+        o.allow_ai_consuming = true;
+        let r = execute(&plan, &verdict, &d, &o);
+        let methods = d.methods();
+        assert!(
+            !methods
+                .iter()
+                .any(|m| m == "task.append" || m == "task.start"),
+            "{name}: stale/unbound grant must produce zero task writes: {methods:?}"
+        );
+        assert!(d.appended().is_empty(), "{name}: appended tasks");
+        assert!(
+            r.stopped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("awaiting_ai_grant"),
+            "{name}: {:?}",
+            r.stopped_reason
+        );
+        assert!(
+            methods.iter().any(|m| m == "policy.status"),
+            "{name}: must recheck policy.status"
+        );
+    }
 }

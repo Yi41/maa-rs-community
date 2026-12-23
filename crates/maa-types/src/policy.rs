@@ -86,6 +86,11 @@ pub struct AutoGrant {
     pub created_at: String,
     pub expires_at: Option<String>,
     pub run_id: Option<String>,
+    /// Lease holder/epoch binding for consuming grants (in-memory only; never persisted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
     #[serde(default)]
     pub used_count: u64,
     #[serde(default)]

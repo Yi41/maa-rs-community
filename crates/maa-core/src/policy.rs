@@ -41,6 +41,13 @@ pub struct GrantLeaseBinding {
     pub epoch: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunBindingKey {
+    capability: String,
+    run_id: String,
+    task_id: i32,
+}
+
 #[derive(Clone)]
 struct Reservation {
     grant_idx: Option<usize>,
@@ -49,6 +56,10 @@ struct Reservation {
     day: String,
     cost_units: f64,
     reserved_at: DateTime<Utc>,
+    /// For experimental AI-lease-bound consuming grants: the task run whose first
+    /// consuming write is charged by this reservation. Committed runs stay covered for
+    /// their subsequent device writes without charging grant count again.
+    run_binding: Option<RunBindingKey>,
 }
 
 #[derive(Default)]
@@ -56,6 +67,8 @@ struct PolicyInner {
     grants: Vec<AutoGrant>,
     /// In-memory only: consuming grants die with the process and never round-trip to disk.
     grant_bindings: HashMap<String, GrantLeaseBinding>,
+    /// In-memory run coverage for AI-lease-bound consuming grants.
+    run_authorizations: HashMap<String, Vec<RunBindingKey>>,
     audits: VecDeque<PolicyAudit>,
     next_audit: u64,
     builtin_usage: HashMap<String, u64>,
@@ -262,6 +275,27 @@ impl PolicyStore {
         } else {
             None
         };
+        // ADR-008 experimental path: an AI-lease-bound consuming grant is a single-run
+        // authorization. The daemon binds it to the active AI lease/epoch and charges its one
+        // count at the first consuming device write of a run; later clicks in that same run are
+        // covered without charging again. Non-AI/human grants keep their existing per-action
+        // budget semantics unchanged.
+        let ai_bound = consuming_binding
+            .as_ref()
+            .is_some_and(|b| b.lease_holder == "ai");
+        let ai_run_scoped = consuming && request.subject == "ai" && ai_bound;
+        if ai_bound && request.subject != "ai" {
+            return Err(policy_error(
+                "invalid_subject",
+                "an ai-lease-bound consuming grant requires subject=ai",
+            ));
+        }
+        if ai_run_scoped && request.budget.count.is_some_and(|c| c != 1) {
+            return Err(policy_error(
+                "invalid_budget",
+                "an AI-lease-bound consuming grant is single-run: budget.count must be 1",
+            ));
+        }
         if !matches!(
             request.subject.as_str(),
             "human" | "gui" | "cli" | "ai" | "client" | "automation" | "any"
@@ -308,7 +342,7 @@ impl PolicyStore {
         }
         let now = Utc::now();
         let mut budget = request.budget;
-        if request.scope == GrantScope::Once {
+        if request.scope == GrantScope::Once || ai_run_scoped {
             budget.count = Some(1);
         }
         if budget.count.is_none() && budget.daily_limit.is_none() && budget.cost_units.is_none() {
@@ -342,6 +376,10 @@ impl PolicyStore {
                         .map(|r| redact_reason(&r))
                 })
                 .flatten(),
+            lease_holder: consuming_binding
+                .as_ref()
+                .map(|b| redact_reason(&b.lease_holder)),
+            epoch: consuming_binding.as_ref().map(|b| b.epoch),
             used_count: 0,
             used_cost_units: 0.0,
             daily_used: BTreeMap::new(),
@@ -368,6 +406,7 @@ impl PolicyStore {
             .ok_or_else(|| policy_error("grant_not_found", "active grant not found"))?;
         inner.grants[idx].revoked = true;
         inner.grant_bindings.remove(id);
+        inner.run_authorizations.remove(id);
         inner.policy_version = inner.policy_version.saturating_add(1);
         inner.persist_revision = inner.persist_revision.saturating_add(1);
         let policy_version = inner.policy_version;
@@ -422,6 +461,7 @@ impl PolicyStore {
             }
         }
         inner.grant_bindings.clear();
+        inner.run_authorizations.clear();
         inner.policy_version = inner.policy_version.saturating_add(1);
         inner.persist_revision = inner.persist_revision.saturating_add(1);
         drop(inner);
@@ -596,55 +636,115 @@ impl PolicyStore {
                     }
                 } else {
                     let idx = *matching.last().unwrap();
-                    let totals = reservation_totals(&inner.reservations, idx, &day);
-                    let eval = check_grant_budget(&inner.grants[idx], request, now, &day, &totals);
-                    match eval {
-                        Err((code, reason)) => PolicyDecision {
-                            mode: PolicyMode::Ask,
-                            allowed: false,
-                            reason_code: code.into(),
-                            reason,
-                            policy_id: inner.grants[idx].id.clone(),
-                            grant_id: Some(inner.grants[idx].id.clone()),
-                            scope: Some(inner.grants[idx].scope),
-                            remaining: remaining_for_with_reserved(
-                                &inner.grants[idx],
-                                &inner.reservations,
-                                idx,
-                                &day,
-                            ),
-                            used_count: None,
-                            audit_id,
-                        },
-                        Ok(()) => {
-                            let tid = allocate_reservation(
-                                &mut inner,
-                                Some(idx),
-                                None,
-                                None,
-                                &day,
-                                request.cost_units.max(0.0),
-                                now,
-                            );
-                            let remaining = remaining_for_with_reserved(
-                                &inner.grants[idx],
-                                &inner.reservations,
-                                idx,
-                                &day,
-                            );
-                            ticket = Some(tid);
-                            PolicyDecision {
+                    let grant = inner.grants[idx].clone();
+                    let run_scoped = is_consuming_capability(&grant.capability)
+                        && grant.subject == "ai"
+                        && inner
+                            .grant_bindings
+                            .get(&grant.id)
+                            .is_some_and(|b| b.lease_holder == "ai");
+                    let run_key = if run_scoped {
+                        match (request.run_id.as_deref(), request.task_id) {
+                            (Some(rid), Some(tid)) if !rid.is_empty() => Some(RunBindingKey {
+                                capability: request.capability.clone(),
+                                run_id: rid.to_string(),
+                                task_id: tid,
+                            }),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let denied = |code: &str, reason: String| PolicyDecision {
+                        mode: PolicyMode::Ask,
+                        allowed: false,
+                        reason_code: code.into(),
+                        reason,
+                        policy_id: grant.id.clone(),
+                        grant_id: Some(grant.id.clone()),
+                        scope: Some(grant.scope),
+                        remaining: remaining_for_with_reserved(
+                            &grant,
+                            &inner.reservations,
+                            idx,
+                            &day,
+                        ),
+                        used_count: None,
+                        audit_id,
+                    };
+                    if run_scoped && run_key.is_none() {
+                        denied(
+                            "policy_condition_failed",
+                            "AI consuming grant requires run_id and task_id".into(),
+                        )
+                    } else if run_scoped
+                        && run_key.as_ref().is_some_and(|key| {
+                            inner
+                                .run_authorizations
+                                .get(&grant.id)
+                                .is_some_and(|runs| runs.contains(key))
+                        })
+                    {
+                        // This run was already charged at its first consuming write; subsequent
+                        // clicks inside the same run/task are covered without charging count.
+                        match check_grant_run_covered(&grant, request, now) {
+                            Err((code, reason)) => denied(code, reason),
+                            Ok(()) => PolicyDecision {
                                 mode: PolicyMode::AutoAllow,
                                 allowed: true,
                                 reason_code: "auto_allow".into(),
-                                reason: "grant scope, conditions and budget admitted the action"
+                                reason: "grant already admitted this task run; no additional budget charge"
                                     .into(),
-                                policy_id: inner.grants[idx].id.clone(),
-                                grant_id: Some(inner.grants[idx].id.clone()),
-                                scope: Some(inner.grants[idx].scope),
-                                remaining,
+                                policy_id: grant.id.clone(),
+                                grant_id: Some(grant.id.clone()),
+                                scope: Some(grant.scope),
+                                remaining: remaining_for_with_reserved(
+                                    &grant,
+                                    &inner.reservations,
+                                    idx,
+                                    &day,
+                                ),
                                 used_count: None,
                                 audit_id,
+                            },
+                        }
+                    } else {
+                        let totals = reservation_totals(&inner.reservations, idx, &day);
+                        let eval = check_grant_budget(&grant, request, now, &day, &totals);
+                        match eval {
+                            Err((code, reason)) => denied(code, reason),
+                            Ok(()) => {
+                                let tid = allocate_reservation(
+                                    &mut inner,
+                                    Some(idx),
+                                    None,
+                                    None,
+                                    &day,
+                                    request.cost_units.max(0.0),
+                                    now,
+                                    run_key,
+                                );
+                                let remaining = remaining_for_with_reserved(
+                                    &inner.grants[idx],
+                                    &inner.reservations,
+                                    idx,
+                                    &day,
+                                );
+                                ticket = Some(tid);
+                                PolicyDecision {
+                                    mode: PolicyMode::AutoAllow,
+                                    allowed: true,
+                                    reason_code: "auto_allow".into(),
+                                    reason:
+                                        "grant scope, conditions and budget admitted the action"
+                                            .into(),
+                                    policy_id: inner.grants[idx].id.clone(),
+                                    grant_id: Some(inner.grants[idx].id.clone()),
+                                    scope: Some(inner.grants[idx].scope),
+                                    remaining,
+                                    used_count: None,
+                                    audit_id,
+                                }
                             }
                         }
                     }
@@ -684,6 +784,7 @@ impl PolicyStore {
                                 &day,
                                 request.cost_units.max(0.0),
                                 now,
+                                None,
                             );
                             ticket = Some(tid);
                             PolicyDecision {
@@ -803,6 +904,13 @@ impl PolicyStore {
                     grant.last_used_at = Some(res.reserved_at.to_rfc3339());
                     (grant.used_count, grant.scope == GrantScope::Persistent)
                 };
+                if let Some(run_key) = res.run_binding.clone() {
+                    let grant_id = inner.grants[idx].id.clone();
+                    let runs = inner.run_authorizations.entry(grant_id).or_default();
+                    if !runs.contains(&run_key) {
+                        runs.push(run_key);
+                    }
+                }
                 let remaining = {
                     let grant = &inner.grants[idx];
                     remaining_for_with_reserved(grant, &inner.reservations, idx, &res.day)
@@ -1001,46 +1109,11 @@ fn reservation_totals(
     out
 }
 
-fn check_grant_budget(
+fn check_grant_conditions(
     grant: &AutoGrant,
     request: &PolicyRequest,
     now: DateTime<Utc>,
-    day: &str,
-    totals: &ReservationTotals,
 ) -> Result<(), (&'static str, String)> {
-    let daily = grant.daily_used.get(day).copied().unwrap_or(0) + totals.daily;
-    if grant
-        .budget
-        .count
-        .is_some_and(|max| grant.used_count + totals.count >= max)
-        || grant.budget.daily_limit.is_some_and(|max| daily >= max)
-        || grant
-            .budget
-            .cost_units
-            .is_some_and(|max| grant.used_cost_units + totals.cost >= max)
-    {
-        return Err((
-            "policy_budget_exhausted",
-            "grant budget exhausted; fallback ask".into(),
-        ));
-    }
-    let last = grant
-        .last_used_at
-        .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc));
-    let last = match (last, totals.last) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
-    if let (Some(last), Some(cooldown)) = (last, grant.budget.cooldown_ms) {
-        if (now - last).num_milliseconds() < cooldown as i64 {
-            return Err((
-                "policy_cooldown",
-                "grant cooldown has not elapsed; fallback ask".into(),
-            ));
-        }
-    }
     if !grant.conditions.allowed_task_types.is_empty()
         && !request
             .task_type
@@ -1089,12 +1162,71 @@ fn check_grant_budget(
             ));
         }
     }
+    if grant.budget.resource_kind.is_some() && grant.budget.resource_kind != request.resource_kind {
+        return Err((
+            "policy_budget_exhausted",
+            "grant budget exhausted; fallback ask".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Subsequent clicks inside an already-charged experimental AI run still re-check the
+/// grant's non-count conditions and hard boundaries, but do not charge count/cooldown/cost
+/// again.
+fn check_grant_run_covered(
+    grant: &AutoGrant,
+    request: &PolicyRequest,
+    now: DateTime<Utc>,
+) -> Result<(), (&'static str, String)> {
+    check_grant_conditions(grant, request, now)
+}
+
+fn check_grant_budget(
+    grant: &AutoGrant,
+    request: &PolicyRequest,
+    now: DateTime<Utc>,
+    day: &str,
+    totals: &ReservationTotals,
+) -> Result<(), (&'static str, String)> {
+    let daily = grant.daily_used.get(day).copied().unwrap_or(0) + totals.daily;
+    if grant
+        .budget
+        .count
+        .is_some_and(|max| grant.used_count + totals.count >= max)
+        || grant.budget.daily_limit.is_some_and(|max| daily >= max)
+        || grant
+            .budget
+            .cost_units
+            .is_some_and(|max| grant.used_cost_units + totals.cost >= max)
+    {
+        return Err((
+            "policy_budget_exhausted",
+            "grant budget exhausted; fallback ask".into(),
+        ));
+    }
+    let last = grant
+        .last_used_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let last = match (last, totals.last) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if let (Some(last), Some(cooldown)) = (last, grant.budget.cooldown_ms) {
+        if (now - last).num_milliseconds() < cooldown as i64 {
+            return Err((
+                "policy_cooldown",
+                "grant cooldown has not elapsed; fallback ask".into(),
+            ));
+        }
+    }
+    check_grant_conditions(grant, request, now)?;
     if grant
         .budget
         .cost_units
         .is_some_and(|max| grant.used_cost_units + totals.cost + request.cost_units.max(0.0) > max)
-        || (grant.budget.resource_kind.is_some()
-            && grant.budget.resource_kind != request.resource_kind)
     {
         return Err((
             "policy_budget_exhausted",
@@ -1104,6 +1236,7 @@ fn check_grant_budget(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn allocate_reservation(
     inner: &mut PolicyInner,
     grant_idx: Option<usize>,
@@ -1112,6 +1245,7 @@ fn allocate_reservation(
     day: &str,
     cost_units: f64,
     now: DateTime<Utc>,
+    run_binding: Option<RunBindingKey>,
 ) -> u64 {
     inner.next_reservation = inner.next_reservation.saturating_add(1);
     let ticket = inner.next_reservation;
@@ -1127,6 +1261,7 @@ fn allocate_reservation(
             day: day.to_string(),
             cost_units,
             reserved_at: now,
+            run_binding,
         },
     );
     ticket

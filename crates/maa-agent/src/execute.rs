@@ -36,16 +36,31 @@ pub struct ExecOptions {
 /// active AI lease. The daemon remains the authority for the actual lease/epoch binding,
 /// budget, expiry, conditions and hard redlines; this only prevents starting a task when
 /// there is clearly no grant to use.
-fn has_usable_ai_grant(status: &Value, capability: &str, task_type: &str) -> bool {
+fn has_usable_ai_grant(
+    status: &Value,
+    capability: &str,
+    task_type: &str,
+    lease_epoch: u64,
+) -> bool {
+    if lease_epoch == 0 {
+        return false;
+    }
     let now = chrono::Utc::now();
     status["grants"].as_array().is_some_and(|grants| {
         grants.iter().any(|g| {
             if g["capability"].as_str() != Some(capability)
                 || g["subject"].as_str() != Some("ai")
+                || g["lease_holder"].as_str() != Some("ai")
+                || g["epoch"].as_u64() != Some(lease_epoch)
+                || g["run_id"].as_str().is_some_and(|r| !r.is_empty())
                 || g["revoked"].as_bool() == Some(true)
                 || !matches!(
                     g["effect"].as_str(),
                     Some("auto_allow" | "AutoAllow") | None
+                )
+                || !matches!(
+                    g["scope"].as_str(),
+                    Some("once" | "session" | "time_window")
                 )
             {
                 return false;
@@ -57,27 +72,27 @@ fn has_usable_ai_grant(status: &Value, capability: &str, task_type: &str) -> boo
             if !allowed_types.is_empty() && !allowed_types.contains(&task_type) {
                 return false;
             }
-            if let Some(exp) = g["expires_at"].as_str() {
-                if chrono::DateTime::parse_from_rfc3339(exp)
-                    .ok()
-                    .is_some_and(|t| t.with_timezone(&chrono::Utc) <= now)
-                {
-                    return false;
+            match g["expires_at"].as_str() {
+                Some(exp) => {
+                    if chrono::DateTime::parse_from_rfc3339(exp)
+                        .ok()
+                        .is_none_or(|t| t.with_timezone(&chrono::Utc) <= now)
+                    {
+                        return false;
+                    }
                 }
-            } else if g["scope"].as_str() == Some("time_window") {
+                None if g["scope"].as_str() == Some("time_window") => return false,
+                None => {}
+            }
+            let Some(id) = g["id"].as_str() else {
                 return false;
-            }
-            if let Some(id) = g["id"].as_str() {
-                if let Some(rem) = status["remaining"].get(id).filter(|v| v.is_object()) {
-                    if rem["count"].as_u64() == Some(0) || rem["daily_count"].as_u64() == Some(0) {
-                        return false;
-                    }
-                    if rem["cost_units"].as_f64().is_some_and(|v| v <= 0.0) {
-                        return false;
-                    }
-                }
-            }
-            true
+            };
+            let Some(rem) = status["remaining"].get(id).filter(|v| v.is_object()) else {
+                return false;
+            };
+            !(rem["count"].as_u64().is_none_or(|v| v == 0)
+                || rem["daily_count"].as_u64() == Some(0)
+                || rem["cost_units"].as_f64().is_some_and(|v| v <= 0.0))
         })
     })
 }
@@ -258,6 +273,7 @@ pub fn execute(
             return report;
         }
     };
+    let lease_epoch = lease["epoch"].as_u64().unwrap_or(0);
     let session = Session {
         backend,
         proof: json!({"lease_id": lease["lease_id"], "epoch": lease["epoch"]}),
@@ -371,7 +387,12 @@ pub fn execute(
                 let policy = backend.call("policy.status", json!({"audit_limit": 1}));
                 match policy {
                     Ok(status)
-                        if has_usable_ai_grant(&status, &step.capability, &step.task_type) => {}
+                        if has_usable_ai_grant(
+                            &status,
+                            &step.capability,
+                            &step.task_type,
+                            lease_epoch,
+                        ) => {}
                     Ok(_) => {
                         let why = format!(
                             "awaiting_ai_grant: no usable `{}` grant for subject=ai bound to the current AI lease/epoch; human must sign a short-TTL single-use grant, then re-run with the same --approve hash (AI lease kept active)",

@@ -63,6 +63,8 @@ cargo run -p maa-agent -- run --goal examples/agent/daily-safe.json --approve <p
 
 **M3 Recruit 日常收口（离线 PASS）**：`RecruitStart` 仅普通标签（高资/资深/稀有标签 `manualReviewRequired` fail-closed），内置普通标签优先级前 3 仅用于展示/记录，不点击标签芯片；不点击刷新/加急。每日许可预算由 daemon Policy 的 `policy.json` `daily_ledger` 持久化（同一 run 多次点击只计 1 张、每日最多 2 个不同 run、重启/重签 grant 不重置），`recruit:start` 仍为 Ask 且是消耗型能力。9 小时固定依赖游戏默认时限控件，当前无可靠 OCR/ROI 证据故不点击时限控件，记为待自然真机验证；真机普通标签成功路径仍待自然无稀有标签槽位。
 
+**M4 MailClaim 日常收口（离线 PASS，真机待自然样本）**：OCR 可用时点击 `ReceiveMail`/`CloseTaskMail*` 前对当前帧全文 OCR：含“源石/合成玉/加急/加急许可”跳过（`mail_reward_redline`），含“删除/忽略”跳过（`mail_reward_unsafe_action`），无安全奖励标记（龙门币/信用点/信用/作战记录/招聘许可/招募许可/家具零件/赤金/技巧概要）跳过（`mail_reward_unknown`），普通邮件与普通活动奖励不再因活动属性被跳过；OCR 失败同样跳过并零写。`mail:claim` 仍 Ask、人类明确授权后才执行，不删除不忽略不消费；合成夹具在无 OCR 引擎时保留原有单次授权路径。自然普通邮件/活动邮件真机待验证。
+
 ## 理智：先读，再规划
 
 > 状态：**已实现并通过离线测试与 Win11 1-7 详情页 / 大厅真机只读验证**：1-7 详情页 `run-1797909510422-01` 读取 `117/201`、零点击；大厅 `run-1797947120868-01` 读取 `201/201`、零点击（3 条 trace 全 `action=null`，经 `TerminalDefault` + `InfrastDefault` 双锚点确认）。`maa-agent state` 均投影 `observed`；`plan --goal examples/agent/spend-sanity.json` 解除阻塞（大厅 `plan_hash=12edc922b2803ec96801aaa6463ccd387c6ab5134248e64371da94bd76ccdbe4`）。人类 CLI 单次 grant 驱动 `FightStart` 已真机验证（`run-1797933103665-03`，理智 `182→177`）；`maa-agent run` 已在 ADR-008 实验路径完成一次真机固定 1-7 `FightStart`（`run-1798023537233-12`，理智 `201→195`，run_id 级 `fight:start` grant `used_count=1/1` 用后立即 revoke）；默认路径下 Agent 的 `ai` 租约不能复用人类 grant。

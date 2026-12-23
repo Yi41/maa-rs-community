@@ -1482,6 +1482,53 @@ enum MailFrontier {
 }
 
 const MAIL_STEP_LIMIT: usize = 64;
+const MAIL_REDLINE_REWARD_MARKERS: &[&str] = &["源石", "合成玉", "加急许可", "加急"];
+const MAIL_UNSAFE_ACTION_MARKERS: &[&str] = &["删除", "忽略"];
+const MAIL_SAFE_REWARD_MARKERS: &[&str] = &[
+    "龙门币",
+    "信用点",
+    "信用",
+    "作战记录",
+    "招聘许可",
+    "招募许可",
+    "家具零件",
+    "赤金",
+    "技巧概要",
+    "技巧概要·卷1",
+    "技巧概要·卷2",
+    "技巧概要·卷3",
+];
+
+/// Classify visible mail reward text conservatively. Activity mails are not rejected merely
+/// because they are activity mails: only redline rewards, unsafe actions, or unknown/absent
+/// reward evidence cause a skip. Returns `(allow, reason_code)`.
+fn mail_classify_reward_lines(lines: &[String]) -> (bool, &'static str) {
+    let joined: String = lines
+        .iter()
+        .map(|l| l.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    if lines.is_empty() {
+        return (false, "mail_reward_unknown");
+    }
+    if MAIL_UNSAFE_ACTION_MARKERS
+        .iter()
+        .any(|m| joined.contains(m))
+    {
+        return (false, "mail_reward_unsafe_action");
+    }
+    if MAIL_REDLINE_REWARD_MARKERS
+        .iter()
+        .any(|m| joined.contains(m))
+    {
+        return (false, "mail_reward_redline");
+    }
+    if MAIL_SAFE_REWARD_MARKERS.iter().any(|m| joined.contains(m)) {
+        return (true, "mail_reward_safe");
+    }
+    // No recognized safe reward marker (including activity-only or empty-text mails): skip.
+    (false, "mail_reward_unknown")
+}
 
 fn mail_segments(name: &str) -> Vec<&str> {
     name.split('@')
@@ -10155,6 +10202,78 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                             break;
                         }
 
+                        if mail_mode == Some(MailMode::Claim)
+                            && (mail_suffix_equals(cname, "ReceiveMail")
+                                || mail_suffix_equals(cname, "CloseTaskMail")
+                                || mail_suffix_equals(cname, "CloseTaskMailDouble"))
+                        {
+                            if let Some(ocr) = self.ctx.ocr {
+                                let full = Rect {
+                                    x: 0,
+                                    y: 0,
+                                    w: frame.width as i32,
+                                    h: frame.height as i32,
+                                };
+                                let lines: Vec<String> = match ocr.ocr_region(&frame, full) {
+                                    Ok(found) => found.lines.into_iter().map(|l| l.text).collect(),
+                                    Err(e) => {
+                                        let reason_code = "mail_reward_ocr_failed";
+                                        let detail = format!(
+                                            "mail reward OCR failed before claim dispatch: {}; zero write",
+                                            e.message
+                                        );
+                                        let decision = Decision {
+                                            outcome: "blocked_node".to_string(),
+                                            reason_code: reason_code.to_string(),
+                                            reason: detail.clone(),
+                                            next: None,
+                                            candidates: eval_trace,
+                                        };
+                                        self.sink.emit(
+                                            self.ctx, self.chain, cname, attempt, &frame_id, obs,
+                                            decision, None,
+                                        );
+                                        return RunOutcome {
+                                            status: RunStatus::Failed,
+                                            last_node: self.sink.last_node.clone(),
+                                            steps: self.sink.steps,
+                                            traces: self.sink.traces,
+                                            error: Some(
+                                                MaaError::new(MaaCode::InvalidState, detail).data(),
+                                            ),
+                                            reason: Some(reason_code.to_string()),
+                                        };
+                                    }
+                                };
+                                let (allowed, reason_code) = mail_classify_reward_lines(&lines);
+                                if !allowed {
+                                    let detail = format!(
+                                        "mail reward guard skipped claim ({reason_code}); zero write"
+                                    );
+                                    let decision = Decision {
+                                        outcome: "blocked_node".to_string(),
+                                        reason_code: reason_code.to_string(),
+                                        reason: detail.clone(),
+                                        next: None,
+                                        candidates: eval_trace,
+                                    };
+                                    self.sink.emit(
+                                        self.ctx, self.chain, cname, attempt, &frame_id, obs,
+                                        decision, None,
+                                    );
+                                    return RunOutcome {
+                                        status: RunStatus::Failed,
+                                        last_node: self.sink.last_node.clone(),
+                                        steps: self.sink.steps,
+                                        traces: self.sink.traces,
+                                        error: Some(
+                                            MaaError::new(MaaCode::InvalidState, detail).data(),
+                                        ),
+                                        reason: Some(reason_code.to_string()),
+                                    };
+                                }
+                            }
+                        }
                         *exec_times.entry(cname.clone()).or_insert(0) += 1;
                         if ctask.pre_delay > 0 {
                             if let Err(reason) = sleep_interruptible(self.ctx, ctask.pre_delay) {
@@ -11149,5 +11268,65 @@ mod property_tests {
             );
             prop_assert_eq!(sanity_parse_strict(&[region("no pair", 0.99)]).map(|(c, m, _)| (c, m)), Err("no_pair"));
         }
+    }
+}
+
+#[cfg(test)]
+mod mail_reward_tests {
+    use super::mail_classify_reward_lines;
+
+    fn lines(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn ordinary_mail_reward_is_allowed() {
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["龙门币", "2000"])),
+            (true, "mail_reward_safe")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["作战记录", "100"])),
+            (true, "mail_reward_safe")
+        );
+    }
+
+    #[test]
+    fn ordinary_activity_reward_is_not_rejected_for_being_activity() {
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["活动奖励", "信用点", "500"])),
+            (true, "mail_reward_safe")
+        );
+    }
+
+    #[test]
+    fn redline_reward_mail_is_skipped() {
+        for marker in ["源石", "合成玉", "加急许可", "加急"] {
+            assert_eq!(
+                mail_classify_reward_lines(&lines(&[marker, "100"])),
+                (false, "mail_reward_redline"),
+                "marker={marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_ignore_and_unknown_mail_are_skipped() {
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["删除", "龙门币"])),
+            (false, "mail_reward_unsafe_action")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["忽略", "龙门币"])),
+            (false, "mail_reward_unsafe_action")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&[]),
+            (false, "mail_reward_unknown")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["活动奖励", "神秘礼物"])),
+            (false, "mail_reward_unknown")
+        );
     }
 }

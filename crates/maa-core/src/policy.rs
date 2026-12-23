@@ -13,6 +13,7 @@ use maa_types::policy::{
     HARD_REDLINE_CAPABILITIES,
 };
 use maa_types::{MaaCode, MaaError};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const MAX_GRANTS: usize = 64;
@@ -60,6 +61,31 @@ struct Reservation {
     /// consuming write is charged by this reservation. Committed runs stay covered for
     /// their subsequent device writes without charging grant count again.
     run_binding: Option<RunBindingKey>,
+    capability: String,
+    run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DailyLedger {
+    #[serde(default)]
+    day: String,
+    #[serde(default)]
+    recruit_permit_runs: Vec<String>,
+    #[serde(default)]
+    mall_credit_runs: BTreeMap<String, u64>,
+    #[serde(default)]
+    mall_credit_spent: u64,
+}
+
+impl DailyLedger {
+    fn normalize(&mut self, day: &str) {
+        if self.day != day {
+            self.day = day.to_string();
+            self.recruit_permit_runs.clear();
+            self.mall_credit_runs.clear();
+            self.mall_credit_spent = 0;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +105,8 @@ struct PolicyInner {
     /// Monotonic revision of the persistent policy file; bumped on every state mutation that
     /// must reach disk (grant/revoke/kill switch/persistent grant commit).
     persist_revision: u64,
+    /// Daemon-persisted daily budget ledger (recruit permits/day, mall credit/day).
+    daily_ledger: DailyLedger,
 }
 
 #[derive(Default)]
@@ -101,6 +129,7 @@ impl PolicyStore {
         let path = state_dir.join("policy.json");
         let mut grants = Vec::new();
         let mut persist_revision = 0u64;
+        let mut daily_ledger = DailyLedger::default();
         if retain_persistent && path.exists() {
             if let Ok(meta) = std::fs::metadata(&path) {
                 if meta.len() <= MAX_POLICY_FILE {
@@ -110,6 +139,11 @@ impl PolicyStore {
                                 .get("persist_revision")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0);
+                            if let Some(v) = value.get("daily_ledger") {
+                                if let Ok(l) = serde_json::from_value::<DailyLedger>(v.clone()) {
+                                    daily_ledger = l;
+                                }
+                            }
                             if let Ok(saved) = serde_json::from_value::<Vec<AutoGrant>>(
                                 value.get("grants").cloned().unwrap_or(json!([])),
                             ) {
@@ -133,6 +167,7 @@ impl PolicyStore {
                 grants,
                 next_audit: 1,
                 persist_revision,
+                daily_ledger,
                 ..PolicyInner::default()
             }),
             path,
@@ -569,6 +604,7 @@ impl PolicyStore {
         }
         let now = Utc::now();
         let day = day_key(now);
+        inner.daily_ledger.normalize(&day);
         let audit_id = inner.next_audit;
         inner.next_audit += 1;
 
@@ -582,6 +618,19 @@ impl PolicyStore {
         // cooldown or conditions so a configured/custom grant can never mask the redline code.
         let mut decision = if redline_always || redline_markers {
             hard_redline_decision(request, audit_id)
+        } else if let Some((code, reason)) = daily_budget_denial(&inner, request, &day) {
+            PolicyDecision {
+                mode: PolicyMode::Ask,
+                allowed: false,
+                reason_code: code,
+                reason,
+                policy_id: "daily-budget".into(),
+                grant_id: None,
+                scope: None,
+                remaining: PolicyRemaining::default(),
+                used_count: None,
+                audit_id,
+            }
         } else {
             // `Award` is low-risk reward claiming (not consuming): its task_engine taps/swipes
             // stay AutoAllow. Consuming tasks (FightStart/RecruitStart/MallBuyCredit) still
@@ -723,6 +772,8 @@ impl PolicyStore {
                                     request.cost_units.max(0.0),
                                     now,
                                     run_key,
+                                    &request.capability,
+                                    request.run_id.as_deref(),
                                 );
                                 let remaining = remaining_for_with_reserved(
                                     &inner.grants[idx],
@@ -785,6 +836,8 @@ impl PolicyStore {
                                 request.cost_units.max(0.0),
                                 now,
                                 None,
+                                &request.capability,
+                                request.run_id.as_deref(),
                             );
                             ticket = Some(tid);
                             PolicyDecision {
@@ -895,6 +948,42 @@ impl PolicyStore {
         let (result, persist_needed) = {
             let mut inner = self.inner.lock().unwrap();
             let res = inner.reservations.remove(&ticket)?;
+            let mut daily_persist = false;
+            if res.capability == "recruit:start" {
+                inner.daily_ledger.normalize(&res.day);
+                if let Some(rid) = res.run_id.as_deref() {
+                    if !inner
+                        .daily_ledger
+                        .recruit_permit_runs
+                        .iter()
+                        .any(|r| r == rid)
+                    {
+                        inner.daily_ledger.recruit_permit_runs.push(rid.to_string());
+                        daily_persist = true;
+                    }
+                }
+            } else if res.capability == "mall:buy_credit" && res.cost_units > 0.0 {
+                inner.daily_ledger.normalize(&res.day);
+                let charged = res
+                    .run_id
+                    .as_deref()
+                    .is_some_and(|rid| inner.daily_ledger.mall_credit_runs.contains_key(rid));
+                if !charged {
+                    let cost = res.cost_units.round().max(0.0) as u64;
+                    inner.daily_ledger.mall_credit_spent =
+                        inner.daily_ledger.mall_credit_spent.saturating_add(cost);
+                    if let Some(rid) = res.run_id.as_deref() {
+                        inner
+                            .daily_ledger
+                            .mall_credit_runs
+                            .insert(rid.to_string(), cost);
+                    }
+                    daily_persist = true;
+                }
+            }
+            if daily_persist {
+                inner.persist_revision = inner.persist_revision.saturating_add(1);
+            }
             if let Some(idx) = res.grant_idx {
                 let (used, persistent) = {
                     let grant = &mut inner.grants[idx];
@@ -918,7 +1007,7 @@ impl PolicyStore {
                 if persistent {
                     inner.persist_revision = inner.persist_revision.saturating_add(1);
                 }
-                (Some((used, remaining)), persistent)
+                (Some((used, remaining)), persistent || daily_persist)
             } else {
                 let key = res.builtin_key?;
                 let used = {
@@ -944,7 +1033,7 @@ impl PolicyStore {
                             ..PolicyRemaining::default()
                         },
                     )),
-                    false,
+                    daily_persist,
                 )
             }
         };
@@ -1011,7 +1100,7 @@ impl PolicyStore {
 
     fn persist(&self) -> Result<(), MaaError> {
         let mut state = self.persist_lock.lock().unwrap();
-        let (grants, revision) = {
+        let (grants, revision, ledger) = {
             let inner = self.inner.lock().unwrap();
             let grants: Vec<_> = inner
                 .grants
@@ -1019,7 +1108,7 @@ impl PolicyStore {
                 .filter(|g| g.scope == GrantScope::Persistent)
                 .cloned()
                 .collect();
-            (grants, inner.persist_revision)
+            (grants, inner.persist_revision, inner.daily_ledger.clone())
         };
         // Defensive monotonic guard: never overwrite a newer persisted revision with an older
         // snapshot. Because snapshot + write are serialized by `persist_lock`, this is mostly a
@@ -1031,6 +1120,7 @@ impl PolicyStore {
             "schema_version": 1,
             "persist_revision": revision,
             "grants": grants,
+            "daily_ledger": ledger,
         }))?;
         if text.len() as u64 > MAX_POLICY_FILE {
             return Err(policy_error(
@@ -1246,6 +1336,8 @@ fn allocate_reservation(
     cost_units: f64,
     now: DateTime<Utc>,
     run_binding: Option<RunBindingKey>,
+    capability: &str,
+    run_id: Option<&str>,
 ) -> u64 {
     inner.next_reservation = inner.next_reservation.saturating_add(1);
     let ticket = inner.next_reservation;
@@ -1262,9 +1354,96 @@ fn allocate_reservation(
             cost_units,
             reserved_at: now,
             run_binding,
+            capability: capability.to_string(),
+            run_id: run_id.map(str::to_string),
         },
     );
     ticket
+}
+
+fn daily_budget_denial(
+    inner: &PolicyInner,
+    request: &PolicyRequest,
+    day: &str,
+) -> Option<(String, String)> {
+    match request.capability.as_str() {
+        "recruit:start" => {
+            let run_id = request.run_id.as_deref().unwrap_or("");
+            if run_id.is_empty() {
+                // Direct policy-projection calls without a run context keep legacy authorize
+                // behavior; the task engine always supplies run_id so committed runs are
+                // accounted in the persisted daily ledger.
+                return None;
+            }
+            if inner.daily_ledger.day != day {
+                return None;
+            }
+            if inner
+                .daily_ledger
+                .recruit_permit_runs
+                .iter()
+                .any(|r| r == run_id)
+            {
+                return None;
+            }
+            let mut runs: Vec<String> = inner.daily_ledger.recruit_permit_runs.clone();
+            for res in inner.reservations.values() {
+                if res.capability == "recruit:start" && res.day == day {
+                    if let Some(rid) = &res.run_id {
+                        if !runs.contains(rid) {
+                            runs.push(rid.clone());
+                        }
+                    }
+                }
+            }
+            if runs.len() >= 2 {
+                Some((
+                    "policy_budget_exhausted".into(),
+                    "recruit daily permit budget exhausted (max 2 permits/day, daemon-persisted)"
+                        .into(),
+                ))
+            } else {
+                None
+            }
+        }
+        "mall:buy_credit" => {
+            let cost = request.cost_units;
+            if cost < 0.0 || cost > 50.0 {
+                return Some((
+                    "policy_condition_failed".into(),
+                    "mall:buy_credit unit price must be within 0..=50 credit points".into(),
+                ));
+            }
+            if cost == 0.0 {
+                return None;
+            }
+            let committed = if inner.daily_ledger.day == day {
+                inner.daily_ledger.mall_credit_spent
+            } else {
+                0
+            };
+            let reserved: u64 = inner
+                .reservations
+                .values()
+                .filter(|r| r.capability == "mall:buy_credit" && r.day == day)
+                .map(|r| r.cost_units.round().max(0.0) as u64)
+                .sum();
+            if committed
+                .saturating_add(reserved)
+                .saturating_add(cost.round() as u64)
+                > 100
+            {
+                Some((
+                    "policy_budget_exhausted".into(),
+                    "mall daily credit budget exhausted (max 100 credit/day, daemon-persisted)"
+                        .into(),
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn hard_redline_decision(request: &PolicyRequest, audit_id: u64) -> PolicyDecision {
@@ -2355,5 +2534,135 @@ mod tests {
             ..GrantRequest::default()
         };
         p.grant(tap, "human", None).unwrap();
+    }
+
+    #[test]
+    fn daily_recruit_permit_ledger_persists_and_caps_two_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let mut g = GrantRequest {
+            capability: "recruit:start".into(),
+            subject: "human".into(),
+            scope: GrantScope::Session,
+            budget: PolicyBudget {
+                count: Some(10),
+                cooldown_ms: None,
+                ..PolicyBudget::default()
+            },
+            ..GrantRequest::default()
+        };
+        g.conditions.allowed_task_types = vec!["RecruitStart".into()];
+        p.grant_bound(
+            g,
+            "human",
+            None,
+            Some(GrantLeaseBinding {
+                lease_holder: "human".into(),
+                epoch: 1,
+            }),
+        )
+        .unwrap();
+        let mk = |run: &str| PolicyRequest {
+            capability: "recruit:start".into(),
+            actor: "human".into(),
+            source: "task_engine".into(),
+            run_id: Some(run.into()),
+            task_id: Some(1),
+            task_type: Some("RecruitStart".into()),
+            cost_units: 0.0,
+            lease_holder: Some("human".into()),
+            epoch: Some(1),
+            ..PolicyRequest::default()
+        };
+        for run in ["run-a", "run-b"] {
+            let (d, t) = p.reserve(&mk(run), None).unwrap();
+            assert!(d.allowed, "first two recruit runs allowed: {run}");
+            p.commit(t.unwrap());
+        }
+        // Multiple clicks inside the same run never consume a second permit.
+        let (d, t) = p.reserve(&mk("run-a"), None).unwrap();
+        assert!(d.allowed, "repeat click in run-a is already covered");
+        p.commit(t.unwrap());
+        let third = p.reserve(&mk("run-c"), None).unwrap();
+        assert!(!third.0.allowed);
+        assert_eq!(third.0.reason_code, "policy_budget_exhausted");
+        assert!(third.1.is_none());
+        // Reload (daemon/agent restart) must retain today's committed daily ledger.
+        drop(p);
+        let reloaded = PolicyStore::load(dir.path(), true);
+        let persisted = serde_json::from_str::<Value>(
+            &std::fs::read_to_string(dir.path().join("policy.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            persisted["daily_ledger"]["recruit_permit_runs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(reloaded.status(10).grants.len(), 0);
+    }
+
+    #[test]
+    fn daily_mall_credit_ledger_persists_and_caps_100() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let g = GrantRequest {
+            capability: "mall:buy_credit".into(),
+            subject: "human".into(),
+            scope: GrantScope::Session,
+            budget: PolicyBudget {
+                count: Some(10),
+                cooldown_ms: None,
+                ..PolicyBudget::default()
+            },
+            conditions: GrantConditions {
+                allowed_task_types: vec!["MallBuyCredit".into()],
+                ..GrantConditions::default()
+            },
+            ..GrantRequest::default()
+        };
+        p.grant_bound(
+            g,
+            "human",
+            None,
+            Some(GrantLeaseBinding {
+                lease_holder: "human".into(),
+                epoch: 1,
+            }),
+        )
+        .unwrap();
+        let mk = |run: &str, cost: f64| PolicyRequest {
+            capability: "mall:buy_credit".into(),
+            actor: "human".into(),
+            source: "task_engine".into(),
+            run_id: Some(run.into()),
+            task_id: Some(1),
+            task_type: Some("MallBuyCredit".into()),
+            cost_units: cost,
+            lease_holder: Some("human".into()),
+            epoch: Some(1),
+            ..PolicyRequest::default()
+        };
+        for run in ["mall-a", "mall-b"] {
+            let (d, t) = p.reserve(&mk(run, 50.0), None).unwrap();
+            assert!(d.allowed);
+            p.commit(t.unwrap());
+        }
+        let over = p.reserve(&mk("mall-c", 10.0), None).unwrap();
+        assert!(!over.0.allowed);
+        assert_eq!(over.0.reason_code, "policy_budget_exhausted");
+        let persisted = serde_json::from_str::<Value>(
+            &std::fs::read_to_string(dir.path().join("policy.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted["daily_ledger"]["mall_credit_spent"], 100);
+        // Rollback of a zero-write failure does not spend daily credit.
+        let rolled = p.reserve(&mk("mall-zero", 0.0), None).unwrap();
+        assert!(rolled.0.allowed);
+        p.rollback(rolled.1.unwrap());
+        let reloaded = PolicyStore::load(dir.path(), true);
+        assert_eq!(reloaded.status(5).grants.len(), 0);
     }
 }

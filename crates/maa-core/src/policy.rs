@@ -150,7 +150,7 @@ impl PolicyStore {
             let mode = match *cap {
                 "input:tap" | "input:swipe" | "task:consuming" | "config:write"
                 | "device:reconnect" | "mail:claim" | "fight:start" | "recruit:start"
-                | "mall:buy_credit" => PolicyMode::Ask,
+                | "mall:buy_credit" | "infrast:collect" => PolicyMode::Ask,
                 _ => PolicyMode::AutoAllow,
             };
             out.insert((*cap).to_string(), mode);

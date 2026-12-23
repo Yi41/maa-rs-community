@@ -88,6 +88,13 @@ pub const TASK_POLICY_METADATA: &[TaskPolicyMetadata] = &[
         consuming: false,
         irreversible: false,
     },
+    // Conservative base collect: only the confirmed one-click reward panel, no shift/drone.
+    TaskPolicyMetadata {
+        task_type: "InfrastCollect",
+        capability: "infrast:collect",
+        consuming: false,
+        irreversible: false,
+    },
     // Read-only, zero-click: is there anything to collect on an already-open mission page.
     TaskPolicyMetadata {
         task_type: "AwardInspect",

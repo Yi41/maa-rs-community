@@ -338,6 +338,21 @@ fn catalog() -> Value {
                 "description": "AwardInspect slice accepts an empty params object"
             },
         }));
+        let infrast_collect = maa_types::task::task_policy_metadata("InfrastCollect").unwrap();
+        list.push(json!({
+            "type": "InfrastCollect",
+            "display_name": "基建收取 / InfrastCollect（仅人工授权 infrast:collect 后从已确认通知面板一键收取，不换班不用无人机）",
+            "implemented": true,
+            "policy_capability": infrast_collect.capability,
+            "consuming": infrast_collect.consuming,
+            "irreversible": infrast_collect.irreversible,
+            "params_schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+                "description": "InfrastCollect slice accepts an empty params object"
+            },
+        }));
     }
     entries
 }

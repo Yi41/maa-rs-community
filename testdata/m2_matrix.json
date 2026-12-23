@@ -35,6 +35,8 @@
      "static_scan": "docs/acceptance/m2-coverage.md (47 executable nodes)", "blockers": ["facility/operator shift plans", "InfrastShift/custom_infrast not implemented"]},
     {"type": "InfrastInspect", "status": "Verified", "append_params": {},
      "evidence": "docs/acceptance/m2-infrast-slice.md (overview read-only PASS; notification field with icon run-1797921085626-08 notificationVisible=true score=0.95389; without icon run-1797930301012-03 notificationVisible=false score=0.198393; 2026-12-22 lobby auto-navigation run-1797957296637-01 PASS, 1 nav click, zero shift/claim clicks)", "blockers": ["empty params only", "operator/roomShift/customInfrast unsupported_feature", "does not shift operators or claim resources"]},
+    {"type": "InfrastCollect", "status": "Implemented", "append_params": {},
+     "evidence": "crates/maa-ipc/tests/infrast_slice.rs (offline PASS: no-notification zero-write; confirmed InfrastReward panel + ItemObtainedIcon popup 3 infrast:collect clicks; unauthorized/unknown/danger zero clicks; live not verified)", "blockers": ["empty params only", "live natural collection sample not verified", "no shift/drone/delete/unknown red dot"]},
     {"type": "Mall", "status": "Unsupported", "consumes_resources": true,
      "static_scan": "docs/acceptance/m2-coverage.md (45 executable nodes)", "blockers": ["credit shop purchase strategy", "generic Mall closure not implemented"]},
     {"type": "MallInspect", "status": "Verified", "append_params": {},

@@ -220,6 +220,7 @@ pub fn is_hard_redline_request(request: &PolicyRequest) -> bool {
                     | "MallInspect"
                     | "MallBuyCredit"
                     | "InfrastInspect"
+                    | "InfrastCollect"
                     // Exact name only: the `sanity` marker still redlines every other task
                     // type and every `resource_kind` that mentions sanity.
                     | "SanityInspect"
@@ -342,6 +343,7 @@ pub const CAPABILITIES: &[&str] = &[
     "mall:inspect",
     "mall:buy_credit",
     "infrast:inspect",
+    "infrast:collect",
     "sanity:inspect",
     "award:inspect",
     "task:start",

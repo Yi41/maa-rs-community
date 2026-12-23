@@ -8591,6 +8591,684 @@ pub fn run_infrast_inspect(
     mall_completed_outcome(&sink, "infrast_inspected")
 }
 
+const INFRAST_COLLECT_CAPABILITY: &str = "infrast:collect";
+const INFRAST_COLLECT_REQUIRED_NODES: &[&str] = &[
+    "InfrastNotification",
+    "InfrastReward",
+    "InfrastRewardRecycleProduct",
+    "InfrastExitReward",
+];
+const INFRAST_COLLECT_REWARD_MARKERS: &[&str] = &["可收获", "订单交付", "员信赖", "材料产出"];
+
+fn infrast_collect_validate_resource(resolver: &TaskResolver) -> Result<(), (String, String)> {
+    infrast_validate_resource(resolver)?;
+    for name in INFRAST_COLLECT_REQUIRED_NODES {
+        let task = resolver.resolve(name).map_err(|e| {
+            (
+                (*name).to_string(),
+                format!("resource node `{name}` unavailable: {e}"),
+            )
+        })?;
+        let ok = match *name {
+            "InfrastNotification" => {
+                task.algorithm == "MatchTemplate"
+                    && task
+                        .templates
+                        .iter()
+                        .any(|t| t == "InfrastNotification.png")
+                    && task.action == "ClickSelf"
+            }
+            "InfrastReward" => {
+                task.algorithm == "OcrDetect"
+                    && task.action == "ClickSelf"
+                    && INFRAST_COLLECT_REWARD_MARKERS
+                        .iter()
+                        .all(|m| task.text.iter().any(|t| t == m))
+            }
+            "InfrastRewardRecycleProduct" => {
+                task.algorithm == "MatchTemplate"
+                    && task.templates.iter().any(|t| t == "ItemObtainedIcon.png")
+                    && task.specific_rect.is_some()
+            }
+            "InfrastExitReward" => {
+                task.action == "ClickRect" && task.specific_rect == Some([250, 100, 50, 50])
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err((
+                (*name).to_string(),
+                format!(
+                    "unsupported_feature/structural mismatch: node `{name}` no longer matches the InfrastCollect safety contract"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn infrast_collect_enter_overview(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+) -> Result<(Frame, Observation), Box<RunOutcome>> {
+    let mut frame = mall_capture_frame(ctx, sink, chain, "InfrastEnteredFlag")?;
+    let mut attempts: u32 = 0;
+    let mut transition_polls: u32 = 0;
+    loop {
+        let frame_id = frame.id.clone();
+        match infrast_watch_popups(ctx, resolver, &frame) {
+            MallWatch::Matched(node, obs) => {
+                let detail = format!(
+                    "hard_redline_popup_detected: dangerous node `{node}` matched; zero action dispatched"
+                );
+                return Err(Box::new(mall_blocked_outcome(
+                    ctx, sink, chain, &node, &frame_id, obs, detail,
+                )));
+            }
+            MallWatch::Fatal(node, obs, msg) => {
+                return Err(Box::new(mall_blocked_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    &node,
+                    &frame_id,
+                    obs,
+                    format!("dangerous watch node `{node}` observation failed: {msg}"),
+                )));
+            }
+            MallWatch::Clear => {}
+        }
+        let page_task =
+            mall_resolve_or_error(ctx, resolver, sink, chain, "InfrastEnteredFlag", &frame_id)?;
+        let (mut page_obs, fatal) = mall_observe(ctx, "InfrastEnteredFlag", &page_task, &frame);
+        if let Some(f) = fatal {
+            return Err(Box::new(mall_error_outcome(
+                ctx,
+                sink,
+                chain,
+                "InfrastEnteredFlag",
+                &frame_id,
+                page_obs,
+                &f.reason_code,
+                f.message,
+                f.code,
+                &f.reason_code,
+            )));
+        }
+        if page_obs.result.matched {
+            nav_mark_page_obs(&mut page_obs, attempts);
+            return Ok((frame, page_obs));
+        }
+        let lobby = nav_probe_lobby(ctx, &frame);
+        match lobby {
+            LobbyProbe::Confirmed { .. } => {
+                if attempts >= NAV_MAX_ATTEMPTS {
+                    return Ok((frame, page_obs));
+                }
+                let (mut entry_obs, entry_fatal) =
+                    nav_observe_node(ctx, resolver, NAV_INFRAST_LOBBY_NODE, &frame);
+                if entry_fatal.is_some() || !entry_obs.result.matched {
+                    return Ok((frame, page_obs));
+                }
+                let Ok(entry_task) = resolver.resolve(NAV_INFRAST_LOBBY_NODE) else {
+                    return Ok((frame, page_obs));
+                };
+                nav_mark_obs(&mut entry_obs, "lobby_to_infrast", attempts + 1, &lobby);
+                let frame_size = (frame.width as i32, frame.height as i32);
+                let candidates = mall_candidates(NAV_INFRAST_LOBBY_NODE, &entry_obs);
+                mall_execute_action(
+                    ctx,
+                    sink,
+                    chain,
+                    NAV_INFRAST_LOBBY_NODE,
+                    &frame_id,
+                    entry_obs,
+                    &entry_task,
+                    frame_size,
+                    Some(INFRAST_COLLECT_CAPABILITY),
+                    format!(
+                        "navigation_clicked: lobby -> infrast for collect (attempt {})",
+                        attempts + 1
+                    ),
+                    Some("InfrastEnteredFlag"),
+                    candidates,
+                )?;
+                attempts += 1;
+                if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
+                    return Err(Box::new(mall_cancel_outcome(sink, "stopped")));
+                }
+                frame = mall_capture_frame(ctx, sink, chain, "InfrastEnteredFlag")?;
+            }
+            LobbyProbe::NotLobby => {
+                if attempts > 0 && transition_polls < NAV_TRANSITION_MAX_POLLS {
+                    transition_polls += 1;
+                    if sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS).is_err() {
+                        return Err(Box::new(mall_cancel_outcome(sink, "stopped")));
+                    }
+                    frame = mall_capture_frame(ctx, sink, chain, "InfrastEnteredFlag")?;
+                    continue;
+                }
+                return Ok((frame, page_obs));
+            }
+            LobbyProbe::Fatal { .. } => return Ok((frame, page_obs)),
+        }
+    }
+}
+
+/// Conservative base collection: lobby -> infrast overview -> confirmed notification icon ->
+/// confirmed one-click reward panel -> optional obtained-item popup -> back to overview.
+/// Never performs shift, drone, deletion or any unknown-red-dot click.
+pub fn run_infrast_collect(
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let chain = "InfrastCollect";
+    let resolver = TaskResolver::new(ctx.resources);
+    let mut sink = TraceSink::new(on_trace);
+    if let Err((node, detail)) = infrast_collect_validate_resource(&resolver) {
+        let obs = mall_unknown_obs(detail.clone());
+        let decision = Decision {
+            outcome: "error".to_string(),
+            reason_code: "resource_incomplete".to_string(),
+            reason: detail.clone(),
+            next: None,
+            candidates: vec![],
+        };
+        sink.emit(ctx, chain, &node, 1, "", obs, decision, None);
+        return mall_failed_outcome(
+            &sink,
+            "resource_incomplete",
+            MaaError::new(MaaCode::ResourceError, detail).data(),
+        );
+    }
+    if let Some(reason) = check_boundary_and_cancel(ctx) {
+        return mall_cancel_outcome(&sink, reason);
+    }
+    let (mut frame, mut overview_obs) =
+        match infrast_collect_enter_overview(ctx, &resolver, chain, &mut sink) {
+            Ok(v) => v,
+            Err(out) => return *out,
+        };
+    let mut frame_id = frame.id.clone();
+    if !overview_obs.result.matched {
+        let detail = format!(
+            "unknown_surface: expected infrast overview `InfrastEnteredFlag`; {}; {}",
+            summarize_obs(&overview_obs),
+            unmatched_reason(&overview_obs).1
+        );
+        return mall_blocked_outcome(
+            ctx,
+            &mut sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            overview_obs,
+            detail,
+        );
+    }
+    let notif_task = match mall_resolve_or_error(
+        ctx,
+        &resolver,
+        &mut sink,
+        chain,
+        "InfrastNotification",
+        &frame_id,
+    ) {
+        Ok(t) => t,
+        Err(out) => return *out,
+    };
+    let (notif_obs, notif_fatal) = mall_observe(ctx, "InfrastNotification", &notif_task, &frame);
+    if let Some(f) = notif_fatal {
+        return mall_error_outcome(
+            ctx,
+            &mut sink,
+            chain,
+            "InfrastNotification",
+            &frame_id,
+            notif_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        );
+    }
+    match template_presence(&notif_obs) {
+        Presence::Absent => {
+            if let Value::Object(map) = &mut overview_obs.params {
+                map.insert("notificationVisible".to_string(), json!(false));
+                map.insert("collection".to_string(), json!("nothing_to_collect"));
+                map.insert(
+                    "zeroClickPolicy".to_string(),
+                    json!("no_notification_no_write"),
+                );
+            }
+            let candidates = mall_candidates("InfrastEnteredFlag", &overview_obs);
+            mall_emit_matched(
+                ctx,
+                &mut sink,
+                chain,
+                "InfrastEnteredFlag",
+                &frame_id,
+                overview_obs,
+                "infrast_collect_nothing_to_collect: notification absent; zero action dispatched"
+                    .to_string(),
+                None,
+                candidates,
+            );
+            return mall_completed_outcome(&sink, "infrast_nothing_to_collect");
+        }
+        Presence::Uncertain => {
+            return mall_blocked_outcome(
+                ctx,
+                &mut sink,
+                chain,
+                "InfrastNotification",
+                &frame_id,
+                notif_obs,
+                "low_confidence_notification: notification icon presence uncertain; zero action dispatched".to_string(),
+            );
+        }
+        Presence::Visible => {}
+    }
+    let frame_size = (frame.width as i32, frame.height as i32);
+    let mut notif_action_obs = notif_obs;
+    if let Value::Object(map) = &mut notif_action_obs.params {
+        map.insert("collectionStep".to_string(), json!("notification_panel"));
+    }
+    let notif_task = match resolver.resolve("InfrastNotification") {
+        Ok(t) => t,
+        Err(e) => {
+            return mall_failed_outcome(
+                &sink,
+                "resource_incomplete",
+                MaaError::new(MaaCode::ResourceError, e.to_string()).data(),
+            )
+        }
+    };
+    let candidates = mall_candidates("InfrastNotification", &notif_action_obs);
+    if let Err(out) = mall_execute_action(
+        ctx,
+        &mut sink,
+        chain,
+        "InfrastNotification",
+        &frame_id,
+        notif_action_obs,
+        &notif_task,
+        frame_size,
+        Some(INFRAST_COLLECT_CAPABILITY),
+        "notification_panel_opened: confirmed notification icon clicked under infrast:collect"
+            .to_string(),
+        Some("InfrastReward"),
+        candidates,
+    ) {
+        return *out;
+    }
+    if sleep_interruptible(ctx, 800).is_err() {
+        return mall_cancel_outcome(&sink, "stopped");
+    }
+    frame = match mall_capture_frame(ctx, &mut sink, chain, "InfrastReward") {
+        Ok(f) => f,
+        Err(out) => return *out,
+    };
+
+    let reward_task =
+        match mall_resolve_or_error(ctx, &resolver, &mut sink, chain, "InfrastReward", &frame_id) {
+            Ok(t) => t,
+            Err(out) => return *out,
+        };
+    let mut reward_obs: Option<Observation> = None;
+    let mut last_obs: Option<Observation> = None;
+    for poll in 0..4 {
+        frame_id = frame.id.clone();
+        match infrast_watch_popups(ctx, &resolver, &frame) {
+            MallWatch::Matched(node, obs) => {
+                return mall_blocked_outcome(ctx, &mut sink, chain, &node, &frame_id, obs, format!("hard_redline_popup_detected: dangerous node `{node}` matched; zero action dispatched"));
+            }
+            MallWatch::Fatal(node, obs, msg) => {
+                return mall_blocked_outcome(
+                    ctx,
+                    &mut sink,
+                    chain,
+                    &node,
+                    &frame_id,
+                    obs,
+                    format!("dangerous watch node `{node}` observation failed: {msg}"),
+                );
+            }
+            MallWatch::Clear => {}
+        }
+        let (obs, fatal) = mall_observe(ctx, "InfrastReward", &reward_task, &frame);
+        if let Some(f) = fatal {
+            return mall_error_outcome(
+                ctx,
+                &mut sink,
+                chain,
+                "InfrastReward",
+                &frame_id,
+                obs,
+                &f.reason_code,
+                f.message,
+                f.code,
+                &f.reason_code,
+            );
+        }
+        let confirmed = obs.result.matched
+            && obs.result.ocr.as_ref().is_some_and(|o| {
+                INFRAST_COLLECT_REWARD_MARKERS
+                    .iter()
+                    .any(|m| o.text.contains(m))
+            });
+        if confirmed {
+            reward_obs = Some(obs);
+            break;
+        }
+        last_obs = Some(obs);
+        if poll + 1 < 4 {
+            if sleep_interruptible(ctx, 350).is_err() {
+                return mall_cancel_outcome(&sink, "stopped");
+            }
+            frame = match mall_capture_frame(ctx, &mut sink, chain, "InfrastReward") {
+                Ok(f) => f,
+                Err(out) => return *out,
+            };
+        }
+    }
+    let Some(mut reward_obs) = reward_obs else {
+        let obs =
+            last_obs.unwrap_or_else(|| mall_unknown_obs("reward panel not observed".to_string()));
+        return mall_blocked_outcome(
+            ctx,
+            &mut sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            obs,
+            "unknown_reward_panel: InfrastReward OCR panel not confirmed; zero collect click"
+                .to_string(),
+        );
+    };
+    if let Value::Object(map) = &mut reward_obs.params {
+        map.insert(
+            "collectionArea".to_string(),
+            json!("one_click_reward_panel"),
+        );
+        map.insert(
+            "allowedCategories".to_string(),
+            json!([
+                "manufacture",
+                "trade",
+                "dorm",
+                "reception",
+                "office",
+                "trust"
+            ]),
+        );
+        map.insert(
+            "forbiddenActions".to_string(),
+            json!("shift/drone/delete/unknown_red_dot"),
+        );
+    }
+    let candidates = mall_candidates("InfrastReward", &reward_obs);
+    if let Err(out) = mall_execute_action(
+        ctx,
+        &mut sink,
+        chain,
+        "InfrastReward",
+        &frame_id,
+        reward_obs,
+        &reward_task,
+        frame_size,
+        Some(INFRAST_COLLECT_CAPABILITY),
+        "one_click_reward_collect_dispatched: confirmed reward panel clicked once".to_string(),
+        Some("InfrastRewardRecycleProduct"),
+        candidates,
+    ) {
+        return *out;
+    }
+    if sleep_interruptible(ctx, 1000).is_err() {
+        return mall_cancel_outcome(&sink, "stopped");
+    }
+    frame = match mall_capture_frame(ctx, &mut sink, chain, "InfrastRewardRecycleProduct") {
+        Ok(f) => f,
+        Err(out) => return *out,
+    };
+    frame_id = frame.id.clone();
+    match infrast_watch_popups(ctx, &resolver, &frame) {
+        MallWatch::Matched(node, obs) => {
+            return mall_blocked_outcome(ctx, &mut sink, chain, &node, &frame_id, obs, format!("hard_redline_popup_detected: dangerous node `{node}` matched; zero action dispatched"));
+        }
+        MallWatch::Fatal(node, obs, msg) => {
+            return mall_blocked_outcome(
+                ctx,
+                &mut sink,
+                chain,
+                &node,
+                &frame_id,
+                obs,
+                format!("dangerous watch node `{node}` observation failed: {msg}"),
+            );
+        }
+        MallWatch::Clear => {}
+    }
+    let popup_task = resolver.resolve("InfrastRewardRecycleProduct").ok();
+    if let Some(mut popup_task) = popup_task {
+        let (popup_obs, popup_fatal) =
+            mall_observe(ctx, "InfrastRewardRecycleProduct", &popup_task, &frame);
+        if let Some(f) = popup_fatal {
+            return mall_error_outcome(
+                ctx,
+                &mut sink,
+                chain,
+                "InfrastRewardRecycleProduct",
+                &frame_id,
+                popup_obs,
+                &f.reason_code,
+                f.message,
+                f.code,
+                &f.reason_code,
+            );
+        }
+        if popup_obs.result.matched && popup_task.specific_rect.is_some() {
+            popup_task.action = "ClickRect".to_string();
+            let candidates = mall_candidates("InfrastRewardRecycleProduct", &popup_obs);
+            if let Err(out) = mall_execute_action(
+                ctx,
+                &mut sink,
+                chain,
+                "InfrastRewardRecycleProduct",
+                &frame_id,
+                popup_obs,
+                &popup_task,
+                frame_size,
+                Some(INFRAST_COLLECT_CAPABILITY),
+                "obtained_popup_confirmed: ItemObtainedIcon observed and confirm point clicked once".to_string(),
+                Some("InfrastEnteredFlag"),
+                candidates,
+            ) {
+                return *out;
+            }
+            if sleep_interruptible(ctx, 600).is_err() {
+                return mall_cancel_outcome(&sink, "stopped");
+            }
+            frame = match mall_capture_frame(ctx, &mut sink, chain, "InfrastEnteredFlag") {
+                Ok(f) => f,
+                Err(out) => return *out,
+            };
+            frame_id = frame.id.clone();
+            match infrast_watch_popups(ctx, &resolver, &frame) {
+                MallWatch::Matched(node, obs) => {
+                    return mall_blocked_outcome(ctx, &mut sink, chain, &node, &frame_id, obs, format!("hard_redline_popup_detected: dangerous node `{node}` matched; zero action dispatched"));
+                }
+                MallWatch::Fatal(node, obs, msg) => {
+                    return mall_blocked_outcome(
+                        ctx,
+                        &mut sink,
+                        chain,
+                        &node,
+                        &frame_id,
+                        obs,
+                        format!("dangerous watch node `{node}` observation failed: {msg}"),
+                    );
+                }
+                MallWatch::Clear => {}
+            }
+        }
+    }
+    // Verify state: overview must be visible and notification no longer present.
+    let page_task = match resolver.resolve("InfrastEnteredFlag") {
+        Ok(t) => t,
+        Err(e) => {
+            return mall_failed_outcome(
+                &sink,
+                "resource_incomplete",
+                MaaError::new(MaaCode::ResourceError, e.to_string()).data(),
+            )
+        }
+    };
+    let (mut final_obs, final_fatal) = mall_observe(ctx, "InfrastEnteredFlag", &page_task, &frame);
+    if let Some(f) = final_fatal {
+        return mall_error_outcome(
+            ctx,
+            &mut sink,
+            chain,
+            "InfrastEnteredFlag",
+            &frame_id,
+            final_obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        );
+    }
+    if !final_obs.result.matched {
+        // If reward panel is still open, leave via the upstream safe blank-area exit once.
+        let still_reward = mall_observe(ctx, "InfrastReward", &reward_task, &frame)
+            .0
+            .result
+            .matched;
+        if still_reward {
+            if let Ok(exit_task) = resolver.resolve("InfrastExitReward") {
+                let mut exit_obs =
+                    mall_unknown_obs("safe blank-area exit for reward panel".to_string());
+                exit_obs.algorithm = "JustReturn".to_string();
+                exit_obs.result.matched = true;
+                let candidates = mall_candidates("InfrastExitReward", &exit_obs);
+                if let Err(out) = mall_execute_action(
+                    ctx,
+                    &mut sink,
+                    chain,
+                    "InfrastExitReward",
+                    &frame_id,
+                    exit_obs,
+                    &exit_task,
+                    frame_size,
+                    Some(INFRAST_COLLECT_CAPABILITY),
+                    "reward_panel_exit_clicked: confirmed blank area specificRect; no shift/claim"
+                        .to_string(),
+                    Some("InfrastEnteredFlag"),
+                    candidates,
+                ) {
+                    return *out;
+                }
+                if sleep_interruptible(ctx, 600).is_err() {
+                    return mall_cancel_outcome(&sink, "stopped");
+                }
+                frame = match mall_capture_frame(ctx, &mut sink, chain, "InfrastEnteredFlag") {
+                    Ok(f) => f,
+                    Err(out) => return *out,
+                };
+                frame_id = frame.id.clone();
+                let (obs, fatal) = mall_observe(ctx, "InfrastEnteredFlag", &page_task, &frame);
+                if let Some(f) = fatal {
+                    return mall_error_outcome(
+                        ctx,
+                        &mut sink,
+                        chain,
+                        "InfrastEnteredFlag",
+                        &frame_id,
+                        obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                final_obs = obs;
+            }
+        }
+    }
+    if !final_obs.result.matched {
+        return mall_blocked_outcome(
+            ctx,
+            &mut sink,
+            chain,
+            "UnknownSurface",
+            &frame_id,
+            final_obs,
+            "infrast_collect_unverified: overview not observed after one collect dispatch; no retry".to_string(),
+        );
+    }
+    let residual_notification = match mall_resolve_or_error(
+        ctx,
+        &resolver,
+        &mut sink,
+        chain,
+        "InfrastNotification",
+        &frame_id,
+    ) {
+        Ok(task) => {
+            let (obs, fatal) = mall_observe(ctx, "InfrastNotification", &task, &frame);
+            fatal.is_some() || template_presence(&obs) != Presence::Absent
+        }
+        Err(_) => true,
+    };
+    if let Value::Object(map) = &mut final_obs.params {
+        map.insert(
+            "collection".to_string(),
+            json!(if residual_notification {
+                "unverified"
+            } else {
+                "collected"
+            }),
+        );
+        map.insert(
+            "notificationVisible".to_string(),
+            json!(residual_notification),
+        );
+        map.insert(
+            "zeroClickPolicy".to_string(),
+            json!("one_confirmed_collect_only_no_retry"),
+        );
+    }
+    let candidates = mall_candidates("InfrastEnteredFlag", &final_obs);
+    if residual_notification {
+        mall_emit_matched(ctx, &mut sink, chain, "InfrastEnteredFlag", &frame_id, final_obs, "infrast_collect_unverified: notification still present or uncertain; stopping without retry".to_string(), None, candidates);
+        return mall_failed_outcome(
+            &sink,
+            "infrast_collect_unverified",
+            MaaError::new(
+                MaaCode::DeviceError,
+                "residual notification after one collect attempt; no retry",
+            )
+            .data(),
+        );
+    }
+    mall_emit_matched(
+        ctx,
+        &mut sink,
+        chain,
+        "InfrastEnteredFlag",
+        &frame_id,
+        final_obs,
+        "infrast_collected: one-click reward collected and notification cleared".to_string(),
+        None,
+        candidates,
+    );
+    mall_completed_outcome(&sink, "infrast_collected")
+}
+
 /// Whether the notification icon in the top right corner is visible, with its score. Optional
 /// extra: a missing node, a recognition error or an unclear score gives `None`, never a failure.
 fn infrast_notification(

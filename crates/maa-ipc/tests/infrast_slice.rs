@@ -492,3 +492,260 @@ fn infrast_redline_popup_unknown_surface_and_hard_redline_fail_closed() {
         "fail-closed inspect must never dispatch writes even with a grant"
     );
 }
+
+fn grant_infrast_collect(core: &Arc<CoreService>, sess: &mut ConnSession, count: u64) -> Value {
+    write_ok(
+        core,
+        sess,
+        "policy.grant",
+        json!({
+            "capability": "infrast:collect",
+            "subject": "gui",
+            "scope": "session",
+            "budget": {"count": count, "cooldown_ms": 0}
+        }),
+    )
+}
+
+fn infrast_overview_with_notification(vendor: &Path, id: &str) -> Frame {
+    let w = 1280u32;
+    let mut rgba = base_rgba();
+    paste_in_roi(
+        &mut rgba,
+        w,
+        &vendor.join("template/InfrastPic/InfrastOverview.png"),
+        [0, 100, 300, 150],
+    );
+    paste_in_roi(
+        &mut rgba,
+        w,
+        &vendor.join("template/InfrastPic/Facilities/DormMini.png"),
+        [232, 213, 690, 434],
+    );
+    paste_in_roi(
+        &mut rgba,
+        w,
+        &vendor.join("template/InfrastPic/Facilities/ControlCenterMini.png"),
+        [553, 82, 396, 248],
+    );
+    paste_in_roi(
+        &mut rgba,
+        w,
+        &vendor.join("template/InfrastPic/Notification/InfrastNotification.png"),
+        [1100, 0, 180, 300],
+    );
+    Frame::new(id, w, 720, rgba)
+}
+
+fn infrast_reward_panel_frame(vendor: &Path, id: &str) -> Frame {
+    let w = 1280u32;
+    let mut rgba = base_rgba();
+    paste_in_roi(
+        &mut rgba,
+        w,
+        &vendor.join("template/InfrastPic/InfrastOverview.png"),
+        [0, 100, 300, 150],
+    );
+    paste_in_roi(
+        &mut rgba,
+        w,
+        &vendor.join("template/InfrastPic/Notification/InfrastNotification.png"),
+        [1100, 0, 180, 300],
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &repo_testdata("infrast_reward_text_roi.png"),
+        0,
+        600,
+    );
+    Frame::new(id, w, 720, rgba)
+}
+
+fn repo_testdata(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata")
+        .join(name)
+}
+
+fn infrast_obtained_popup_frame(vendor: &Path, id: &str) -> Frame {
+    let w = 1280u32;
+    let mut rgba = base_rgba();
+    paste_in_roi(
+        &mut rgba,
+        w,
+        &vendor.join("template/ItemObtainedIcon.png"),
+        [544, 0, 210, 201],
+    );
+    Frame::new(id, w, 720, rgba)
+}
+
+#[test]
+fn infrast_collect_catalog_ask_nothing_to_collect_and_unsupported_generic() {
+    let Some(vendor) = vendor_resource() else {
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![infrast_overview_frame(
+        &vendor, "c0",
+    )]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    let policy0 = core.policy().status(50);
+    assert_eq!(policy0.capabilities["infrast:collect"], PolicyMode::Ask);
+    assert_eq!(
+        policy0.capabilities["infrast:inspect"],
+        PolicyMode::AutoAllow
+    );
+    let catalog = read(&core, &mut sess, "task.catalog", json!({})).unwrap();
+    let collect = catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "InfrastCollect")
+        .expect("InfrastCollect catalog entry");
+    assert_eq!(collect["policy_capability"], "infrast:collect");
+    assert_eq!(collect["implemented"], true);
+    assert_eq!(collect["params_schema"]["additionalProperties"], false);
+    for bad in [
+        json!({"type":"Infrast", "params":{}}),
+        json!({"type":"InfrastShift", "params":{}}),
+        json!({"type":"InfrastCollect", "params":{"drone":true}}),
+    ] {
+        let err = write(&core, &mut sess, "task.append", bad).unwrap_err();
+        assert_eq!(err["data"]["reason_code"], "unsupported_capability");
+    }
+    // No notification icon: no device write is needed, so it completes read-only even without
+    // a collect grant, with zero clicks and zero `infrast:collect` authorizations.
+    let run_id = start_task(&core, &mut sess, "InfrastCollect");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    assert_eq!(
+        q["run_summary"]["reason"], "infrast_nothing_to_collect",
+        "{q}"
+    );
+    assert!(ctrl.clicks().is_empty());
+    let policy_no_grant = core.policy().status(500);
+    assert!(
+        policy_no_grant
+            .recent_audit
+            .iter()
+            .all(|a| a.capability != "infrast:collect" || a.decision != "allowed"),
+        "no-write no-notification path must not use collect permission"
+    );
+    // With grant and no notification icon: complete read-only with zero clicks.
+    grant_infrast_collect(&core, &mut sess, 30);
+    let run_id = start_task(&core, &mut sess, "InfrastCollect");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    assert_eq!(
+        q["run_summary"]["reason"], "infrast_nothing_to_collect",
+        "{q}"
+    );
+    assert!(ctrl.clicks().is_empty());
+    let rows = assert_trace_rows_equal(&q);
+    assert_eq!(
+        rows.last().unwrap()["observation"]["params"]["collection"],
+        "nothing_to_collect"
+    );
+}
+
+#[test]
+fn infrast_collect_notification_without_grant_is_zero_click() {
+    let Some(vendor) = vendor_resource() else {
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![
+        infrast_overview_with_notification(&vendor, "n0"),
+        infrast_reward_panel_frame(&vendor, "n1"),
+    ]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    let run_id = start_task(&core, &mut sess, "InfrastCollect");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "failed", "{q}");
+    assert_eq!(q["failure"]["category"], "permission_or_policy", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    assert_eq!(rows.last().unwrap()["node"], "InfrastNotification", "{q}");
+    assert!(ctrl.clicks().is_empty(), "Ask denial must not click");
+}
+
+#[test]
+fn infrast_collect_positive_panel_and_popup_single_dispatch() {
+    let Some(vendor) = vendor_resource() else {
+        return;
+    };
+    let frames = vec![
+        infrast_overview_with_notification(&vendor, "p0"),
+        infrast_reward_panel_frame(&vendor, "p1"),
+        infrast_obtained_popup_frame(&vendor, "p2"),
+        infrast_overview_frame(&vendor, "p3"),
+    ];
+    let ctrl = Arc::new(MockController::new(frames));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    grant_infrast_collect(&core, &mut sess, 50);
+    let run_id = start_task(&core, &mut sess, "InfrastCollect");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    assert_eq!(q["run_summary"]["reason"], "infrast_collected", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(
+        nodes,
+        vec![
+            "InfrastNotification",
+            "InfrastReward",
+            "InfrastRewardRecycleProduct",
+            "InfrastEnteredFlag"
+        ],
+        "{rows:?}"
+    );
+    assert_eq!(ctrl.clicks().len(), 3);
+    let last = &rows.last().unwrap()["observation"]["params"];
+    assert_eq!(last["collection"], "collected");
+    assert_eq!(last["notificationVisible"], false);
+    let policy = core.policy().status(500);
+    let allowed: Vec<_> = policy
+        .recent_audit
+        .iter()
+        .filter(|a| a.decision == "allowed")
+        .collect();
+    assert_eq!(
+        allowed
+            .iter()
+            .filter(|a| a.capability == "infrast:collect")
+            .count(),
+        3,
+        "exactly 3 collect writes: notification, reward panel, obtained popup"
+    );
+    assert!(allowed.iter().all(|a| a.capability != "infrast:inspect"));
+}
+
+#[test]
+fn infrast_collect_unknown_and_danger_popup_zero_clicks() {
+    let Some(vendor) = vendor_resource() else {
+        return;
+    };
+    let danger = template_in_roi_frame(&vendor, "d0", "PopupConfirm.png", [630, 400, 650, 160]);
+    let ctrl = Arc::new(MockController::new(vec![blank_frame("u0"), danger]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    grant_infrast_collect(&core, &mut sess, 30);
+    for expected in ["UnknownSurface", "RecruitRefreshConfirm"] {
+        let run_id = start_task(&core, &mut sess, "InfrastCollect");
+        assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+        let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "failed", "{expected}: {q}");
+        let rows = assert_trace_rows_equal(&q);
+        assert_eq!(rows.last().unwrap()["node"], expected, "{q}");
+        assert!(ctrl.clicks().is_empty(), "{expected}");
+    }
+}

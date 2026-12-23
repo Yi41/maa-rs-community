@@ -138,7 +138,7 @@
 
 ### 7.4 尚未验证 / 风险
 
-- **已做一次真机实验路径验证（2026-12-23，见 §8）**：仅限单次固定 1-7、理智 ≤30、cost 恰好 6、前后核对资源、用后立即 revoke。其余消耗任务（`Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`）经 AI 执行仍未真机验证：普通邮件（低价值）未验、无稀有标签的 `RecruitStart` 成功路径未验、自然弹窗样本待补、`Mall` 详情步骤为 TODO。
+- **已做一次真机实验路径验证（2026-12-23，见 §8）**：仅限单次固定 1-7、理智 ≤30、cost 恰好 6、前后核对资源、用后立即 revoke。其余消耗任务（`Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`）经 AI 执行仍未真机验证：普通邮件（低价值）未验、无稀有标签的 `RecruitStart` 成功路径未验、自然弹窗样本待补、`Mall` 详情步骤已实现并离线测试 PASS（自然商品详情真机待验证）。
 - 人类在 AI 租约存续期间签发 grant 时，授权界面/CLI 必须人工核对任务类型、消耗与保底；daemon 只能比较 `plan_hash` 字符串，不能独立验证其内容。
 - 若 Agent 在 `awaiting_ai_grant` 暂停时进程退出，AI 租约仍由 daemon 保留（无自动过期）；人类可用 `--take-control` 接管、kill switch 或重启 daemon 清除。
 - 实验路径不改变 Policy 硬红线、停止屏障、`command_id` 幂等、`GrantLeaseBinding` 或默认人类主导执行。
@@ -190,6 +190,6 @@
 ### 8.4 尚未验证 / 待办
 
 - 经 AI 执行的其余消耗任务：`Award`、`MailClaim`、`MallBuyCredit`、`RecruitStart` 未真机验证；只验证了 `FightStart` 固定 1-7 单局。
-- 普通（低价值）邮件领取未验；无稀有标签的 `RecruitStart` 成功路径未验；自然弹窗样本待补；`Mall` 详情步骤为 TODO。
+- 普通（低价值）邮件领取未验；无稀有标签的 `RecruitStart` 成功路径未验；自然弹窗样本待补；`Mall` 详情步骤已实现并离线测试 PASS（自然商品详情真机待验证）。
 - 未执行第二局或多局真机；未做失败/Unknown 结果的真机消耗案例；这些场景仅由离线测试覆盖。
 - 实验路径默认关闭；任何后续真机验证仍须单次、短 TTL、用后立即 revoke，并保持人类 active lease 优先与 AI 不能自批。

@@ -45,7 +45,7 @@
 ### 1.4 `Mall`（信用商店）
 
 - **已完成**：`MallInspect`（`mall:inspect`）与 `MallBuyCredit`（`mall:buy_credit`）**信用商店最小切片**已真机 PASS（[`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md)）：总览页只读信用点/商品/购买按钮/售罄/信用不足状态，零点击；`MallBuyCredit` 默认 Ask、人工 session 授权后仅对普通商品“聚酯”单次点击 `CreditShop-BuyIt`，信用点 `679→629`，源石/合成玉/凭证/付费/加急/刷新与未知弹窗均 fail-closed；`MallInspect` 2026-12-22 起支持从大厅自动只读导航（含已确认的信用交易所页签，`run-1797957258559-01`，2 次导航点击，零购买点击）。2026-12-23 复验 `MallInspect` `run-1797960287351-01`（余额 119、2 次导航点击）与单次授权 `MallBuyCredit` `run-1797960365453-01`（普通材料“碳素 ×3”50 信用点，`completed / mall_purchased`、3 条 trace、1 次 accepted 点击、`CreditShop-Bought` 只读终止、grant 立即 revoke `active=0`、信用点 `119→69`），理智/源石/合成玉/招募许可/加急未变。
-- **剩余目标**：上游通用 `Mall` 仍**未实现**（`task.append` 显式 `unsupported_capability` / `task:consuming`）；需补齐自动选品与优先级规则、价格/折扣 OCR、每日信用领取、刷新与多物品循环购买。
+- **剩余目标**：上游通用 `Mall` 仍**未实现**（`task.append` 显式 `unsupported_capability` / `task:consuming`）；商品详情步骤已补齐（白名单普通材料、价格 ≤50、CreditPoint 货币复核、加急/付费/刷新/未知 fail-closed，离线测试 PASS），仍需在自然商品详情上补真机证据；每日累计信用点 100 账本与通用多物品循环购买仍待后续模块。
 - **前置条件**：`CreditShop-DiscountOcr` / `CreditShop-ProductName` 等特殊 OCR 字段评估（冻结 OCR 视觉栈不随任务改动）；刷新/加急等消耗边界单独评审；避免误买加急许可/招聘许可等高价值或敏感商品。
 - **验收**：单次信用点购买真机 PASS 已由 `acceptance/m2-mall-slice.md` 记录；通用闭包还需真机覆盖多商品筛选、购买清单与刷新/不足拦截落到明确 `reason_code`，并维持非信用/付费硬红线永不 `auto_allow`。
 - **风险**：自动选品与刷新会消耗稀缺信用/刷新资源，必须保持默认 Ask 与人工显式授权边界。

@@ -140,9 +140,16 @@ fn target_frame(task: &str, vendor: &Path, id: &str) -> Frame {
             paste_rgb(
                 &mut rgba,
                 1280,
+                &repo("testdata/mall_store_overview_grid.png"),
+                0,
+                140,
+            );
+            paste_rgb(
+                &mut rgba,
+                1280,
                 &repo("testdata/mall_credit_store_roi.png"),
                 1010,
-                125,
+                70,
             );
             paste_rgb(
                 &mut rgba,
@@ -150,20 +157,6 @@ fn target_frame(task: &str, vendor: &Path, id: &str) -> Frame {
                 &repo("testdata/mall_credit_balance_roi.png"),
                 1140,
                 25,
-            );
-            paste_rgb(
-                &mut rgba,
-                1280,
-                &vendor.join("template/Credit/Store/CreditPoint.png"),
-                180,
-                520,
-            );
-            paste_rgb(
-                &mut rgba,
-                1280,
-                &vendor.join("template/Credit/Store/BuyIt.png"),
-                899,
-                552,
             );
             Frame::new(id, 1280, 720, rgba)
         }

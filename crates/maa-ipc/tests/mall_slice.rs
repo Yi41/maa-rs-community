@@ -249,12 +249,21 @@ fn paste_in_roi(rgba: &mut [u8], w: u32, image_path: &Path, roi: [u32; 4]) {
 fn credit_store_rgba(_vendor: &Path) -> Vec<u8> {
     let w = 1280u32;
     let mut rgba = base_rgba();
+    // Verified CN 1280x720 overview grid (cards include readable names/prices and CreditPoint
+    // currency icons); header title + credit balance crops are placed in their normal ROIs.
+    paste_rgb(
+        &mut rgba,
+        w,
+        &testdata("mall_store_overview_grid.png"),
+        0,
+        140,
+    );
     paste_rgb(
         &mut rgba,
         w,
         &testdata("mall_credit_store_roi.png"),
         1010,
-        125,
+        70,
     );
     paste_rgb(
         &mut rgba,
@@ -263,20 +272,6 @@ fn credit_store_rgba(_vendor: &Path) -> Vec<u8> {
         1140,
         25,
     );
-    paste_rgb(
-        &mut rgba,
-        w,
-        &_vendor.join("template/Credit/Store/CreditPoint.png"),
-        180,
-        520,
-    );
-    paste_rgb(
-        &mut rgba,
-        w,
-        &_vendor.join("template/Credit/Store/BuyIt.png"),
-        899,
-        552,
-    );
     rgba
 }
 
@@ -284,9 +279,7 @@ fn credit_store_frame(vendor: &Path, id: &str) -> Frame {
     Frame::new(id, 1280, 720, credit_store_rgba(vendor))
 }
 
-/// Real CN item detail overlay: tab header is blurred/absent, but credit balance at top
-/// right and the credit-specific BuyIt button are visible.
-fn credit_detail_frame(vendor: &Path, id: &str) -> Frame {
+fn credit_detail_rgba(vendor: &Path) -> Vec<u8> {
     let w = 1280u32;
     let mut rgba = base_rgba();
     paste_rgb(
@@ -299,10 +292,71 @@ fn credit_detail_frame(vendor: &Path, id: &str) -> Frame {
     paste_rgb(
         &mut rgba,
         w,
-        &vendor.join("template/Credit/Store/CreditPoint.png"),
-        180,
-        520,
+        &testdata("mall_detail_name_roi.png"),
+        176,
+        172,
     );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &testdata("mall_detail_price_roi.png"),
+        934,
+        180,
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &vendor.join("template/Credit/Store/CreditPoint.png"),
+        904,
+        200,
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &vendor.join("template/Credit/Store/BuyIt.png"),
+        899,
+        552,
+    );
+    rgba
+}
+
+/// Real CN item detail overlay: tab header is blurred/absent, but credit balance, product name,
+/// current credit price, CreditPoint currency icon and the credit-specific BuyIt button are visible.
+fn credit_detail_frame(vendor: &Path, id: &str) -> Frame {
+    Frame::new(id, 1280, 720, credit_detail_rgba(vendor))
+}
+
+/// Detail overlay variant used to exercise fail-closed rejection paths (wrong product,
+/// over-limit price, missing credit currency icon).
+fn credit_detail_variant_frame(
+    vendor: &Path,
+    id: &str,
+    name_image: Option<&str>,
+    price_image: Option<&str>,
+    credit_icon: bool,
+) -> Frame {
+    let w = 1280u32;
+    let mut rgba = base_rgba();
+    paste_rgb(
+        &mut rgba,
+        w,
+        &testdata("mall_credit_balance_roi.png"),
+        1140,
+        25,
+    );
+    let name = name_image.unwrap_or("mall_detail_name_roi.png");
+    paste_rgb(&mut rgba, w, &testdata(name), 176, 172);
+    let price = price_image.unwrap_or("mall_detail_price_roi.png");
+    paste_rgb(&mut rgba, w, &testdata(price), 934, 180);
+    if credit_icon {
+        paste_rgb(
+            &mut rgba,
+            w,
+            &vendor.join("template/Credit/Store/CreditPoint.png"),
+            904,
+            200,
+        );
+    }
     paste_rgb(
         &mut rgba,
         w,
@@ -545,10 +599,12 @@ fn mall_catalog_inspect_budget_and_non_credit_hard_redlines_with_grant() {
     assert_eq!(params["creditBalance"], 1234, "{rows:?}");
     assert_eq!(params["currency"], "credit");
     assert_eq!(params["commoditiesVisible"], true);
-    assert_eq!(params["buyButtonAvailable"], true);
+    assert_eq!(params["buyButtonAvailable"], false);
     assert_eq!(params["soldOutVisible"], false);
     assert_eq!(params["insufficientCredit"], false);
     assert_eq!(params["purchasable"], true);
+    assert_eq!(params["selectedProduct"], "聚酸酯");
+    assert_eq!(params["selectedPrice"], 50);
     assert!(ctrl.clicks().is_empty(), "MallInspect must never click");
     let policy = core.policy().status(500);
     let inspect_audits: Vec<_> = policy
@@ -721,7 +777,7 @@ fn mall_buy_credit_unauthorized_ask_then_single_authorized_purchase() {
     };
     let ctrl = Arc::new(MockController::new(vec![
         credit_store_frame(&vendor, "b0"),
-        bought_frame(&vendor, "b1"),
+        credit_detail_frame(&vendor, "b1d"),
     ]));
     let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
         return;
@@ -735,10 +791,23 @@ fn mall_buy_credit_unauthorized_ask_then_single_authorized_purchase() {
     let last = rows.last().unwrap();
     assert_eq!(last["node"], "CreditShop-BuyIt");
     assert!(last["action"]["ok"] == false, "{last}");
-    assert!(ctrl.clicks().is_empty(), "Ask denial must not click");
+    let clicks = ctrl.clicks();
+    assert_eq!(
+        clicks.len(),
+        1,
+        "only card-open navigation click: {clicks:?}"
+    );
+    assert!(
+        clicks[0].0 >= 270.0
+            && clicks[0].0 <= 509.0
+            && clicks[0].1 >= 146.0
+            && clicks[0].1 <= 384.0,
+        "card click must be confined to the whitelisted 聚酸酯 card: {clicks:?}"
+    );
 
     let ctrl2 = Arc::new(MockController::new(vec![
         credit_store_frame(&vendor, "b2"),
+        credit_detail_frame(&vendor, "b2d"),
         bought_frame(&vendor, "b3"),
     ]));
     let Some((core2, _state2, mut sess2)) = connected(ctrl2.clone()) else {
@@ -758,23 +827,34 @@ fn mall_buy_credit_unauthorized_ask_then_single_authorized_purchase() {
         vec![
             "CreditStoreOcr",
             "CreditShop-CreditOcr",
+            "CreditShop-Commodities",
+            "CreditShop-CreditOcr",
             "CreditShop-BuyIt",
             "CreditShop-Bought"
         ]
     );
-    let buy = &rows[2];
+    let card = &rows[2];
+    assert_eq!(card["observation"]["params"]["selectedProduct"], "聚酸酯");
+    assert_eq!(card["observation"]["params"]["selectedPrice"], 50);
+    let buy = rows
+        .iter()
+        .find(|r| r["node"] == "CreditShop-BuyIt")
+        .unwrap();
     assert_eq!(buy["action"]["kind"], "ClickSelf");
     assert_eq!(buy["action"]["dispatch_status"], "accepted");
+    assert_eq!(buy["observation"]["params"]["selectedProduct"], "聚酸酯");
+    assert_eq!(buy["observation"]["params"]["selectedPrice"], 50);
+    assert_eq!(buy["observation"]["params"]["currency"], "credit");
     let bought = rows.last().unwrap();
     assert!(bought.get("action").is_none() || bought["action"].is_null());
     let clicks = ctrl2.clicks();
-    assert_eq!(clicks.len(), 1, "single credit purchase click: {clicks:?}");
+    assert_eq!(clicks.len(), 2, "card-open + single buy click: {clicks:?}");
     assert!(
-        clicks[0].0 >= 899.0
-            && clicks[0].0 <= 950.0
-            && clicks[0].1 >= 552.0
-            && clicks[0].1 <= 598.0,
-        "click should hit CreditShop-BuyIt: {clicks:?}"
+        clicks[1].0 >= 800.0
+            && clicks[1].0 <= 1050.0
+            && clicks[1].1 >= 500.0
+            && clicks[1].1 <= 650.0,
+        "purchase click should hit CreditShop-BuyIt: {clicks:?}"
     );
     let rev = write_ok(
         &core2,
@@ -851,12 +931,70 @@ fn mall_buy_credit_detail_overlay_ask_then_single_authorized_purchase() {
 }
 
 #[test]
+fn mall_detail_rejections_are_zero_click() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let cases = [
+        (
+            "expedite_product",
+            Some("mall_detail_name_expedite_roi.png"),
+            None,
+            true,
+        ),
+        (
+            "price_over_limit",
+            None,
+            Some("mall_detail_price_over50_roi.png"),
+            true,
+        ),
+        ("unknown_currency", None, None, false),
+    ];
+    for (label, name, price, credit_icon) in cases {
+        let ctrl = Arc::new(MockController::new(vec![credit_detail_variant_frame(
+            &vendor,
+            label,
+            name,
+            price,
+            credit_icon,
+        )]));
+        let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+            return;
+        };
+        grant_mall_buy(&core, &mut sess, 1);
+        let run_id = start_task(&core, &mut sess, "MallBuyCredit");
+        assert!(
+            core.wait_for_run_finish(&run_id, Duration::from_secs(20)),
+            "{label}"
+        );
+        let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "failed", "{label}: {q}");
+        assert_eq!(
+            q["failure"]["category"], "popup_or_unknown_surface",
+            "{label}: {q}"
+        );
+        assert!(ctrl.clicks().is_empty(), "{label} must not click");
+        let policy = core.policy().status(500);
+        assert!(
+            policy
+                .recent_audit
+                .iter()
+                .all(|a| a.capability != "mall:buy_credit" || a.decision != "allowed"),
+            "{label}: buy capability must not be allowed"
+        );
+    }
+}
+
+#[test]
 fn mall_buy_stop_produces_unknown_trace_and_matches_query() {
     let Some(vendor) = vendor_resource() else {
         eprintln!("skip: vendored resource snapshot not present");
         return;
     };
-    let inner = Arc::new(MockController::new(vec![credit_store_frame(&vendor, "s0")]));
+    let inner = Arc::new(MockController::new(vec![credit_detail_frame(
+        &vendor, "s0",
+    )]));
     let blocking = Arc::new(BlockingMallClickController::new(inner.clone()));
     let Some((core, _state, mut sess)) = connected(blocking.clone()) else {
         return;
@@ -896,10 +1034,7 @@ fn mall_buy_stop_produces_unknown_trace_and_matches_query() {
         .contains("unknown"));
     let rows = assert_trace_rows_equal(&q);
     let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
-    assert_eq!(
-        nodes,
-        vec!["CreditStoreOcr", "CreditShop-CreditOcr", "CreditShop-BuyIt"]
-    );
+    assert_eq!(nodes, vec!["CreditShop-CreditOcr", "CreditShop-BuyIt"]);
     let last = rows.last().unwrap();
     assert_eq!(last["decision"]["outcome"], "error");
     assert_eq!(last["decision"]["reason_code"], "action_outcome_unknown");

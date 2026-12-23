@@ -6448,11 +6448,48 @@ struct MallStoreState {
     buy_task: ResolvedTask,
     sold_out_obs: Observation,
     no_money_obs: Observation,
+    detail_overlay: bool,
+    candidate: Option<MallProductCandidate>,
+}
+
+#[derive(Debug, Clone)]
+struct MallProductCandidate {
+    name: String,
+    price: u64,
+    card_rect: [i32; 4],
+    card_score: Option<f64>,
 }
 
 const MALL_INPUT_CAPABILITY: &str = "mall:buy_credit";
 const MALL_POLL_MS: u64 = 500;
 const MALL_PURCHASE_MAX_WAIT_MS: u64 = 12_000;
+
+/// Conservative ordinary-material whitelist for credit-store purchases. Sensitive items
+/// (expedite permits, recruit permits, operators, currencies, paid-only items) are never listed.
+const MALL_WHITELIST_PRODUCTS: &[&str] = &[
+    "聚酸酯",
+    "糖",
+    "固源岩",
+    "酮凝集",
+    "赤金",
+    "家具零件",
+    "异铁",
+    "装置",
+    "酯原料",
+    "代糖",
+    "异铁碎片",
+    "双酮",
+    "源岩",
+];
+const MALL_MAX_UNIT_PRICE: u64 = 50;
+/// 1280x720 credit-store card grid measured from verified CN frames (5 columns x 2 rows).
+const MALL_CARD_COLS: [i32; 5] = [16, 270, 522, 777, 1030];
+const MALL_CARD_ROWS: [i32; 2] = [146, 394];
+const MALL_CARD_SIZE: [i32; 2] = [239, 238];
+/// Detail overlay: product name pill, current price digits, and CreditPoint currency icon.
+const MALL_DETAIL_NAME_ROI: [i32; 4] = [176, 172, 160, 48];
+const MALL_DETAIL_PRICE_ROI: [i32; 4] = [934, 180, 84, 50];
+const MALL_DETAIL_CURRENCY_ROI: [i32; 4] = [895, 192, 50, 44];
 
 /// Only dialogs that must immediately freeze the slice. `CreditShop-NoMoney` and
 /// `CreditShop-SoldOut` are checked separately because they are buy preconditions.
@@ -6469,6 +6506,8 @@ const MALL_DANGER_TEMPLATE_NODES: &[&str] = &[
 const MALL_REQUIRED_NODES: &[&str] = &[
     "CreditStoreOcr",
     "CreditShop-CreditOcr",
+    "CreditShop-ProductName",
+    "CreditShop-DiscountOcr",
     "CreditShop-Commodities",
     "CreditShop-BuyIt",
     "CreditShop-SoldOut",
@@ -6853,6 +6892,348 @@ fn mall_parse_credit(text: &str) -> Option<u64> {
     }
 }
 
+fn mall_norm_name(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{3000}')
+        .collect()
+}
+
+#[allow(clippy::result_large_err)]
+fn mall_ocr_roi_obs(
+    ctx: &EngineContext<'_>,
+    base: &ResolvedTask,
+    node: &str,
+    roi: [i32; 4],
+    digits_only: bool,
+    frame: &Frame,
+) -> Result<Observation, Observation> {
+    let mut task = base.clone();
+    task.roi = Some(roi);
+    task.is_ascii = false;
+    task.ocr_replace.clear();
+    task.replace_full = false;
+    task.text = if digits_only {
+        (0..=9).map(|d| d.to_string()).collect()
+    } else {
+        MALL_WHITELIST_PRODUCTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    };
+    task.full_match = !digits_only;
+    let (obs, fatal) = mall_observe(ctx, node, &task, frame);
+    if fatal.is_some() {
+        Err(obs)
+    } else {
+        Ok(obs)
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn mall_template_roi_obs(
+    ctx: &EngineContext<'_>,
+    base: &ResolvedTask,
+    node: &str,
+    roi: [i32; 4],
+    frame: &Frame,
+) -> Result<Observation, Observation> {
+    let mut task = base.clone();
+    task.roi = Some(roi);
+    let (obs, fatal) = mall_observe(ctx, node, &task, frame);
+    if fatal.is_some() {
+        Err(obs)
+    } else {
+        Ok(obs)
+    }
+}
+
+fn mall_card_obs_params(obs: &mut Observation, product: &str, price: u64, entry: &str) {
+    if !matches!(obs.params, Value::Object(_)) {
+        obs.params = json!({});
+    }
+    if let Value::Object(map) = &mut obs.params {
+        map.insert("page".into(), json!("credit_store"));
+        map.insert("entry".into(), json!(entry));
+        map.insert("currency".into(), json!("credit"));
+        map.insert("selectedProduct".into(), json!(product));
+        map.insert("selectedPrice".into(), json!(price));
+        map.insert("unitPriceLimit".into(), json!(MALL_MAX_UNIT_PRICE));
+        map.insert(
+            "productWhitelist".into(),
+            json!("ordinary_materials_only; no expedite/recruit/operator/currency/paid/refresh"),
+        );
+    }
+}
+
+/// Scans the 5x2 overview card grid for the first whitelisted ordinary material whose
+/// readable current price is 1..=50 credit, whose price currency is CreditPoint, and which is
+/// not sold out. Returns `Err(obs)` only when an observation itself fails (fail-closed).
+/// Detects the green discount tag at the top-left of a shop card, which shifts the
+/// current (discounted) price to the right of the struck-through original price.
+fn mall_card_has_discount_tag(frame: &Frame, x: i32, y: i32) -> bool {
+    let (x, y) = (x.max(0) as u32, y.max(0) as u32);
+    let mut green = 0u32;
+    for py in (y + 30)..(y + 75).min(frame.height) {
+        for px in (x + 4)..(x + 110).min(frame.width) {
+            let idx = ((py * frame.width + px) * 4) as usize;
+            if idx + 3 >= frame.rgba.len() {
+                continue;
+            }
+            let (r, g, b) = (
+                i32::from(frame.rgba[idx]),
+                i32::from(frame.rgba[idx + 1]),
+                i32::from(frame.rgba[idx + 2]),
+            );
+            if g > 90 && g > r + 25 && g > b + 20 {
+                green += 1;
+            }
+        }
+    }
+    green > 200
+}
+
+#[allow(clippy::result_large_err)]
+fn mall_scan_overview_candidate(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+) -> Result<Option<MallProductCandidate>, Observation> {
+    let ocr_base = resolver
+        .resolve("CreditShop-CreditOcr")
+        .map_err(|e| mall_unknown_obs(format!("node `CreditShop-CreditOcr` unavailable: {e}")))?;
+    let sold_out_base = resolver
+        .resolve("CreditShop-SoldOut")
+        .map_err(|e| mall_unknown_obs(format!("node `CreditShop-SoldOut` unavailable: {e}")))?;
+    for &y in &MALL_CARD_ROWS {
+        for &x in &MALL_CARD_COLS {
+            let name_roi = [x + 8, y + 8, 220, 30];
+            let name_obs = mall_ocr_roi_obs(
+                ctx,
+                &ocr_base,
+                "CreditShop-ProductName",
+                name_roi,
+                false,
+                frame,
+            )?;
+            let name = name_obs
+                .result
+                .ocr
+                .as_ref()
+                .map(|o| mall_norm_name(&o.text))
+                .unwrap_or_default();
+            if !MALL_WHITELIST_PRODUCTS.contains(&name.as_str()) {
+                continue;
+            }
+            let discounted = mall_card_has_discount_tag(frame, x, y);
+            let price_roi = if discounted {
+                [x + 150, y + 192, 86, 42]
+            } else {
+                [x + 112, y + 192, 100, 42]
+            };
+            let price_obs = mall_ocr_roi_obs(
+                ctx,
+                &ocr_base,
+                "CreditShop-DiscountOcr",
+                price_roi,
+                true,
+                frame,
+            )?;
+            let Some(price) = price_obs
+                .result
+                .ocr
+                .as_ref()
+                .and_then(|o| mall_parse_credit(&o.text))
+            else {
+                continue;
+            };
+            if price == 0 || price > MALL_MAX_UNIT_PRICE {
+                continue;
+            }
+            let card = [x, y, MALL_CARD_SIZE[0], MALL_CARD_SIZE[1]];
+            let sold_out_obs =
+                mall_template_roi_obs(ctx, &sold_out_base, "CreditShop-SoldOut", card, frame)?;
+            if sold_out_obs.result.matched {
+                continue;
+            }
+            return Ok(Some(MallProductCandidate {
+                name,
+                price,
+                card_rect: card,
+                card_score: name_obs.result.score,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+struct MallDetailValidated {
+    name: String,
+    price: u64,
+}
+
+/// Re-verifies the item detail overlay: whitelisted name, readable price <= 50 credit,
+/// CreditPoint currency icon, buy button available, not sold out, and enough credit balance.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn mall_verify_detail(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+    balance: u64,
+    buy_obs: &Observation,
+    sold_out_obs: &Observation,
+    no_money_obs: &Observation,
+    expected: Option<&MallProductCandidate>,
+) -> Result<MallDetailValidated, (String, Observation, String)> {
+    let ocr_base = resolver.resolve("CreditShop-CreditOcr").map_err(|e| {
+        (
+            "CreditShop-ProductName".to_string(),
+            mall_unknown_obs(format!("node `CreditShop-CreditOcr` unavailable: {e}")),
+            format!("detail resource unavailable: {e}"),
+        )
+    })?;
+    let name_obs = mall_ocr_roi_obs(
+        ctx,
+        &ocr_base,
+        "CreditShop-ProductName",
+        MALL_DETAIL_NAME_ROI,
+        false,
+        frame,
+    )
+    .map_err(|obs| {
+        (
+            "CreditShop-ProductName".to_string(),
+            obs,
+            "detail product name observation failed; fail-closed".to_string(),
+        )
+    })?;
+    let name = name_obs
+        .result
+        .ocr
+        .as_ref()
+        .map(|o| mall_norm_name(&o.text))
+        .unwrap_or_default();
+    if !MALL_WHITELIST_PRODUCTS.contains(&name.as_str()) {
+        return Err((
+            "CreditShop-ProductName".to_string(),
+            name_obs,
+            format!("non_whitelisted_or_unreadable_product: `{name}`; zero action dispatched"),
+        ));
+    }
+    if let Some(exp) = expected {
+        if exp.name != name {
+            return Err((
+                "CreditShop-ProductName".to_string(),
+                name_obs,
+                format!(
+                    "product_name_changed: overview `{}` != detail `{name}`; zero action dispatched",
+                    exp.name
+                ),
+            ));
+        }
+    }
+    let price_obs = mall_ocr_roi_obs(
+        ctx,
+        &ocr_base,
+        "CreditShop-DiscountOcr",
+        MALL_DETAIL_PRICE_ROI,
+        true,
+        frame,
+    )
+    .map_err(|obs| {
+        (
+            "CreditShop-DiscountOcr".to_string(),
+            obs,
+            "detail price observation failed; fail-closed".to_string(),
+        )
+    })?;
+    let Some(price) = price_obs
+        .result
+        .ocr
+        .as_ref()
+        .and_then(|o| mall_parse_credit(&o.text))
+    else {
+        return Err((
+            "CreditShop-DiscountOcr".to_string(),
+            price_obs,
+            "unknown_price: detail price unreadable; zero action dispatched".to_string(),
+        ));
+    };
+    if price == 0 || price > MALL_MAX_UNIT_PRICE {
+        return Err((
+            "CreditShop-DiscountOcr".to_string(),
+            price_obs,
+            format!(
+                "price_limit_exceeded: detail price {price} > {MALL_MAX_UNIT_PRICE} credit; zero action dispatched"
+            ),
+        ));
+    }
+    if let Some(exp) = expected {
+        if exp.price != price {
+            return Err((
+                "CreditShop-DiscountOcr".to_string(),
+                price_obs,
+                format!(
+                    "price_changed: overview {} != detail {price}; zero action dispatched",
+                    exp.price
+                ),
+            ));
+        }
+    }
+    let commodity_base = resolver.resolve("CreditShop-Commodities").map_err(|e| {
+        (
+            "CreditShop-Commodities".to_string(),
+            mall_unknown_obs(format!("node `CreditShop-Commodities` unavailable: {e}")),
+            format!("detail currency resource unavailable: {e}"),
+        )
+    })?;
+    let currency_obs = mall_template_roi_obs(
+        ctx,
+        &commodity_base,
+        "CreditShop-Commodities",
+        MALL_DETAIL_CURRENCY_ROI,
+        frame,
+    )
+    .map_err(|obs| {
+        (
+            "CreditShop-Commodities".to_string(),
+            obs,
+            "detail currency observation failed; fail-closed".to_string(),
+        )
+    })?;
+    if !currency_obs.result.matched {
+        return Err((
+            "CreditShop-Commodities".to_string(),
+            currency_obs,
+            "unknown_currency: CreditPoint currency icon missing in item detail; zero action dispatched"
+                .to_string(),
+        ));
+    }
+    if sold_out_obs.result.matched {
+        return Err((
+            "CreditShop-SoldOut".to_string(),
+            sold_out_obs.clone(),
+            "sold_out_item: zero action dispatched".to_string(),
+        ));
+    }
+    if no_money_obs.result.matched || balance < price {
+        return Err((
+            "CreditShop-NoMoney".to_string(),
+            no_money_obs.clone(),
+            format!(
+                "insufficient_credit: balance={balance} price={price} or no-money prompt present; zero action dispatched"
+            ),
+        ));
+    }
+    if !buy_obs.result.matched {
+        return Err((
+            "CreditShop-BuyIt".to_string(),
+            buy_obs.clone(),
+            "no_credit_buy_button: expected CreditShop-BuyIt; zero action dispatched".to_string(),
+        ));
+    }
+    Ok(MallDetailValidated { name, price })
+}
+
 pub fn run_mall_inspect(
     ctx: &EngineContext<'_>,
     on_trace: &mut dyn FnMut(NodeTrace),
@@ -7138,7 +7519,6 @@ fn mall_observe_credit_store(
         )));
     }
 
-    let commodities_visible = commodities_obs.result.matched;
     let buy_button_available = buy_obs.result.matched;
     let sold_out_visible = sold_out_obs.result.matched;
     let insufficient_credit = no_money_obs.result.matched;
@@ -7147,7 +7527,7 @@ fn mall_observe_credit_store(
     // balance OCR and the credit-specific BuyIt template both match and no redline/sold-out
     // state is present. Inspect still requires the clear overview page above.
     let detail_overlay = !page_matched && buy_button_available && !insufficient_credit;
-    if !page_matched && !detail_overlay {
+    if !page_matched && !detail_overlay && !insufficient_credit {
         let detail = format!(
             "unknown_surface: expected credit store `{page_node}` or credit item detail overlay; {}; {}",
             summarize_obs(&page_obs_for_fallback),
@@ -7163,8 +7543,35 @@ fn mall_observe_credit_store(
             detail,
         )));
     }
-    let purchasable =
-        buy_button_available && !sold_out_visible && !insufficient_credit && balance > 0;
+    let candidate = if page_matched && !sold_out_visible && !insufficient_credit {
+        match mall_scan_overview_candidate(ctx, resolver, &frame) {
+            Ok(c) => c,
+            Err(obs) => {
+                return Err(Box::new(mall_blocked_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    "CreditShop-Commodities",
+                    &frame_id,
+                    obs,
+                    "credit_product_scan_failed: fail-closed with zero action dispatched"
+                        .to_string(),
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let commodities_visible =
+        page_matched && (commodities_obs.result.matched || candidate.is_some());
+    let purchasable = if detail_overlay {
+        // Detail overlay purchasability is confirmed separately after re-reading name/price/currency.
+        false
+    } else {
+        candidate
+            .as_ref()
+            .is_some_and(|c| balance >= c.price && !sold_out_visible && !insufficient_credit)
+    };
     if let Value::Object(map) = &mut balance_obs.params {
         map.insert("page".to_string(), json!("credit_store"));
         map.insert(
@@ -7185,18 +7592,28 @@ fn mall_observe_credit_store(
         map.insert("soldOutVisible".to_string(), json!(sold_out_visible));
         map.insert("insufficientCredit".to_string(), json!(insufficient_credit));
         map.insert("purchasable".to_string(), json!(purchasable));
+        if let Some(c) = &candidate {
+            map.insert("selectedProduct".to_string(), json!(c.name));
+            map.insert("selectedPrice".to_string(), json!(c.price));
+        }
         map.insert(
             "nonCreditPolicy".to_string(),
             json!("originium/orundum/voucher/paid/expedite/refresh fail_closed"),
         );
     }
     let summary = format!(
-        "creditBalance={balance} commoditiesVisible={commodities_visible} buyButtonAvailable={buy_button_available} soldOutVisible={sold_out_visible} insufficientCredit={insufficient_credit} purchasable={purchasable}"
+        "creditBalance={balance} commoditiesVisible={commodities_visible} buyButtonAvailable={buy_button_available} soldOutVisible={sold_out_visible} insufficientCredit={insufficient_credit} purchasable={purchasable} candidate={}",
+        candidate
+            .as_ref()
+            .map(|c| format!("{}@{}", c.name, c.price))
+            .unwrap_or_else(|| "none".to_string())
     );
     let balance_candidates = mall_candidates(balance_node, &balance_obs);
     let next = match mode {
         MallMode::Inspect => None,
-        MallMode::BuyCredit => Some("CreditShop-BuyIt"),
+        MallMode::BuyCredit if detail_overlay => Some("CreditShop-BuyIt"),
+        MallMode::BuyCredit if candidate.is_some() => Some("CreditShop-Commodities"),
+        MallMode::BuyCredit => None,
     };
     mall_emit_matched(
         ctx,
@@ -7218,19 +7635,18 @@ fn mall_observe_credit_store(
         buy_task,
         sold_out_obs,
         no_money_obs,
+        detail_overlay,
+        candidate,
     })
 }
 
-fn run_mall_inspect_body(
+fn mall_navigate_to_credit_store(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
     chain: &str,
     sink: &mut TraceSink<'_>,
-) -> RunOutcome {
-    let mut frame = match mall_capture_frame(ctx, sink, chain, "CreditStoreOcr") {
-        Ok(f) => f,
-        Err(out) => return *out,
-    };
+) -> Result<Frame, Box<RunOutcome>> {
+    let mut frame = mall_capture_frame(ctx, sink, chain, "CreditStoreOcr")?;
     let mut attempts: u32 = 0;
     let mut transition_polls: u32 = 0;
     let mut credit_tab_clicks: u32 = 0;
@@ -7279,7 +7695,7 @@ fn run_mall_inspect_body(
             let frame_id = frame.id.clone();
             let frame_size = (frame.width as i32, frame.height as i32);
             let candidates = mall_candidates("CreditStoreOcr", &page_obs);
-            if let Err(out) = mall_execute_action(
+            mall_execute_action(
                 ctx,
                 sink,
                 chain,
@@ -7295,19 +7711,14 @@ fn run_mall_inspect_body(
                 ),
                 Some("CreditShop-CreditOcr"),
                 candidates,
-            ) {
-                return *out;
-            }
+            )?;
             attempts += 1;
             credit_tab_clicks += 1;
             transition_polls = 0;
             if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
-                return mall_cancel_outcome(sink, "stopped");
+                return Err(Box::new(mall_cancel_outcome(sink, "stopped")));
             }
-            frame = match mall_capture_frame(ctx, sink, chain, "CreditStoreOcr") {
-                Ok(f) => f,
-                Err(out) => return *out,
-            };
+            frame = mall_capture_frame(ctx, sink, chain, "CreditStoreOcr")?;
             continue;
         }
         match mall_watch_popups(ctx, resolver, &frame) {
@@ -7332,7 +7743,7 @@ fn run_mall_inspect_body(
                 let frame_id = frame.id.clone();
                 let frame_size = (frame.width as i32, frame.height as i32);
                 let candidates = mall_candidates(NAV_MALL_ENTRY_NODE, &entry_obs);
-                if let Err(out) = mall_execute_action(
+                mall_execute_action(
                     ctx,
                     sink,
                     chain,
@@ -7348,28 +7759,20 @@ fn run_mall_inspect_body(
                     ),
                     Some("CreditStoreOcr"),
                     candidates,
-                ) {
-                    return *out;
-                }
+                )?;
                 attempts += 1;
                 if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
-                    return mall_cancel_outcome(sink, "stopped");
+                    return Err(Box::new(mall_cancel_outcome(sink, "stopped")));
                 }
-                frame = match mall_capture_frame(ctx, sink, chain, "CreditStoreOcr") {
-                    Ok(f) => f,
-                    Err(out) => return *out,
-                };
+                frame = mall_capture_frame(ctx, sink, chain, "CreditStoreOcr")?;
             }
             LobbyProbe::NotLobby => {
                 if attempts > 0 && transition_polls < NAV_TRANSITION_MAX_POLLS {
                     transition_polls += 1;
                     if sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS).is_err() {
-                        return mall_cancel_outcome(sink, "stopped");
+                        return Err(Box::new(mall_cancel_outcome(sink, "stopped")));
                     }
-                    frame = match mall_capture_frame(ctx, sink, chain, "CreditStoreOcr") {
-                        Ok(f) => f,
-                        Err(out) => return *out,
-                    };
+                    frame = mall_capture_frame(ctx, sink, chain, "CreditStoreOcr")?;
                     continue;
                 }
                 break;
@@ -7377,6 +7780,19 @@ fn run_mall_inspect_body(
             LobbyProbe::Fatal { .. } => break,
         }
     }
+    Ok(frame)
+}
+
+fn run_mall_inspect_body(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+) -> RunOutcome {
+    let frame = match mall_navigate_to_credit_store(ctx, resolver, chain, sink) {
+        Ok(f) => f,
+        Err(out) => return *out,
+    };
     match mall_observe_credit_store(ctx, resolver, chain, sink, MallMode::Inspect, Some(frame)) {
         Ok(_) => mall_completed_outcome(sink, "mall_inspected"),
         Err(out) => *out,
@@ -7389,11 +7805,21 @@ fn run_mall_buy_body(
     chain: &str,
     sink: &mut TraceSink<'_>,
 ) -> RunOutcome {
-    let state =
-        match mall_observe_credit_store(ctx, resolver, chain, sink, MallMode::BuyCredit, None) {
-            Ok(s) => s,
-            Err(out) => return *out,
-        };
+    let frame = match mall_navigate_to_credit_store(ctx, resolver, chain, sink) {
+        Ok(f) => f,
+        Err(out) => return *out,
+    };
+    let mut state = match mall_observe_credit_store(
+        ctx,
+        resolver,
+        chain,
+        sink,
+        MallMode::BuyCredit,
+        Some(frame),
+    ) {
+        Ok(s) => s,
+        Err(out) => return *out,
+    };
     if state.sold_out_obs.result.matched {
         return mall_blocked_outcome(
             ctx,
@@ -7419,31 +7845,169 @@ fn run_mall_buy_body(
             ),
         );
     }
-    if !state.buy_obs.result.matched {
-        return mall_blocked_outcome(
+
+    let expected_candidate = if state.detail_overlay {
+        None
+    } else {
+        let Some(candidate) = state.candidate.clone() else {
+            return mall_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                "CreditShop-Commodities",
+                &state.frame_id,
+                mall_unknown_obs(
+                    "no_whitelisted_credit_product: no ordinary material with readable price <= 50 credit and CreditPoint currency; zero action dispatched"
+                        .to_string(),
+                ),
+                "no_whitelisted_credit_product: zero action dispatched".to_string(),
+            );
+        };
+        if state.balance < candidate.price {
+            return mall_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                "CreditShop-NoMoney",
+                &state.frame_id,
+                mall_unknown_obs(format!(
+                    "credit balance {} below selected item price {}",
+                    state.balance, candidate.price
+                )),
+                format!(
+                    "insufficient_credit: balance={} price={}; zero action dispatched",
+                    state.balance, candidate.price
+                ),
+            );
+        }
+        let mut card_obs = Observation {
+            algorithm: "GridCard".to_string(),
+            roi: Some(Rect::from_array(candidate.card_rect)),
+            params: json!({}),
+            result: ObserveResult {
+                matched: true,
+                score: candidate.card_score,
+                threshold: None,
+                rect: Some(Rect::from_array(candidate.card_rect)),
+                ocr: None,
+                alternatives: vec![],
+                error: None,
+            },
+            elapsed_ms: 0.0,
+        };
+        mall_card_obs_params(&mut card_obs, &candidate.name, candidate.price, "overview");
+        let mut card_task = match mall_resolve_or_error(
+            ctx,
+            resolver,
+            sink,
+            chain,
+            "CreditShop-Commodities",
+            &state.frame_id,
+        ) {
+            Ok(t) => t,
+            Err(out) => return *out,
+        };
+        // The grid card click only opens the detail overlay (read-only navigation) and is
+        // audited under `mall:inspect`; `mall:buy_credit` is reserved for the actual buy button.
+        card_task.action = "ClickSelf".to_string();
+        card_task.rect_move = None;
+        card_task.specific_rect = None;
+        let frame_size = (state.frame.width as i32, state.frame.height as i32);
+        let candidates = mall_candidates("CreditShop-Commodities", &card_obs);
+        if let Err(out) = mall_execute_action(
             ctx,
             sink,
             chain,
-            "CreditShop-BuyIt",
+            "CreditShop-Commodities",
             &state.frame_id,
-            state.buy_obs,
-            "no_credit_buy_button: expected CreditShop-BuyIt; zero action dispatched".to_string(),
-        );
-    }
+            card_obs,
+            &card_task,
+            frame_size,
+            Some(NAV_MALL_CAPABILITY),
+            format!(
+                "credit_product_detail_opened: product={} price={} credit; no purchase yet",
+                candidate.name, candidate.price
+            ),
+            Some("CreditShop-BuyIt"),
+            candidates,
+        ) {
+            return *out;
+        }
+        if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
+            return mall_cancel_outcome(sink, "stopped");
+        }
+        let detail_frame = match mall_capture_frame(ctx, sink, chain, "CreditShop-BuyIt") {
+            Ok(f) => f,
+            Err(out) => return *out,
+        };
+        state = match mall_observe_credit_store(
+            ctx,
+            resolver,
+            chain,
+            sink,
+            MallMode::BuyCredit,
+            Some(detail_frame),
+        ) {
+            Ok(s) => s,
+            Err(out) => return *out,
+        };
+        if !state.detail_overlay {
+            return mall_blocked_outcome(
+                ctx,
+                sink,
+                chain,
+                "UnknownSurface",
+                &state.frame_id,
+                mall_unknown_obs(
+                    "detail_overlay_not_confirmed_after_card_click: zero purchase dispatched"
+                        .to_string(),
+                ),
+                "detail_overlay_not_confirmed_after_card_click: zero purchase dispatched"
+                    .to_string(),
+            );
+        }
+        Some(candidate)
+    };
+
+    let validated = match mall_verify_detail(
+        ctx,
+        resolver,
+        &state.frame,
+        state.balance,
+        &state.buy_obs,
+        &state.sold_out_obs,
+        &state.no_money_obs,
+        expected_candidate.as_ref(),
+    ) {
+        Ok(v) => v,
+        Err((node, obs, detail)) => {
+            return mall_blocked_outcome(ctx, sink, chain, &node, &state.frame_id, obs, detail);
+        }
+    };
+    let mut buy_obs = state.buy_obs;
+    mall_card_obs_params(
+        &mut buy_obs,
+        &validated.name,
+        validated.price,
+        "detail_overlay",
+    );
     let frame_size = (state.frame.width as i32, state.frame.height as i32);
-    let buy_summary = summarize_obs(&state.buy_obs);
-    let buy_candidates = mall_candidates("CreditShop-BuyIt", &state.buy_obs);
+    let buy_summary = summarize_obs(&buy_obs);
+    let buy_candidates = mall_candidates("CreditShop-BuyIt", &buy_obs);
     if let Err(out) = mall_execute_action(
         ctx,
         sink,
         chain,
         "CreditShop-BuyIt",
         &state.frame_id,
-        state.buy_obs,
+        buy_obs,
         &state.buy_task,
         frame_size,
         Some(MALL_INPUT_CAPABILITY),
-        format!("credit_purchase_clicked: {buy_summary}; awaiting CreditShop-Bought"),
+        format!(
+            "credit_purchase_clicked: product={} price={} credit {buy_summary}; awaiting CreditShop-Bought",
+            validated.name, validated.price
+        ),
         Some("CreditShop-Bought"),
         buy_candidates,
     ) {

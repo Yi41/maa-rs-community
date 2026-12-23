@@ -13,7 +13,7 @@ use maa_agent::diagnose::{
 };
 use maa_agent::execute::{collect_state, execute, ExecOptions};
 use maa_agent::state::DEFAULT_MAX_AGE_MINUTES;
-use maa_agent::{plan, validate, AccountState, GoalSpec};
+use maa_agent::{grant_drafts, objective_labels, plan, validate, AccountState, GoalSpec};
 use maa_ipc::WsBackend;
 use serde_json::json;
 
@@ -134,10 +134,18 @@ fn main() {
             };
             let p = plan(&goal, &state);
             let v = validate(&goal, &state, &p);
+            let drafts = grant_drafts(&p, &v);
+            let objectives = objective_labels(&p);
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({"state": state, "plan": p, "verdict": v}))
-                    .unwrap_or_default()
+                serde_json::to_string_pretty(&json!({
+                    "state": state,
+                    "objectives": objectives,
+                    "plan": p,
+                    "verdict": v,
+                    "grant_drafts": drafts
+                }))
+                .unwrap_or_default()
             );
             if !v.ok {
                 std::process::exit(1);

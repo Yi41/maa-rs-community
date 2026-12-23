@@ -104,3 +104,10 @@ cargo run -p maa-agent -- diagnose --trace testdata/fault_runs/startup_fail_trac
 - **多局 grant 元数据**：仅 `fight:start` 支持 `count=N`（2..=5），必须绑定当前 AI lease/epoch、`plan_id == plan_hash`、`max_runs == count`、`stage="1-7"`、`sanity_cost=6`、`sanity_floor` 与短 TTL；其他消耗能力仍只允许 count=1。AI 不能自批，人类 active lease 优先。
 - **run 级预算去重**：`RunBindingKey=(grant_id, run_id)`；同一 run 内换 `task_id` 或多个设备点击只扣 1；不同 run 各扣 1；Accepted/Unknown 均扣，明确零写入失败可 rollback；已 Accepted 的消耗即使游戏内放弃返还理智也不退款；旧 epoch/revoke/kill switch 立即失效。
 - **离线验证**：`maa-core policy.rs`、`maa-ipc ai_consuming_grant.rs`、`maa-agent sanity.rs` 多局正/负向测试通过。**未验证**：多局 grant 与多局失败/Unknown 的真机场景；不得把单局 1-7 真机验证夸大为多局或全部任务通用。`Award`/`MailClaim`/`MallBuyCredit`/`RecruitStart` 经 AI 真机执行仍未验证。
+
+## M6 Daily Orchestrator（feature/daily-mvp，仅离线验证）
+
+- **GoalSpec**：`collect_infrast` 是独立 objective（只收安全奖励，不换班/不用无人机/不删除）；`inspect_infrast` 保持只读。`ensure_lobby` / `claim_task_rewards` / `claim_mail` / `check_recruit` / `collect_infrast` / `check_credit_store` / `spend_sanity` 由 planner 生成依赖 DAG，`StartUp` 为大厅锚点，任务首步显式依赖 lobby；任一消费步骤跳过/暂停不破坏后续依赖。`SpendSanity.max_runs` 仍限 1..=5，每局独立 `run_id` 与 `SanityInspect` checkpoint、`sanity.current >= floor + 6` gate，不碎石/吃药/换队/连续代理。
+- **Grant 草案（计划输出，不是授权）**：`maa-agent plan` 的 `grant_drafts` 对 validator approvals 按 capability 逐个生成（`mail:claim` / `recruit:start` / `infrast:collect` / `mall:buy_credit` / `fight:start`），每份含独立 scope、短 TTL、风险等级、资源上限与 `plan_id == plan_hash`；不生成通配/合并权限；多局 `fight:start` 标 `multi_run_confirmation_required` 且必须人类明确批准 N。Agent 不能自批或续签，人类 CLI 签发后才可执行；草案不构成消耗授权。
+- **Run Report**：`objectives`、`grant_drafts`、`initial_state` / `final_state`（Agent 事实状态，不是七资源真机快照）、每步 `grant_id`、`lease_released`、`active_grants_after`、`revoke_status`；`steps` 逐项记录 `Achieved/Skipped/Blocked/Failed/Paused/Unknown` 与原因，跳过不计成功。`NodeTrace`/schema 必填字段与 JSON-RPC 方法未改。
+- **离线验证**：`crates/maa-agent/tests/daily.rs` 通过（DAG 顺序、CollectInfrast、独立 grant 草案与 plan 绑定、max_runs 越界拒绝、跳过与暂停审计、release/revoke 状态）。**真机未执行**：环境无 MuMu/ADB/隔离 daemon；M1–M6 单项与端到端日常链真机均未验证，未验证项见 `docs/STATUS.md`。不得将历史 ADR-008 §8 单局 1-7 真机记录外推为本轮 M1–M6 真机验收。

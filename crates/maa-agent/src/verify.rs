@@ -30,6 +30,8 @@ pub struct StepReport {
     pub task_type: String,
     pub outcome: Outcome,
     pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
     pub reason: String,
     /// resource → (before, after) when both were observed by separate runs.
     pub resource_changes: Vec<(String, Option<i64>, Option<i64>)>,
@@ -121,6 +123,7 @@ pub fn verify(
         task_type: step.task_type.clone(),
         outcome,
         run_id,
+        grant_id: None,
         reason,
         resource_changes: changes,
         resource_verified: verified,

@@ -202,3 +202,10 @@
 - **Planner/Validator**：`SpendSanity.max_runs` 限制 `1..=5`；每局 `FightStart` 后必须紧跟独立的 `SanityInspect` checkpoint，下一局依赖该 checkpoint 且每局都带 `sanity.current >= floor + 6` gate；固定 1-7、每局 6 理智，禁止碎石/吃药/换队/连续代理。每局失败/超时/Unknown/kill switch/理智不匹配均立即停止，不续战。
 - **离线测试**：`crates/maa-core/src/policy.rs::multi_run_fight_grant_requires_flag_metadata_and_dedupes_by_grant_run`（默认关闭、元数据缺失、N>5、非 fight、AI 自批、同 run 换 task_id 不重复扣、rollback、不同 run 扣减、耗尽、旧 epoch、revoke、kill switch）；`crates/maa-ipc/tests/ai_consuming_grant.rs::multi_run_grant_rpc_requires_independent_flag_metadata_and_bounds_runs`（RPC 签发/边界/同 run 去重/revoke）；`crates/maa-agent/tests/sanity.rs`（多局 planner/validator、双开关缺失零写、旧 epoch/不同 plan/count 不足 grant 零 task 写入、两局各自独立 run_id 与战后 checkpoint 核验、第二局失败立即停止）。
 - **未验证**：多局 grant 与多局失败/Unknown 的真实设备场景尚未真机验证；仅完成离线测试。真机仍须人类显式批准 N、每局前重读理智、记录每局 run_id/trace/grant used_count 与资源快照，用后立即 revoke。
+
+## 10. Daily Orchestrator（feature/daily-mvp M6，仅离线）
+
+- `GoalSpec` 新增 `collect_infrast` objective；`InfrastInspect` 保持只读，`CollectInfrast` 使用独立 `infrast:collect`（Ask）。Planner 生成 `StartUp` 锚定的日常 DAG，各任务首步依赖 lobby；`plan` 输出 `objectives` 与按 capability 独立的 `grant_drafts`，每份草案带独立 `plan_id == plan_hash`、scope、短 TTL、风险与资源上限；多局 `fight:start` 仍需人类明确批准 N，且受 `--allow-ai-consuming` + `--allow-ai-multi-run` 双开关约束。草案不是授权，AI 不能自批/续签；`grant_drafts` 不会生通配或合并 capability。
+- 单局 run-scoped 授权 `plan_id` 如存在则必须匹配当前 plan（防止跨 plan 借用）；`(grant_id, run_id)` 去重、Unknown 扣预算后停止、rollback、revoke/kill/epoch 语义与 §9 相同。
+- `maa-agent run` Report 增加可审计字段：`objectives`、`grant_drafts`、`initial_state`/`final_state`（仅 Agent facts，不是真机七资源快照）、每步 `grant_id`、`lease_released`、`active_grants_after`、`revoke_status`；跳过/暂停/失败不计成功。`NodeTrace`/schema 必填字段与 JSON-RPC 方法未改。
+- 离线测试：`crates/maa-agent/tests/daily.rs`。**真机未执行**：M1–M6 单项与端到端日常链均无本轮真机证据；历史 §8 单局 1-7 记录不适用于多局或全部任务。

@@ -70,9 +70,9 @@ fn rank(o: &Objective) -> u8 {
         Objective::EnsureLobby => 0,
         Objective::ClaimTaskRewards => 1,
         Objective::ClaimMail => 2,
-        Objective::InspectInfrast => 3,
-        Objective::CheckCreditStore { .. } => 4,
-        Objective::CheckRecruit { .. } => 5,
+        Objective::CheckRecruit { .. } => 3,
+        Objective::InspectInfrast | Objective::CollectInfrast => 4,
+        Objective::CheckCreditStore { .. } => 5,
         Objective::SpendSanity { .. } => 6,
         Objective::CheckTaskRewards => 7,
     }
@@ -101,6 +101,11 @@ fn canonical(goal: &GoalSpec) -> Vec<Objective> {
             ) => Objective::SpendSanity {
                 max_runs: (*a).max(*b),
             },
+            (Some(Objective::CollectInfrast), Objective::InspectInfrast)
+            | (Some(Objective::InspectInfrast), Objective::CollectInfrast)
+            | (Some(Objective::CollectInfrast), Objective::CollectInfrast) => {
+                Objective::CollectInfrast
+            }
             _ => o.clone(),
         };
         by_rank.insert(rank(o), merged);
@@ -223,6 +228,20 @@ pub fn plan(goal: &GoalSpec, state: &AccountState) -> Plan {
                     vec![lobby.clone()],
                     vec![],
                     "read the base overview (no shifts)".into(),
+                );
+            }
+            Objective::CollectInfrast => {
+                let inspect = b.push(
+                    "InfrastInspect",
+                    vec![lobby.clone()],
+                    vec![],
+                    "read the base overview first (read-only; no shifts)".into(),
+                );
+                b.push(
+                    "InfrastCollect",
+                    vec![inspect],
+                    vec![],
+                    "collect only confirmed safe base rewards after the overview read (no shifts/drones/delete)".into(),
                 );
             }
             Objective::CheckCreditStore { max_purchases } => {

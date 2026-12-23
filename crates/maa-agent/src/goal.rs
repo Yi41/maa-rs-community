@@ -38,6 +38,8 @@ pub enum Objective {
     },
     /// Read the base overview (read-only; no shifts).
     InspectInfrast,
+    /// Inspect the base overview and collect only confirmed, safe rewards (no shifts/drones).
+    CollectInfrast,
     /// Read current recruitment tags; optionally start one recruitment with ordinary tags.
     CheckRecruit {
         #[serde(default)]

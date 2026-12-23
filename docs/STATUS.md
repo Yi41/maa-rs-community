@@ -176,3 +176,10 @@
 - 预算键为 `(grant_id, run_id)`：同 run 换 task_id/多次点击只扣 1，不同 run 各扣 1；Accepted/Unknown 扣 1（Unknown 立即停止不重试），明确零写入失败可 rollback，放弃返还理智不退款；旧 epoch/revoke/kill switch 立即失效。
 - Planner/Validator：`SpendSanity.max_runs` 1..=5，每局独立 `run_id` 与战后 `SanityInspect` checkpoint，失败/超时/Unknown/理智不匹配/floor 立即停止，不碎石/吃药/换队/连续代理。
 - 状态：**离线测试通过（policy/ipc/agent），真机多局与多局失败/Unknown 未验证**；此前单局 1-7 真机验证见 ADR-008 §8，不能外推为多局或全部消耗任务通用。
+
+## M6 Daily Orchestrator（feature/daily-mvp，仅离线实现，真机未执行）
+
+- **GoalSpec/Planner**：新增 `Objective::CollectInfrast`（`InfrastInspect` 保持只读，`CollectInfrast` 独立使用 `infrast:collect`）；`daily-mvp.json` 示例按 `EnsureLobby → ClaimTaskRewards → ClaimMail → CheckRecruit → CollectInfrast → CheckCreditStore → SpendSanity` 生成依赖 DAG。`StartUp` 为大厅锚点；每项任务首步显式依赖 lobby，单项跳过不破坏其他任务依赖；`FightStart` 每局仍带独立 `run_id`、战后 `SanityInspect` checkpoint 与 `floor + 6` gate。
+- **Grant 草案**：`maa-agent plan` 输出 `objectives` 与按 capability 独立的 `grant_drafts`（独立 scope/TTL/风险/资源上限/`plan_id`；不生成通配或合并权限；多局 `fight:start` 标 `multi_run_confirmation_required` 并要求人类明确批准 N）；Agent 永不自行调用 `policy.grant`。
+- **报告**：`maa-agent run` Report 增加 `objectives`、`grant_drafts`、`initial_state`、`final_state`、每步 `grant_id`、`lease_released`、`active_grants_after` 与 `revoke_status`（`no_active_grants` / `active_grants_remaining_human_revoke_required` / `not_applicable_no_granted_steps` / `unknown_policy_status_failed` 等）；跳过/暂停/失败均逐项记录理由，不把跳过算成功。`NodeTrace`/schema 必填字段与 JSON-RPC 方法未改。
+- **离线验证**：`crates/maa-agent/tests/daily.rs`（DAG/顺序/CollectInfrast、独立 grant 草案、跳过与暂停审计报告、max_runs 边界）与既有 workspace 测试通过。**真机未执行**：本轮环境无 MuMu/ADB/隔离 daemon，M1–M6 单项与端到端日常链真机均未验证；自然普通/活动邮件、无稀有标签 `RecruitStart` 成功路径、9h 控件、自然商品详情、Infrast 各区域自然收取、多局失败/Unknown 真机仍待自然样本验证。历史真机记录（ADR-008 §8、`m2-*`）仅适用于旧基线，不构成本轮验收。

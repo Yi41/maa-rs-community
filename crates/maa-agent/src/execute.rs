@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::daily::{grant_drafts, objective_labels, GrantDraft};
 use crate::plan::{Condition, Plan, Step};
 use crate::state::{AccountState, Fact, FactStatus, RunTraces};
 use crate::validate::Verdict;
@@ -38,86 +39,91 @@ pub struct ExecOptions {
 /// active AI lease. The daemon remains the authority for the actual lease/epoch binding,
 /// budget, expiry, conditions and hard redlines; this only prevents starting a task when
 /// there is clearly no grant to use.
-fn has_usable_ai_grant(
+fn usable_ai_grant_id(
     status: &Value,
     capability: &str,
     task_type: &str,
     lease_epoch: u64,
     plan_hash: &str,
     multi_battle_plan: bool,
-) -> bool {
+) -> Option<String> {
     if lease_epoch == 0 {
-        return false;
+        return None;
     }
     let now = chrono::Utc::now();
-    status["grants"].as_array().is_some_and(|grants| {
-        grants.iter().any(|g| {
-            if g["capability"].as_str() != Some(capability)
-                || g["subject"].as_str() != Some("ai")
-                || g["lease_holder"].as_str() != Some("ai")
-                || g["epoch"].as_u64() != Some(lease_epoch)
-                || g["run_id"].as_str().is_some_and(|r| !r.is_empty())
-                || g["revoked"].as_bool() == Some(true)
-                || !matches!(
-                    g["effect"].as_str(),
-                    Some("auto_allow" | "AutoAllow") | None
-                )
-                || !matches!(
-                    g["scope"].as_str(),
-                    Some("once" | "session" | "time_window")
-                )
-            {
-                return false;
-            }
-            let allowed_types = g["conditions"]["allowed_task_types"]
-                .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-                .unwrap_or_default();
-            if !allowed_types.is_empty() && !allowed_types.contains(&task_type) {
-                return false;
-            }
-            match g["expires_at"].as_str() {
-                Some(exp) => {
-                    if chrono::DateTime::parse_from_rfc3339(exp)
-                        .ok()
-                        .is_none_or(|t| t.with_timezone(&chrono::Utc) <= now)
-                    {
-                        return false;
-                    }
-                }
-                None if g["scope"].as_str() == Some("time_window") => return false,
-                None => {}
-            }
-            let Some(id) = g["id"].as_str() else {
-                return false;
-            };
-            let count = g["budget"]["count"].as_u64().unwrap_or(1);
-            if multi_battle_plan {
-                // Multi-run authorization must be explicitly bound to this exact plan, fixed
-                // stage, cost 6, and floor; a legacy count=1 or different-plan grant is not
-                // usable for a multi-battle plan.
-                if g["plan_id"].as_str() != Some(plan_hash)
-                    || g["max_runs"].as_u64() != Some(count)
-                    || !(2..=5).contains(&count)
-                    || g["stage"].as_str() != Some("1-7")
-                    || g["sanity_cost"].as_u64() != Some(6)
-                    || g["sanity_floor"].as_u64().is_none()
+    let grants = status["grants"].as_array()?;
+    grants.iter().find_map(|g| {
+        if g["capability"].as_str() != Some(capability)
+            || g["subject"].as_str() != Some("ai")
+            || g["lease_holder"].as_str() != Some("ai")
+            || g["epoch"].as_u64() != Some(lease_epoch)
+            || g["run_id"].as_str().is_some_and(|r| !r.is_empty())
+            || g["revoked"].as_bool() == Some(true)
+            || !matches!(
+                g["effect"].as_str(),
+                Some("auto_allow" | "AutoAllow") | None
+            )
+            || !matches!(
+                g["scope"].as_str(),
+                Some("once" | "session" | "time_window")
+            )
+        {
+            return None;
+        }
+        let allowed_types = g["conditions"]["allowed_task_types"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if !allowed_types.is_empty() && !allowed_types.contains(&task_type) {
+            return None;
+        }
+        match g["expires_at"].as_str() {
+            Some(exp) => {
+                if chrono::DateTime::parse_from_rfc3339(exp)
+                    .ok()
+                    .is_none_or(|t| t.with_timezone(&chrono::Utc) <= now)
                 {
-                    return false;
-                }
-            } else if count > 1 {
-                // A multi-run grant cannot be borrowed by a different plan or single-run plan.
-                if g["plan_id"].as_str() != Some(plan_hash) {
-                    return false;
+                    return None;
                 }
             }
-            let Some(rem) = status["remaining"].get(id).filter(|v| v.is_object()) else {
-                return false;
-            };
-            !(rem["count"].as_u64().is_none_or(|v| v == 0)
-                || rem["daily_count"].as_u64() == Some(0)
-                || rem["cost_units"].as_f64().is_some_and(|v| v <= 0.0))
-        })
+            None if g["scope"].as_str() == Some("time_window") => return None,
+            None => {}
+        }
+        let id = g["id"].as_str()?;
+        let count = g["budget"]["count"].as_u64().unwrap_or(1);
+        if multi_battle_plan {
+            // Multi-run authorization must be explicitly bound to this exact plan, fixed
+            // stage, cost 6, and floor; a legacy count=1 or different-plan grant is not
+            // usable for a multi-battle plan.
+            if g["plan_id"].as_str() != Some(plan_hash)
+                || g["max_runs"].as_u64() != Some(count)
+                || !(2..=5).contains(&count)
+                || g["stage"].as_str() != Some("1-7")
+                || g["sanity_cost"].as_u64() != Some(6)
+                || g["sanity_floor"].as_u64().is_none()
+            {
+                return None;
+            }
+        } else if count > 1 {
+            // A multi-run grant cannot be borrowed by a different plan or single-run plan.
+            if g["plan_id"].as_str() != Some(plan_hash) {
+                return None;
+            }
+        } else if let Some(bound_plan) = g["plan_id"].as_str() {
+            // Single-run drafts are plan-bound too; a grant carrying a different plan hash
+            // cannot be borrowed. Legacy single-run grants without plan_id remain compatible.
+            if bound_plan != plan_hash {
+                return None;
+            }
+        }
+        let rem = status["remaining"].get(id).filter(|v| v.is_object())?;
+        if rem["count"].as_u64().is_none_or(|v| v == 0)
+            || rem["daily_count"].as_u64() == Some(0)
+            || rem["cost_units"].as_f64().is_some_and(|v| v <= 0.0)
+        {
+            return None;
+        }
+        Some(id.to_string())
     })
 }
 
@@ -126,9 +132,15 @@ pub struct Report {
     pub schema: &'static str,
     pub plan_hash: String,
     pub started: bool,
+    pub objectives: Vec<String>,
+    pub grant_drafts: Vec<GrantDraft>,
     pub stopped_reason: Option<String>,
     pub steps: Vec<StepReport>,
+    pub initial_state: Option<AccountState>,
     pub final_state: Option<AccountState>,
+    pub lease_released: bool,
+    pub active_grants_after: Option<u32>,
+    pub revoke_status: String,
 }
 
 fn cmd_id(plan: &str, step: &str, method: &str) -> String {
@@ -253,6 +265,7 @@ fn report_only(step: &Step, outcome: Outcome, reason: impl Into<String>) -> Step
         task_type: step.task_type.clone(),
         outcome,
         run_id: None,
+        grant_id: None,
         reason: reason.into(),
         resource_changes: Vec::new(),
         resource_verified: false,
@@ -269,9 +282,15 @@ pub fn execute(
         schema: "maa-rs/agent-report/1",
         plan_hash: plan.plan_hash.clone(),
         started: false,
+        objectives: objective_labels(plan),
+        grant_drafts: grant_drafts(plan, verdict),
         stopped_reason: None,
         steps: Vec::new(),
+        initial_state: None,
         final_state: None,
+        lease_released: false,
+        active_grants_after: None,
+        revoke_status: "not_started".into(),
     };
     if opts.approved_hash != plan.plan_hash {
         report.stopped_reason = Some(
@@ -305,6 +324,7 @@ pub fn execute(
     report.started = true;
     let mut state = collect_state(backend, opts.max_age_minutes)
         .unwrap_or_else(|_| AccountState::empty(chrono::Utc::now(), opts.max_age_minutes));
+    report.initial_state = Some(state.clone());
 
     let multi_battle_plan = plan
         .steps
@@ -319,6 +339,7 @@ pub fn execute(
     let mut keep_lease = false;
 
     for (idx, step) in plan.steps.iter().enumerate() {
+        let mut step_grant_id: Option<String> = None;
         if let Some(b) = &step.blocked {
             report
                 .steps
@@ -442,26 +463,28 @@ pub fn execute(
                 }
                 let policy = backend.call("policy.status", json!({"audit_limit": 1}));
                 match policy {
-                    Ok(status)
-                        if has_usable_ai_grant(
+                    Ok(status) => {
+                        if let Some(id) = usable_ai_grant_id(
                             &status,
                             &step.capability,
                             &step.task_type,
                             lease_epoch,
                             &plan.plan_hash,
                             multi_battle_plan,
-                        ) => {}
-                    Ok(_) => {
-                        let why = format!(
-                            "awaiting_ai_grant: no usable `{}` grant for subject=ai bound to the current AI lease/epoch; human must sign a short-TTL single-use grant, then re-run with the same --approve hash (AI lease kept active)",
-                            step.capability
-                        );
-                        report
-                            .steps
-                            .push(report_only(step, Outcome::Paused, why.clone()));
-                        report.stopped_reason = Some(why);
-                        keep_lease = !multi_battle_plan;
-                        break;
+                        ) {
+                            step_grant_id = Some(id);
+                        } else {
+                            let why = format!(
+                                "awaiting_ai_grant: no usable `{}` grant for subject=ai bound to the current AI lease/epoch; human must sign a short-TTL single-use grant, then re-run with the same --approve hash (AI lease kept active)",
+                                step.capability
+                            );
+                            report
+                                .steps
+                                .push(report_only(step, Outcome::Paused, why.clone()));
+                            report.stopped_reason = Some(why);
+                            keep_lease = !multi_battle_plan;
+                            break;
+                        }
                     }
                     Err(e) => {
                         let why = format!(
@@ -524,7 +547,8 @@ pub fn execute(
             }
         }
         let mut sanity_mismatch = None;
-        let r = verify(step, &summary, &before, &state);
+        let mut r = verify(step, &summary, &before, &state);
+        r.grant_id = step_grant_id;
         if r.outcome == Outcome::Achieved && step.task_type == "SanityInspect" {
             if let Some(u) = unverified.take() {
                 let checked = verify(&plan.steps[u.step], &u.summary, &u.before, &state);
@@ -599,7 +623,39 @@ pub fn execute(
         }
     }
     if !keep_lease {
-        let _ = session.write(&plan.plan_hash, "end", "control.release", json!({}));
+        if session
+            .write(&plan.plan_hash, "end", "control.release", json!({}))
+            .is_ok()
+        {
+            report.lease_released = true;
+        }
+        if report.grant_drafts.is_empty() {
+            report.revoke_status = "not_applicable_no_granted_steps".into();
+        } else {
+            match backend.call("policy.status", json!({"audit_limit": 1})) {
+                Ok(status) => {
+                    let active = status["grants"]
+                        .as_array()
+                        .map(|gs| {
+                            gs.iter()
+                                .filter(|g| g["revoked"].as_bool() != Some(true))
+                                .count() as u32
+                        })
+                        .unwrap_or(0);
+                    report.active_grants_after = Some(active);
+                    report.revoke_status = if active == 0 {
+                        "no_active_grants".into()
+                    } else {
+                        "active_grants_remaining_human_revoke_required".into()
+                    };
+                }
+                Err(_) => {
+                    report.revoke_status = "unknown_policy_status_failed".into();
+                }
+            }
+        }
+    } else {
+        report.revoke_status = "ai_lease_kept_awaiting_human_grant".into();
     }
     report.final_state = Some(state);
     report

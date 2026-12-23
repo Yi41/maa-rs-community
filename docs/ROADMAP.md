@@ -150,3 +150,12 @@
 4. **风险**：合规、稳定性或维护成本上的已知代价。
 
 状态变化后回写 [`STATUS.md`](STATUS.md)，本页删除对应条目。
+
+## 8. Daily Tasks MVP（feature/daily-mvp，外部审计前不合 main）
+
+- [x] M6 Daily Orchestrator 离线实现：`CollectInfrast` objective、日常 DAG、按 capability 独立 grant 草案（含 `plan_id` 与资源上限，多局需人类单独确认 N）、可审计 Run Report（objectives/顺序/跳过/暂停/失败/grant_id/资源状态/lease 与 revoke 状态）。
+- [x] `examples/agent/daily-mvp.json` 日常 goal 示例与 `crates/maa-agent/tests/daily.rs` 离线测试。
+- [ ] 六项门禁 CI 全绿（取消失败原因定位与修复）。
+- [ ] 真机单项（Mall 详情 / InfrastCollect / Recruit 普通标签 / Mail 普通与活动奖励 / 多局 Fight / 失败与 Unknown）——本轮环境设备离线，未执行，待自然样本。
+- [ ] 真机端到端日常链（一次 StartUp → Award → Mail → Recruit → InfrastCollect → MallBuyCredit → Fight，按自然条件跳过并审计）——未执行。
+- [ ] 外部审计；审计通过前不 fast-forward main。

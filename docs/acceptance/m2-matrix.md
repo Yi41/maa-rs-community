@@ -42,3 +42,5 @@
 这些都是 fixture 资源加 Mock 帧的**引擎语义**测试，不代表真实游戏界面。
 
 > **M5 多局 Fight（feature/daily-mvp，离线）**：`FightStart` 多局需 daemon 与 Agent 同时显式 `--allow-ai-consuming` + `--allow-ai-multi-run`，并由人类 CLI 签发绑定当前 AI lease/epoch、`plan_id`、`stage=1-7`、`sanity_cost=6`、`sanity_floor` 的短 TTL `fight:start` `count=N`（2..=5）grant；每局独立 run_id + 战后 `SanityInspect` checkpoint，`(grant_id, run_id)` 去重只扣 1。离线测试通过，多局真机与多局失败/Unknown 真机未验证。
+
+> **M6 Daily Orchestrator（feature/daily-mvp，离线）**：`CollectInfrast` 独立 objective 与只读 `InfrastInspect` 分离；日常 DAG 以 `StartUp` 为大厅锚点，`plan` 输出按 capability 独立的 `grant_drafts`（各带 `plan_id`/TTL/资源上限，多局 `fight:start` 需人类单独确认 N）；`run` Report 审计 objectives、grant_id、跳过/暂停/失败与 revoke 状态。离线测试 `crates/maa-agent/tests/daily.rs` 通过；本轮 M1–M6 真机单项与端到端日常链未执行（设备离线），上述历史真机记录不构成本轮验收。

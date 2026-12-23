@@ -1,0 +1,20 @@
+{
+  "schema": "maa-rs/agent-goal/1",
+  "note": "Daily Tasks MVP: lobby -> award -> mail -> recruit -> infrast collect -> credit store -> up to 2 fixed 1-7 runs (each with human-approved, plan-bound grants)",
+  "objectives": [
+    {"kind": "ensure_lobby"},
+    {"kind": "claim_task_rewards"},
+    {"kind": "claim_mail"},
+    {"kind": "check_recruit", "start_one": true},
+    {"kind": "collect_infrast"},
+    {"kind": "check_credit_store", "max_purchases": 1},
+    {"kind": "spend_sanity", "max_runs": 2}
+  ],
+  "constraints": {
+    "sanity_floor": 20,
+    "forbid": ["originium", "sanity_potion", "paid"],
+    "max_actions": 400,
+    "max_minutes": 60,
+    "pause_on_unknown": true
+  }
+}

@@ -17,6 +17,7 @@
 //! No core logic lives here: device control, leases, policy and the kill switch stay in `maad`.
 
 pub mod catalog;
+pub mod daily;
 pub mod diagnose;
 pub mod execute;
 pub mod goal;
@@ -25,6 +26,7 @@ pub mod state;
 pub mod validate;
 pub mod verify;
 
+pub use daily::{grant_drafts, objective_labels, GrantDraft};
 pub use goal::GoalSpec;
 pub use plan::{plan, Plan};
 pub use state::AccountState;

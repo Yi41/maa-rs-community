@@ -71,8 +71,17 @@ impl PcWindowBackend for StubPcBackend {
 fn minimal_core_with_pc_backend() -> (tempfile::TempDir, Arc<CoreService>) {
     let dir = tempfile::tempdir().unwrap();
     let res_root = dir.path().join("resource");
-    std::fs::create_dir_all(&res_root).unwrap();
-    std::fs::write(res_root.join("tasks.json"), "{}").unwrap();
+    std::fs::create_dir_all(res_root.join("tasks")).unwrap();
+    std::fs::write(res_root.join("tasks/tasks.json"), "{}").unwrap();
+    let ocr = res_root.join("PaddleOCR");
+    std::fs::create_dir_all(ocr.join("det")).unwrap();
+    std::fs::create_dir_all(ocr.join("rec")).unwrap();
+    std::fs::write(ocr.join("det/inference.onnx"), b"fixture-det").unwrap();
+    std::fs::write(ocr.join("det/version.txt"), "fixture_det\n").unwrap();
+    std::fs::write(ocr.join("rec/inference.onnx"), b"fixture-rec").unwrap();
+    std::fs::write(ocr.join("rec/keys.txt"), "a\nb\n").unwrap();
+    std::fs::write(ocr.join("rec/version.txt"), "fixture_rec\n").unwrap();
+    std::fs::write(res_root.join("ocr_config.json"), "{}\n").unwrap();
     let validation = maa_resource::validate(&res_root, ClientVariant::Cn, None);
     let resources = ResourceSet::load(&res_root, ClientVariant::Cn, None).unwrap();
     let mut cfg = CoreConfig::default();
@@ -151,8 +160,8 @@ fn pc_task_param_validation_enforces_fail_closed_rules() {
     let valid_daily = json!({
         "plan": {
             "steps": [
-                { "kind": "StartUp", "enabled": true, "on_failure": { "policy": "abort_all" } },
-                { "kind": "Award", "enabled": true, "on_failure": { "policy": "skip_and_continue" } }
+                { "kind": "start_up", "enabled": true, "on_failure": { "policy": "abort_all" } },
+                { "kind": "award", "enabled": true, "on_failure": { "policy": "skip_and_continue" } }
             ],
             "fight_plan": null,
             "infrast_shift_config": null
@@ -164,18 +173,21 @@ fn pc_task_param_validation_enforces_fail_closed_rules() {
     let traversal_daily = json!({
         "plan": {
             "steps": [
-                { "kind": "StartUp", "enabled": true, "on_failure": { "policy": "abort_all" } }
+                { "kind": "start_up", "enabled": true, "on_failure": { "policy": "abort_all" } }
             ],
             "fight_plan": null,
             "infrast_shift_config": null
         },
         "checkpoint_id": "../escape"
     });
+    let traversal_err = validate_pc_task_params("DailyRun", &as_map(traversal_daily)).unwrap_err();
+    assert_eq!(traversal_err.code, MaaCode::InvalidParams);
     assert_eq!(
-        validate_pc_task_params("DailyRun", &as_map(traversal_daily))
-            .unwrap_err()
-            .code,
-        MaaCode::InvalidParams
+        traversal_err
+            .context
+            .get("reason_code")
+            .and_then(Value::as_str),
+        Some("invalid_checkpoint_id")
     );
 }
 

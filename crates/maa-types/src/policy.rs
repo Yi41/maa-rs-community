@@ -103,6 +103,8 @@ pub struct AutoGrant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sanity_cost: Option<u32>,
@@ -134,6 +136,8 @@ pub struct GrantRequest {
     /// `--allow-ai-multi-run`, capability=fight:start, subject=ai, count=N in 1..=5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +182,24 @@ pub struct PolicyRequest {
     pub mall_product: Option<String>,
     #[serde(default)]
     pub mall_currency: Option<String>,
+    /// Daemon-trusted fight phase: `prepare` (navigation before battle) or `start` (actual run start).
+    #[serde(default)]
+    pub fight_phase: Option<String>,
+    /// Approved-plan metadata copied by the daemon from the daemon-registered plan record / grant.
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub sanity_cost: Option<u32>,
+    #[serde(default)]
+    pub sanity_floor: Option<u32>,
+    #[serde(default)]
+    pub sanity_current: Option<u32>,
+    #[serde(default)]
+    pub checkpoint_run_id: Option<String>,
 }
 
 /// Ordinary-material whitelist shared by the task validation and the daemon Policy gate.

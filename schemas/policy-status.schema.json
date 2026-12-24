@@ -73,6 +73,12 @@
             "null"
           ]
         },
+        "plan_hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "plan_id": {
           "type": [
             "string",

@@ -28,12 +28,15 @@ enum Mode {
 struct ServerState {
     mode: Mode,
     t0: String,
+    t_pre: String,
     t1: String,
     t2: String,
     runs: Vec<Value>,
     by_id: HashMap<String, Value>,
     pending_type: Option<String>,
     task_id: i64,
+    run_seq: u64,
+    sanity_calls: u32,
 }
 
 impl ServerState {
@@ -42,17 +45,21 @@ impl ServerState {
         let ts =
             |delta: CDuration| (now - delta).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let t0 = ts(CDuration::minutes(10));
+        let t_pre = ts(CDuration::minutes(2));
         let t1 = ts(CDuration::minutes(1));
         let t2 = ts(CDuration::seconds(5));
         let mut s = Self {
             mode,
             t0,
+            t_pre,
             t1,
             t2,
             runs: Vec::new(),
             by_id: HashMap::new(),
             pending_type: None,
             task_id: 1,
+            run_seq: 0,
+            sanity_calls: 0,
         };
         let initial_ts = s.t0.clone();
         s.record_run(
@@ -106,23 +113,30 @@ impl ServerState {
 
     fn start_pending(&mut self) -> Value {
         let ty = self.pending_type.take().unwrap_or_default();
-        let run_id = match ty.as_str() {
-            "StartUp" => "run-startup",
-            "FightStart" => "run-fight",
-            "SanityInspect" => "run-sanity",
-            other => panic!("unexpected task type {other}"),
-        };
+        self.run_seq += 1;
+        let run_id = format!("run-{}-{}", ty.to_lowercase(), self.run_seq);
         let (reason, finished, traces) = match ty.as_str() {
             "StartUp" => ("completed", self.t1.clone(), vec![]),
             "FightStart" => ("fight_completed", self.t1.clone(), vec![]),
-            "SanityInspect" => (
-                "sanity_inspected",
-                self.t2.clone(),
-                vec![sanity_trace(run_id, &self.t2, 48, 135)],
-            ),
+            "SanityInspect" => {
+                self.sanity_calls += 1;
+                if self.sanity_calls == 1 {
+                    (
+                        "sanity_inspected",
+                        self.t_pre.clone(),
+                        vec![sanity_trace(&run_id, &self.t_pre, 60, 135)],
+                    )
+                } else {
+                    (
+                        "sanity_inspected",
+                        self.t2.clone(),
+                        vec![sanity_trace(&run_id, &self.t2, 48, 135)],
+                    )
+                }
+            }
             _ => unreachable!(),
         };
-        self.record_run(run_id, &ty, "completed", reason, finished, traces);
+        self.record_run(&run_id, &ty, "completed", reason, finished, traces);
         json!({"run_id": run_id})
     }
 

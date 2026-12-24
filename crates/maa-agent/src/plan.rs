@@ -302,7 +302,20 @@ pub fn plan(goal: &GoalSpec, state: &AccountState) -> Plan {
                     None => None,
                 };
                 if let Some(fit) = fit {
-                    let mut prev = lobby.clone();
+                    let mut prev = if fit > 0 {
+                        // Fresh daemon-checkpointable sanity reading immediately before the
+                        // first battle; later battles reuse the preceding post-battle reading.
+                        b.push(
+                            "SanityInspect",
+                            vec![lobby.clone()],
+                            vec![],
+                            format!(
+                                "fresh sanity read immediately before run 1/{fit} (daemon checkpoint for floor {floor} + cost {cost})"
+                            ),
+                        )
+                    } else {
+                        lobby.clone()
+                    };
                     for i in 0..fit {
                         let id = b.push(
                             "FightStart",
@@ -321,7 +334,7 @@ pub fn plan(goal: &GoalSpec, state: &AccountState) -> Plan {
                             "SanityInspect",
                             vec![id],
                             vec![],
-                            "re-read sanity on the detail page before deciding whether another run is legal".into(),
+                            "re-read sanity after this battle before deciding whether another run is legal".into(),
                         );
                     }
                 } else {

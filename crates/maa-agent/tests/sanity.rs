@@ -204,6 +204,7 @@ fn a_fresh_reading_plans_multi_run_with_checkpoints_and_floor_gates() {
         tasks(&p),
         [
             "StartUp",
+            "SanityInspect",
             "FightStart",
             "SanityInspect",
             "FightStart",
@@ -213,14 +214,15 @@ fn a_fresh_reading_plans_multi_run_with_checkpoints_and_floor_gates() {
         ]
     );
     assert!(p.steps.iter().all(|s| s.blocked.is_none()));
-    // Every battle after the first depends on the immediately preceding fresh SanityInspect.
+    // Every battle depends on the immediately preceding fresh SanityInspect checkpoint.
     for pair in [(1usize, 2usize), (3, 4), (5, 6)] {
         assert_eq!(p.steps[pair.1].depends_on, [p.steps[pair.0].id.clone()]);
     }
-    assert_eq!(p.steps[3].depends_on, [p.steps[2].id.clone()]);
-    assert_eq!(p.steps[5].depends_on, [p.steps[4].id.clone()]);
+    assert_eq!(p.steps[2].depends_on, [p.steps[1].id.clone()]);
+    assert_eq!(p.steps[4].depends_on, [p.steps[3].id.clone()]);
+    assert_eq!(p.steps[6].depends_on, [p.steps[5].id.clone()]);
     assert_eq!(
-        p.steps[1].params,
+        p.steps[2].params,
         json!({}),
         "no potion, stone or team options"
     );
@@ -272,13 +274,27 @@ fn validator_rejects_hand_edited_battle_plans() {
         v.violations.iter().map(|i| i.code).collect()
     };
     let mut twice = plan(&g, &st);
-    let again = twice.steps[1].clone();
+    let fight_idx = twice
+        .steps
+        .iter()
+        .position(|s| s.task_type == "FightStart")
+        .unwrap();
+    let again = twice.steps[fight_idx].clone();
     twice.steps.push(again);
     assert!(codes(&twice, &st).contains(&"auto_continue_forbidden"));
 
     let mut cheap = plan(&g, &st);
-    cheap.steps[1].spends.insert("sanity".into(), 1);
+    cheap.steps[fight_idx].spends.insert("sanity".into(), 1);
     assert!(codes(&cheap, &st).contains(&"spend_mismatch"));
+
+    let mut no_pre_check = plan(&g, &st);
+    let pre_idx = no_pre_check
+        .steps
+        .iter()
+        .position(|s| s.task_type == "SanityInspect")
+        .unwrap();
+    no_pre_check.steps.remove(pre_idx);
+    assert!(codes(&no_pre_check, &st).contains(&"sanity_checkpoint_missing"));
 
     let unknown = project(&[]);
     let mut unblocked = plan(&g, &unknown);
@@ -294,7 +310,12 @@ fn spend_verification_allows_natural_regeneration_only() {
         let b = project(&[reading("r1", before.0, before.1)]);
         let a = project(&[reading("r2", after.0, after.1)]);
         let p = plan(&g, &b);
-        verify(&p.steps[1], &done, &b, &a).resource_verified
+        let fight = p
+            .steps
+            .iter()
+            .find(|s| s.task_type == "FightStart")
+            .expect("planned battle");
+        verify(fight, &done, &b, &a).resource_verified
     };
     assert!(check((60, 10), (54, 1)), "exact cost");
     assert!(check((84, 10), (79, 1)), "cost 6 plus one regenerated");
@@ -384,6 +405,7 @@ fn run_scenario(
         history: Mutex::new(vec![before]),
         upcoming: Mutex::new(vec![
             run_of("r2", "StartUp", "completed", "completed", vec![]),
+            reading("rpre", 60, 5),
             battle("r3", battle_status, 3),
             after_battle,
         ]),
@@ -415,13 +437,16 @@ fn run_plan(after_battle: RunTraces) -> (maa_agent::execute::Report, Vec<String>
 #[test]
 fn later_reading_verifies_the_battle_and_nothing_continues() {
     let (report, appended) = run_plan(reading("r4", 55, 1));
-    assert_eq!(appended, ["StartUp", "FightStart", "SanityInspect"]);
+    assert_eq!(
+        appended,
+        ["StartUp", "SanityInspect", "FightStart", "SanityInspect"]
+    );
     assert!(
         report.stopped_reason.is_none(),
         "{:?}",
         report.stopped_reason
     );
-    let fight = &report.steps[1];
+    let fight = &report.steps[2];
     assert_eq!(fight.outcome, Outcome::Achieved);
     assert!(fight.resource_verified);
     assert_eq!(
@@ -439,9 +464,9 @@ fn later_reading_verifies_the_battle_and_nothing_continues() {
 fn unreadable_sanity_after_the_battle_leaves_it_unverified() {
     let failed = run_of("r4", "SanityInspect", "failed", "sanity_unreadable", vec![]);
     let (report, appended) = run_plan(failed);
-    assert_eq!(appended.len(), 3);
-    assert!(!report.steps[1].resource_verified);
-    assert_eq!(report.steps[2].outcome, Outcome::Failed);
+    assert_eq!(appended.len(), 4);
+    assert!(!report.steps[2].resource_verified);
+    assert_eq!(report.steps[3].outcome, Outcome::Failed);
     assert!(report.stopped_reason.is_some());
     assert_eq!(report.final_state.unwrap().int("sanity.current"), None);
 }
@@ -450,7 +475,7 @@ fn unreadable_sanity_after_the_battle_leaves_it_unverified() {
 fn failed_timeout_kill_and_refresh_failure_never_leave_stale_sanity_usable() {
     // Failed FightStart.
     let (report, appended) = run_scenario("failed", reading("r4", 55, 1), false, false);
-    assert_eq!(appended, ["StartUp", "FightStart"]);
+    assert_eq!(appended, ["StartUp", "SanityInspect", "FightStart"]);
     assert_eq!(
         report.final_state.as_ref().unwrap().int("sanity.current"),
         None
@@ -458,7 +483,7 @@ fn failed_timeout_kill_and_refresh_failure_never_leave_stale_sanity_usable() {
 
     // Timeout while waiting for FightStart.
     let (report, appended) = run_scenario("running", reading("r4", 55, 1), false, false);
-    assert_eq!(appended, ["StartUp", "FightStart"]);
+    assert_eq!(appended, ["StartUp", "SanityInspect", "FightStart"]);
     assert_eq!(
         report.final_state.as_ref().unwrap().int("sanity.current"),
         None
@@ -466,7 +491,7 @@ fn failed_timeout_kill_and_refresh_failure_never_leave_stale_sanity_usable() {
 
     // Kill switch engaged after FightStart but before the next step.
     let (report, appended) = run_scenario("completed", reading("r4", 55, 1), true, false);
-    assert_eq!(appended, ["StartUp", "FightStart"]);
+    assert_eq!(appended, ["StartUp", "SanityInspect", "FightStart"]);
     assert_eq!(
         report.stopped_reason.as_deref(),
         Some("kill_switch_engaged")
@@ -478,7 +503,7 @@ fn failed_timeout_kill_and_refresh_failure_never_leave_stale_sanity_usable() {
 
     // State refresh itself fails after a failed FightStart.
     let (report, appended) = run_scenario("failed", reading("r4", 55, 1), false, true);
-    assert_eq!(appended, ["StartUp", "FightStart"]);
+    assert_eq!(appended, ["StartUp", "SanityInspect", "FightStart"]);
     assert_eq!(
         report.final_state.as_ref().unwrap().int("sanity.current"),
         None
@@ -492,9 +517,12 @@ fn mismatched_sanity_spend_stops_with_explicit_reason() {
         (60, "sanity_spend_mismatch: 60→60"),
     ] {
         let (report, appended) = run_plan(reading("r4", after, 1));
-        assert_eq!(appended, ["StartUp", "FightStart", "SanityInspect"]);
+        assert_eq!(
+            appended,
+            ["StartUp", "SanityInspect", "FightStart", "SanityInspect"]
+        );
         assert_eq!(report.stopped_reason.as_deref(), Some(expected));
-        let fight = &report.steps[1];
+        let fight = &report.steps[2];
         assert!(!fight.resource_verified);
         assert_eq!(
             fight.resource_changes,
@@ -508,7 +536,7 @@ fn mismatched_sanity_spend_stops_with_explicit_reason() {
 
 type MultiCase = (bool, bool, (bool, bool), fn(&str) -> Value, &'static str);
 
-fn multi_grant(_plan_hash: &str, epoch: u64, plan_id: &str, count: u64) -> Value {
+fn multi_grant(plan_hash: &str, epoch: u64, plan_id: &str, count: u64) -> Value {
     json!({
         "id": "g-multi",
         "capability": "fight:start",
@@ -520,6 +548,7 @@ fn multi_grant(_plan_hash: &str, epoch: u64, plan_id: &str, count: u64) -> Value
         "revoked": false,
         "expires_at": (Utc::now() + Minutes::minutes(10)).to_rfc3339(),
         "plan_id": plan_id,
+        "plan_hash": plan_hash,
         "max_runs": count,
         "sanity_cost": 6,
         "sanity_floor": 20,
@@ -572,6 +601,7 @@ fn run_multi(
 
 fn two_run_upcoming(second_status: &str) -> Vec<RunTraces> {
     vec![
+        reading("spre", 60, 5),
         battle("f1", "completed", 3),
         reading("s1", 54, 2),
         battle("f2", second_status, 1),
@@ -615,7 +645,11 @@ fn multi_run_requires_both_opt_ins_plan_bound_grant_and_runs_each_checkpoint() {
             grant,
             two_run_upcoming("completed"),
         );
-        assert_eq!(appended, ["StartUp"], "zero FightStart writes for {code}");
+        assert_eq!(
+            appended,
+            ["StartUp", "SanityInspect"],
+            "zero FightStart writes for {code}"
+        );
         assert!(
             report
                 .stopped_reason
@@ -639,7 +673,7 @@ fn multi_run_requires_both_opt_ins_plan_bound_grant_and_runs_each_checkpoint() {
         valid,
         two_run_upcoming("completed"),
     );
-    assert_eq!(appended, ["StartUp"]);
+    assert_eq!(appended, ["StartUp", "SanityInspect"]);
     assert!(report
         .stopped_reason
         .as_deref()
@@ -658,6 +692,7 @@ fn multi_run_requires_both_opt_ins_plan_bound_grant_and_runs_each_checkpoint() {
         appended,
         [
             "StartUp",
+            "SanityInspect",
             "FightStart",
             "SanityInspect",
             "FightStart",
@@ -671,29 +706,35 @@ fn multi_run_requires_both_opt_ins_plan_bound_grant_and_runs_each_checkpoint() {
         "{:?}",
         report.stopped_reason
     );
-    assert_eq!(report.steps[1].outcome, Outcome::Achieved);
-    assert!(report.steps[1].resource_verified);
-    assert_eq!(report.steps[3].outcome, Outcome::Achieved);
-    assert!(report.steps[3].resource_verified);
+    assert_eq!(report.steps[2].outcome, Outcome::Achieved);
+    assert!(report.steps[2].resource_verified);
+    assert_eq!(report.steps[4].outcome, Outcome::Achieved);
+    assert!(report.steps[4].resource_verified);
     assert_eq!(
-        report.steps[1].resource_changes,
+        report.steps[2].resource_changes,
         [("sanity".to_string(), Some(60), Some(54))]
     );
     assert_eq!(
-        report.steps[3].resource_changes,
+        report.steps[4].resource_changes,
         [("sanity".to_string(), Some(54), Some(48))]
     );
-    assert_ne!(report.steps[1].run_id, report.steps[3].run_id);
+    assert_ne!(report.steps[2].run_id, report.steps[4].run_id);
 
     // Failure of the second run stops immediately; no further run or trailing checkpoint.
     let (report, appended) = run_multi(true, true, (true, true), valid, two_run_upcoming("failed"));
     assert_eq!(
         appended,
-        ["StartUp", "FightStart", "SanityInspect", "FightStart"]
+        [
+            "StartUp",
+            "SanityInspect",
+            "FightStart",
+            "SanityInspect",
+            "FightStart"
+        ]
     );
     assert!(report
         .stopped_reason
         .as_deref()
         .unwrap_or("")
-        .contains("s04"));
+        .contains("s05"));
 }

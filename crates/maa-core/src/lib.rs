@@ -195,6 +195,9 @@ struct RecordingSurface {
     lease_epoch: u64,
     run_barrier: u64,
     action_seq: AtomicU64,
+    /// Task run parameters (untrusted Agent input; the Policy compares any plan metadata
+    /// against the human-approved grant record and rejects mismatches/missing fields).
+    task_params: Value,
 }
 
 impl RecordingSurface {
@@ -216,6 +219,14 @@ impl RecordingSurface {
         let mut resource_kind: Option<String> = None;
         let mut mall_product: Option<String> = None;
         let mut mall_currency: Option<String> = None;
+        let mut fight_phase: Option<String> = None;
+        let mut plan_id: Option<String> = None;
+        let mut plan_hash: Option<String> = None;
+        let mut stage: Option<String> = None;
+        let mut sanity_cost: Option<u32> = None;
+        let mut sanity_floor: Option<u32> = None;
+        let mut sanity_current: Option<u32> = None;
+        let mut checkpoint_run_id: Option<String> = None;
         match eff_capability {
             "mall:buy_credit" => {
                 let Some(maa_controller::WriteAuthorization::MallCreditPurchase { product, price }) =
@@ -240,6 +251,53 @@ impl RecordingSurface {
                 mall_product = Some(product.clone());
                 mall_currency = Some(maa_types::policy::MALL_CURRENCY_CREDIT_POINT.into());
             }
+            "fight:start" => {
+                let Some(maa_controller::WriteAuthorization::FightStart {
+                    phase,
+                    sanity_current: observed,
+                }) = authorization
+                else {
+                    return InputDispatchResult::permission_denied(
+                        "fight_authorization_missing: fight start requires daemon-evaluated evidence",
+                    );
+                };
+                fight_phase = Some(match phase {
+                    maa_controller::FightStartPhase::Prepare => "prepare".into(),
+                    maa_controller::FightStartPhase::Start => "start".into(),
+                });
+                sanity_current = observed.map(|v| v.min(u32::MAX as u64) as u32);
+                resource_kind = Some("fight_run".into());
+                plan_id = self
+                    .task_params
+                    .get("plan_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                plan_hash = self
+                    .task_params
+                    .get("plan_hash")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                stage = self
+                    .task_params
+                    .get("stage")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                sanity_cost = self
+                    .task_params
+                    .get("sanity_cost")
+                    .and_then(Value::as_u64)
+                    .map(|v| v.min(u32::MAX as u64) as u32);
+                sanity_floor = self
+                    .task_params
+                    .get("sanity_floor")
+                    .and_then(Value::as_u64)
+                    .map(|v| v.min(u32::MAX as u64) as u32);
+                checkpoint_run_id = self
+                    .task_params
+                    .get("checkpoint_run_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
             _ => {}
         }
         let seq = self.action_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -258,6 +316,14 @@ impl RecordingSurface {
             resource_kind,
             mall_product,
             mall_currency,
+            fight_phase,
+            plan_id,
+            plan_hash,
+            stage,
+            sanity_cost,
+            sanity_floor,
+            sanity_current,
+            checkpoint_run_id,
             actor_kind: Some(self.actor_kind.clone()),
             lease_holder: Some(self.lease_holder.clone()),
             epoch: Some(self.lease_epoch),
@@ -1929,31 +1995,91 @@ impl CoreService {
         })?;
         match task_type {
             "FightStart" => {
-                if !obj.is_empty() {
-                    let only_max_runs = obj.len() == 1
-                        && obj
-                            .get("max_runs")
-                            .and_then(Value::as_u64)
-                            .is_some_and(|v| v == 1);
-                    if !only_max_runs {
+                let allowed = [
+                    "max_runs",
+                    "plan_id",
+                    "plan_hash",
+                    "stage",
+                    "sanity_cost",
+                    "sanity_floor",
+                    "checkpoint_run_id",
+                ];
+                for key in obj.keys() {
+                    if !allowed.contains(&key.as_str()) {
                         return Err(MaaError::new(
                             MaaCode::InvalidParams,
                             format!(
-                                "unsupported_capability: FightStart hardening slice accepts only {{}} or {{\"max_runs\":1}} (single fixed 1-7 run); got {params}"
+                                "unsupported_capability: FightStart accepts only fixed-stage plan metadata keys; rejected `{key}` in {params}"
                             ),
                         )
                         .context(json!({
                             "reason_code": "unsupported_capability",
                             "task_type": task_type,
-                            "supported_params": {"max_runs": 1},
+                            "supported_params": allowed,
                         })));
+                    }
+                }
+                if let Some(v) = obj.get("max_runs") {
+                    if v.as_u64() != Some(1) {
+                        return Err(MaaError::new(
+                            MaaCode::InvalidParams,
+                            "unsupported_capability: FightStart task max_runs must be 1 per run",
+                        )
+                        .context(json!({"reason_code": "unsupported_capability"})));
+                    }
+                }
+                for key in ["plan_id", "plan_hash", "stage", "checkpoint_run_id"] {
+                    if let Some(v) = obj.get(key) {
+                        if !v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                            return Err(MaaError::new(
+                                MaaCode::InvalidParams,
+                                format!("FightStart `{key}` must be a non-empty string"),
+                            )
+                            .context(json!({"reason_code": "invalid_params"})));
+                        }
+                    }
+                }
+                for key in ["sanity_cost", "sanity_floor"] {
+                    if let Some(v) = obj.get(key) {
+                        if !v.as_u64().is_some_and(|n| n <= u32::MAX as u64) {
+                            return Err(MaaError::new(
+                                MaaCode::InvalidParams,
+                                format!("FightStart `{key}` must be a non-negative integer"),
+                            )
+                            .context(json!({"reason_code": "invalid_params"})));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            "SanityInspect" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "plan_id" | "plan_hash") {
+                        return Err(MaaError::new(
+                            MaaCode::InvalidParams,
+                            format!(
+                                "unsupported_capability: SanityInspect accepts only optional plan_id/plan_hash; rejected `{key}`"
+                            ),
+                        )
+                        .context(json!({"reason_code": "unsupported_capability"})));
+                    }
+                    if !obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        return Err(MaaError::new(
+                            MaaCode::InvalidParams,
+                            format!("SanityInspect `{key}` must be a non-empty string"),
+                        )
+                        .context(json!({"reason_code": "invalid_params"})));
                     }
                 }
                 return Ok(());
             }
             "Award" | "MailInspect" | "MailClaim" | "FightInspect" | "RecruitInspect"
             | "RecruitStart" | "MallInspect" | "MallBuyCredit" | "InfrastInspect"
-            | "InfrastCollect" | "SanityInspect" | "AwardInspect" => {
+            | "InfrastCollect" | "AwardInspect" => {
                 if !obj.is_empty() {
                     return Err(MaaError::new(
                         MaaCode::InvalidParams,
@@ -2515,6 +2641,7 @@ impl CoreService {
             }
         };
         let recording = RecordingSurface {
+            task_params: entry.params.clone(),
             cancel: control.cancel.clone(),
             inner: surface.clone(),
             artifacts: self.artifacts.clone(),
@@ -2525,7 +2652,7 @@ impl CoreService {
             task_type: entry.task_type.clone(),
             actor,
             actor_kind,
-            lease_holder,
+            lease_holder: lease_holder.clone(),
             lease_epoch,
             run_barrier,
             action_seq: AtomicU64::new(0),
@@ -2572,6 +2699,42 @@ impl CoreService {
             _ => maa_task::run_startup(&ctx, &mut on_trace),
         };
         surface.clear_cancel();
+        if entry.task_type == "SanityInspect" && outcome.status == RunStatus::Completed {
+            // Daemon-side checkpoint: take the current sanity only from the completed run's
+            // own SanityOcr trace (never from Agent-supplied task params) and bind it to the
+            // plan metadata + active lease/epoch. Policy later requires a matching grant.
+            let current = {
+                let inner = self.inner.lock().unwrap();
+                inner
+                    .traces
+                    .iter()
+                    .rev()
+                    .find(|t| t.run_id == run_id && t.node == "SanityOcr")
+                    .and_then(|t| t.observation.params.get("currentSanity"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v.min(u32::MAX as u64) as u32)
+            };
+            let plan_id = entry
+                .params
+                .get("plan_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let plan_hash = entry
+                .params
+                .get("plan_hash")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(current) = current {
+                self.policy.record_sanity_checkpoint(
+                    &run_id,
+                    plan_id,
+                    plan_hash,
+                    current,
+                    &lease_holder,
+                    lease_epoch,
+                );
+            }
+        }
         self.finish_run(&run_id, entry.task_id, &entry.task_type, control, outcome);
     }
 

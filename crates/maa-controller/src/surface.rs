@@ -318,7 +318,20 @@ pub trait FrameSource: Send + Sync {
 /// accepted from Agent JSON or external RPC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteAuthorization {
-    MallCreditPurchase { product: String, price: u64 },
+    MallCreditPurchase {
+        product: String,
+        price: u64,
+    },
+    FightStart {
+        phase: FightStartPhase,
+        sanity_current: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FightStartPhase {
+    Prepare,
+    Start,
 }
 
 /// Coordinate layers (P0):

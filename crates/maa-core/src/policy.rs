@@ -22,6 +22,24 @@ const MAX_AUDIT: usize = 256;
 const MAX_POLICY_FILE: u64 = 64 * 1024;
 const MAX_TTL_SECONDS: u64 = 7 * 24 * 3600;
 const MAX_BUDGET: u64 = 100_000;
+/// Maximum freshness of a daemon-recorded SanityInspect checkpoint used to authorize a
+/// run-scoped FightStart. Anything older/unknown/mismatched fails closed.
+const SANITY_CHECKPOINT_TTL_SECS: i64 = 120;
+const FIGHT_APPROVED_STAGE: &str = "1-7";
+const FIGHT_FIXED_SANITY_COST: u32 = 6;
+
+#[derive(Debug, Clone)]
+struct SanityCheckpoint {
+    plan_id: String,
+    plan_hash: String,
+    current: u32,
+    lease_holder: String,
+    epoch: u64,
+    recorded_at: DateTime<Utc>,
+    /// Set once a FightStart run reserves against this checkpoint; prevents reusing one
+    /// reading for multiple runs. Cleared only by an explicit zero-write rollback.
+    claimed_by: Option<String>,
+}
 
 /// Human-facing consuming capabilities: grants for these are single-human-authorized, cannot
 /// use `subject=any` or `persistent`, and are bound to the exact lease holder + epoch that
@@ -66,6 +84,8 @@ struct Reservation {
     /// For mall:buy_credit reservations: durable pending-ledger key (command id) and cost.
     mall_pending_key: Option<String>,
     mall_cost: u64,
+    /// For fight:start reservations: the checkpoint claimed by this run start.
+    checkpoint_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -120,6 +140,8 @@ struct PolicyInner {
     persist_revision: u64,
     /// Daemon-persisted daily budget ledger (recruit permits/day, mall credit/day).
     daily_ledger: DailyLedger,
+    /// In-memory daemon-recorded SanityInspect checkpoints keyed by SanityInspect run_id.
+    checkpoints: HashMap<String, SanityCheckpoint>,
 }
 
 #[derive(Default)]
@@ -204,6 +226,76 @@ impl PolicyStore {
 
     pub fn allow_ai_multi_run(&self) -> bool {
         self.allow_ai_multi_run.load(Ordering::SeqCst)
+    }
+
+    /// Record a daemon-verified SanityInspect checkpoint from a completed run. This is a Rust
+    /// API used by the core task runner (never exposed over JSON-RPC); Policy still requires
+    /// the checkpoint's plan metadata, lease/epoch and freshness to match a human-approved
+    /// fight grant and a fresh FightStart OCR reading.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_sanity_checkpoint(
+        &self,
+        run_id: &str,
+        plan_id: &str,
+        plan_hash: &str,
+        current: u32,
+        lease_holder: &str,
+        epoch: u64,
+    ) {
+        self.record_sanity_checkpoint_at(
+            run_id,
+            plan_id,
+            plan_hash,
+            current,
+            lease_holder,
+            epoch,
+            Utc::now(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_sanity_checkpoint_at(
+        &self,
+        run_id: &str,
+        plan_id: &str,
+        plan_hash: &str,
+        current: u32,
+        lease_holder: &str,
+        epoch: u64,
+        recorded_at: DateTime<Utc>,
+    ) {
+        if run_id.trim().is_empty()
+            || plan_id.trim().is_empty()
+            || plan_hash.trim().is_empty()
+            || lease_holder.trim().is_empty()
+            || epoch == 0
+            || current == 0
+        {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.checkpoints.insert(
+            run_id.to_string(),
+            SanityCheckpoint {
+                plan_id: plan_id.to_string(),
+                plan_hash: plan_hash.to_string(),
+                current,
+                lease_holder: lease_holder.to_string(),
+                epoch,
+                recorded_at,
+                claimed_by: None,
+            },
+        );
+    }
+
+    /// Read-only status helper for diagnostics/tests: latest daemon checkpoint for a run.
+    pub fn sanity_checkpoint_current(&self, run_id: &str) -> Option<u32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .checkpoints
+            .get(run_id)
+            .map(|c| c.current)
     }
 
     /// Durable daily mall ledger snapshot `(day, spent, pending_total)` for diagnostics/tests.
@@ -398,8 +490,18 @@ impl PolicyStore {
                     "multi-run grant requires non-empty plan_id",
                 ));
             }
-            if request.stage.as_deref() != Some("1-7")
-                || request.sanity_cost != Some(6)
+            if request
+                .plan_hash
+                .as_deref()
+                .is_none_or(|p| p.trim().is_empty())
+            {
+                return Err(policy_error(
+                    "multi_run_metadata_required",
+                    "multi-run grant requires non-empty plan_hash",
+                ));
+            }
+            if request.stage.as_deref() != Some(FIGHT_APPROVED_STAGE)
+                || request.sanity_cost != Some(FIGHT_FIXED_SANITY_COST)
                 || request.sanity_floor.is_none()
             {
                 return Err(policy_error(
@@ -411,6 +513,31 @@ impl PolicyStore {
                 return Err(policy_error(
                     "invalid_time_window",
                     "multi-run grant requires short TTL <= 3600 seconds",
+                ));
+            }
+        }
+        if ai_run_scoped && ai_count == 1 && request.capability == "fight:start" {
+            if request
+                .plan_id
+                .as_deref()
+                .is_none_or(|p| p.trim().is_empty())
+                || request
+                    .plan_hash
+                    .as_deref()
+                    .is_none_or(|p| p.trim().is_empty())
+                || request.stage.as_deref() != Some(FIGHT_APPROVED_STAGE)
+                || request.sanity_cost != Some(FIGHT_FIXED_SANITY_COST)
+                || request.sanity_floor.is_none()
+            {
+                return Err(policy_error(
+                    "fight_plan_metadata_required",
+                    "AI fight:start grant requires plan_id, plan_hash, stage=1-7, sanity_cost=6 and sanity_floor",
+                ));
+            }
+            if request.max_runs.is_some_and(|m| m != 1) {
+                return Err(policy_error(
+                    "invalid_budget",
+                    "single-run fight grant max_runs must be 1 when present",
                 ));
             }
         }
@@ -504,6 +631,7 @@ impl PolicyStore {
             last_used_at: None,
             revoked: false,
             plan_id: request.plan_id.map(|p| redact_reason(&p)),
+            plan_hash: request.plan_hash.map(|p| redact_reason(&p)),
             max_runs: request.max_runs,
             sanity_cost: request.sanity_cost,
             sanity_floor: request.sanity_floor,
@@ -585,6 +713,7 @@ impl PolicyStore {
         }
         inner.grant_bindings.clear();
         inner.run_authorizations.clear();
+        inner.checkpoints.clear();
         inner.policy_version = inner.policy_version.saturating_add(1);
         inner.persist_revision = inner.persist_revision.saturating_add(1);
         drop(inner);
@@ -811,11 +940,62 @@ impl PolicyStore {
                         used_count: None,
                         audit_id,
                     };
-                    if run_scoped && run_key.is_none() {
+                    let fight_ai = grant.capability == "fight:start"
+                        && (grant.subject == "ai"
+                            || run_scoped
+                            || request.lease_holder.as_deref() == Some("ai"));
+                    let fight_check = if fight_ai {
+                        validate_ai_fight_request(&inner, request, &grant, now)
+                    } else {
+                        Ok(None)
+                    };
+                    let claim_key = run_key
+                        .as_ref()
+                        .map(|k| format!("{}:{}", k.grant_id, k.run_id));
+                    let checkpoint_claim_denied = if let Ok(Some(cp_id)) = &fight_check {
+                        inner
+                            .checkpoints
+                            .get(cp_id)
+                            .and_then(|cp| cp.claimed_by.as_ref())
+                            .is_some_and(|claimed| Some(claimed) != claim_key.as_ref())
+                    } else {
+                        false
+                    };
+                    if let Err((code, reason)) = fight_check {
+                        denied(&code, reason)
+                    } else if run_scoped && run_key.is_none() {
                         denied(
                             "policy_condition_failed",
                             "AI consuming grant requires run_id".into(),
                         )
+                    } else if checkpoint_claim_denied {
+                        denied(
+                            "fight_checkpoint_reused",
+                            "SanityInspect checkpoint was already claimed by another run".into(),
+                        )
+                    } else if fight_ai && request.fight_phase.as_deref() == Some("prepare") {
+                        // Plan-bound preparation navigation under the AI lease: validates the
+                        // human-approved plan/floor but neither consumes run count nor claims a
+                        // sanity checkpoint (only an actual FightStart/start does that).
+                        PolicyDecision {
+                            mode: PolicyMode::AutoAllow,
+                            allowed: true,
+                            reason_code: "auto_allow".into(),
+                            reason:
+                                "grant plan binding verified; preparation write does not charge run budget"
+                                    .into(),
+                            policy_id: grant.id.clone(),
+                            grant_id: Some(grant.id.clone()),
+                            scope: Some(grant.scope),
+                            remaining: remaining_for_with_reserved(
+                                &grant,
+                                &inner.reservations,
+                                idx,
+                                &day,
+                            ),
+                            used_count: None,
+                            audit_id,
+                        }
                     } else if run_scoped
                         && run_key.as_ref().is_some_and(|key| {
                             inner
@@ -865,6 +1045,20 @@ impl PolicyStore {
                                 } else {
                                     None
                                 };
+                                let fight_checkpoint = if fight_ai {
+                                    validate_ai_fight_request(&inner, request, &grant, now)
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    None
+                                };
+                                if let (Some(cp_id), Some(claim)) =
+                                    (fight_checkpoint.as_ref(), claim_key.as_ref())
+                                {
+                                    if let Some(cp) = inner.checkpoints.get_mut(cp_id) {
+                                        cp.claimed_by = Some(claim.clone());
+                                    }
+                                }
                                 let tid = allocate_reservation(
                                     &mut inner,
                                     Some(idx),
@@ -877,6 +1071,7 @@ impl PolicyStore {
                                     &request.capability,
                                     request.run_id.as_deref(),
                                     mall_pending,
+                                    fight_checkpoint,
                                 );
                                 let remaining = remaining_for_with_reserved(
                                     &inner.grants[idx],
@@ -941,6 +1136,7 @@ impl PolicyStore {
                                 None,
                                 &request.capability,
                                 request.run_id.as_deref(),
+                                None,
                                 None,
                             );
                             ticket = Some(tid);
@@ -1190,6 +1386,18 @@ impl PolicyStore {
                 if inner.daily_ledger.mall_pending.remove(cmd).is_some() {
                     inner.persist_revision = inner.persist_revision.saturating_add(1);
                     ledger_changed = true;
+                }
+            }
+        }
+        if let Some(cp_id) = res.checkpoint_run_id.as_deref() {
+            let claim = res.grant_idx.and_then(|idx| {
+                res.run_id
+                    .as_deref()
+                    .map(|rid| format!("{}:{}", inner.grants[idx].id, rid))
+            });
+            if let Some(cp) = inner.checkpoints.get_mut(cp_id) {
+                if cp.claimed_by.is_some() && cp.claimed_by == claim {
+                    cp.claimed_by = None;
                 }
             }
         }
@@ -1485,6 +1693,7 @@ fn allocate_reservation(
     capability: &str,
     run_id: Option<&str>,
     mall_pending: Option<(String, u64)>,
+    checkpoint_run_id: Option<String>,
 ) -> u64 {
     inner.next_reservation = inner.next_reservation.saturating_add(1);
     let ticket = inner.next_reservation;
@@ -1509,6 +1718,7 @@ fn allocate_reservation(
             run_id: run_id.map(str::to_string),
             mall_pending_key,
             mall_cost,
+            checkpoint_run_id,
         },
     );
     ticket
@@ -1587,6 +1797,160 @@ fn mall_proof_denial(
     }
     let _ = cost;
     None
+}
+
+/// Strict daemon-side validation for an AI-lease-bound `fight:start` write. The request's
+/// plan metadata comes from untrusted task params; it must exactly equal the human-approved
+/// grant record. For `phase=start`, a fresh daemon-recorded SanityInspect checkpoint must
+/// exist for the same plan/lease/epoch/run and prove `current >= floor + 6`.
+fn validate_ai_fight_request(
+    inner: &PolicyInner,
+    request: &PolicyRequest,
+    grant: &AutoGrant,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, (String, String)> {
+    let deny = |code: &str, reason: &str| (code.to_string(), reason.to_string());
+    if grant.subject != "ai"
+        || inner
+            .grant_bindings
+            .get(&grant.id)
+            .is_none_or(|b| b.lease_holder != "ai" || request.lease_holder.as_deref() != Some("ai"))
+    {
+        return Err(deny(
+            "fight_lease_binding_mismatch",
+            "AI fight:start grant must be bound to the active ai lease/epoch",
+        ));
+    }
+    let phase = request.fight_phase.as_deref().ok_or_else(|| {
+        deny(
+            "fight_phase_missing",
+            "fight:start write requires daemon-evaluated fight_phase",
+        )
+    })?;
+    if !matches!(phase, "prepare" | "start") {
+        return Err(deny("fight_phase_invalid", "unknown fight_phase"));
+    }
+    let Some(plan_id) = grant.plan_id.as_deref().filter(|v| !v.trim().is_empty()) else {
+        return Err(deny(
+            "fight_plan_metadata_missing",
+            "grant has no human-approved plan_id",
+        ));
+    };
+    let Some(plan_hash) = grant.plan_hash.as_deref().filter(|v| !v.trim().is_empty()) else {
+        return Err(deny(
+            "fight_plan_metadata_missing",
+            "grant has no human-approved plan_hash",
+        ));
+    };
+    let Some(floor) = grant.sanity_floor else {
+        return Err(deny(
+            "fight_plan_metadata_missing",
+            "grant has no human-approved sanity_floor",
+        ));
+    };
+    if grant.stage.as_deref() != Some(FIGHT_APPROVED_STAGE)
+        || grant.sanity_cost != Some(FIGHT_FIXED_SANITY_COST)
+    {
+        return Err(deny(
+            "fight_plan_metadata_missing",
+            "grant does not bind stage=1-7 and sanity_cost=6",
+        ));
+    }
+    let count = grant.budget.count.unwrap_or(1);
+    if !(1..=5).contains(&count)
+        || (count > 1 && grant.max_runs != Some(count as u32))
+        || (count == 1 && grant.max_runs.is_some_and(|m| m != 1))
+    {
+        return Err(deny(
+            "fight_plan_metadata_missing",
+            "grant max_runs/count must be consistent and within 1..=5",
+        ));
+    }
+    // Exact plan binding: any missing, mismatched, or tampered field fails closed.
+    if request.plan_id.as_deref() != Some(plan_id) {
+        return Err(deny(
+            "fight_plan_mismatch",
+            "request plan_id does not match the human-approved grant",
+        ));
+    }
+    if request.plan_hash.as_deref() != Some(plan_hash) {
+        return Err(deny(
+            "fight_plan_hash_mismatch",
+            "request plan_hash does not match the human-approved grant",
+        ));
+    }
+    if request.stage.as_deref() != Some(FIGHT_APPROVED_STAGE)
+        || request.sanity_cost != Some(FIGHT_FIXED_SANITY_COST)
+        || request.sanity_floor != Some(floor)
+    {
+        return Err(deny(
+            "fight_plan_metadata_mismatch",
+            "request stage/cost/floor does not match the human-approved grant",
+        ));
+    }
+    if phase == "prepare" {
+        return Ok(None);
+    }
+    let checkpoint_id = request
+        .checkpoint_run_id
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            deny(
+                "fight_checkpoint_missing",
+                "fight start requires a SanityInspect checkpoint run_id",
+            )
+        })?;
+    let Some(cp) = inner.checkpoints.get(checkpoint_id) else {
+        return Err(deny(
+            "fight_checkpoint_missing",
+            "no daemon-recorded SanityInspect checkpoint for checkpoint_run_id",
+        ));
+    };
+    let age = (now - cp.recorded_at).num_seconds();
+    if !(-5..=SANITY_CHECKPOINT_TTL_SECS).contains(&age) {
+        return Err(deny(
+            "fight_checkpoint_stale",
+            "SanityInspect checkpoint is stale or from the future (TTL exceeded)",
+        ));
+    }
+    if cp.plan_id != plan_id || cp.plan_hash != plan_hash {
+        return Err(deny(
+            "fight_checkpoint_plan_mismatch",
+            "SanityInspect checkpoint belongs to a different plan",
+        ));
+    }
+    if cp.lease_holder != "ai" || request.epoch != Some(cp.epoch) {
+        return Err(deny(
+            "fight_checkpoint_epoch_mismatch",
+            "SanityInspect checkpoint belongs to a different lease/epoch",
+        ));
+    }
+    if cp.current < floor.saturating_add(FIGHT_FIXED_SANITY_COST) {
+        return Err(deny(
+            "fight_insufficient_sanity",
+            "SanityInspect checkpoint current sanity is below floor + 6",
+        ));
+    }
+    let Some(observed) = request.sanity_current else {
+        return Err(deny(
+            "fight_sanity_reading_missing",
+            "FightStart write requires a fresh pre-start sanity OCR reading",
+        ));
+    };
+    if observed < floor.saturating_add(FIGHT_FIXED_SANITY_COST) {
+        return Err(deny(
+            "fight_insufficient_sanity",
+            "fresh pre-start sanity reading is below floor + 6",
+        ));
+    }
+    if observed != cp.current {
+        return Err(deny(
+            "fight_checkpoint_sanity_mismatch",
+            "fresh pre-start sanity reading differs from the daemon checkpoint",
+        ));
+    }
+    Ok(Some(checkpoint_id.to_string()))
 }
 
 fn daily_budget_denial(
@@ -3026,6 +3390,7 @@ mod tests {
                 ..PolicyBudget::default()
             },
             plan_id: Some("plan-a".into()),
+            plan_hash: Some("hash-a".into()),
             max_runs: Some(3),
             sanity_cost: Some(6),
             sanity_floor: Some(20),
@@ -3097,9 +3462,29 @@ mod tests {
             task_type: Some("FightStart".into()),
             lease_holder: Some(holder.into()),
             epoch: Some(epoch),
+            resource_kind: Some("fight_run".into()),
+            fight_phase: Some("start".into()),
+            plan_id: Some("plan-a".into()),
+            plan_hash: Some("hash-a".into()),
+            stage: Some("1-7".into()),
+            sanity_cost: Some(6),
+            sanity_floor: Some(20),
+            sanity_current: Some(30),
+            checkpoint_run_id: Some(format!("cp-{run}")),
             ..PolicyRequest::default()
         };
+        let cp = |run: &str, epoch: u64, current: u32| {
+            p.record_sanity_checkpoint(
+                &format!("cp-{run}"),
+                "plan-a",
+                "hash-a",
+                current,
+                "ai",
+                epoch,
+            );
+        };
         // Same run with a different task_id must not charge a second count.
+        cp("run-1", 7, 30);
         let (d1, t1) = p.reserve(&mk("run-1", 1, 7, "ai"), None).unwrap();
         assert!(d1.allowed);
         p.commit(t1.unwrap());
@@ -3107,21 +3492,29 @@ mod tests {
         assert!(d1b.allowed, "{}", d1b.reason_code);
         assert!(t1b.is_none(), "covered run must not reserve another count");
         // Rollback of a zero-write failure does not spend a run.
+        cp("run-zero", 7, 30);
         let (dr, tr) = p.reserve(&mk("run-zero", 2, 7, "ai"), None).unwrap();
         assert!(dr.allowed);
         assert!(p.rollback(tr.unwrap()));
         // Different runs each charge one, up to N=3.
         for run in ["run-2", "run-3"] {
+            cp(run, 7, 30);
             let (d, t) = p.reserve(&mk(run, 1, 7, "ai"), None).unwrap();
             assert!(d.allowed, "{run}: {}", d.reason_code);
             p.commit(t.unwrap());
         }
+        cp("run-4", 7, 30);
         let (over, ot) = p.reserve(&mk("run-4", 1, 7, "ai"), None).unwrap();
         assert!(!over.allowed);
         assert_eq!(over.reason_code, "policy_budget_exhausted");
         assert!(ot.is_none());
         // Old epoch / human holder cannot use it.
-        for bad in [mk("run-5", 1, 6, "ai"), mk("run-5", 1, 7, "human")] {
+        cp("run-5", 7, 30);
+        let mut bad_epoch = mk("run-5", 1, 6, "ai");
+        bad_epoch.checkpoint_run_id = Some("cp-run-5".into());
+        let mut bad_holder = mk("run-5", 1, 7, "human");
+        bad_holder.checkpoint_run_id = Some("cp-run-5".into());
+        for bad in [bad_epoch, bad_holder] {
             let d = p.authorize(&bad);
             assert!(!d.allowed, "{}", d.reason_code);
         }
@@ -3129,11 +3522,14 @@ mod tests {
         assert_eq!(st.remaining[&created.id].count, Some(0));
         // Revoke and kill switch immediately invalidate remaining authorization.
         p.revoke(&created.id, "human").unwrap();
+        cp("run-6", 7, 30);
         assert!(!p.authorize(&mk("run-6", 1, 7, "ai")).allowed);
         let g2 = g.clone();
         let created2 = p.grant_bound(g2, "human", None, Some(binding)).unwrap();
+        cp("run-7", 7, 30);
         assert!(p.authorize(&mk("run-7", 1, 7, "ai")).allowed);
         p.on_kill_switch();
+        cp("run-8", 7, 30);
         let after = p.authorize(&mk("run-8", 1, 7, "ai"));
         assert!(!after.allowed);
         let row = p

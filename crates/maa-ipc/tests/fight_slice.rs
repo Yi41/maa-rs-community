@@ -1715,6 +1715,7 @@ fn experimental_ai_run_budget_counts_once_per_run_not_per_click() {
         return;
     };
     let ctrl = Arc::new(MockController::new(vec![
+        detail_frame(&vendor, "ai-inspect"),
         detail_frame(&vendor, "ai-m0"),
         start2_frame(&vendor, "ai-m1"),
         start2_frame(&vendor, "ai-m1b"),
@@ -1740,6 +1741,7 @@ fn experimental_ai_run_budget_counts_once_per_run_not_per_click() {
     let mut sess = ConnSession::default();
     core.connect(&json!({})).unwrap();
 
+    let plan = "ai-run-plan-1-7";
     let g = dispatch(
         &core,
         &mut ConnSession::default(),
@@ -1751,6 +1753,11 @@ fn experimental_ai_run_budget_counts_once_per_run_not_per_click() {
             "ttl_seconds": 300,
             "budget": {"count": 1},
             "conditions": {"allowed_task_types": ["FightStart"]},
+            "plan_id": plan,
+            "plan_hash": plan,
+            "stage": "1-7",
+            "sanity_cost": 6,
+            "sanity_floor": 20,
             "reason": "ai run-budget integration test",
             "_control": {
                 "epoch": epoch,
@@ -1772,11 +1779,42 @@ fn experimental_ai_run_budget_counts_once_per_run_not_per_click() {
             "command_id": format!("ai-run-{suffix}")
         })
     };
+    // The daemon records a fresh SanityInspect checkpoint for this approved plan.
+    dispatch(
+        &core,
+        &mut sess,
+        "task.append",
+        json!({"type": "SanityInspect", "params": {"plan_id": plan, "plan_hash": plan}, "_control": proof("append-inspect")}),
+    )
+    .0
+    .unwrap();
+    let inspect_started = dispatch(
+        &core,
+        &mut sess,
+        "task.start",
+        json!({"_control": proof("start-inspect")}),
+    )
+    .0
+    .unwrap();
+    let inspect_run = inspect_started["run_id"].as_str().unwrap().to_string();
+    assert!(core.wait_for_run_finish(&inspect_run, Duration::from_secs(20)));
     let appended = dispatch(
         &core,
         &mut sess,
         "task.append",
-        json!({"type": "FightStart", "params": {"max_runs": 1}, "_control": proof("append-1")}),
+        json!({
+            "type": "FightStart",
+            "params": {
+                "max_runs": 1,
+                "plan_id": plan,
+                "plan_hash": plan,
+                "stage": "1-7",
+                "sanity_cost": 6,
+                "sanity_floor": 20,
+                "checkpoint_run_id": inspect_run
+            },
+            "_control": proof("append-1")
+        }),
     )
     .0
     .unwrap();
@@ -1812,12 +1850,42 @@ fn experimental_ai_run_budget_counts_once_per_run_not_per_click() {
     );
 
     // A second run is a new run and must be refused by the exhausted single-run grant with
-    // zero additional clicks.
+    // zero additional clicks, even after a fresh daemon checkpoint.
+    dispatch(
+        &core,
+        &mut sess,
+        "task.append",
+        json!({"type": "SanityInspect", "params": {"plan_id": plan, "plan_hash": plan}, "_control": proof("append-inspect-2")}),
+    )
+    .0
+    .unwrap();
+    let inspect2 = dispatch(
+        &core,
+        &mut sess,
+        "task.start",
+        json!({"_control": proof("start-inspect-2")}),
+    )
+    .0
+    .unwrap();
+    let inspect2_run = inspect2["run_id"].as_str().unwrap().to_string();
+    assert!(core.wait_for_run_finish(&inspect2_run, Duration::from_secs(20)));
     let appended2 = dispatch(
         &core,
         &mut sess,
         "task.append",
-        json!({"type": "FightStart", "params": {"max_runs": 1}, "_control": proof("append-2")}),
+        json!({
+            "type": "FightStart",
+            "params": {
+                "max_runs": 1,
+                "plan_id": plan,
+                "plan_hash": plan,
+                "stage": "1-7",
+                "sanity_cost": 6,
+                "sanity_floor": 20,
+                "checkpoint_run_id": inspect2_run
+            },
+            "_control": proof("append-2")
+        }),
     )
     .0
     .unwrap();

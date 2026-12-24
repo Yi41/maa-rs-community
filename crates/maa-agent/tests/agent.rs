@@ -10,12 +10,13 @@ use chrono::{Duration as CDuration, Utc};
 use maa_agent::catalog::{spec, Risk, CATALOG};
 use maa_agent::execute::{execute, ExecOptions};
 use maa_agent::goal::{Constraints, Objective, GOAL_SCHEMA_ID};
-use maa_agent::plan::{Budget, Step};
+use maa_agent::plan::{Budget, Condition, Step};
 use maa_agent::state::{FactStatus, RunTraces, KNOWN_FACTS};
+use maa_agent::validate::Approval;
 use maa_agent::verify::{verify, Outcome};
 use maa_agent::{plan, validate, AccountState, GoalSpec, Plan, Verdict};
 use maa_ipc::{Backend, BackendError};
-use maa_types::policy::GrantRequest;
+use maa_types::policy::{GrantConditions, GrantEffect, GrantRequest, GrantScope, PolicyBudget};
 use maa_types::trace::NodeTrace;
 use serde_json::{json, Value};
 
@@ -673,9 +674,14 @@ impl Backend for MockDaemon {
                     .map(|(_, t)| t.clone())
                     .unwrap_or_default();
                 let (status, reason, p) = self.outcome(&ty);
+                let node = if ty == "SanityInspect" {
+                    "SanityOcr"
+                } else {
+                    "Inspect"
+                };
                 Ok(json!({
                     "run_summary": {"run_id": rid, "task_type": ty, "status": status, "reason": reason},
-                    "traces": [serde_json::to_value(trace(&rid, &ty, 1, "Inspect", 0, p)).unwrap()],
+                    "traces": [serde_json::to_value(trace(&rid, &ty, 1, node, 0, p)).unwrap()],
                 }))
             }
             "task.stop" | "control.release" => Ok(json!({})),
@@ -1023,6 +1029,89 @@ fn ok_verdict() -> Verdict {
     }
 }
 
+fn fight_approval_verdict(plan: &Plan, steps: Vec<String>) -> Verdict {
+    Verdict {
+        ok: true,
+        plan_hash: plan.plan_hash.clone(),
+        violations: vec![],
+        warnings: vec![],
+        approvals: vec![Approval {
+            capability: "fight:start".into(),
+            steps,
+            grant_request: GrantRequest {
+                capability: "fight:start".into(),
+                effect: GrantEffect::AutoAllow,
+                subject: "ai".into(),
+                scope: GrantScope::TimeWindow,
+                budget: PolicyBudget {
+                    count: Some(1),
+                    ..PolicyBudget::default()
+                },
+                conditions: GrantConditions::default(),
+                reason: "test approval".into(),
+                ttl_seconds: Some(300),
+                run_id: None,
+                plan_id: Some(plan.plan_hash.clone()),
+                plan_hash: Some(plan.plan_hash.clone()),
+                max_runs: Some(1),
+                sanity_cost: Some(6),
+                sanity_floor: Some(20),
+                stage: Some("1-7".into()),
+            },
+            cli: String::new(),
+        }],
+    }
+}
+
+/// A plan that carries a real pre-battle SanityInspect checkpoint immediately before FightStart.
+fn prechecked_fight_plan() -> Plan {
+    Plan {
+        schema: "maa-rs/agent-plan/1",
+        goal_digest: "goal".into(),
+        state_digest: "state".into(),
+        plan_hash: "hash".into(),
+        steps: vec![
+            Step {
+                id: "s01".into(),
+                task_type: "SanityInspect".into(),
+                params: json!({}),
+                depends_on: vec![],
+                capability: "sanity:inspect".into(),
+                risk: Risk::ReadOnly,
+                needs_approval: false,
+                spends: BTreeMap::new(),
+                when: vec![],
+                checkpoint: true,
+                blocked: None,
+                rationale: "fresh sanity checkpoint before FightStart".into(),
+            },
+            Step {
+                id: "s02".into(),
+                task_type: "FightStart".into(),
+                params: json!({"max_runs": 1}),
+                depends_on: vec!["s01".into()],
+                capability: "fight:start".into(),
+                risk: Risk::HighRisk,
+                needs_approval: true,
+                spends: BTreeMap::from([("sanity".to_string(), 6)]),
+                when: vec![Condition::AtLeast {
+                    fact: "sanity.current".into(),
+                    value: 26,
+                }],
+                checkpoint: false,
+                blocked: None,
+                rationale: "single fight after the checkpoint".into(),
+            },
+        ],
+        budget: Budget {
+            max_actions: 40,
+            max_seconds: 300,
+            spends: BTreeMap::from([("sanity".to_string(), 6)]),
+        },
+        notes: vec![],
+    }
+}
+
 fn future_grant() -> Value {
     let exp = (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
     json!({
@@ -1036,7 +1125,14 @@ fn future_grant() -> Value {
             "expires_at": exp,
             "lease_holder": "ai",
             "epoch": 7,
-            "conditions": {"allowed_task_types": ["FightStart"]}
+            "conditions": {"allowed_task_types": ["FightStart"]},
+            "plan_id": "hash",
+            "plan_hash": "hash",
+            "stage": "1-7",
+            "sanity_cost": 6,
+            "sanity_floor": 20,
+            "max_runs": 1,
+            "budget": {"count": 1}
         }],
         "remaining": {"g1": {"count": 1, "cost_units": null, "daily_count": null}}
     })
@@ -1077,28 +1173,39 @@ fn experimental_consuming_without_grant_pauses_zero_writes_and_keeps_ai_lease() 
 
 #[test]
 fn experimental_consuming_with_matching_grant_runs_one_battle_and_releases() {
-    let plan = single_fight_plan();
-    let verdict = ok_verdict();
+    let plan = prechecked_fight_plan();
+    let verdict = fight_approval_verdict(&plan, vec!["s02".into()]);
     let d = MockDaemon::new(Script {
         allow_ai_consuming: true,
         policy_status: Some(future_grant()),
-        outcomes: [(
-            "FightStart",
+        outcomes: [
             (
-                "completed",
-                "fight_completed",
-                json!({"currentSanity": 60, "maxSanity": 135}),
+                "SanityInspect",
+                (
+                    "completed",
+                    "sanity_inspected",
+                    json!({"currentSanity": 60, "maxSanity": 135}),
+                ),
             ),
-        )]
+            (
+                "FightStart",
+                (
+                    "completed",
+                    "fight_completed",
+                    json!({"currentSanity": 60, "maxSanity": 135}),
+                ),
+            ),
+        ]
         .into(),
         ..Script::default()
     });
     let mut o = opts("hash");
     o.allow_ai_consuming = true;
     let r = execute(&plan, &verdict, &d, &o);
-    assert_eq!(d.appended(), ["FightStart"]);
+    assert_eq!(d.appended(), ["SanityInspect", "FightStart"]);
     assert!(r.stopped_reason.is_none(), "{:?}", r.stopped_reason);
     assert_eq!(r.steps[0].outcome, Outcome::Achieved);
+    assert_eq!(r.steps[1].outcome, Outcome::Achieved);
     let methods = d.methods();
     assert!(methods.iter().any(|m| m == "control.release"));
     assert!(
@@ -1107,6 +1214,44 @@ fn experimental_consuming_with_matching_grant_runs_one_battle_and_releases() {
             .any(|m| m == "policy.grant" || m == "control.coop_grant" || m == "control.takeover"),
         "the agent never signs grants or takes over the lease"
     );
+    let appended = d.calls.lock().unwrap();
+    let fight = appended
+        .iter()
+        .find(|(m, p)| m == "task.append" && p["type"] == "FightStart")
+        .map(|(_, p)| p["params"].clone())
+        .expect("FightStart appended");
+    assert_eq!(fight["checkpoint_run_id"], "run-01");
+    assert_eq!(fight["plan_id"], "hash");
+    assert_eq!(fight["plan_hash"], "hash");
+    assert_eq!(fight["stage"], "1-7");
+    assert_eq!(fight["sanity_cost"], 6);
+    assert_eq!(fight["sanity_floor"], 20);
+}
+
+#[test]
+fn experimental_consuming_missing_precheck_is_zero_task_writes() {
+    // The hand-built plan has no immediately-preceding SanityInspect checkpoint even though
+    // a matching grant and approval metadata exist: the agent must refuse before any write.
+    let plan = single_fight_plan();
+    let verdict = fight_approval_verdict(&plan, vec!["s01".into()]);
+    let d = MockDaemon::new(Script {
+        allow_ai_consuming: true,
+        policy_status: Some(future_grant()),
+        ..Script::default()
+    });
+    let mut o = opts("hash");
+    o.allow_ai_consuming = true;
+    let r = execute(&plan, &verdict, &d, &o);
+    assert!(d.appended().is_empty());
+    assert!(!d
+        .methods()
+        .iter()
+        .any(|m| m == "task.append" || m == "task.start"));
+    assert!(r
+        .stopped_reason
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with("fight_precheck_missing"));
 }
 
 #[test]

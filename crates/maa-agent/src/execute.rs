@@ -45,6 +45,7 @@ fn usable_ai_grant_id(
     task_type: &str,
     lease_epoch: u64,
     plan_hash: &str,
+    sanity_floor: u32,
     multi_battle_plan: bool,
 ) -> Option<String> {
     if lease_epoch == 0 {
@@ -91,17 +92,22 @@ fn usable_ai_grant_id(
         }
         let id = g["id"].as_str()?;
         let count = g["budget"]["count"].as_u64().unwrap_or(1);
-        if multi_battle_plan {
-            // Multi-run authorization must be explicitly bound to this exact plan, fixed
-            // stage, cost 6, and floor; a legacy count=1 or different-plan grant is not
-            // usable for a multi-battle plan.
+        if capability == "fight:start" {
+            // The daemon Policy independently enforces all of these fields; this precheck only
+            // avoids task writes when no plan-bound grant could possibly be accepted.
             if g["plan_id"].as_str() != Some(plan_hash)
-                || g["max_runs"].as_u64() != Some(count)
-                || !(2..=5).contains(&count)
+                || g["plan_hash"].as_str() != Some(plan_hash)
                 || g["stage"].as_str() != Some("1-7")
                 || g["sanity_cost"].as_u64() != Some(6)
-                || g["sanity_floor"].as_u64().is_none()
+                || g["sanity_floor"].as_u64() != Some(u64::from(sanity_floor))
             {
+                return None;
+            }
+            if multi_battle_plan {
+                if g["max_runs"].as_u64() != Some(count) || !(2..=5).contains(&count) {
+                    return None;
+                }
+            } else if count != 1 || g["max_runs"].as_u64().is_some_and(|m| m != 1) {
                 return None;
             }
         } else if count > 1 {
@@ -110,8 +116,6 @@ fn usable_ai_grant_id(
                 return None;
             }
         } else if let Some(bound_plan) = g["plan_id"].as_str() {
-            // Single-run drafts are plan-bound too; a grant carrying a different plan hash
-            // cannot be borrowed. Legacy single-run grants without plan_id remain compatible.
             if bound_plan != plan_hash {
                 return None;
             }
@@ -332,6 +336,12 @@ pub fn execute(
         .filter(|s| s.blocked.is_none() && s.spends.contains_key("sanity"))
         .count()
         > 1;
+    let has_fight_steps = plan.steps.iter().any(|s| s.task_type == "FightStart");
+    let fight_floor = report
+        .grant_drafts
+        .iter()
+        .find(|d| d.capability == "fight:start")
+        .and_then(|d| d.grant_request.sanity_floor);
     // The last sanity spend still waiting for an independent reading.
     let mut unverified: Option<UnverifiedSpend> = None;
     // Experimental awaiting-grant pause keeps the AI lease alive so a human CLI can sign a
@@ -390,6 +400,22 @@ pub fn execute(
             }
             continue;
         }
+        // Daemon-mandated pre-battle sanity checkpoint: the immediately preceding planned
+        // SanityInspect must have completed and produced a run_id. The daemon Policy verifies
+        // the recorded checkpoint TTL, plan/lease/epoch binding and current >= floor + 6.
+        let checkpoint_run_id = if step.task_type == "FightStart" {
+            let prev = idx.checked_sub(1).and_then(|i| plan.steps.get(i));
+            match prev {
+                Some(prev) if prev.task_type == "SanityInspect" => report
+                    .steps
+                    .iter()
+                    .find(|r| r.step == prev.id && matches!(r.outcome, Outcome::Achieved))
+                    .and_then(|r| r.run_id.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // ADR-008 experimental consuming gate. Default (agent flag off): existing path is
         // unchanged unless the daemon advertises the experiment; then the agent refuses before
         // any task write. Explicit opt-in requires both the daemon flag and a usable grant;
@@ -470,8 +496,19 @@ pub fn execute(
                             &step.task_type,
                             lease_epoch,
                             &plan.plan_hash,
+                            fight_floor.unwrap_or_default(),
                             multi_battle_plan,
                         ) {
+                            if step.task_type == "FightStart"
+                                && (fight_floor.is_none() || checkpoint_run_id.is_none())
+                            {
+                                let why = "fight_precheck_missing: FightStart requires a completed immediately-preceding SanityInspect checkpoint and the approved sanity_floor; zero task writes".to_string();
+                                report
+                                    .steps
+                                    .push(report_only(step, Outcome::Paused, why.clone()));
+                                report.stopped_reason = Some(why);
+                                break;
+                            }
                             step_grant_id = Some(id);
                         } else {
                             let why = format!(
@@ -501,11 +538,28 @@ pub fn execute(
                 }
             }
         }
+        let mut wire_params = step.params.clone();
+        if has_fight_steps && step.task_type == "SanityInspect" {
+            wire_params["plan_id"] = json!(plan.plan_hash);
+            wire_params["plan_hash"] = json!(plan.plan_hash);
+        }
+        if step.task_type == "FightStart" {
+            if let Some(floor) = fight_floor {
+                wire_params["plan_id"] = json!(plan.plan_hash);
+                wire_params["plan_hash"] = json!(plan.plan_hash);
+                wire_params["stage"] = json!("1-7");
+                wire_params["sanity_cost"] = json!(6);
+                wire_params["sanity_floor"] = json!(floor);
+            }
+            if let Some(cp) = &checkpoint_run_id {
+                wire_params["checkpoint_run_id"] = json!(cp);
+            }
+        }
         let appended = session.write(
             &plan.plan_hash,
             &step.id,
             "task.append",
-            json!({"type": step.task_type, "params": step.params}),
+            json!({"type": step.task_type, "params": wire_params}),
         );
         let started = appended
             .and_then(|_| session.write(&plan.plan_hash, &step.id, "task.start", json!({})));

@@ -68,6 +68,8 @@ fn raw(
         .map_err(|e| serde_json::to_value(e).unwrap())
 }
 
+const TEST_PLAN: &str = "plan-hash-test";
+
 fn grant_request(subject: &str, count: u64) -> Value {
     json!({
         "capability": "fight:start",
@@ -76,8 +78,24 @@ fn grant_request(subject: &str, count: u64) -> Value {
         "ttl_seconds": 300,
         "budget": {"count": count},
         "conditions": {"allowed_task_types": ["FightStart"]},
+        "plan_id": TEST_PLAN,
+        "plan_hash": TEST_PLAN,
+        "stage": "1-7",
+        "sanity_cost": 6,
+        "sanity_floor": 20,
         "reason": "ai_consuming_grant test"
     })
+}
+
+fn record_cp(core: &Arc<CoreService>, epoch: u64, run_id: &str, current: u32) {
+    core.policy().record_sanity_checkpoint(
+        &format!("cp-{run_id}"),
+        TEST_PLAN,
+        TEST_PLAN,
+        current,
+        "ai",
+        epoch,
+    );
 }
 
 fn human_ai_proof(epoch: u64, command: &str) -> Value {
@@ -96,7 +114,15 @@ fn ai_request_for_run(epoch: u64, run_id: &str, task_id: i32) -> PolicyRequest {
         run_id: Some(run_id.into()),
         task_id: Some(task_id),
         task_type: Some("FightStart".into()),
-        resource_kind: Some("lmd".into()),
+        resource_kind: Some("fight_run".into()),
+        fight_phase: Some("start".into()),
+        plan_id: Some(TEST_PLAN.into()),
+        plan_hash: Some(TEST_PLAN.into()),
+        stage: Some("1-7".into()),
+        sanity_cost: Some(6),
+        sanity_floor: Some(20),
+        sanity_current: Some(30),
+        checkpoint_run_id: Some(format!("cp-{run_id}")),
         lease_holder: Some("ai".into()),
         epoch: Some(epoch),
         ..PolicyRequest::default()
@@ -189,6 +215,7 @@ fn experimental_human_grant_binds_ai_lease_epoch_and_single_use() {
 
     // Bound to actor ai + lease holder ai + current epoch and charged once per task run:
     // several device writes inside the same run are covered, but the count is charged once.
+    record_cp(&core, epoch, "run-1", 30);
     let d1 = core
         .policy()
         .authorize(&ai_request_for_run(epoch, "run-1", 1));
@@ -216,6 +243,7 @@ fn experimental_human_grant_binds_ai_lease_epoch_and_single_use() {
     assert_eq!(row.used_count, 1, "one run = one committed count");
     assert_eq!(st_after.remaining[&gid].count, Some(0));
     // A second run is a second run authorization and must be refused with count=1.
+    record_cp(&core, epoch, "run-2", 30);
     let d2 = core
         .policy()
         .authorize(&ai_request_for_run(epoch, "run-2", 2));
@@ -279,6 +307,7 @@ fn revoking_mid_run_grant_invalidates_following_clicks() {
     )
     .unwrap();
     let gid = g["id"].as_str().unwrap().to_string();
+    record_cp(&core, epoch, "run-mid", 30);
     assert!(
         core.policy()
             .authorize(&ai_request_for_run(epoch, "run-mid", 3))
@@ -381,6 +410,7 @@ fn kill_switch_invalidates_ai_grant_and_refuses_ai_lease() {
         human_ai_proof(epoch, "grant-before-kill"),
     )
     .unwrap();
+    record_cp(&core, epoch, "run-1", 30);
     assert!(core.policy().authorize(&ai_request(epoch)).allowed);
 
     let killed = core.kill_switch().unwrap();
@@ -408,10 +438,12 @@ fn multi_run_grant_rpc_requires_independent_flag_metadata_and_bounds_runs() {
     assert_eq!(core.control_status().unwrap()["allow_ai_multi_run"], true);
 
     // A multi-run grant needs explicit plan/stage/cost/floor metadata.
+    let mut missing = grant_request("ai", 2);
+    missing.as_object_mut().unwrap().remove("plan_hash");
     let missing = raw(
         &core,
         "policy.grant",
-        grant_request("ai", 2),
+        missing,
         human_ai_proof(epoch, "grant-missing-meta"),
     )
     .unwrap_err();
@@ -422,10 +454,6 @@ fn multi_run_grant_rpc_requires_independent_flag_metadata_and_bounds_runs() {
     let mut too_many = grant_request("ai", 2);
     too_many["budget"]["count"] = json!(6);
     too_many["max_runs"] = json!(6);
-    too_many["plan_id"] = json!("plan-x");
-    too_many["stage"] = json!("1-7");
-    too_many["sanity_cost"] = json!(6);
-    too_many["sanity_floor"] = json!(20);
     let err = raw(
         &core,
         "policy.grant",
@@ -437,11 +465,7 @@ fn multi_run_grant_rpc_requires_independent_flag_metadata_and_bounds_runs() {
 
     // AI cannot self-grant multi-run either.
     let mut multi = grant_request("ai", 2);
-    multi["plan_id"] = json!("plan-x");
     multi["max_runs"] = json!(2);
-    multi["stage"] = json!("1-7");
-    multi["sanity_cost"] = json!(6);
-    multi["sanity_floor"] = json!(20);
     let self_grant = raw(
         &core,
         "policy.grant",
@@ -459,6 +483,7 @@ fn multi_run_grant_rpc_requires_independent_flag_metadata_and_bounds_runs() {
     )
     .unwrap();
     let mgid = signed["id"].as_str().unwrap().to_string();
+    record_cp(&core, epoch, "run-m1", 30);
     let r1 = core
         .policy()
         .authorize(&ai_request_for_run(epoch, "run-m1", 1));
@@ -469,10 +494,12 @@ fn multi_run_grant_rpc_requires_independent_flag_metadata_and_bounds_runs() {
         .policy()
         .authorize(&ai_request_for_run(epoch, "run-m1", 2));
     assert!(r1b.allowed, "{}", r1b.reason_code);
+    record_cp(&core, epoch, "run-m2", 30);
     let r2 = core
         .policy()
         .authorize(&ai_request_for_run(epoch, "run-m2", 3));
     assert!(r2.allowed, "{}", r2.reason_code);
+    record_cp(&core, epoch, "run-m3", 30);
     let r3 = core
         .policy()
         .authorize(&ai_request_for_run(epoch, "run-m3", 4));

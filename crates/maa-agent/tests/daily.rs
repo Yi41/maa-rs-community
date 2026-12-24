@@ -139,6 +139,7 @@ fn daily_goal_builds_ordered_dag_with_collect_infrast_and_readonly_inspects() {
             "InfrastCollect",
             "MallInspect",
             "MallBuyCredit",
+            "SanityInspect",
             "FightStart",
             "SanityInspect",
             "FightStart",
@@ -166,10 +167,11 @@ fn daily_goal_builds_ordered_dag_with_collect_infrast_and_readonly_inspects() {
     assert_eq!(dep("InfrastCollect", 0), ["s07"]);
     assert_eq!(dep("MallInspect", 0), ["s01"]);
     assert_eq!(dep("MallBuyCredit", 0), ["s09"]);
-    assert_eq!(dep("FightStart", 0), ["s01"]);
-    assert_eq!(dep("SanityInspect", 0), ["s11"]);
-    assert_eq!(dep("FightStart", 1), ["s12"]);
-    assert_eq!(dep("SanityInspect", 1), ["s13"]);
+    assert_eq!(dep("SanityInspect", 0), ["s01"]);
+    assert_eq!(dep("FightStart", 0), ["s11"]);
+    assert_eq!(dep("SanityInspect", 1), ["s12"]);
+    assert_eq!(dep("FightStart", 1), ["s13"]);
+    assert_eq!(dep("SanityInspect", 2), ["s14"]);
     assert!(by_id["s07"].capability == "infrast:inspect");
     assert!(by_id["s08"].capability == "infrast:collect");
     assert!(by_id["s09"].capability == "mall:inspect");
@@ -409,6 +411,7 @@ fn daily_report_records_objectives_order_skips_pause_and_lease_state() {
             ("RecruitStart", Outcome::Skipped),
             ("MallInspect", Outcome::Achieved),
             ("MallBuyCredit", Outcome::Skipped),
+            ("SanityInspect", Outcome::Achieved),
             ("FightStart", Outcome::Paused),
         ]
     );

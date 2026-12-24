@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use maa_controller::{SurfaceRef, WriteAuthorization};
+use maa_controller::{FightStartPhase, SurfaceRef, WriteAuthorization};
 use maa_resource::ResourceSet;
 use maa_types::error::{MaaCode, MaaError, MaaErrorData};
 use maa_types::frame::Frame;
@@ -2379,7 +2379,7 @@ fn fight_guard_fixed_stage(
     sink: &mut TraceSink<'_>,
     chain: &str,
     frame: &Frame,
-) -> Result<(), Box<RunOutcome>> {
+) -> Result<u64, Box<RunOutcome>> {
     let frame_id = frame.id.clone();
     let roi = fight_roi_from_array(FIGHT_STAGE_TITLE_ROI);
     let (mut stage_obs, stage_fatal) = fight_ocr_read(ctx, &[FIGHT_FIXED_STAGE], roi, frame);
@@ -2511,7 +2511,7 @@ fn fight_guard_fixed_stage(
         Some("StartButton1"),
         candidates,
     );
-    Ok(())
+    Ok(current)
 }
 
 fn fight_check_level_up_strict(task: &ResolvedTask) -> bool {
@@ -2767,9 +2767,17 @@ fn fight_execute_action(
     success_reason: String,
     next: Option<&str>,
     candidates: Vec<Candidate>,
+    authorization: Option<&WriteAuthorization>,
 ) -> Result<ActionRecord, Box<RunOutcome>> {
     let capability = fight_input_capability(FightMode::Start, node);
-    let action_out = execute_action_resolved(ctx, task, &obs, frame_size, capability, None);
+    let action_out = execute_action_resolved(
+        ctx,
+        task,
+        &obs,
+        frame_size,
+        capability,
+        capability.and(authorization),
+    );
     let rec = action_out.record;
     let cancel = ctx.cancel.load(Ordering::SeqCst);
     if !rec.ok {
@@ -4082,6 +4090,10 @@ fn fight_nav_execute(
         reason,
         Some("Locate"),
         candidates,
+        Some(&WriteAuthorization::FightStart {
+            phase: FightStartPhase::Prepare,
+            sanity_current: None,
+        }),
     );
     exec?;
     if sleep_interruptible(ctx, FIGHT_NAV_SETTLE_MS).is_err() {
@@ -4417,9 +4429,10 @@ fn run_fight_start_body(
                         "agent_not_ready",
                     );
                 }
-                if let Err(out) = fight_guard_fixed_stage(ctx, sink, chain, &frame) {
-                    return *out;
-                }
+                let start_sanity_current = match fight_guard_fixed_stage(ctx, sink, chain, &frame) {
+                    Ok(current) => current,
+                    Err(out) => return *out,
+                };
                 if !fight_validate_exec_node("StartButton1", &start_task) {
                     let detail = format!(
                         "node `StartButton1` action `{}` is not the strict allowed ClickSelf action",
@@ -4453,6 +4466,10 @@ fn run_fight_start_body(
                 let prts_summary = summarize_obs(&prts_obs);
                 let start_candidates = fight_candidates("StartButton1", &start_obs);
                 let next_id = frame_id.clone();
+                let start_authorization = WriteAuthorization::FightStart {
+                    phase: FightStartPhase::Start,
+                    sanity_current: Some(start_sanity_current),
+                };
                 let exec = fight_execute_action(
                     ctx,
                     sink,
@@ -4465,6 +4482,7 @@ fn run_fight_start_body(
                     format!("agent_ready ({prts_summary}); click level-detail start"),
                     Some("StartButton2"),
                     start_candidates,
+                    Some(&start_authorization),
                 );
                 if let Err(out) = exec {
                     return *out;
@@ -4557,6 +4575,10 @@ fn run_fight_start_body(
                         ),
                         Some("PRTS1"),
                         candidates,
+                        Some(&WriteAuthorization::FightStart {
+                            phase: FightStartPhase::Prepare,
+                            sanity_current: None,
+                        }),
                     );
                     if let Err(out) = exec {
                         return *out;
@@ -4912,6 +4934,10 @@ fn run_fight_start_body(
                         ),
                         Some("StartButton1"),
                         candidates,
+                        Some(&WriteAuthorization::FightStart {
+                            phase: FightStartPhase::Prepare,
+                            sanity_current: None,
+                        }),
                     );
                     if let Err(out) = exec {
                         return *out;
@@ -5082,6 +5108,10 @@ fn run_fight_start_body(
                     ),
                     Some("StartButton1"),
                     candidates,
+                    Some(&WriteAuthorization::FightStart {
+                        phase: FightStartPhase::Prepare,
+                        sanity_current: None,
+                    }),
                 );
                 if let Err(out) = exec {
                     return *out;

@@ -158,6 +158,12 @@
         "null"
       ]
     },
+    "plan_hash": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "plan_id": {
       "description": "Multi-run fight authorization metadata (ADR-008 M5; only valid when the daemon has `--allow-ai-multi-run`, capability=fight:start, subject=ai, count=N in 1..=5).",
       "type": [

@@ -47,6 +47,7 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
     let mut by_cap: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut battles = 0usize;
     let mut last_battle: Option<String> = None;
+    let mut last_inspect: Option<String> = None;
     let mut fresh_checkpoint: Option<String> = None;
 
     for s in &plan.steps {
@@ -101,6 +102,16 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                         ),
                     });
                 }
+            } else if !last_inspect
+                .as_ref()
+                .is_some_and(|cp| s.depends_on.contains(cp))
+            {
+                violations.push(Issue {
+                    step: Some(s.id.clone()),
+                    code: "sanity_checkpoint_missing",
+                    message: "first FightStart must depend on a fresh SanityInspect checkpoint"
+                        .into(),
+                });
             }
             let floor = i64::from(goal.constraints.sanity_floor);
             let cost = spec(&s.task_type)
@@ -130,8 +141,11 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
             last_battle = Some(s.id.clone());
             fresh_checkpoint = None;
         }
-        if s.task_type == "SanityInspect" && last_battle.is_some() {
-            fresh_checkpoint = Some(s.id.clone());
+        if s.task_type == "SanityInspect" {
+            last_inspect = Some(s.id.clone());
+            if last_battle.is_some() {
+                fresh_checkpoint = Some(s.id.clone());
+            }
         }
         if c.consuming {
             warnings.push(Issue {
@@ -224,6 +238,7 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
     let approvals = by_cap
         .into_iter()
         .map(|(capability, steps)| {
+            let fight_plan = capability == "fight:start" && battle_steps > 0;
             let multi_fight = capability == "fight:start" && battle_steps > 1;
             let grant_request = GrantRequest {
                 capability: capability.clone(),
@@ -242,11 +257,12 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                 ),
                 ttl_seconds: Some(ttl),
                 run_id: None,
-                plan_id: multi_fight.then(|| plan.plan_hash.clone()),
+                plan_id: fight_plan.then(|| plan.plan_hash.clone()),
+                plan_hash: fight_plan.then(|| plan.plan_hash.clone()),
                 max_runs: multi_fight.then_some(battle_steps as u32),
-                sanity_cost: multi_fight.then_some(6),
-                sanity_floor: multi_fight.then_some(goal.constraints.sanity_floor),
-                stage: multi_fight.then(|| "1-7".into()),
+                sanity_cost: fight_plan.then_some(6),
+                sanity_floor: fight_plan.then_some(goal.constraints.sanity_floor),
+                stage: fight_plan.then(|| "1-7".into()),
             };
             let cli = format!(
                 "maa policy grant '{}'",

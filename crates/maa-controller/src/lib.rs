@@ -10,7 +10,7 @@ pub use adb::{
     BASELINE_HEIGHT, BASELINE_WIDTH,
 };
 pub use surface::{
-    validate_surface_point, FrameSource, FrameSourceHealth, InputDispatchResult,
+    validate_surface_point, FightStartPhase, FrameSource, FrameSourceHealth, InputDispatchResult,
     InputDispatchStatus, InputSink, RuntimeProvider, Supervisor, SupervisorReport,
     SurfaceAvailability, SurfaceCapabilities, SurfaceGeometry, SurfaceInfo, SurfaceIo,
     SurfaceLifecycle, SurfaceOpenRequest, SurfaceRef, SurfaceSession, SurfaceTarget, WindowFocus,

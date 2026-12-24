@@ -15,6 +15,7 @@
 //!   accurately flags occluded or blank DXGI/WGC captures.
 //! - Zero `unsafe`, zero new dependencies, OS-agnostic via [`PcWindowBackend`].
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -24,6 +25,7 @@ use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
 use serde::{Deserialize, Serialize};
 
+use crate::blackbox::{BlackBoxAction, BlackBoxDumpSummary, BlackBoxEntryMeta, BlackBoxRingBuffer};
 use crate::win32_backend::UipiElevationStatus;
 
 use crate::surface::{
@@ -332,6 +334,7 @@ pub struct PcWindowSurface {
     stall_detector: Mutex<PostClickStallDetector>,
     saw_auto_mode: AtomicBool,
     foreground_fallback: AtomicBool,
+    blackbox: Mutex<BlackBoxRingBuffer>,
 }
 
 impl PcWindowSurface {
@@ -354,7 +357,28 @@ impl PcWindowSurface {
             )),
             saw_auto_mode: AtomicBool::new(false),
             foreground_fallback: AtomicBool::new(false),
+            blackbox: Mutex::new(BlackBoxRingBuffer::default()),
         }
+    }
+
+    /// Snapshot metadata of all retained in-memory black-box keyframes (oldest to newest).
+    pub fn blackbox_snapshot(&self) -> Vec<BlackBoxEntryMeta> {
+        self.blackbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_meta()
+    }
+
+    /// Dump the retained black-box keyframes and `manifest.json` to `out_dir` for offline diagnosis.
+    pub fn dump_blackbox(
+        &self,
+        out_dir: &Path,
+        reason: &str,
+    ) -> Result<BlackBoxDumpSummary, MaaError> {
+        self.blackbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dump_bundle(out_dir, reason)
     }
 
     /// Override the consecutive unchanged-click stall threshold (clamped to >= 1).
@@ -606,7 +630,25 @@ impl FrameSource for PcWindowSurface {
                 {
                     self.backend.request_foreground_fallback();
                     self.reset_click_stall();
+                    self.blackbox
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_action(BlackBoxAction::Event {
+                            code: "auto_fallback_to_foreground".to_string(),
+                            detail: "switched from background PostMessageW to foreground SendInput after stalled clicks".to_string(),
+                        });
                 }
+                self.blackbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_frame(
+                        &frame,
+                        fp,
+                        black,
+                        self.is_foreground_fallback_active(),
+                        None,
+                        None,
+                    );
                 Ok(frame)
             }
             Err(e) => {
@@ -681,6 +723,15 @@ impl InputSink for PcWindowSurface {
             Err(reason) => return InputDispatchResult::dropped(reason),
         };
         let res = self.backend.send_tap(&self.window_id, point);
+        self.blackbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_action(BlackBoxAction::Tap {
+                x,
+                y,
+                status: res.status,
+                detail: res.detail.clone(),
+            });
         if res.is_accepted() {
             self.record_accepted_input_for_stall();
         }
@@ -709,6 +760,16 @@ impl InputSink for PcWindowSurface {
         let res = self
             .backend
             .send_swipe(&self.window_id, p_from, p_to, duration_ms);
+        self.blackbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_action(BlackBoxAction::Swipe {
+                from,
+                to,
+                duration_ms,
+                status: res.status,
+                detail: res.detail.clone(),
+            });
         if res.is_accepted() {
             self.record_accepted_input_for_stall();
         }
@@ -723,7 +784,16 @@ impl InputSink for PcWindowSurface {
         if !metrics.key_input_supported {
             return InputDispatchResult::unsupported("key_input_not_supported");
         }
-        self.backend.send_key(&self.window_id, key)
+        let res = self.backend.send_key(&self.window_id, key);
+        self.blackbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_action(BlackBoxAction::Key {
+                key: key.to_string(),
+                status: res.status,
+                detail: res.detail.clone(),
+            });
+        res
     }
 }
 
@@ -805,6 +875,10 @@ impl SurfaceLifecycle for PcWindowSurface {
         self.foreground_fallback.store(false, Ordering::Release);
         *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.reset_click_stall();
+        self.blackbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn cancel_inflight(&self) {

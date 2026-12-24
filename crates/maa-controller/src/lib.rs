@@ -3,6 +3,7 @@
 //! and the unified Runtime Surface layer (ADR-006: `RuntimeProvider` / `SurfaceSession`).
 
 pub mod adb;
+pub mod blackbox;
 pub mod pc_window;
 pub mod surface;
 pub mod win32_backend;
@@ -10,6 +11,10 @@ pub mod win32_backend;
 pub use adb::{
     AdbConfig, AdbController, AdbRuntimeProvider, CaptureMetrics, TouchBackend, TouchMode,
     BASELINE_HEIGHT, BASELINE_WIDTH,
+};
+pub use blackbox::{
+    downsample_rgba_thumbnail, BlackBoxAction, BlackBoxDumpSummary, BlackBoxEntryMeta,
+    BlackBoxManifest, BlackBoxRingBuffer, BLACKBOX_DEFAULT_CAPACITY,
 };
 pub use pc_window::{
     detect_content_rect, is_frame_all_black, map_surface_point_to_pc, MappedPcPoint, PcClientRect,

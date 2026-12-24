@@ -105,6 +105,13 @@
                 <span>窗口标题 / HWND</span>
                 <input id="pc-window-target" type="text" spellcheck="false" placeholder="明日方舟 或 hwnd:0x1A04" />
               </label>
+              <div class="row">
+                <button id="btn-refresh-windows" type="button" title="枚举当前可见 Windows 桌面窗口并填入选择器（只读，无需控制权）">刷新窗口</button>
+              </div>
+              <label class="field" id="pc-window-picker-field" hidden>
+                <span>已发现窗口</span>
+                <select id="pc-window-picker"></select>
+              </label>
               <label class="field">
                 <span>输入模式</span>
                 <select id="pc-input-mode">

@@ -83,6 +83,8 @@ enum Cmd {
     Disconnect,
     /// Capture one frame and persist it (core.screenshot)
     Screenshot,
+    /// List discoverable Windows desktop windows (core.discover_surfaces)
+    Windows,
     /// Read-only live health probe for the connected surface (core.probe_surface)
     Probe,
     /// Dump the in-memory black-box keyframe ring buffer to disk (core.dump_blackbox)
@@ -402,6 +404,7 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
         }
         Cmd::Disconnect => call("core.disconnect", json!({})),
         Cmd::Screenshot => call("core.screenshot", json!({})),
+        Cmd::Windows => call("core.discover_surfaces", json!({"provider": "pc_window"})),
         Cmd::Probe => call("core.probe_surface", json!({})),
         Cmd::Blackbox { reason } => {
             let mut p = json!({});
@@ -880,6 +883,10 @@ mod tests {
 
     #[test]
     fn cli_covers_probe_and_blackbox_subcommands() {
+        let (m, p) = call_parts(&["maa", "windows"]);
+        assert_eq!(m, "core.discover_surfaces");
+        assert_eq!(p["provider"], "pc_window");
+
         let (m, p) = call_parts(&["maa", "probe"]);
         assert_eq!(m, "core.probe_surface");
         assert_eq!(p, json!({}));

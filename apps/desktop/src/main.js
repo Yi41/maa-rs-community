@@ -420,6 +420,7 @@ function updateButtons() {
   $("btn-connect").disabled = !daemonOk || busy || ["connected", "connecting", "running", "paused"].includes(st);
   $("btn-disconnect").disabled = !daemonOk || busy || st === "idle" || st === "unknown";
   if ($("btn-probe")) $("btn-probe").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown";
+  if ($("btn-refresh-windows")) $("btn-refresh-windows").disabled = !daemonOk || state.busy;
   $("btn-add-selected").disabled = !daemonOk || busy || !editable;
   $("btn-refresh-queue").disabled = !daemonOk || state.busy;
   $("btn-remove-pending").disabled = !daemonOk || busy || !editable || !hasPending;
@@ -1463,6 +1464,51 @@ function bindEvents() {
     $("conn-provider").addEventListener("change", () => {
       syncProviderFields();
       saveInputs();
+    });
+  }
+  if ($("btn-refresh-windows")) {
+    $("btn-refresh-windows").addEventListener("click", async () => {
+      try {
+        const r = await rpc("core.discover_surfaces", { provider: "pc_window" });
+        const targets = Array.isArray(r?.targets) ? r.targets : [];
+        const picker = $("pc-window-picker");
+        const pickerField = $("pc-window-picker-field");
+        if (!picker || !pickerField) return;
+        if (r?.supported === false) {
+          toast("当前 daemon 非 Windows 主机，不支持原生窗口枚举", "warn");
+          pickerField.hidden = true;
+          return;
+        }
+        if (targets.length === 0) {
+          toast("未发现可见的桌面窗口", "warn");
+          pickerField.hidden = true;
+          return;
+        }
+        picker.innerHTML = "";
+        const ph = document.createElement("option");
+        ph.value = "";
+        ph.textContent = `请选择窗口（共 ${targets.length} 个）…`;
+        picker.appendChild(ph);
+        for (const t of targets) {
+          const opt = document.createElement("option");
+          opt.value = t.address || t.surface_id || "";
+          opt.textContent = `${t.label || t.surface_id} (${opt.value})`;
+          picker.appendChild(opt);
+        }
+        pickerField.hidden = false;
+        toast(`已发现 ${targets.length} 个可见窗口`, "ok");
+      } catch (e) {
+        toast(`枚举窗口失败：${errText(e)}`, "err");
+      }
+    });
+  }
+  if ($("pc-window-picker")) {
+    $("pc-window-picker").addEventListener("change", () => {
+      const val = $("pc-window-picker").value;
+      if (val && $("pc-window-target")) {
+        $("pc-window-target").value = val;
+        saveInputs();
+      }
     });
   }
   $("btn-connect").addEventListener("click", () => {

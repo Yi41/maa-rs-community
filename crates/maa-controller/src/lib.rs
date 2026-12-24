@@ -96,6 +96,20 @@ pub fn runtime_provider(
     }
 }
 
+/// Discover visible top-level PC desktop windows on Windows (returns an empty list on non-Windows
+/// hosts). Automatically ensures Per-Monitor V2 DPI awareness on Windows before enumerating.
+pub fn discover_pc_windows() -> Result<Vec<SurfaceTarget>, MaaError> {
+    #[cfg(target_os = "windows")]
+    {
+        let backend = win32_backend::Win32WindowBackend::new();
+        backend.discover_windows()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
 /// Convenience helper: resolve the provider and `open()` its managed surface session.
 pub fn open_surface(request: &SurfaceOpenRequest) -> Result<SurfaceSession, MaaError> {
     runtime_provider(request)?.open()

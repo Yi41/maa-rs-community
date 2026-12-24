@@ -1673,6 +1673,46 @@ impl CoreService {
 
     /// Read-only live surface health probe (for PC windows: UIPI, capture latency, black-frame,
     /// letterbox bars, and actionable warnings; for other providers: supervisor snapshot).
+    /// Read-only discovery of connectable runtime surfaces (e.g. visible Windows desktop windows
+    /// for `pc_window`, or configured ADB target for `adb`). Requires no control lease.
+    pub fn discover_surfaces(&self, provider: Option<&str>) -> Result<Value, MaaError> {
+        let name = provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("pc_window")
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "pc_window" => {
+                let targets = maa_controller::discover_pc_windows()?;
+                Ok(json!({
+                    "provider": "pc_window",
+                    "supported": cfg!(target_os = "windows"),
+                    "targets": targets,
+                }))
+            }
+            "adb" => {
+                let cfg = self.config();
+                let conn = cfg.connection.as_ref();
+                let req = SurfaceOpenRequest {
+                    provider: Some("adb".to_string()),
+                    address: conn.map(|c| c.address.clone()),
+                    path: conn.and_then(|c| c.adb_path.clone()),
+                    ..Default::default()
+                };
+                let targets = runtime_provider(&req)?.discover()?;
+                Ok(json!({
+                    "provider": "adb",
+                    "supported": true,
+                    "targets": targets,
+                }))
+            }
+            other => Err(MaaError::new(
+                MaaCode::InvalidParams,
+                format!("unsupported runtime provider `{other}` (available: adb, pc_window)"),
+            )),
+        }
+    }
+
     pub fn probe_surface(&self) -> Result<Value, MaaError> {
         let surface = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

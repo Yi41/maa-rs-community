@@ -8,6 +8,7 @@
 //! it is never silently downgraded.
 
 pub mod generic_fight;
+pub mod infrast_shift;
 mod resolve;
 
 use std::collections::{BTreeMap, HashMap};

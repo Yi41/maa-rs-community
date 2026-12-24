@@ -1,0 +1,811 @@
+//! `InfrastShift` offline base facility shift planner and fail-closed state machine.
+//!
+//! Designed for deterministic, conflict-free RIIC base rotation on PC and emulator targets:
+//! - Pure planner (`plan_infrast_shift`) computes a zero-double-booking shift plan across
+//!   Control Center, Manufacturing, Trading, Power, Reception, Office, and Dormitories.
+//! - Structurally protects `Training` rooms (never interrupts skill mastery) and user-pinned
+//!   operators (`pin_operators`, e.g. 0-morale combo setups).
+//! - Conservative by default: `DronePolicy::Disabled` by default; no Originite/LMD spending,
+//!   no unknown-red-dot clicking, and fail-closed on any unexpected popup or offline dialog.
+//! - Integrates Milestone 2's PC tiny/minimized window guard (`MIN_USABLE_FRAME_WIDTH/HEIGHT`)
+//!   so minimized PC windows pause safely without misclicking.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use maa_types::frame::Frame;
+use maa_vision::{MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH};
+use serde::{Deserialize, Serialize};
+
+/// Maximum morale value in Arknights RIIC base.
+pub const MAX_MORALE: f32 = 24.0;
+/// Maximum drone capacity in Arknights RIIC base.
+pub const MAX_DRONES: u32 = 200;
+/// Default max consecutive tiny/minimized PC frames before failing closed.
+pub const INFRAST_SHIFT_DEFAULT_MAX_TINY_FRAMES: u32 = 10;
+/// Default hard action ceiling per shift run to prevent runaway UI loops.
+pub const INFRAST_SHIFT_DEFAULT_MAX_ACTIONS: usize = 64;
+
+/// RIIC base facility category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FacilityKind {
+    ControlCenter,
+    Manufacturing,
+    Trading,
+    Power,
+    Reception,
+    Office,
+    Dormitory,
+    /// Protected: planner and state machine NEVER evict or reassign operators in Training.
+    Training,
+}
+
+impl FacilityKind {
+    pub fn is_work_facility(self) -> bool {
+        matches!(
+            self,
+            Self::ControlCenter
+                | Self::Manufacturing
+                | Self::Trading
+                | Self::Power
+                | Self::Reception
+                | Self::Office
+        )
+    }
+
+    pub fn default_priority_order() -> Vec<Self> {
+        vec![
+            Self::ControlCenter,
+            Self::Manufacturing,
+            Self::Trading,
+            Self::Power,
+            Self::Reception,
+            Self::Office,
+        ]
+    }
+}
+
+/// Drone acceleration policy (conservative `Disabled` by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DronePolicy {
+    #[default]
+    Disabled,
+    AccelerateTrading {
+        min_drones: u32,
+        max_spend: u32,
+    },
+    AccelerateManufacturing {
+        min_drones: u32,
+        max_spend: u32,
+    },
+}
+
+/// Configuration validation errors for [`InfrastShiftConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InfrastShiftConfigError {
+    #[error("morale_threshold must be finite and within 0.0..=24.0")]
+    InvalidMoraleThreshold,
+    #[error("dorm_full_morale must be finite and within 0.0..=24.0")]
+    InvalidDormFullMorale,
+    #[error("morale_threshold must not exceed dorm_full_morale")]
+    ThresholdExceedsDormFull,
+    #[error("max_actions_per_run must be > 0")]
+    InvalidMaxActions,
+    #[error("drone policy bounds invalid: min_drones={min_drones}, max_spend={max_spend}")]
+    InvalidDronePolicy { min_drones: u32, max_spend: u32 },
+    #[error("facility_order cannot include Training or Dormitory")]
+    InvalidFacilityOrder(FacilityKind),
+}
+
+/// Configuration for [`plan_infrast_shift`] and [`InfrastShiftMachine`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InfrastShiftConfig {
+    /// Priority order for refilling work facilities.
+    pub facility_order: Vec<FacilityKind>,
+    /// Working operators strictly below this morale are rotated to Dormitory (unless pinned).
+    pub morale_threshold: f32,
+    /// Dormitory operators at or above this morale are considered rested and eligible for work.
+    pub dorm_full_morale: f32,
+    /// Drone usage policy (`Disabled` by default).
+    pub drone_policy: DronePolicy,
+    /// Operators that must NEVER be evicted from their current facility (e.g. 0-morale combo setups).
+    pub pin_operators: HashSet<String>,
+    /// Operators that must NEVER be auto-assigned to any facility.
+    pub exclude_operators: HashSet<String>,
+    /// Hard safety cap on total UI actions executed in a single run.
+    pub max_actions_per_run: usize,
+    /// Max consecutive minimized/tiny PC frames before failing closed.
+    pub max_tiny_frames: u32,
+}
+
+impl Default for InfrastShiftConfig {
+    fn default() -> Self {
+        Self {
+            facility_order: FacilityKind::default_priority_order(),
+            morale_threshold: 12.0,
+            dorm_full_morale: MAX_MORALE,
+            drone_policy: DronePolicy::Disabled,
+            pin_operators: HashSet::new(),
+            exclude_operators: HashSet::new(),
+            max_actions_per_run: INFRAST_SHIFT_DEFAULT_MAX_ACTIONS,
+            max_tiny_frames: INFRAST_SHIFT_DEFAULT_MAX_TINY_FRAMES,
+        }
+    }
+}
+
+impl InfrastShiftConfig {
+    pub fn validate(&self) -> Result<(), InfrastShiftConfigError> {
+        if !self.morale_threshold.is_finite()
+            || self.morale_threshold < 0.0
+            || self.morale_threshold > MAX_MORALE
+        {
+            return Err(InfrastShiftConfigError::InvalidMoraleThreshold);
+        }
+        if !self.dorm_full_morale.is_finite()
+            || self.dorm_full_morale < 0.0
+            || self.dorm_full_morale > MAX_MORALE
+        {
+            return Err(InfrastShiftConfigError::InvalidDormFullMorale);
+        }
+        if self.morale_threshold > self.dorm_full_morale {
+            return Err(InfrastShiftConfigError::ThresholdExceedsDormFull);
+        }
+        if self.max_actions_per_run == 0 {
+            return Err(InfrastShiftConfigError::InvalidMaxActions);
+        }
+        for &kind in &self.facility_order {
+            if !kind.is_work_facility() {
+                return Err(InfrastShiftConfigError::InvalidFacilityOrder(kind));
+            }
+        }
+        match self.drone_policy {
+            DronePolicy::Disabled => {}
+            DronePolicy::AccelerateTrading {
+                min_drones,
+                max_spend,
+            }
+            | DronePolicy::AccelerateManufacturing {
+                min_drones,
+                max_spend,
+            } => {
+                if min_drones > MAX_DRONES || max_spend == 0 || max_spend > MAX_DRONES {
+                    return Err(InfrastShiftConfigError::InvalidDronePolicy {
+                        min_drones,
+                        max_spend,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot of one operator in the roster.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperatorState {
+    pub id: String,
+    pub morale: f32,
+    /// Per-facility skill affinity score (higher is better; missing facility defaults to 0).
+    pub affinities: BTreeMap<FacilityKind, i32>,
+}
+
+impl OperatorState {
+    pub fn new(id: impl Into<String>, morale: f32) -> Self {
+        Self {
+            id: id.into(),
+            morale: morale.clamp(0.0, MAX_MORALE),
+            affinities: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_affinity(mut self, kind: FacilityKind, score: i32) -> Self {
+        self.affinities.insert(kind, score);
+        self
+    }
+
+    pub fn affinity_for(&self, kind: FacilityKind) -> i32 {
+        self.affinities.get(&kind).copied().unwrap_or(0)
+    }
+}
+
+/// Snapshot of one RIIC facility room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FacilityRoom {
+    pub room_id: String,
+    pub kind: FacilityKind,
+    pub capacity: usize,
+    pub assigned: Vec<String>,
+}
+
+/// Snapshot of the entire RIIC base before planning a shift.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BaseSnapshot {
+    pub rooms: Vec<FacilityRoom>,
+    pub roster: Vec<OperatorState>,
+    pub current_drones: u32,
+}
+
+/// Concrete planned operation produced by [`plan_infrast_shift`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ShiftOp {
+    /// Update the assigned operator list for a specific room (Dormitory or work facility).
+    SetRoomOperators {
+        room_id: String,
+        kind: FacilityKind,
+        operators: Vec<String>,
+    },
+    /// Spend drones to accelerate a target Trading or Manufacturing room.
+    SpendDrones {
+        room_id: String,
+        kind: FacilityKind,
+        amount: u32,
+    },
+}
+
+/// Deterministic shift plan with structural invariant checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShiftPlan {
+    pub ops: Vec<ShiftOp>,
+    pub evicted_fatigued: Vec<String>,
+    pub rested_in_dorm: Vec<String>,
+    pub final_assignments: BTreeMap<String, Vec<String>>,
+}
+
+impl ShiftPlan {
+    /// Verifies that no operator is assigned to two different rooms in `final_assignments`.
+    pub fn verify_no_double_booking(&self) -> Result<(), String> {
+        let mut seen: HashMap<&str, &str> = HashMap::new();
+        for (room_id, ops) in &self.final_assignments {
+            for op in ops {
+                if let Some(prev_room) = seen.insert(op.as_str(), room_id.as_str()) {
+                    return Err(format!(
+                        "operator `{op}` double-booked in `{prev_room}` and `{room_id}`"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Compute a deterministic, conflict-free base shift plan from a [`BaseSnapshot`].
+pub fn plan_infrast_shift(
+    snapshot: &BaseSnapshot,
+    config: &InfrastShiftConfig,
+) -> Result<ShiftPlan, InfrastShiftConfigError> {
+    config.validate()?;
+
+    let roster_map: HashMap<&str, &OperatorState> =
+        snapshot.roster.iter().map(|o| (o.id.as_str(), o)).collect();
+
+    // Track final assignments per room_id, starting from current state.
+    let mut final_map: BTreeMap<String, Vec<String>> = snapshot
+        .rooms
+        .iter()
+        .map(|r| (r.room_id.clone(), r.assigned.clone()))
+        .collect();
+
+    // Locked operators: Training room occupants + pinned operators staying in place.
+    let mut locked_operators: HashSet<String> = HashSet::new();
+    for room in &snapshot.rooms {
+        if room.kind == FacilityKind::Training {
+            for op in &room.assigned {
+                locked_operators.insert(op.clone());
+            }
+        }
+    }
+
+    // Phase 1: Evacuate fatigued operators from work facilities (excluding pinned & Training).
+    let mut evicted_fatigued: Vec<String> = Vec::new();
+    for room in &snapshot.rooms {
+        if !room.kind.is_work_facility() {
+            continue;
+        }
+        let mut kept = Vec::with_capacity(room.assigned.len());
+        for op_id in &room.assigned {
+            if config.pin_operators.contains(op_id) {
+                kept.push(op_id.clone());
+                locked_operators.insert(op_id.clone());
+                continue;
+            }
+            let morale = roster_map
+                .get(op_id.as_str())
+                .map(|o| o.morale)
+                .unwrap_or(MAX_MORALE);
+            if morale < config.morale_threshold {
+                evicted_fatigued.push(op_id.clone());
+            } else {
+                kept.push(op_id.clone());
+                locked_operators.insert(op_id.clone());
+            }
+        }
+        final_map.insert(room.room_id.clone(), kept);
+    }
+
+    // Phase 2: Release fully-rested operators from dormitories, keep still-recovering ones,
+    // then place lowest-morale fatigued operators into open dorm slots.
+    let mut still_resting: HashSet<String> = HashSet::new();
+    for room in &snapshot.rooms {
+        if room.kind != FacilityKind::Dormitory {
+            continue;
+        }
+        let mut kept = Vec::new();
+        for op_id in &room.assigned {
+            let morale = roster_map
+                .get(op_id.as_str())
+                .map(|o| o.morale)
+                .unwrap_or(MAX_MORALE);
+            if config.pin_operators.contains(op_id) || morale < config.dorm_full_morale {
+                kept.push(op_id.clone());
+                still_resting.insert(op_id.clone());
+            }
+        }
+        final_map.insert(room.room_id.clone(), kept);
+    }
+
+    // Sort fatigued operators by lowest morale first, then ID for deterministic placement.
+    evicted_fatigued.sort_by(|a, b| {
+        let ma = roster_map
+            .get(a.as_str())
+            .map(|o| o.morale)
+            .unwrap_or(MAX_MORALE);
+        let mb = roster_map
+            .get(b.as_str())
+            .map(|o| o.morale)
+            .unwrap_or(MAX_MORALE);
+        ma.total_cmp(&mb).then_with(|| a.cmp(b))
+    });
+
+    let mut rested_in_dorm: Vec<String> = Vec::new();
+    let mut dorm_rooms: Vec<&FacilityRoom> = snapshot
+        .rooms
+        .iter()
+        .filter(|r| r.kind == FacilityKind::Dormitory)
+        .collect();
+    dorm_rooms.sort_by(|a, b| a.room_id.cmp(&b.room_id));
+
+    for op_id in &evicted_fatigued {
+        if still_resting.contains(op_id) || locked_operators.contains(op_id) {
+            continue;
+        }
+        for dorm in &dorm_rooms {
+            let entry = final_map.entry(dorm.room_id.clone()).or_default();
+            if entry.len() < dorm.capacity {
+                entry.push(op_id.clone());
+                still_resting.insert(op_id.clone());
+                rested_in_dorm.push(op_id.clone());
+                break;
+            }
+        }
+    }
+
+    // Phase 3: Fill open work facility slots in `config.facility_order`.
+    let mut assigned_anywhere: HashSet<String> = HashSet::new();
+    for ops in final_map.values() {
+        for op in ops {
+            assigned_anywhere.insert(op.clone());
+        }
+    }
+
+    // Two-pass fill: Pass 1 assigns positive-affinity specialists first so an earlier
+    // facility never steals a specialist needed by a later facility; Pass 2 fills any
+    // remaining open slots with rested generalists (lowest opportunity cost first).
+    for specialists_only in [true, false] {
+        for &target_kind in &config.facility_order {
+            let mut rooms_of_kind: Vec<&FacilityRoom> = snapshot
+                .rooms
+                .iter()
+                .filter(|r| r.kind == target_kind)
+                .collect();
+            rooms_of_kind.sort_by(|a, b| a.room_id.cmp(&b.room_id));
+
+            for room in rooms_of_kind {
+                let current = final_map.get(&room.room_id).cloned().unwrap_or_default();
+                if current.len() >= room.capacity {
+                    continue;
+                }
+                let needed = room.capacity - current.len();
+                let mut candidates: Vec<&OperatorState> = snapshot
+                    .roster
+                    .iter()
+                    .filter(|op| {
+                        op.morale >= config.morale_threshold
+                            && !config.exclude_operators.contains(&op.id)
+                            && !assigned_anywhere.contains(&op.id)
+                            && (!specialists_only || op.affinity_for(target_kind) > 0)
+                    })
+                    .collect();
+
+                candidates.sort_by(|a, b| {
+                    let best_other = |op: &OperatorState| -> i32 {
+                        op.affinities
+                            .iter()
+                            .filter(|(&k, _)| k != target_kind && k.is_work_facility())
+                            .map(|(_, &v)| v)
+                            .max()
+                            .unwrap_or(0)
+                    };
+                    b.affinity_for(target_kind)
+                        .cmp(&a.affinity_for(target_kind))
+                        .then_with(|| best_other(a).cmp(&best_other(b)))
+                        .then_with(|| b.morale.total_cmp(&a.morale))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+
+                let mut updated = current;
+                for cand in candidates.into_iter().take(needed) {
+                    updated.push(cand.id.clone());
+                    assigned_anywhere.insert(cand.id.clone());
+                }
+                final_map.insert(room.room_id.clone(), updated);
+            }
+        }
+    }
+
+    // Emit diff ops in a clean execution order: Dormitories first (rest fatigued), then work facilities.
+    let mut ops: Vec<ShiftOp> = Vec::new();
+
+    for dorm in &dorm_rooms {
+        let desired = final_map.get(&dorm.room_id).cloned().unwrap_or_default();
+        if desired != dorm.assigned {
+            ops.push(ShiftOp::SetRoomOperators {
+                room_id: dorm.room_id.clone(),
+                kind: dorm.kind,
+                operators: desired,
+            });
+        }
+    }
+
+    for &target_kind in &config.facility_order {
+        let mut rooms_of_kind: Vec<&FacilityRoom> = snapshot
+            .rooms
+            .iter()
+            .filter(|r| r.kind == target_kind)
+            .collect();
+        rooms_of_kind.sort_by(|a, b| a.room_id.cmp(&b.room_id));
+
+        for room in rooms_of_kind {
+            let desired = final_map.get(&room.room_id).cloned().unwrap_or_default();
+            if desired != room.assigned {
+                ops.push(ShiftOp::SetRoomOperators {
+                    room_id: room.room_id.clone(),
+                    kind: room.kind,
+                    operators: desired,
+                });
+            }
+        }
+    }
+
+    // Phase 4: Optional drone spend (strictly bounded and disabled by default).
+    match config.drone_policy {
+        DronePolicy::Disabled => {}
+        DronePolicy::AccelerateTrading {
+            min_drones,
+            max_spend,
+        } => {
+            if snapshot.current_drones >= min_drones {
+                let spend = snapshot.current_drones.min(max_spend);
+                if spend > 0 {
+                    if let Some(room) = snapshot
+                        .rooms
+                        .iter()
+                        .filter(|r| r.kind == FacilityKind::Trading)
+                        .min_by(|a, b| a.room_id.cmp(&b.room_id))
+                    {
+                        ops.push(ShiftOp::SpendDrones {
+                            room_id: room.room_id.clone(),
+                            kind: FacilityKind::Trading,
+                            amount: spend,
+                        });
+                    }
+                }
+            }
+        }
+        DronePolicy::AccelerateManufacturing {
+            min_drones,
+            max_spend,
+        } => {
+            if snapshot.current_drones >= min_drones {
+                let spend = snapshot.current_drones.min(max_spend);
+                if spend > 0 {
+                    if let Some(room) = snapshot
+                        .rooms
+                        .iter()
+                        .filter(|r| r.kind == FacilityKind::Manufacturing)
+                        .min_by(|a, b| a.room_id.cmp(&b.room_id))
+                    {
+                        ops.push(ShiftOp::SpendDrones {
+                            room_id: room.room_id.clone(),
+                            kind: FacilityKind::Manufacturing,
+                            amount: spend,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let plan = ShiftPlan {
+        ops,
+        evicted_fatigued,
+        rested_in_dorm,
+        final_assignments: final_map,
+    };
+    debug_assert!(plan.verify_no_double_booking().is_ok());
+    Ok(plan)
+}
+
+/// Watched dangerous/unexpected popups during base shift execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfrastPopup {
+    Offline,
+    OriginitePrompt,
+    UnknownPopup,
+}
+
+/// High-level screen observation fed into [`InfrastShiftMachine`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum InfrastScreen {
+    /// Confirmed RIIC overview screen with a parsed [`BaseSnapshot`].
+    OverviewWithSnapshot(BaseSnapshot),
+    /// Confirmed RIIC overview screen ready for the next queued shift operation.
+    OverviewReady,
+    /// Previous shift operation confirmed applied.
+    OpApplied { room_id: String },
+    /// Dangerous or unexpected popup appeared.
+    Popup(InfrastPopup),
+    /// Minimized / tiny PC frame (`< MIN_USABLE_FRAME_WIDTH x MIN_USABLE_FRAME_HEIGHT`).
+    TinyFrame { width: u32, height: u32 },
+    /// Unrecognized screen.
+    Unknown { detail: String },
+}
+
+/// Checks frame dimensions first (PC tiny/minimized window guard) before delegating to a recognizer.
+pub fn observe_infrast_frame_with_pc_guard<F>(frame: &Frame, recognize: F) -> InfrastScreen
+where
+    F: FnOnce(&Frame) -> InfrastScreen,
+{
+    if frame.width < MIN_USABLE_FRAME_WIDTH || frame.height < MIN_USABLE_FRAME_HEIGHT {
+        return InfrastScreen::TinyFrame {
+            width: frame.width,
+            height: frame.height,
+        };
+    }
+    recognize(frame)
+}
+
+/// State of [`InfrastShiftMachine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfrastShiftState {
+    ScanBase,
+    ExecutingOps,
+    Completed,
+    Blocked,
+}
+
+/// Action emitted by [`InfrastShiftMachine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InfrastShiftAction {
+    Wait,
+    ExecuteOp(ShiftOp),
+}
+
+/// Fail-closed block reasons for [`InfrastShiftMachine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InfrastBlockReason {
+    DangerousPopup(InfrastPopup),
+    ActionCapExceeded {
+        max_actions: usize,
+    },
+    TinyFrameLimitExceeded,
+    UnexpectedScreen {
+        state: InfrastShiftState,
+        detail: String,
+    },
+    InvariantViolation(String),
+}
+
+/// Terminal outcome of [`InfrastShiftMachine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InfrastShiftOutcome {
+    Completed {
+        ops_executed: usize,
+        evicted_fatigued: usize,
+        rested_in_dorm: usize,
+    },
+    Blocked {
+        reason: InfrastBlockReason,
+        ops_executed: usize,
+    },
+}
+
+/// Result of one tick of [`InfrastShiftMachine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InfrastStepResult {
+    Continue(InfrastShiftAction),
+    Done(InfrastShiftOutcome),
+}
+
+/// Deterministic, fail-closed execution state machine for `InfrastShift`.
+#[derive(Debug, Clone)]
+pub struct InfrastShiftMachine {
+    config: InfrastShiftConfig,
+    state: InfrastShiftState,
+    plan: Option<ShiftPlan>,
+    next_op_index: usize,
+    ops_executed: usize,
+    actions_dispatched: usize,
+    consecutive_tiny_frames: u32,
+}
+
+impl InfrastShiftMachine {
+    pub fn new(config: InfrastShiftConfig) -> Result<Self, InfrastShiftConfigError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            state: InfrastShiftState::ScanBase,
+            plan: None,
+            next_op_index: 0,
+            ops_executed: 0,
+            actions_dispatched: 0,
+            consecutive_tiny_frames: 0,
+        })
+    }
+
+    pub fn state(&self) -> InfrastShiftState {
+        self.state
+    }
+
+    pub fn plan(&self) -> Option<&ShiftPlan> {
+        self.plan.as_ref()
+    }
+
+    pub fn ops_executed(&self) -> usize {
+        self.ops_executed
+    }
+
+    pub fn step(&mut self, screen: InfrastScreen) -> InfrastStepResult {
+        if matches!(
+            self.state,
+            InfrastShiftState::Completed | InfrastShiftState::Blocked
+        ) {
+            return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                reason: InfrastBlockReason::UnexpectedScreen {
+                    state: self.state,
+                    detail: "step called after terminal state".to_string(),
+                },
+                ops_executed: self.ops_executed,
+            });
+        }
+
+        // 1. PC minimized / tiny-frame guard: pause safely with zero clicks.
+        if let InfrastScreen::TinyFrame { .. } = screen {
+            self.consecutive_tiny_frames += 1;
+            if self.consecutive_tiny_frames > self.config.max_tiny_frames {
+                self.state = InfrastShiftState::Blocked;
+                return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                    reason: InfrastBlockReason::TinyFrameLimitExceeded,
+                    ops_executed: self.ops_executed,
+                });
+            }
+            return InfrastStepResult::Continue(InfrastShiftAction::Wait);
+        }
+        self.consecutive_tiny_frames = 0;
+
+        // 2. Global popup redline guard.
+        if let InfrastScreen::Popup(popup) = screen {
+            self.state = InfrastShiftState::Blocked;
+            return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                reason: InfrastBlockReason::DangerousPopup(popup),
+                ops_executed: self.ops_executed,
+            });
+        }
+
+        match self.state {
+            InfrastShiftState::ScanBase => match screen {
+                InfrastScreen::OverviewWithSnapshot(snapshot) => {
+                    let plan = match plan_infrast_shift(&snapshot, &self.config) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.state = InfrastShiftState::Blocked;
+                            return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                                reason: InfrastBlockReason::InvariantViolation(e.to_string()),
+                                ops_executed: self.ops_executed,
+                            });
+                        }
+                    };
+                    if let Err(msg) = plan.verify_no_double_booking() {
+                        self.state = InfrastShiftState::Blocked;
+                        return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                            reason: InfrastBlockReason::InvariantViolation(msg),
+                            ops_executed: self.ops_executed,
+                        });
+                    }
+                    if plan.ops.is_empty() {
+                        self.state = InfrastShiftState::Completed;
+                        let evicted = plan.evicted_fatigued.len();
+                        let rested = plan.rested_in_dorm.len();
+                        self.plan = Some(plan);
+                        return InfrastStepResult::Done(InfrastShiftOutcome::Completed {
+                            ops_executed: 0,
+                            evicted_fatigued: evicted,
+                            rested_in_dorm: rested,
+                        });
+                    }
+                    self.plan = Some(plan);
+                    self.state = InfrastShiftState::ExecutingOps;
+                    self.dispatch_next_op()
+                }
+                other => {
+                    self.state = InfrastShiftState::Blocked;
+                    InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                        reason: InfrastBlockReason::UnexpectedScreen {
+                            state: InfrastShiftState::ScanBase,
+                            detail: format!("expected OverviewWithSnapshot, got {:?}", other),
+                        },
+                        ops_executed: self.ops_executed,
+                    })
+                }
+            },
+            InfrastShiftState::ExecutingOps => match screen {
+                InfrastScreen::OpApplied { .. } | InfrastScreen::OverviewReady => {
+                    self.ops_executed += 1;
+                    self.next_op_index += 1;
+                    self.dispatch_next_op()
+                }
+                other => {
+                    self.state = InfrastShiftState::Blocked;
+                    InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                        reason: InfrastBlockReason::UnexpectedScreen {
+                            state: InfrastShiftState::ExecutingOps,
+                            detail: format!(
+                                "unexpected screen during shift execution: {:?}",
+                                other
+                            ),
+                        },
+                        ops_executed: self.ops_executed,
+                    })
+                }
+            },
+            InfrastShiftState::Completed | InfrastShiftState::Blocked => unreachable!(),
+        }
+    }
+
+    fn dispatch_next_op(&mut self) -> InfrastStepResult {
+        let Some(plan) = self.plan.as_ref() else {
+            self.state = InfrastShiftState::Blocked;
+            return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                reason: InfrastBlockReason::InvariantViolation("missing plan".to_string()),
+                ops_executed: self.ops_executed,
+            });
+        };
+
+        if self.next_op_index >= plan.ops.len() {
+            self.state = InfrastShiftState::Completed;
+            return InfrastStepResult::Done(InfrastShiftOutcome::Completed {
+                ops_executed: self.ops_executed,
+                evicted_fatigued: plan.evicted_fatigued.len(),
+                rested_in_dorm: plan.rested_in_dorm.len(),
+            });
+        }
+
+        if self.actions_dispatched >= self.config.max_actions_per_run {
+            self.state = InfrastShiftState::Blocked;
+            return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                reason: InfrastBlockReason::ActionCapExceeded {
+                    max_actions: self.config.max_actions_per_run,
+                },
+                ops_executed: self.ops_executed,
+            });
+        }
+
+        let op = plan.ops[self.next_op_index].clone();
+        self.actions_dispatched += 1;
+        InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(op))
+    }
+}

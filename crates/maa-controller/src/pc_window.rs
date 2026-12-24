@@ -21,7 +21,10 @@ use std::time::Instant;
 
 use maa_types::error::{MaaCode, MaaError};
 use maa_types::frame::Frame;
+use maa_types::geometry::Rect;
 use serde::{Deserialize, Serialize};
+
+use crate::win32_backend::UipiElevationStatus;
 
 use crate::surface::{
     validate_surface_point, FrameSource, FrameSourceHealth, InputDispatchResult, InputSink,
@@ -47,6 +50,9 @@ pub enum PcInputMode {
     /// Background-capable window message / IPC input (e.g. `PostMessage` / `SendMessage`):
     /// works even when the target window is unfocused, as long as it is not minimized/hidden.
     BackgroundSupported,
+    /// Starts in background mode (`PostMessage`) without stealing focus, and automatically hot-switches
+    /// to foreground mode (`SendInput`) if consecutive clicks produce zero frame-fingerprint change.
+    AutoFallback,
 }
 
 /// Physical client-area geometry in virtual desktop coordinates (supports negative origins on
@@ -181,6 +187,80 @@ pub fn is_frame_all_black(frame: &Frame) -> bool {
     true
 }
 
+/// Fast strided detector for the non-black content rectangle inside a PC window frame.
+///
+/// Automatically trims top/bottom letterbox or left/right pillarbox black bars (`R,G,B <= 4`)
+/// without scanning every pixel (samples up to 32 interior stripes per axis). Returns `None`
+/// for invalid or all-black frames.
+pub fn detect_content_rect(frame: &Frame) -> Option<Rect> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
+        return None;
+    }
+    let is_lit = |x: usize, y: usize| -> bool {
+        let idx = (y * w + x) * 4;
+        frame.rgba[idx] > 4 || frame.rgba[idx + 1] > 4 || frame.rgba[idx + 2] > 4
+    };
+
+    let sample_x_step = (w / 32).max(1);
+    let sample_y_step = (h / 32).max(1);
+
+    let row_has_content = |y: usize| -> bool {
+        let mut x = sample_x_step / 2;
+        while x < w {
+            if is_lit(x, y) {
+                return true;
+            }
+            x += sample_x_step;
+        }
+        false
+    };
+    let col_has_content = |x: usize, top: usize, bottom: usize| -> bool {
+        let mut y = top + sample_y_step / 2;
+        while y <= bottom {
+            if is_lit(x, y) {
+                return true;
+            }
+            y += sample_y_step;
+        }
+        is_lit(x, top) || is_lit(x, bottom)
+    };
+
+    let top = (0..h).find(|&y| row_has_content(y))?;
+    let bottom = (top..h).rev().find(|&y| row_has_content(y))?;
+    let left = (0..w).find(|&x| col_has_content(x, top, bottom))?;
+    let right = (left..w).rev().find(|&x| col_has_content(x, top, bottom))?;
+
+    Some(Rect::new(
+        left as i32,
+        top as i32,
+        (right - left + 1) as i32,
+        (bottom - top + 1) as i32,
+    ))
+}
+
+/// Zero-config PC window self-calibration report returned by [`PcWindowSurface::probe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcWindowProbeReport {
+    pub window_id: String,
+    pub title: String,
+    pub client_rect: PcClientRect,
+    pub window_state: WindowState,
+    pub configured_input_mode: PcInputMode,
+    pub effective_input_mode: PcInputMode,
+    pub recommended_input_mode: PcInputMode,
+    pub uipi_status: Option<UipiElevationStatus>,
+    pub capture_ms: u64,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub black_frame: bool,
+    pub content_rect: Option<Rect>,
+    pub has_letterbox_bars: bool,
+    pub ready_for_input: bool,
+    pub warnings: Vec<String>,
+}
+
 /// Live window metrics returned by a [`PcWindowBackend`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PcWindowMetrics {
@@ -223,6 +303,15 @@ pub trait PcWindowBackend: Send + Sync {
     fn send_key(&self, _window_id: &str, key: &str) -> InputDispatchResult {
         InputDispatchResult::unsupported(format!("key `{key}` not supported by backend"))
     }
+
+    /// Notify the backend that [`PcInputMode::AutoFallback`] detected stalled background clicks
+    /// and switched to foreground input (`SendInput`).
+    fn request_foreground_fallback(&self) {}
+
+    /// Optional OS-level UIPI privilege compatibility check for the target window.
+    fn probe_uipi_status(&self, _window_id: &str) -> Option<UipiElevationStatus> {
+        None
+    }
 }
 
 /// Managed PC window surface implementing all four ADR-006 facets (`FrameSource`, `InputSink`,
@@ -241,6 +330,8 @@ pub struct PcWindowSurface {
     last_black_frame: Mutex<Option<bool>>,
     last_frame_fp: Mutex<Option<u64>>,
     stall_detector: Mutex<PostClickStallDetector>,
+    saw_auto_mode: AtomicBool,
+    foreground_fallback: AtomicBool,
 }
 
 impl PcWindowSurface {
@@ -261,6 +352,8 @@ impl PcWindowSurface {
             stall_detector: Mutex::new(PostClickStallDetector::new(
                 PC_DEFAULT_CLICK_STALL_THRESHOLD,
             )),
+            saw_auto_mode: AtomicBool::new(false),
+            foreground_fallback: AtomicBool::new(false),
         }
     }
 
@@ -301,6 +394,116 @@ impl PcWindowSurface {
             .reset();
     }
 
+    /// Returns `true` if [`PcInputMode::AutoFallback`] has hot-switched to foreground input
+    /// after detecting stalled background clicks.
+    pub fn is_foreground_fallback_active(&self) -> bool {
+        self.foreground_fallback.load(Ordering::Acquire)
+    }
+
+    /// Resolve the active input mode given the backend's configured mode.
+    pub fn effective_input_mode(&self, configured: PcInputMode) -> PcInputMode {
+        match configured {
+            PcInputMode::AutoFallback => {
+                if self.foreground_fallback.load(Ordering::Acquire) {
+                    PcInputMode::ForegroundOnly
+                } else {
+                    PcInputMode::BackgroundSupported
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Run a non-destructive self-calibration probe against the target window (metrics, UIPI
+    /// privilege check, live frame latency, all-black check, and letterbox bar detection).
+    pub fn probe(&self) -> Result<PcWindowProbeReport, MaaError> {
+        let metrics = self.backend.query_metrics(&self.window_id)?;
+        let uipi_status = self.backend.probe_uipi_status(&self.window_id);
+        let started = Instant::now();
+        let frame = self.backend.capture_client_rgba(&self.window_id)?;
+        let capture_ms = started.elapsed().as_millis() as u64;
+        let black_frame = is_frame_all_black(&frame);
+        let content_rect = if black_frame {
+            None
+        } else {
+            detect_content_rect(&frame)
+        };
+        let has_letterbox_bars = content_rect.is_some_and(|r| {
+            r.x > 0 || r.y > 0 || r.w < frame.width as i32 || r.h < frame.height as i32
+        });
+
+        let effective = self.effective_input_mode(metrics.input_mode);
+        let mut warnings = Vec::new();
+        if uipi_status == Some(UipiElevationStatus::TargetElevatedMismatch) {
+            warnings.push(
+                "Target window is elevated (Administrator) while maa-daemon is not; input will be blocked by UIPI."
+                    .to_string(),
+            );
+        }
+        if black_frame {
+            warnings.push(
+                "Captured frame is all-black (window may be minimized, occluded, or DX12/Vulkan requiring WGC)."
+                    .to_string(),
+            );
+        }
+        if !metrics.client_rect.is_usable_size() {
+            warnings.push(format!(
+                "Client area {}x{} is below minimum usable size {}x{}.",
+                metrics.client_rect.width,
+                metrics.client_rect.height,
+                PC_MIN_CLIENT_WIDTH,
+                PC_MIN_CLIENT_HEIGHT
+            ));
+        }
+        if metrics.window_state.minimized == Some(true)
+            || matches!(
+                metrics.window_state.visibility,
+                WindowVisibility::Minimized | WindowVisibility::Hidden
+            )
+        {
+            warnings.push("Target window is minimized or hidden.".to_string());
+        }
+        if self.is_foreground_fallback_active() {
+            warnings.push(
+                "AutoFallback switched to foreground SendInput after stalled background clicks."
+                    .to_string(),
+            );
+        }
+
+        let recommended_input_mode = if self.is_foreground_fallback_active() {
+            PcInputMode::ForegroundOnly
+        } else {
+            metrics.input_mode
+        };
+        let ready_for_input = uipi_status != Some(UipiElevationStatus::TargetElevatedMismatch)
+            && !black_frame
+            && metrics.client_rect.is_usable_size()
+            && metrics.window_state.minimized != Some(true)
+            && !matches!(
+                metrics.window_state.visibility,
+                WindowVisibility::Minimized | WindowVisibility::Hidden
+            );
+
+        Ok(PcWindowProbeReport {
+            window_id: metrics.window_id,
+            title: metrics.title,
+            client_rect: metrics.client_rect,
+            window_state: metrics.window_state,
+            configured_input_mode: metrics.input_mode,
+            effective_input_mode: effective,
+            recommended_input_mode,
+            uipi_status,
+            capture_ms,
+            frame_width: frame.width,
+            frame_height: frame.height,
+            black_frame,
+            content_rect,
+            has_letterbox_bars,
+            ready_for_input,
+            warnings,
+        })
+    }
+
     fn record_accepted_input_for_stall(&self) {
         let last_fp = *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(fp) = last_fp {
@@ -336,7 +539,11 @@ impl PcWindowSurface {
         {
             return Err(InputDispatchResult::dropped("window_not_visible"));
         }
-        if metrics.input_mode == PcInputMode::ForegroundOnly
+        if metrics.input_mode == PcInputMode::AutoFallback {
+            self.saw_auto_mode.store(true, Ordering::Release);
+        }
+        let effective_mode = self.effective_input_mode(metrics.input_mode);
+        if effective_mode == PcInputMode::ForegroundOnly
             && metrics.window_state.focus != WindowFocus::Focused
         {
             return Err(InputDispatchResult::dropped("window_not_focused"));
@@ -388,10 +595,18 @@ impl FrameSource for PcWindowSurface {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(black);
                 *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
-                self.stall_detector
+                let tripped = self
+                    .stall_detector
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .observe_post_click_fp(fp);
+                if tripped
+                    && self.saw_auto_mode.load(Ordering::Acquire)
+                    && !self.foreground_fallback.swap(true, Ordering::AcqRel)
+                {
+                    self.backend.request_foreground_fallback();
+                    self.reset_click_stall();
+                }
                 Ok(frame)
             }
             Err(e) => {
@@ -571,8 +786,13 @@ impl SurfaceLifecycle for PcWindowSurface {
     }
 
     fn connect(&self) -> Result<(), MaaError> {
-        let _ = self.backend.query_metrics(&self.window_id)?;
+        let metrics = self.backend.query_metrics(&self.window_id)?;
         self.cancel_requested.store(false, Ordering::Release);
+        self.saw_auto_mode.store(
+            metrics.input_mode == PcInputMode::AutoFallback,
+            Ordering::Release,
+        );
+        self.foreground_fallback.store(false, Ordering::Release);
         *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.reset_click_stall();
         self.connected.store(true, Ordering::Release);
@@ -581,6 +801,8 @@ impl SurfaceLifecycle for PcWindowSurface {
 
     fn disconnect(&self) {
         self.connected.store(false, Ordering::Release);
+        self.saw_auto_mode.store(false, Ordering::Release);
+        self.foreground_fallback.store(false, Ordering::Release);
         *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.reset_click_stall();
     }
@@ -638,7 +860,10 @@ impl RuntimeProvider for PcWindowRuntimeProvider {
                 input_key: metrics.key_input_supported,
                 supervisor: true,
                 writable: true,
-                supports_background_input: metrics.input_mode == PcInputMode::BackgroundSupported,
+                supports_background_input: matches!(
+                    metrics.input_mode,
+                    PcInputMode::BackgroundSupported | PcInputMode::AutoFallback
+                ),
                 ..SurfaceCapabilities::default()
             },
         };
@@ -816,5 +1041,123 @@ mod stall_detector_tests {
         let _ = surface.capture().unwrap();
         assert_eq!(surface.consecutive_unchanged_clicks(), 0);
         assert!(!surface.is_click_stalled());
+    }
+
+    struct AutoFallbackMockBackend {
+        focus: Mutex<WindowFocus>,
+        fallback_notified: AtomicBool,
+        uipi: UipiElevationStatus,
+    }
+
+    impl PcWindowBackend for AutoFallbackMockBackend {
+        fn discover_windows(&self) -> Result<Vec<SurfaceTarget>, MaaError> {
+            Ok(vec![])
+        }
+
+        fn query_metrics(&self, window_id: &str) -> Result<PcWindowMetrics, MaaError> {
+            Ok(PcWindowMetrics {
+                window_id: window_id.to_string(),
+                title: "AutoGame".to_string(),
+                client_rect: PcClientRect::new(0, 0, 128, 128, 144),
+                window_state: WindowState {
+                    visibility: WindowVisibility::Visible,
+                    focus: *self.focus.lock().unwrap(),
+                    minimized: Some(false),
+                },
+                input_mode: PcInputMode::AutoFallback,
+                key_input_supported: true,
+            })
+        }
+
+        fn capture_client_rgba(&self, _window_id: &str) -> Result<Frame, MaaError> {
+            // Frame with 16px top/bottom letterbox black bars and lit interior
+            let mut rgba = vec![0u8; 128 * 128 * 4];
+            for y in 16..112 {
+                for x in 0..128 {
+                    let idx = (y * 128 + x) * 4;
+                    rgba[idx] = 80;
+                    rgba[idx + 1] = 90;
+                    rgba[idx + 2] = 100;
+                    rgba[idx + 3] = 255;
+                }
+            }
+            Ok(Frame::new("f", 128, 128, rgba))
+        }
+
+        fn send_tap(&self, _window_id: &str, _point: MappedPcPoint) -> InputDispatchResult {
+            InputDispatchResult::accepted()
+        }
+
+        fn send_swipe(
+            &self,
+            _window_id: &str,
+            _from: MappedPcPoint,
+            _to: MappedPcPoint,
+            _duration_ms: u64,
+        ) -> InputDispatchResult {
+            InputDispatchResult::accepted()
+        }
+
+        fn request_foreground_fallback(&self) {
+            self.fallback_notified.store(true, Ordering::Release);
+        }
+
+        fn probe_uipi_status(&self, _window_id: &str) -> Option<UipiElevationStatus> {
+            Some(self.uipi)
+        }
+    }
+
+    #[test]
+    fn auto_fallback_hot_switches_to_foreground_after_stalled_background_clicks() {
+        let backend = Arc::new(AutoFallbackMockBackend {
+            focus: Mutex::new(WindowFocus::Unfocused),
+            fallback_notified: AtomicBool::new(false),
+            uipi: UipiElevationStatus::Compatible,
+        });
+        let surface =
+            PcWindowSurface::new("hwnd:0x42", backend.clone()).with_click_stall_threshold(2);
+        surface.connect().unwrap();
+
+        let _ = surface.capture().unwrap();
+        assert!(!surface.is_foreground_fallback_active());
+
+        // Unfocused clicks accepted while in background phase
+        assert!(surface.dispatch_tap(32.0, 32.0).is_accepted());
+        let _ = surface.capture().unwrap();
+        assert!(surface.dispatch_tap(32.0, 32.0).is_accepted());
+        let _ = surface.capture().unwrap();
+
+        // After 2 unchanged clicks, AutoFallback hot-switches to foreground!
+        assert!(surface.is_foreground_fallback_active());
+        assert!(backend.fallback_notified.load(Ordering::Acquire));
+
+        // Now unfocused click is safely dropped by the foreground focus gate
+        let dropped = surface.dispatch_tap(32.0, 32.0);
+        assert!(!dropped.is_accepted());
+        assert_eq!(dropped.detail.as_deref(), Some("window_not_focused"));
+
+        // Focusing the window resumes input cleanly
+        *backend.focus.lock().unwrap() = WindowFocus::Focused;
+        assert!(surface.dispatch_tap(32.0, 32.0).is_accepted());
+    }
+
+    #[test]
+    fn probe_detects_letterbox_bars_and_uipi_warnings() {
+        let backend = Arc::new(AutoFallbackMockBackend {
+            focus: Mutex::new(WindowFocus::Focused),
+            fallback_notified: AtomicBool::new(false),
+            uipi: UipiElevationStatus::TargetElevatedMismatch,
+        });
+        let surface = PcWindowSurface::new("hwnd:0x42", backend);
+        let report = surface.probe().unwrap();
+        assert!(!report.black_frame);
+        assert!(report.has_letterbox_bars);
+        assert_eq!(report.content_rect, Some(Rect::new(0, 16, 128, 96)));
+        assert_eq!(
+            report.uipi_status,
+            Some(UipiElevationStatus::TargetElevatedMismatch)
+        );
+        assert!(!report.ready_for_input);
+        assert!(report.warnings.iter().any(|w| w.contains("UIPI")));
     }
 }

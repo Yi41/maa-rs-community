@@ -173,13 +173,18 @@ pub fn normalize_virtual_desktop_point(
 /// Parse optional PC window input mode string (`"foreground"` / `"send_input"` default, or
 /// `"background"` / `"post_message"`). Fails closed on unknown values.
 pub fn parse_pc_input_mode(raw: Option<&str>) -> Result<PcInputMode, MaaError> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+    let normalized = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    match normalized.as_deref() {
         None | Some("foreground") | Some("send_input") => Ok(PcInputMode::ForegroundOnly),
         Some("background") | Some("post_message") => Ok(PcInputMode::BackgroundSupported),
+        Some("auto") | Some("auto_fallback") => Ok(PcInputMode::AutoFallback),
         Some(other) => Err(MaaError::new(
             MaaCode::InvalidParams,
             format!(
-                "unsupported pc_window input_mode `{other}` (expected `foreground` or `background`)"
+                "unsupported pc_window input_mode `{other}` (expected `foreground`, `background`, or `auto`)"
             ),
         )
         .context(json!({
@@ -353,6 +358,7 @@ pub fn uipi_mismatch_message(mode: crate::pc_window::PcInputMode) -> String {
     let api = match mode {
         crate::pc_window::PcInputMode::ForegroundOnly => "SendInput",
         crate::pc_window::PcInputMode::BackgroundSupported => "PostMessageW",
+        crate::pc_window::PcInputMode::AutoFallback => "PostMessageW/SendInput",
     };
     format!(
         "UIPI elevation mismatch: target window is running as Administrator while maa-daemon is not elevated; Windows will silently block {api}. Restart maa-daemon as Administrator or run the game without elevation."
@@ -498,6 +504,14 @@ mod tests {
             PcInputMode::BackgroundSupported
         );
         assert_eq!(
+            parse_pc_input_mode(Some("auto")).unwrap(),
+            PcInputMode::AutoFallback
+        );
+        assert_eq!(
+            parse_pc_input_mode(Some("AUTO_FALLBACK")).unwrap(),
+            PcInputMode::AutoFallback
+        );
+        assert_eq!(
             parse_pc_input_mode(Some("invalid_mode")).unwrap_err().code,
             MaaCode::InvalidParams
         );
@@ -561,7 +575,7 @@ mod tests {
 mod win32_impl {
     use std::ffi::c_void;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -944,6 +958,7 @@ mod win32_impl {
     pub struct Win32WindowBackend {
         frame_seq: AtomicU64,
         input_mode: PcInputMode,
+        foreground_fallback: AtomicBool,
         dib_cache: Mutex<Option<CachedDibBuffer>>,
     }
 
@@ -952,6 +967,10 @@ mod win32_impl {
             f.debug_struct("Win32WindowBackend")
                 .field("frame_seq", &self.frame_seq.load(Ordering::Relaxed))
                 .field("input_mode", &self.input_mode)
+                .field(
+                    "foreground_fallback",
+                    &self.foreground_fallback.load(Ordering::Relaxed),
+                )
                 .finish()
         }
     }
@@ -971,12 +990,26 @@ mod win32_impl {
             Self {
                 frame_seq: AtomicU64::new(0),
                 input_mode,
+                foreground_fallback: AtomicBool::new(false),
                 dib_cache: Mutex::new(None),
             }
         }
 
         pub fn input_mode(&self) -> PcInputMode {
             self.input_mode
+        }
+
+        fn effective_input_mode(&self) -> PcInputMode {
+            match self.input_mode {
+                PcInputMode::AutoFallback => {
+                    if self.foreground_fallback.load(Ordering::Acquire) {
+                        PcInputMode::ForegroundOnly
+                    } else {
+                        PcInputMode::BackgroundSupported
+                    }
+                }
+                other => other,
+            }
         }
 
         /// Check whether the target window is running at a higher UIPI privilege level than this
@@ -1134,7 +1167,7 @@ mod win32_impl {
             if let Err(denied) = ensure_uipi_compatible(hwnd, self.input_mode) {
                 return denied;
             }
-            if self.input_mode == PcInputMode::BackgroundSupported {
+            if self.effective_input_mode() == PcInputMode::BackgroundSupported {
                 let Some(lparam) = pack_win32_client_lparam(point.client_x, point.client_y) else {
                     return InputDispatchResult::dropped(format!(
                         "client point ({}, {}) out of Win32 LPARAM range",
@@ -1185,7 +1218,7 @@ mod win32_impl {
             if let Err(denied) = ensure_uipi_compatible(hwnd, self.input_mode) {
                 return denied;
             }
-            if self.input_mode == PcInputMode::BackgroundSupported {
+            if self.effective_input_mode() == PcInputMode::BackgroundSupported {
                 let Some(from_lp) = pack_win32_client_lparam(from.client_x, from.client_y) else {
                     return InputDispatchResult::dropped("swipe start out of Win32 LPARAM range");
                 };
@@ -1267,7 +1300,7 @@ mod win32_impl {
             if let Err(denied) = ensure_uipi_compatible(hwnd, self.input_mode) {
                 return denied;
             }
-            if self.input_mode == PcInputMode::BackgroundSupported {
+            if self.effective_input_mode() == PcInputMode::BackgroundSupported {
                 return match post_msg(hwnd, WM_KEYDOWN, WPARAM::from(vk), 1)
                     .and_then(|()| post_msg(hwnd, WM_KEYUP, WPARAM::from(vk), WM_KEYUP_LPARAM))
                 {
@@ -1304,6 +1337,14 @@ mod win32_impl {
                 Ok(()) => InputDispatchResult::accepted(),
                 Err(msg) => InputDispatchResult::permission_denied(msg),
             }
+        }
+
+        fn request_foreground_fallback(&self) {
+            self.foreground_fallback.store(true, Ordering::Release);
+        }
+
+        fn probe_uipi_status(&self, window_id: &str) -> Option<UipiElevationStatus> {
+            resolve_hwnd(window_id).ok().map(check_hwnd_uipi_status)
         }
     }
 }

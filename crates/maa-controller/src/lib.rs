@@ -12,10 +12,10 @@ pub use adb::{
     BASELINE_HEIGHT, BASELINE_WIDTH,
 };
 pub use pc_window::{
-    is_frame_all_black, map_surface_point_to_pc, MappedPcPoint, PcClientRect, PcInputMode,
-    PcWindowBackend, PcWindowMetrics, PcWindowRuntimeProvider, PcWindowSurface,
-    PostClickStallDetector, PC_DEFAULT_CLICK_STALL_THRESHOLD, PC_MIN_CLIENT_HEIGHT,
-    PC_MIN_CLIENT_WIDTH, STANDARD_DPI,
+    detect_content_rect, is_frame_all_black, map_surface_point_to_pc, MappedPcPoint, PcClientRect,
+    PcInputMode, PcWindowBackend, PcWindowMetrics, PcWindowProbeReport, PcWindowRuntimeProvider,
+    PcWindowSurface, PostClickStallDetector, PC_DEFAULT_CLICK_STALL_THRESHOLD,
+    PC_MIN_CLIENT_HEIGHT, PC_MIN_CLIENT_WIDTH, STANDARD_DPI,
 };
 pub use surface::{
     validate_surface_point, FightStartPhase, FrameSource, FrameSourceHealth, InputDispatchResult,

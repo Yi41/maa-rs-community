@@ -13,6 +13,7 @@ pub mod generic_fight_driver;
 pub mod generic_fight_vision;
 pub mod infrast_shift;
 pub mod infrast_shift_driver;
+pub mod infrast_shift_live;
 pub mod infrast_shift_vision;
 mod resolve;
 

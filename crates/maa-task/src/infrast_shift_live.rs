@@ -1,0 +1,1081 @@
+//! Live fail-closed RIIC base snapshot reader and `ShiftOp` executor.
+//!
+//! Bridges [`crate::infrast_shift_driver::run_infrast_shift_live`] to real PC/emulator
+//! surfaces using multi-resolution `ViewportTransform` coordinate mapping, `OcrEngine`,
+//! upstream MAA RIIC resource nodes, and strict redline popup guards on every captured frame.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use maa_controller::{is_frame_all_black, InputDispatchStatus};
+use maa_types::frame::Frame;
+use maa_types::geometry::Rect;
+use maa_vision::{
+    normalize_ocr_text, prepare_template_frame, OcrLine, PreparedTemplateFrame, ViewportTransform,
+    MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH,
+};
+
+use crate::infrast_shift::{
+    BaseSnapshot, FacilityKind, FacilityRoom, OperatorState, ShiftOp, MAX_DRONES, MAX_MORALE,
+};
+use crate::infrast_shift_vision::{parse_drone_count, InfrastTargets, INFRAST_WATCH_NODES};
+use crate::{fight_observe_prepared, EngineContext, TaskResolver};
+
+/// Canonical 1280x720 ROI for the top-right RIIC drone counter (`"180/200"`).
+pub const RIIC_DRONE_ROI: Rect = Rect::new(1050, 12, 180, 44);
+/// Canonical 1280x720 ROI for the right-side stationed-operator info panel.
+pub const RIIC_STATIONED_PANEL_ROI: Rect = Rect::new(800, 70, 480, 580);
+/// Canonical 1280x720 ROI for the operator selection grid during shift assignment.
+pub const RIIC_OPER_GRID_ROI: Rect = Rect::new(390, 90, 880, 540);
+/// Canonical 1280x720 ROI for `InfrastClearButton`.
+pub const RIIC_CLEAR_BUTTON_ROI: Rect = Rect::new(370, 592, 275, 128);
+/// Canonical 1280x720 click target for `InfrastConfirmButton` / `InfrastDormConfirmButton`.
+pub const RIIC_CONFIRM_BUTTON_RECT: Rect = Rect::new(1108, 667, 22, 22);
+/// Canonical 1280x720 click target for the top-left return button back to RIIC overview.
+pub const RIIC_RETURN_BUTTON_RECT: Rect = Rect::new(64, 34, 80, 44);
+
+/// Tuning bounds for live RIIC snapshot reading and shift execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InfrastLiveConfig {
+    /// Max bounded capture polls when waiting for a room panel or button to appear.
+    pub max_step_polls: usize,
+    /// Max horizontal list swipes when searching for a planned operator card.
+    pub max_list_swipes: usize,
+    /// Delay between UI taps / polls (use `Duration::ZERO` in tests).
+    pub poll_interval: Duration,
+    /// Minimum OCR confidence score accepted for operator names and morale values.
+    pub min_ocr_score: f64,
+}
+
+impl Default for InfrastLiveConfig {
+    fn default() -> Self {
+        Self {
+            max_step_polls: 8,
+            max_list_swipes: 8,
+            poll_interval: Duration::from_millis(300),
+            min_ocr_score: 0.5,
+        }
+    }
+}
+
+/// Default operator capacity for a standard max-level RIIC facility room.
+pub fn default_room_capacity(kind: FacilityKind) -> usize {
+    match kind {
+        FacilityKind::ControlCenter | FacilityKind::Dormitory => 5,
+        FacilityKind::Manufacturing | FacilityKind::Trading => 3,
+        FacilityKind::Reception => 2,
+        FacilityKind::Power | FacilityKind::Office | FacilityKind::Training => 1,
+    }
+}
+
+/// Parse an OCR morale string such as `"18/24"`, `"24 / 24"`, or `"12.5/24"` into `0.0..=24.0`.
+pub fn parse_morale_ratio(raw: &str) -> Option<f32> {
+    let compact = normalize_ocr_text(raw);
+    let (num_str, den_str) = compact.split_once('/')?;
+    let num: f32 = num_str.parse().ok()?;
+    let den: f32 = den_str.parse().ok()?;
+    if !num.is_finite() || !den.is_finite() || den <= 0.0 || (den - MAX_MORALE).abs() > 0.5 {
+        return None;
+    }
+    if !(0.0..=MAX_MORALE).contains(&num) {
+        return None;
+    }
+    Some(num)
+}
+
+/// Map a localized Chinese or English RIIC facility label to [`FacilityKind`].
+pub fn parse_facility_kind_label(raw: &str) -> Option<FacilityKind> {
+    let norm = normalize_ocr_text(raw).to_lowercase();
+    if norm.contains("控制中枢") || norm.contains("control") {
+        Some(FacilityKind::ControlCenter)
+    } else if norm.contains("制造站") || norm.contains("manufactur") || norm.contains("factory")
+    {
+        Some(FacilityKind::Manufacturing)
+    } else if norm.contains("贸易站") || norm.contains("trading") {
+        Some(FacilityKind::Trading)
+    } else if norm.contains("发电站") || norm.contains("power") {
+        Some(FacilityKind::Power)
+    } else if norm.contains("会客室") || norm.contains("reception") {
+        Some(FacilityKind::Reception)
+    } else if norm.contains("办公室") || norm.contains("office") {
+        Some(FacilityKind::Office)
+    } else if norm.contains("宿舍") || norm.contains("dorm") {
+        Some(FacilityKind::Dormitory)
+    } else if norm.contains("训练室") || norm.contains("training") {
+        Some(FacilityKind::Training)
+    } else {
+        None
+    }
+}
+
+/// Estimate operator morale (`0.0..=24.0`) from the horizontal mood progress bar pixels
+/// (matching upstream `InfrastOperMoodProgressBar`: `min_luma = 160`, `max_delta = 20`).
+pub fn estimate_mood_bar_morale(
+    frame: &Frame,
+    bar_rect: Rect,
+    min_luma: u8,
+    max_delta: u8,
+) -> Option<f32> {
+    if bar_rect.w <= 0 || bar_rect.h <= 0 || frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let clamped = bar_rect.clamp_to(frame.width as i32, frame.height as i32)?;
+    let expected_len = (frame.width as usize)
+        .checked_mul(frame.height as usize)?
+        .checked_mul(4)?;
+    if frame.rgba.len() < expected_len {
+        return None;
+    }
+
+    let w = clamped.w as usize;
+    let h = clamped.h as usize;
+    let stride = frame.width as usize * 4;
+    let mut filled = 0usize;
+    let mut prev_luma: Option<u8> = None;
+
+    for dx in 0..w {
+        let x = (clamped.x as usize) + dx;
+        let mut sum: u32 = 0;
+        for dy in 0..h {
+            let y = (clamped.y as usize) + dy;
+            let idx = y * stride + x * 4;
+            let r = u32::from(frame.rgba[idx]);
+            let g = u32::from(frame.rgba[idx + 1]);
+            let b = u32::from(frame.rgba[idx + 2]);
+            // ITU-R BT.601 integer luma approximation
+            sum += (77 * r + 150 * g + 29 * b) >> 8;
+        }
+        let col_luma = (sum / (h as u32)) as u8;
+        if col_luma < min_luma {
+            break;
+        }
+        if let Some(prev) = prev_luma {
+            if col_luma.abs_diff(prev) > max_delta {
+                break;
+            }
+        }
+        filled += 1;
+        prev_luma = Some(col_luma);
+    }
+
+    let ratio = (filled as f32) / (w as f32);
+    Some((ratio * MAX_MORALE).clamp(0.0, MAX_MORALE))
+}
+
+fn is_ui_chrome_token(norm: &str) -> bool {
+    matches!(
+        norm,
+        "进驻信息"
+            | "进驻总览"
+            | "心情"
+            | "休息中"
+            | "工作中"
+            | "进驻"
+            | "清空"
+            | "确认"
+            | "无人机"
+            | "设施"
+            | "Morale"
+            | "Working"
+            | "Resting"
+            | "Clear"
+            | "Confirm"
+    )
+}
+
+/// Extract a room's stationed operators and morale values from OCR lines inside a room panel.
+///
+/// Pairs each operator name line with the nearest vertical morale ratio (`"X/24"`). Name lines
+/// without a readable morale ratio are skipped so morale is never fabricated.
+pub fn parse_room_snapshot_from_ocr(
+    room_id: &str,
+    kind: FacilityKind,
+    lines: &[OcrLine],
+    min_score: f64,
+) -> (FacilityRoom, Vec<OperatorState>) {
+    let mut names: Vec<(String, Rect)> = Vec::new();
+    let mut morales: Vec<(f32, Rect)> = Vec::new();
+
+    for line in lines {
+        if line.score < min_score {
+            continue;
+        }
+        let norm = normalize_ocr_text(&line.text);
+        if norm.is_empty() || is_ui_chrome_token(&norm) {
+            continue;
+        }
+        if let Some(m) = parse_morale_ratio(&norm) {
+            morales.push((m, line.rect));
+            continue;
+        }
+        // Ignore pure numeric badges or facility titles.
+        if norm
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '%' || c == ':')
+        {
+            continue;
+        }
+        if parse_facility_kind_label(&norm).is_some() {
+            continue;
+        }
+        names.push((norm, line.rect));
+    }
+
+    let mut used_morale = vec![false; morales.len()];
+    let mut assigned = Vec::new();
+    let mut operators = Vec::new();
+
+    for (name, name_rect) in names {
+        let name_cy = name_rect.y + name_rect.h / 2;
+        let best_idx = morales
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !used_morale[*idx])
+            .min_by_key(|(_, (_, m_rect))| {
+                let m_cy = m_rect.y + m_rect.h / 2;
+                (m_cy - name_cy).abs()
+            })
+            .map(|(idx, _)| idx);
+
+        if let Some(idx) = best_idx {
+            let (morale, m_rect) = morales[idx];
+            let m_cy = m_rect.y + m_rect.h / 2;
+            // Require reasonable vertical proximity (within 120px in source coordinates)
+            if (m_cy - name_cy).abs() <= 120 {
+                used_morale[idx] = true;
+                assigned.push(name.clone());
+                operators.push(OperatorState::new(name, morale));
+            }
+        }
+    }
+
+    let capacity = default_room_capacity(kind).max(assigned.len());
+    let room = FacilityRoom {
+        room_id: room_id.to_string(),
+        kind,
+        capacity,
+        assigned,
+    };
+    (room, operators)
+}
+
+/// Locate an operator's clickable rectangle from OCR lines inside the operator selection grid.
+///
+/// Uses exact NFKC-normalized text equality and picks the highest-confidence match so a prefix
+/// name never clicks the wrong alter/variant operator.
+pub fn find_operator_ocr_rect(
+    lines: &[OcrLine],
+    target_operator: &str,
+    min_score: f64,
+) -> Option<Rect> {
+    let needle = normalize_ocr_text(target_operator);
+    if needle.is_empty() {
+        return None;
+    }
+    lines
+        .iter()
+        .filter(|l| l.score >= min_score && normalize_ocr_text(&l.text) == needle)
+        .max_by(|a, b| a.score.total_cmp(&b.score))
+        .map(|l| l.rect)
+}
+
+fn check_frame_safe(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
+) -> Result<(), String> {
+    if ctx.cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".to_string());
+    }
+    if frame.width < MIN_USABLE_FRAME_WIDTH || frame.height < MIN_USABLE_FRAME_HEIGHT {
+        return Err(format!(
+            "unusable tiny PC frame {}x{}",
+            frame.width, frame.height
+        ));
+    }
+    if is_frame_all_black(frame) {
+        return Err("all-black PC capture frame".to_string());
+    }
+    for &node in INFRAST_WATCH_NODES {
+        let task = resolver
+            .resolve(node)
+            .map_err(|e| format!("required redline watch node `{node}` missing: {e}"))?;
+        let (obs, fatal) = fight_observe_prepared(ctx, node, &task, frame, prepared);
+        if fatal.is_some() {
+            return Err(format!("redline watch node `{node}` vision error"));
+        }
+        if obs.result.matched {
+            return Err(format!("redline popup `{node}` detected; aborting"));
+        }
+    }
+    Ok(())
+}
+
+fn try_node_rect(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    node: &str,
+    frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
+) -> Option<Rect> {
+    let task = resolver.resolve(node).ok()?;
+    let (obs, fatal) = fight_observe_prepared(ctx, node, &task, frame, prepared);
+    if fatal.is_some() || !obs.result.matched {
+        return None;
+    }
+    obs.result.rect
+}
+
+fn tap_rect_checked(ctx: &EngineContext<'_>, rect: Rect, label: &str) -> Result<(), String> {
+    if ctx.cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".to_string());
+    }
+    let (cx, cy) = rect.center();
+    let res = ctx.surface.dispatch_tap(cx, cy);
+    if res.status != InputDispatchStatus::Accepted {
+        return Err(format!(
+            "tap `{label}` rejected ({:?}): {}",
+            res.status,
+            res.detail.unwrap_or_default()
+        ));
+    }
+    Ok(())
+}
+
+fn sleep_poll(interval: Duration) {
+    if !interval.is_zero() {
+        std::thread::sleep(interval);
+    }
+}
+
+/// Resolve the overview click rectangle for a [`FacilityKind`].
+///
+/// `FacilityKind::Training` is structurally protected and always returns `None`.
+pub fn resolve_facility_anchor(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
+    targets: &InfrastTargets,
+    kind: FacilityKind,
+) -> Option<Rect> {
+    match kind {
+        FacilityKind::Training => None,
+        FacilityKind::ControlCenter => targets.control,
+        FacilityKind::Dormitory => targets.dorm,
+        FacilityKind::Office => targets.office,
+        FacilityKind::Reception => targets.reception,
+        FacilityKind::Manufacturing => try_node_rect(ctx, resolver, "InfrastMfg", frame, prepared)
+            .or_else(|| try_node_rect(ctx, resolver, "InfrastMfgMini", frame, prepared)),
+        FacilityKind::Trading => try_node_rect(ctx, resolver, "InfrastTrade", frame, prepared)
+            .or_else(|| try_node_rect(ctx, resolver, "InfrastTradeMini", frame, prepared)),
+        FacilityKind::Power => try_node_rect(ctx, resolver, "InfrastPower", frame, prepared)
+            .or_else(|| try_node_rect(ctx, resolver, "InfrastPowerMini", frame, prepared)),
+    }
+}
+
+fn return_to_overview(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    live_cfg: &InfrastLiveConfig,
+) -> Result<(), String> {
+    let max_polls = live_cfg.max_step_polls.max(1);
+    for _ in 0..max_polls {
+        let frame = ctx
+            .surface
+            .capture()
+            .map_err(|e| format!("capture failed while returning to overview: {e}"))?;
+        let prepared = prepare_template_frame(&frame).ok();
+        check_frame_safe(ctx, resolver, &frame, prepared.as_ref())?;
+        if try_node_rect(
+            ctx,
+            resolver,
+            "InfrastEnteredFlag",
+            &frame,
+            prepared.as_ref(),
+        )
+        .is_some()
+        {
+            return Ok(());
+        }
+        let vt = ViewportTransform::from_frame(&frame)
+            .map_err(|e| format!("viewport transform error: {e}"))?;
+        if let Some(back_rect) = vt.baseline_rect_to_source_clamped(
+            RIIC_RETURN_BUTTON_RECT,
+            frame.width as i32,
+            frame.height as i32,
+        ) {
+            tap_rect_checked(ctx, back_rect, "riic_return_overview")?;
+        }
+        sleep_poll(live_cfg.poll_interval);
+    }
+    Err("timed out returning to RIIC overview".to_string())
+}
+
+/// Read a live [`BaseSnapshot`] from a confirmed RIIC overview screen via OCR and multi-resolution
+/// viewport transforms.
+///
+/// Strictly fail-closed:
+/// - Refuses to fabricate an empty snapshot when `ctx.ocr` is unavailable or unreadable.
+/// - Checks `ctx.cancel` and `INFRAST_WATCH_NODES` redlines on every captured frame.
+/// - Never enters or modifies `FacilityKind::Training`.
+pub fn read_live_riic_snapshot(
+    ctx: &EngineContext<'_>,
+    targets: &InfrastTargets,
+    live_cfg: &InfrastLiveConfig,
+) -> Result<BaseSnapshot, String> {
+    if ctx.cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".to_string());
+    }
+    let ocr = ctx.ocr.ok_or_else(|| {
+        "OCR engine is required for live RIIC snapshot reading (none initialized)".to_string()
+    })?;
+    let resolver = TaskResolver::new(ctx.resources);
+
+    let overview_frame = ctx
+        .surface
+        .capture()
+        .map_err(|e| format!("overview capture failed: {e}"))?;
+    let prepared = prepare_template_frame(&overview_frame).ok();
+    check_frame_safe(ctx, &resolver, &overview_frame, prepared.as_ref())?;
+
+    let vt = ViewportTransform::from_frame(&overview_frame)
+        .map_err(|e| format!("viewport transform failed: {e}"))?;
+    let current_drones = vt
+        .baseline_rect_to_source_clamped(
+            RIIC_DRONE_ROI,
+            overview_frame.width as i32,
+            overview_frame.height as i32,
+        )
+        .and_then(|roi| ocr.ocr_region(&overview_frame, roi).ok())
+        .and_then(|res| {
+            res.lines
+                .iter()
+                .filter(|l| l.score >= live_cfg.min_ocr_score)
+                .find_map(|l| parse_drone_count(&l.text))
+        })
+        .unwrap_or(0);
+
+    let scan_order: &[(FacilityKind, &str)] = &[
+        (FacilityKind::ControlCenter, "control_1"),
+        (FacilityKind::Manufacturing, "mfg_1"),
+        (FacilityKind::Trading, "trade_1"),
+        (FacilityKind::Power, "power_1"),
+        (FacilityKind::Reception, "reception_1"),
+        (FacilityKind::Office, "office_1"),
+        (FacilityKind::Dormitory, "dorm_1"),
+    ];
+
+    let mut rooms = Vec::new();
+    let mut roster_map: HashMap<String, OperatorState> = HashMap::new();
+
+    for &(kind, room_id) in scan_order {
+        let Some(anchor) = resolve_facility_anchor(
+            ctx,
+            &resolver,
+            &overview_frame,
+            prepared.as_ref(),
+            targets,
+            kind,
+        ) else {
+            continue;
+        };
+
+        tap_rect_checked(ctx, anchor, room_id)?;
+        sleep_poll(live_cfg.poll_interval);
+
+        let room_frame = ctx
+            .surface
+            .capture()
+            .map_err(|e| format!("room `{room_id}` capture failed: {e}"))?;
+        let room_prep = prepare_template_frame(&room_frame).ok();
+        check_frame_safe(ctx, &resolver, &room_frame, room_prep.as_ref())?;
+
+        let room_vt = ViewportTransform::from_frame(&room_frame)
+            .map_err(|e| format!("room `{room_id}` viewport transform failed: {e}"))?;
+        let panel_roi = room_vt
+            .baseline_rect_to_source_clamped(
+                RIIC_STATIONED_PANEL_ROI,
+                room_frame.width as i32,
+                room_frame.height as i32,
+            )
+            .ok_or_else(|| format!("failed to map stationed panel ROI for `{room_id}`"))?;
+
+        let ocr_res = ocr
+            .ocr_region(&room_frame, panel_roi)
+            .map_err(|e| format!("OCR failed for room `{room_id}`: {e}"))?;
+        let (room, ops) =
+            parse_room_snapshot_from_ocr(room_id, kind, &ocr_res.lines, live_cfg.min_ocr_score);
+        for op in ops {
+            roster_map.insert(op.id.clone(), op);
+        }
+        rooms.push(room);
+
+        return_to_overview(ctx, &resolver, live_cfg)?;
+    }
+
+    if rooms.is_empty() || roster_map.is_empty() {
+        return Err(
+            "no readable RIIC rooms or operators detected during live snapshot scan".to_string(),
+        );
+    }
+
+    let mut roster: Vec<OperatorState> = roster_map.into_values().collect();
+    roster.sort_by(|a, b| a.id.cmp(&b.id));
+
+    Ok(BaseSnapshot {
+        rooms,
+        roster,
+        current_drones,
+    })
+}
+
+/// Execute a single planned [`ShiftOp`] live on `ctx.surface` with strict fail-closed guards.
+pub fn execute_live_shift_op(
+    ctx: &EngineContext<'_>,
+    targets: &InfrastTargets,
+    op: &ShiftOp,
+    live_cfg: &InfrastLiveConfig,
+) -> Result<(), String> {
+    if ctx.cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".to_string());
+    }
+    let resolver = TaskResolver::new(ctx.resources);
+
+    match op {
+        ShiftOp::SetRoomOperators {
+            room_id,
+            kind,
+            operators,
+        } => {
+            if *kind == FacilityKind::Training {
+                return Err(format!(
+                    "refusing to modify protected Training room `{room_id}`"
+                ));
+            }
+            let ocr = ctx.ocr.ok_or_else(|| {
+                "OCR engine is required for live operator selection (none initialized)".to_string()
+            })?;
+
+            let overview_frame = ctx
+                .surface
+                .capture()
+                .map_err(|e| format!("overview capture failed before `{room_id}`: {e}"))?;
+            let prep = prepare_template_frame(&overview_frame).ok();
+            check_frame_safe(ctx, &resolver, &overview_frame, prep.as_ref())?;
+
+            let anchor = resolve_facility_anchor(
+                ctx,
+                &resolver,
+                &overview_frame,
+                prep.as_ref(),
+                targets,
+                *kind,
+            )
+            .ok_or_else(|| {
+                format!("facility anchor for `{room_id}` ({kind:?}) not visible on overview")
+            })?;
+
+            // 1. Enter facility room
+            tap_rect_checked(ctx, anchor, room_id)?;
+            sleep_poll(live_cfg.poll_interval);
+
+            // 2. Open operator selection list (prefer `InfrastEnterOperList`, fallback `InfrastStationedInfo`)
+            let max_polls = live_cfg.max_step_polls.max(1);
+            let mut opened_list = false;
+            for _ in 0..max_polls {
+                let frame = ctx
+                    .surface
+                    .capture()
+                    .map_err(|e| format!("room capture failed for `{room_id}`: {e}"))?;
+                let p = prepare_template_frame(&frame).ok();
+                check_frame_safe(ctx, &resolver, &frame, p.as_ref())?;
+
+                if let Some(enter_rect) =
+                    try_node_rect(ctx, &resolver, "InfrastEnterOperList", &frame, p.as_ref())
+                {
+                    tap_rect_checked(ctx, enter_rect, "InfrastEnterOperList")?;
+                    sleep_poll(live_cfg.poll_interval);
+                    opened_list = true;
+                    break;
+                }
+                if let Some(info_rect) =
+                    try_node_rect(ctx, &resolver, "InfrastStationedInfo", &frame, p.as_ref())
+                {
+                    tap_rect_checked(ctx, info_rect, "InfrastStationedInfo")?;
+                    sleep_poll(live_cfg.poll_interval);
+                } else {
+                    sleep_poll(live_cfg.poll_interval);
+                }
+            }
+            if !opened_list {
+                return Err(format!(
+                    "could not open operator selection list for `{room_id}`"
+                ));
+            }
+
+            // 3. Clear existing operators in the room
+            let list_frame = ctx
+                .surface
+                .capture()
+                .map_err(|e| format!("operator list capture failed for `{room_id}`: {e}"))?;
+            let list_prep = prepare_template_frame(&list_frame).ok();
+            check_frame_safe(ctx, &resolver, &list_frame, list_prep.as_ref())?;
+            let list_vt = ViewportTransform::from_frame(&list_frame)
+                .map_err(|e| format!("viewport transform error: {e}"))?;
+            let clear_rect = try_node_rect(
+                ctx,
+                &resolver,
+                "InfrastClearButton",
+                &list_frame,
+                list_prep.as_ref(),
+            )
+            .or_else(|| {
+                list_vt.baseline_rect_to_source_clamped(
+                    RIIC_CLEAR_BUTTON_ROI,
+                    list_frame.width as i32,
+                    list_frame.height as i32,
+                )
+            })
+            .ok_or_else(|| format!("could not resolve InfrastClearButton for `{room_id}`"))?;
+            tap_rect_checked(ctx, clear_rect, "InfrastClearButton")?;
+            sleep_poll(live_cfg.poll_interval);
+
+            // 4. Select each planned operator via OCR (with bounded horizontal swipes)
+            for target_op in operators {
+                let mut found = false;
+                for swipe_idx in 0..=live_cfg.max_list_swipes {
+                    let frame = ctx
+                        .surface
+                        .capture()
+                        .map_err(|e| format!("operator grid capture failed: {e}"))?;
+                    let p = prepare_template_frame(&frame).ok();
+                    check_frame_safe(ctx, &resolver, &frame, p.as_ref())?;
+                    let vt = ViewportTransform::from_frame(&frame)
+                        .map_err(|e| format!("viewport transform error: {e}"))?;
+                    let grid_roi = vt
+                        .baseline_rect_to_source_clamped(
+                            RIIC_OPER_GRID_ROI,
+                            frame.width as i32,
+                            frame.height as i32,
+                        )
+                        .ok_or_else(|| "failed to map operator grid ROI".to_string())?;
+                    let ocr_res = ocr
+                        .ocr_region(&frame, grid_roi)
+                        .map_err(|e| format!("operator grid OCR failed: {e}"))?;
+
+                    if let Some(op_rect) =
+                        find_operator_ocr_rect(&ocr_res.lines, target_op, live_cfg.min_ocr_score)
+                    {
+                        tap_rect_checked(ctx, op_rect, target_op)?;
+                        sleep_poll(live_cfg.poll_interval);
+                        found = true;
+                        break;
+                    }
+
+                    if swipe_idx < live_cfg.max_list_swipes {
+                        let (sx, sy) = vt
+                            .baseline_rect_to_source(Rect::new(1120, 360, 1, 1))
+                            .center();
+                        let (ex, ey) = vt
+                            .baseline_rect_to_source(Rect::new(460, 360, 1, 1))
+                            .center();
+                        let swipe_res = ctx.surface.dispatch_swipe((sx, sy), (ex, ey), 350);
+                        if swipe_res.status != InputDispatchStatus::Accepted {
+                            return Err(format!(
+                                "operator list swipe rejected ({:?}): {}",
+                                swipe_res.status,
+                                swipe_res.detail.unwrap_or_default()
+                            ));
+                        }
+                        sleep_poll(live_cfg.poll_interval);
+                    }
+                }
+                if !found {
+                    return Err(format!(
+                        "operator `{target_op}` not found in selection grid for `{room_id}`; aborting without confirm"
+                    ));
+                }
+            }
+
+            // 5. Confirm assignment (+ optional dorm conflict confirmation)
+            let confirm_frame = ctx
+                .surface
+                .capture()
+                .map_err(|e| format!("capture failed before confirm for `{room_id}`: {e}"))?;
+            let confirm_prep = prepare_template_frame(&confirm_frame).ok();
+            check_frame_safe(ctx, &resolver, &confirm_frame, confirm_prep.as_ref())?;
+            let confirm_vt = ViewportTransform::from_frame(&confirm_frame)
+                .map_err(|e| format!("viewport transform error: {e}"))?;
+            let confirm_rect = confirm_vt
+                .baseline_rect_to_source_clamped(
+                    RIIC_CONFIRM_BUTTON_RECT,
+                    confirm_frame.width as i32,
+                    confirm_frame.height as i32,
+                )
+                .ok_or_else(|| "failed to map RIIC confirm button rect".to_string())?;
+            tap_rect_checked(ctx, confirm_rect, "InfrastConfirmButton")?;
+            sleep_poll(live_cfg.poll_interval);
+
+            if *kind == FacilityKind::Dormitory {
+                let post_frame = ctx
+                    .surface
+                    .capture()
+                    .map_err(|e| format!("post-confirm capture failed for `{room_id}`: {e}"))?;
+                let post_prep = prepare_template_frame(&post_frame).ok();
+                check_frame_safe(ctx, &resolver, &post_frame, post_prep.as_ref())?;
+                if let Some(double_confirm) = try_node_rect(
+                    ctx,
+                    &resolver,
+                    "InfrastDormDoubleConfirmButton",
+                    &post_frame,
+                    post_prep.as_ref(),
+                ) {
+                    tap_rect_checked(ctx, double_confirm, "InfrastDormDoubleConfirmButton")?;
+                    sleep_poll(live_cfg.poll_interval);
+                }
+            }
+
+            return_to_overview(ctx, &resolver, live_cfg)
+        }
+        ShiftOp::SpendDrones {
+            room_id,
+            kind,
+            amount,
+        } => {
+            if !matches!(kind, FacilityKind::Trading | FacilityKind::Manufacturing) {
+                return Err(format!(
+                    "refusing to spend drones on unsupported facility kind `{kind:?}` (`{room_id}`)"
+                ));
+            }
+            if *amount == 0 || *amount > MAX_DRONES {
+                return Err(format!(
+                    "invalid drone spend amount {amount} for `{room_id}` (must be 1..={MAX_DRONES})"
+                ));
+            }
+
+            let overview_frame = ctx
+                .surface
+                .capture()
+                .map_err(|e| format!("overview capture failed before drone spend: {e}"))?;
+            let prep = prepare_template_frame(&overview_frame).ok();
+            check_frame_safe(ctx, &resolver, &overview_frame, prep.as_ref())?;
+
+            let anchor = resolve_facility_anchor(
+                ctx,
+                &resolver,
+                &overview_frame,
+                prep.as_ref(),
+                targets,
+                *kind,
+            )
+            .ok_or_else(|| format!("facility anchor for drone target `{room_id}` not visible"))?;
+
+            tap_rect_checked(ctx, anchor, room_id)?;
+            sleep_poll(live_cfg.poll_interval);
+
+            let assist_node = match kind {
+                FacilityKind::Trading => "DroneAssistTrade",
+                FacilityKind::Manufacturing => "DroneAssistMfg",
+                _ => unreachable!(),
+            };
+
+            let room_frame = ctx
+                .surface
+                .capture()
+                .map_err(|e| format!("drone room capture failed for `{room_id}`: {e}"))?;
+            let room_prep = prepare_template_frame(&room_frame).ok();
+            check_frame_safe(ctx, &resolver, &room_frame, room_prep.as_ref())?;
+
+            let assist_rect =
+                try_node_rect(ctx, &resolver, assist_node, &room_frame, room_prep.as_ref())
+                    .ok_or_else(|| format!("drone assist button `{assist_node}` not visible"))?;
+            tap_rect_checked(ctx, assist_rect, assist_node)?;
+            sleep_poll(live_cfg.poll_interval);
+
+            let confirm_frame = ctx
+                .surface
+                .capture()
+                .map_err(|e| format!("drone confirm capture failed for `{room_id}`: {e}"))?;
+            let confirm_prep = prepare_template_frame(&confirm_frame).ok();
+            check_frame_safe(ctx, &resolver, &confirm_frame, confirm_prep.as_ref())?;
+            let confirm_rect = try_node_rect(
+                ctx,
+                &resolver,
+                "DroneConfirm",
+                &confirm_frame,
+                confirm_prep.as_ref(),
+            )
+            .ok_or_else(|| "DroneConfirm button not visible; aborting drone spend".to_string())?;
+            tap_rect_checked(ctx, confirm_rect, "DroneConfirm")?;
+            sleep_poll(live_cfg.poll_interval);
+
+            return_to_overview(ctx, &resolver, live_cfg)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_solid_bar_frame(w: u32, h: u32, filled_cols: u32) -> Frame {
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let v = if x < filled_cols { 220u8 } else { 40u8 };
+                data[idx] = v;
+                data[idx + 1] = v;
+                data[idx + 2] = v;
+                data[idx + 3] = 255;
+            }
+        }
+        Frame::new("mood_bar", w, h, data)
+    }
+
+    #[test]
+    fn parse_morale_ratio_accepts_valid_and_rejects_invalid() {
+        assert_eq!(parse_morale_ratio("24/24"), Some(24.0));
+        assert_eq!(parse_morale_ratio(" 18 / 24 "), Some(18.0));
+        assert_eq!(parse_morale_ratio("0/24"), Some(0.0));
+        assert_eq!(parse_morale_ratio("12.5/24"), Some(12.5));
+        assert_eq!(parse_morale_ratio("25/24"), None);
+        assert_eq!(parse_morale_ratio("18/20"), None);
+        assert_eq!(parse_morale_ratio("abc"), None);
+    }
+
+    #[test]
+    fn parse_facility_kind_label_handles_zh_and_en() {
+        assert_eq!(
+            parse_facility_kind_label("控制中枢"),
+            Some(FacilityKind::ControlCenter)
+        );
+        assert_eq!(
+            parse_facility_kind_label("制造站 1"),
+            Some(FacilityKind::Manufacturing)
+        );
+        assert_eq!(
+            parse_facility_kind_label("Trading Post"),
+            Some(FacilityKind::Trading)
+        );
+        assert_eq!(
+            parse_facility_kind_label("宿舍01"),
+            Some(FacilityKind::Dormitory)
+        );
+        assert_eq!(
+            parse_facility_kind_label("训练室"),
+            Some(FacilityKind::Training)
+        );
+        assert_eq!(parse_facility_kind_label("未知房间"), None);
+    }
+
+    #[test]
+    fn estimate_mood_bar_morale_matches_filled_ratio() {
+        let half = make_solid_bar_frame(100, 10, 50);
+        let morale =
+            estimate_mood_bar_morale(&half, Rect::new(0, 0, 100, 10), 160, 20).expect("valid bar");
+        assert!((morale - 12.0).abs() < 0.01);
+
+        let full = make_solid_bar_frame(100, 10, 100);
+        let full_morale = estimate_mood_bar_morale(&full, Rect::new(0, 0, 100, 10), 160, 20)
+            .expect("valid full bar");
+        assert!((full_morale - 24.0).abs() < 0.01);
+
+        let empty = make_solid_bar_frame(100, 10, 0);
+        let empty_morale = estimate_mood_bar_morale(&empty, Rect::new(0, 0, 100, 10), 160, 20)
+            .expect("valid empty bar");
+        assert_eq!(empty_morale, 0.0);
+    }
+
+    #[test]
+    fn parse_room_snapshot_from_ocr_pairs_operators_with_nearest_morale() {
+        let lines = vec![
+            OcrLine {
+                text: "进驻信息".to_string(),
+                score: 0.99,
+                rect: Rect::new(820, 80, 100, 24),
+            },
+            OcrLine {
+                text: "Amiya".to_string(),
+                score: 0.95,
+                rect: Rect::new(840, 150, 90, 26),
+            },
+            OcrLine {
+                text: "18/24".to_string(),
+                score: 0.94,
+                rect: Rect::new(1050, 154, 60, 22),
+            },
+            OcrLine {
+                text: "Kal'tsit".to_string(),
+                score: 0.96,
+                rect: Rect::new(840, 260, 100, 26),
+            },
+            OcrLine {
+                text: "6/24".to_string(),
+                score: 0.91,
+                rect: Rect::new(1050, 264, 55, 22),
+            },
+            OcrLine {
+                text: "LowConfNoise".to_string(),
+                score: 0.20,
+                rect: Rect::new(840, 360, 100, 26),
+            },
+        ];
+
+        let (room, ops) =
+            parse_room_snapshot_from_ocr("control_1", FacilityKind::ControlCenter, &lines, 0.5);
+        assert_eq!(room.room_id, "control_1");
+        assert_eq!(room.kind, FacilityKind::ControlCenter);
+        assert_eq!(room.capacity, 5);
+        assert_eq!(room.assigned, vec!["Amiya", "Kal'tsit"]);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].id, "Amiya");
+        assert_eq!(ops[0].morale, 18.0);
+        assert_eq!(ops[1].id, "Kal'tsit");
+        assert_eq!(ops[1].morale, 6.0);
+    }
+
+    #[test]
+    fn find_operator_ocr_rect_uses_exact_match_and_highest_confidence() {
+        let lines = vec![
+            OcrLine {
+                text: "Amiya (Guard)".to_string(),
+                score: 0.99,
+                rect: Rect::new(400, 100, 120, 30),
+            },
+            OcrLine {
+                text: "Amiya".to_string(),
+                score: 0.72,
+                rect: Rect::new(560, 100, 80, 30),
+            },
+            OcrLine {
+                text: " Amiya ".to_string(),
+                score: 0.96,
+                rect: Rect::new(720, 100, 80, 30),
+            },
+        ];
+        assert_eq!(
+            find_operator_ocr_rect(&lines, "Amiya", 0.5),
+            Some(Rect::new(720, 100, 80, 30))
+        );
+        assert_eq!(find_operator_ocr_rect(&lines, "SilverAsh", 0.5), None);
+    }
+
+    #[test]
+    fn live_guards_fail_closed_on_training_invalid_drones_and_missing_ocr() {
+        use maa_controller::{Controller, SurfaceRef};
+        use maa_resource::{ClientVariant, ResourceSet};
+        use maa_types::error::MaaError;
+        use maa_vision::TemplateLibrary;
+        use std::sync::atomic::AtomicBool;
+
+        struct DummyController;
+        impl Controller for DummyController {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn capture(&self) -> Result<Frame, MaaError> {
+                Ok(Frame::new("dummy", 1280, 720, vec![128; 1280 * 720 * 4]))
+            }
+            fn click(&self, _x: f64, _y: f64) -> Result<(), MaaError> {
+                Ok(())
+            }
+            fn swipe(
+                &self,
+                _from: (f64, f64),
+                _to: (f64, f64),
+                _duration_ms: u64,
+            ) -> Result<(), MaaError> {
+                Ok(())
+            }
+        }
+
+        let ctrl = DummyController;
+        let tmp =
+            std::env::temp_dir().join(format!("maa_infrast_live_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(tmp.join("tasks"));
+        std::fs::write(tmp.join("tasks").join("tasks.json"), "{}").expect("write tasks.json");
+        let ocr = tmp.join("PaddleOCR");
+        let _ = std::fs::create_dir_all(ocr.join("det"));
+        let _ = std::fs::create_dir_all(ocr.join("rec"));
+        std::fs::write(ocr.join("det/inference.onnx"), b"fixture-det").expect("write det");
+        std::fs::write(ocr.join("det/version.txt"), "fixture_det\n").expect("write det ver");
+        std::fs::write(ocr.join("rec/inference.onnx"), b"fixture-rec").expect("write rec");
+        std::fs::write(ocr.join("rec/keys.txt"), "a\nb\n").expect("write keys");
+        std::fs::write(ocr.join("rec/version.txt"), "fixture_rec\n").expect("write rec ver");
+        std::fs::write(tmp.join("ocr_config.json"), "{}\n").expect("write ocr_config");
+        let resources = ResourceSet::load(&tmp, ClientVariant::Cn, None).expect("load resources");
+        let templates = TemplateLibrary::new();
+        let cancel = AtomicBool::new(false);
+        let ctx = EngineContext {
+            run_id: "test-run",
+            task_id: 1,
+            task_type: "InfrastShift",
+            resources: &resources,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let targets = InfrastTargets::default();
+        let cfg = InfrastLiveConfig {
+            poll_interval: Duration::ZERO,
+            ..InfrastLiveConfig::default()
+        };
+
+        let snap_err = read_live_riic_snapshot(&ctx, &targets, &cfg)
+            .expect_err("snapshot without OCR must fail closed");
+        assert!(snap_err.contains("OCR engine is required"));
+
+        let train_err = execute_live_shift_op(
+            &ctx,
+            &targets,
+            &ShiftOp::SetRoomOperators {
+                room_id: "training_1".to_string(),
+                kind: FacilityKind::Training,
+                operators: vec!["Amiya".to_string()],
+            },
+            &cfg,
+        )
+        .expect_err("Training room mutation must be refused");
+        assert!(train_err.contains("protected Training room"));
+
+        let bad_kind_err = execute_live_shift_op(
+            &ctx,
+            &targets,
+            &ShiftOp::SpendDrones {
+                room_id: "dorm_1".to_string(),
+                kind: FacilityKind::Dormitory,
+                amount: 10,
+            },
+            &cfg,
+        )
+        .expect_err("drone spend on Dormitory must be refused");
+        assert!(bad_kind_err.contains("unsupported facility kind"));
+
+        let bad_amt_err = execute_live_shift_op(
+            &ctx,
+            &targets,
+            &ShiftOp::SpendDrones {
+                room_id: "trade_1".to_string(),
+                kind: FacilityKind::Trading,
+                amount: MAX_DRONES + 1,
+            },
+            &cfg,
+        )
+        .expect_err("over-cap drone spend must be refused");
+        assert!(bad_amt_err.contains("invalid drone spend amount"));
+
+        cancel.store(true, Ordering::SeqCst);
+        let cancel_err = read_live_riic_snapshot(&ctx, &targets, &cfg)
+            .expect_err("cancelled snapshot must fail");
+        assert_eq!(cancel_err, "cancelled");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

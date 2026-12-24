@@ -17,6 +17,9 @@ use maa_task::infrast_shift::{InfrastShiftConfig, InfrastShiftOutcome};
 use maa_task::infrast_shift_driver::{
     run_infrast_shift_live, InfrastDriverConfig, InfrastDriverStop,
 };
+use maa_task::infrast_shift_live::{
+    execute_live_shift_op, read_live_riic_snapshot, InfrastLiveConfig,
+};
 use maa_task::{EngineContext, RunOutcome, RunStatus};
 use maa_types::error::{MaaCode, MaaError, MaaErrorData};
 use maa_types::trace::{Decision, NodeTrace, Observation, ObserveResult};
@@ -459,18 +462,16 @@ fn run_infrast_shift_task(
     driver_cfg: InfrastDriverConfig,
     on_trace: &mut dyn FnMut(NodeTrace),
 ) -> RunOutcome {
+    let live_cfg = InfrastLiveConfig {
+        poll_interval: driver_cfg.poll_interval,
+        ..InfrastLiveConfig::default()
+    };
     let report = match run_infrast_shift_live(
         ctx,
         cfg,
         driver_cfg,
-        |_ctx, _targets| {
-            Err("live RIIC snapshot OCR reader is not yet bound in CoreService".to_string())
-        },
-        |_ctx, _targets, op| {
-            Err(format!(
-                "live RIIC shift op executor is not yet bound for {op:?}"
-            ))
-        },
+        |c, targets| read_live_riic_snapshot(c, targets, &live_cfg),
+        |c, targets, op| execute_live_shift_op(c, targets, op, &live_cfg),
     ) {
         Ok(r) => r,
         Err(err) => {

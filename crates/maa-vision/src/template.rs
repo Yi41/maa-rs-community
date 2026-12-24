@@ -67,15 +67,55 @@ fn rgb_to_bgr(rgb: &[u8]) -> Vec<u8> {
     out
 }
 
-fn rgba_to_bgr(rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgba.len() / 4 * 3);
-    let (pixels, _) = rgba.as_chunks::<4>();
-    for px in pixels {
-        out.push(px[2]);
-        out.push(px[1]);
-        out.push(px[0]);
+/// Convert only the `region` sub-rectangle of an RGBA `Frame` directly into a continuous
+/// `CV_8UC3` BGR OpenCV `Mat`, avoiding full-frame RGBA->BGR allocation and `Mat::roi` copies.
+fn roi_rgba_to_bgr_mat(frame: &Frame, region: Rect) -> Result<Mat, MaaError> {
+    if region.x < 0
+        || region.y < 0
+        || region.w <= 0
+        || region.h <= 0
+        || (region.x as u32) + (region.w as u32) > frame.width
+        || (region.y as u32) + (region.h as u32) > frame.height
+    {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!(
+                "roi {:?} out of bounds for frame {}x{}",
+                region, frame.width, frame.height
+            ),
+        ));
     }
-    out
+    let mut m = Mat::new_rows_cols_with_default(region.h, region.w, CV_8UC3, Scalar::all(0.0))
+        .map_err(vision_err)?;
+    let dst = m.data_bytes_mut().map_err(vision_err)?;
+    let fw = frame.width as usize;
+    let rx = region.x as usize;
+    let ry = region.y as usize;
+    let rw = region.w as usize;
+    let rh = region.h as usize;
+    let expected = rw * rh * 3;
+    if dst.len() != expected {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!(
+                "roi mat buffer size mismatch: {} vs {}",
+                dst.len(),
+                expected
+            ),
+        ));
+    }
+    let mut out_idx = 0usize;
+    for y in 0..rh {
+        let row_start = ((ry + y) * fw + rx) * 4;
+        let row_slice = &frame.rgba[row_start..row_start + rw * 4];
+        for px in row_slice.as_chunks::<4>().0 {
+            dst[out_idx] = px[2];
+            dst[out_idx + 1] = px[1];
+            dst[out_idx + 2] = px[0];
+            out_idx += 3;
+        }
+    }
+    Ok(m)
 }
 
 fn mat_from_bgr(width: i32, height: i32, bgr: &[u8]) -> Result<Mat, MaaError> {
@@ -258,21 +298,9 @@ pub fn match_template(
         });
     }
 
-    let bgr = rgba_to_bgr(&frame.rgba);
-    let frame_mat = mat_from_bgr(fw, fh, &bgr)?;
+    let view_mat = roi_rgba_to_bgr_mat(frame, region)?;
     let tpl_mat = mat_from_bgr(templ.width, templ.height, &templ.bgr)?;
-
-    let roi_mat: Option<Mat> = if region == full {
-        None
-    } else {
-        Some(
-            frame_mat
-                .roi(core::Rect::new(region.x, region.y, region.w, region.h))
-                .map_err(vision_err)?
-                .clone_pointee(),
-        )
-    };
-    let view: &Mat = roi_mat.as_ref().unwrap_or(&frame_mat);
+    let view: &Mat = &view_mat;
 
     let mut result = Mat::default();
     let mask = Mat::default();
@@ -548,20 +576,10 @@ pub fn match_template_ex(
         });
     }
 
-    let bgr = rgba_to_bgr(&frame.rgba);
-    let frame_mat = mat_from_bgr(fw, fh, &bgr)?;
+    let _ = (fw, fh);
+    let view_mat = roi_rgba_to_bgr_mat(frame, region)?;
     let tpl_mat = mat_from_bgr(templ.width, templ.height, &templ.bgr)?;
-    let roi_mat: Option<Mat> = if region == Rect::full(fw, fh) {
-        None
-    } else {
-        Some(
-            frame_mat
-                .roi(core::Rect::new(region.x, region.y, region.w, region.h))
-                .map_err(vision_err)?
-                .clone_pointee(),
-        )
-    };
-    let view_bgr: &Mat = roi_mat.as_ref().unwrap_or(&frame_mat);
+    let view_bgr: &Mat = &view_mat;
 
     let mut image_match = Mat::default();
     imgproc::cvt_color_def(view_bgr, &mut image_match, imgproc::COLOR_BGR2RGB)
@@ -782,5 +800,46 @@ mod cache_tests {
             );
         }
         assert!(lib.scaled_cache_len() > 0);
+    }
+
+    #[test]
+    fn roi_direct_bgr_matches_4k_subregion_accurately() {
+        let (fw, fh) = (3840u32, 2160u32);
+        let mut rgba = vec![24u8; (fw * fh * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let (tw, th) = (48u32, 32u32);
+        let (tx, ty) = (2400u32, 1300u32);
+        let mut tpl_bgr = Vec::with_capacity((tw * th * 3) as usize);
+        for y in 0..th {
+            for x in 0..tw {
+                let r = ((x * 5 + y * 3) % 200 + 40) as u8;
+                let g = ((x * 2 + y * 7) % 180 + 50) as u8;
+                let b = ((x * 7 + y * 2) % 190 + 30) as u8;
+                tpl_bgr.push(b);
+                tpl_bgr.push(g);
+                tpl_bgr.push(r);
+                let dst = (((ty + y) * fw + (tx + x)) * 4) as usize;
+                rgba[dst] = r;
+                rgba[dst + 1] = g;
+                rgba[dst + 2] = b;
+                rgba[dst + 3] = 255;
+            }
+        }
+        let frame = Frame::new("4k-roi", fw, fh, rgba);
+        let tpl = TemplateData {
+            name: "patch-4k".to_string(),
+            width: tw as i32,
+            height: th as i32,
+            bgr: tpl_bgr,
+        };
+        let roi = Rect::new(2360, 1270, 160, 100);
+        let m = match_template(&frame, Some(roi), &tpl, 0.99).unwrap();
+        assert!(m.matched, "4K ROI match failed: {m:?}");
+        assert_eq!(
+            m.rect,
+            Some(Rect::new(tx as i32, ty as i32, tw as i32, th as i32))
+        );
     }
 }

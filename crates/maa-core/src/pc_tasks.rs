@@ -1,0 +1,892 @@
+//! CoreService task bridge for PC-first live drivers (`GenericFight`, `InfrastShift`)
+//! and persisted daily orchestration (`DailyRun`).
+//!
+//! Kept in a dedicated module so `maa-core/src/lib.rs` stays focused on lifecycle and
+//! policy enforcement rather than growing with task-specific glue.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use maa_task::daily_orchestrator::{
+    run_daily_plan_persisted, DailyCheckpoint, DailyPlan, DailyRunOutcome, DailyStepKind,
+    StepExecutionResult,
+};
+use maa_task::generic_fight::{GenericFightOutcome, GenericFightPlan};
+use maa_task::generic_fight_driver::{run_generic_fight_live, FightDriverConfig, FightDriverStop};
+use maa_task::infrast_shift::{InfrastShiftConfig, InfrastShiftOutcome};
+use maa_task::infrast_shift_driver::{
+    run_infrast_shift_live, InfrastDriverConfig, InfrastDriverStop,
+};
+use maa_task::{EngineContext, RunOutcome, RunStatus};
+use maa_types::error::{MaaCode, MaaError, MaaErrorData};
+use maa_types::trace::{Decision, NodeTrace, Observation, ObserveResult};
+use serde_json::{json, Map, Value};
+
+const MAX_FIGHT_TICKS_CAP: usize = 5_000;
+const MAX_INFRAST_TICKS_CAP: usize = 2_000;
+const MAX_CHECKPOINT_ID_LEN: usize = 64;
+
+fn err_data(code: MaaCode, msg: impl Into<String>, context: Value) -> MaaErrorData {
+    MaaError::new(code, msg).context(context).data()
+}
+
+fn invalid_params(msg: impl Into<String>, reason_code: &str) -> MaaError {
+    MaaError::new(MaaCode::InvalidParams, msg).context(json!({ "reason_code": reason_code }))
+}
+
+fn validate_checkpoint_id(id: &str) -> Result<(), MaaError> {
+    if id.is_empty() || id.len() > MAX_CHECKPOINT_ID_LEN {
+        return Err(invalid_params(
+            format!("checkpoint_id must be 1..={MAX_CHECKPOINT_ID_LEN} characters"),
+            "invalid_checkpoint_id",
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(invalid_params(
+            "checkpoint_id may only contain ASCII letters, digits, '-' or '_'",
+            "invalid_checkpoint_id",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_fight_plan(obj: &Map<String, Value>) -> Result<GenericFightPlan, MaaError> {
+    if let Some(plan_val) = obj.get("plan") {
+        let plan: GenericFightPlan = serde_json::from_value(plan_val.clone()).map_err(|e| {
+            invalid_params(
+                format!("invalid GenericFight `plan`: {e}"),
+                "invalid_fight_plan",
+            )
+        })?;
+        plan.validate().map_err(|e| {
+            invalid_params(
+                format!("GenericFight plan failed validation: {e}"),
+                "invalid_fight_plan",
+            )
+        })?;
+        return Ok(plan);
+    }
+
+    let stage_code = obj
+        .get("stage_code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            invalid_params(
+                "GenericFight requires either `plan` or non-empty `stage_code`",
+                "missing_stage_code",
+            )
+        })?;
+    let max_runs = obj
+        .get("max_runs")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| {
+            invalid_params(
+                "GenericFight requires positive integer `max_runs`",
+                "invalid_max_runs",
+            )
+        })?;
+
+    let mut plan = GenericFightPlan::for_stage(stage_code, max_runs);
+    if let Some(v) = obj.get("max_sanity_spend") {
+        plan.max_sanity_spend = Some(v.as_u64().ok_or_else(|| {
+            invalid_params(
+                "max_sanity_spend must be a non-negative integer",
+                "invalid_params",
+            )
+        })?);
+    }
+    if let Some(v) = obj.get("min_remaining_sanity") {
+        plan.min_remaining_sanity = v.as_u64().ok_or_else(|| {
+            invalid_params(
+                "min_remaining_sanity must be a non-negative integer",
+                "invalid_params",
+            )
+        })?;
+    }
+    if let Some(v) = obj.get("allow_medicine") {
+        plan.allow_medicine = v
+            .as_bool()
+            .ok_or_else(|| invalid_params("allow_medicine must be a boolean", "invalid_params"))?;
+    }
+    if let Some(v) = obj.get("max_medicine_uses") {
+        plan.max_medicine_uses =
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    invalid_params(
+                        "max_medicine_uses must be a non-negative integer",
+                        "invalid_params",
+                    )
+                })?;
+    }
+    if let Some(v) = obj.get("require_auto_deploy") {
+        plan.require_auto_deploy = v.as_bool().ok_or_else(|| {
+            invalid_params("require_auto_deploy must be a boolean", "invalid_params")
+        })?;
+    }
+
+    plan.validate().map_err(|e| {
+        invalid_params(
+            format!("GenericFight plan failed validation: {e}"),
+            "invalid_fight_plan",
+        )
+    })?;
+    Ok(plan)
+}
+
+fn parse_fight_driver_config(obj: &Map<String, Value>) -> Result<FightDriverConfig, MaaError> {
+    let mut cfg = FightDriverConfig::default();
+    if let Some(v) = obj.get("max_ticks") {
+        let ticks = v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| (1..=MAX_FIGHT_TICKS_CAP).contains(&n))
+            .ok_or_else(|| {
+                invalid_params(
+                    format!("max_ticks must be an integer in 1..={MAX_FIGHT_TICKS_CAP}"),
+                    "invalid_max_ticks",
+                )
+            })?;
+        cfg.max_ticks = ticks;
+    }
+    if let Some(v) = obj.get("poll_interval_ms") {
+        let ms = v.as_u64().ok_or_else(|| {
+            invalid_params(
+                "poll_interval_ms must be a non-negative integer",
+                "invalid_params",
+            )
+        })?;
+        cfg.poll_interval = Duration::from_millis(ms.min(10_000));
+    }
+    Ok(cfg)
+}
+
+fn parse_infrast_config(obj: &Map<String, Value>) -> Result<InfrastShiftConfig, MaaError> {
+    let cfg = if let Some(val) = obj.get("config") {
+        serde_json::from_value(val.clone()).map_err(|e| {
+            invalid_params(
+                format!("invalid InfrastShift `config`: {e}"),
+                "invalid_infrast_config",
+            )
+        })?
+    } else {
+        InfrastShiftConfig::default()
+    };
+    cfg.validate().map_err(|e| {
+        invalid_params(
+            format!("InfrastShift config failed validation: {e}"),
+            "invalid_infrast_config",
+        )
+    })?;
+    Ok(cfg)
+}
+
+fn parse_infrast_driver_config(obj: &Map<String, Value>) -> Result<InfrastDriverConfig, MaaError> {
+    let mut cfg = InfrastDriverConfig::default();
+    if let Some(v) = obj.get("max_ticks") {
+        let ticks = v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| (1..=MAX_INFRAST_TICKS_CAP).contains(&n))
+            .ok_or_else(|| {
+                invalid_params(
+                    format!("max_ticks must be an integer in 1..={MAX_INFRAST_TICKS_CAP}"),
+                    "invalid_max_ticks",
+                )
+            })?;
+        cfg.max_ticks = ticks;
+    }
+    if let Some(v) = obj.get("poll_interval_ms") {
+        let ms = v.as_u64().ok_or_else(|| {
+            invalid_params(
+                "poll_interval_ms must be a non-negative integer",
+                "invalid_params",
+            )
+        })?;
+        cfg.poll_interval = Duration::from_millis(ms.min(10_000));
+    }
+    Ok(cfg)
+}
+
+fn parse_daily_plan(obj: &Map<String, Value>) -> Result<(DailyPlan, Option<String>), MaaError> {
+    let plan_val = obj.get("plan").ok_or_else(|| {
+        invalid_params(
+            "DailyRun requires an explicit `plan` object (fail-closed: empty params rejected)",
+            "missing_daily_plan",
+        )
+    })?;
+    let plan: DailyPlan = serde_json::from_value(plan_val.clone()).map_err(|e| {
+        invalid_params(
+            format!("invalid DailyRun `plan`: {e}"),
+            "invalid_daily_plan",
+        )
+    })?;
+    plan.validate().map_err(|e| {
+        invalid_params(
+            format!("DailyRun plan failed validation: {e}"),
+            "invalid_daily_plan",
+        )
+    })?;
+    let checkpoint_id = if let Some(v) = obj.get("checkpoint_id") {
+        let id = v.as_str().ok_or_else(|| {
+            invalid_params("checkpoint_id must be a string", "invalid_checkpoint_id")
+        })?;
+        validate_checkpoint_id(id)?;
+        Some(id.to_string())
+    } else {
+        None
+    };
+    Ok((plan, checkpoint_id))
+}
+
+/// Validate parameters for PC-first live tasks (`GenericFight`, `InfrastShift`, `DailyRun`).
+pub fn validate_pc_task_params(task_type: &str, obj: &Map<String, Value>) -> Result<(), MaaError> {
+    match task_type {
+        "GenericFight" => {
+            let _ = parse_fight_plan(obj)?;
+            let _ = parse_fight_driver_config(obj)?;
+            Ok(())
+        }
+        "InfrastShift" => {
+            let _ = parse_infrast_config(obj)?;
+            let _ = parse_infrast_driver_config(obj)?;
+            Ok(())
+        }
+        "DailyRun" => {
+            let _ = parse_daily_plan(obj)?;
+            let _ = parse_fight_driver_config(obj)?;
+            Ok(())
+        }
+        _ => Err(invalid_params(
+            format!("unhandled pc task type `{task_type}`"),
+            "unsupported_capability",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_summary_trace(
+    ctx: &EngineContext<'_>,
+    node: &str,
+    matched: bool,
+    outcome: &str,
+    reason_code: &str,
+    reason: String,
+    params: Value,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) {
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    on_trace(NodeTrace {
+        seq: 0,
+        ts,
+        run_id: ctx.run_id.to_string(),
+        task_id: ctx.task_id,
+        task_type: ctx.task_type.to_string(),
+        chain: ctx.task_type.to_string(),
+        node: node.to_string(),
+        attempt: 1,
+        frame_id: String::new(),
+        stages: None,
+        observation: Observation {
+            algorithm: "pc_driver".to_string(),
+            roi: None,
+            params,
+            result: ObserveResult {
+                matched,
+                score: None,
+                threshold: None,
+                rect: None,
+                ocr: None,
+                alternatives: Vec::new(),
+                error: if outcome == "error" {
+                    Some(reason.clone())
+                } else {
+                    None
+                },
+            },
+            elapsed_ms: 0.0,
+        },
+        decision: Decision {
+            outcome: outcome.to_string(),
+            reason_code: reason_code.to_string(),
+            reason,
+            next: None,
+            candidates: Vec::new(),
+        },
+        action: None,
+    });
+}
+
+fn run_generic_fight_task(
+    ctx: &EngineContext<'_>,
+    plan: GenericFightPlan,
+    driver_cfg: FightDriverConfig,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let report = match run_generic_fight_live(ctx, plan, driver_cfg) {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = format!("generic fight config error: {err}");
+            return RunOutcome {
+                status: RunStatus::Failed,
+                last_node: Some("GenericFight".to_string()),
+                steps: 0,
+                traces: 0,
+                error: Some(err_data(
+                    MaaCode::InvalidParams,
+                    msg.clone(),
+                    json!({ "reason_code": "invalid_fight_plan" }),
+                )),
+                reason: Some(msg),
+            };
+        }
+    };
+
+    let (status, outcome_label, reason_code, reason_text, err_code) = match &report.stop {
+        FightDriverStop::Outcome(GenericFightOutcome::Completed {
+            reason,
+            runs_completed,
+            sanity_spent,
+            medicine_used,
+        }) => (
+            RunStatus::Completed,
+            "matched",
+            "generic_fight_completed",
+            format!(
+                "completed ({reason:?}): runs={runs_completed}, sanity_spent={sanity_spent}, medicine_used={medicine_used}"
+            ),
+            None,
+        ),
+        FightDriverStop::Outcome(GenericFightOutcome::Blocked {
+            reason,
+            runs_completed,
+            sanity_spent,
+            medicine_used,
+        }) => (
+            RunStatus::Failed,
+            "error",
+            "generic_fight_blocked",
+            format!(
+                "blocked ({reason:?}): runs={runs_completed}, sanity_spent={sanity_spent}, medicine_used={medicine_used}"
+            ),
+            Some(MaaCode::VisionError),
+        ),
+        FightDriverStop::Cancelled => (
+            RunStatus::Cancelled,
+            "unmatched",
+            "cancelled",
+            "generic fight cancelled".to_string(),
+            None,
+        ),
+        FightDriverStop::CaptureFailed(msg) => (
+            RunStatus::Failed,
+            "error",
+            "capture_failed",
+            format!("capture failed: {msg}"),
+            Some(MaaCode::DeviceError),
+        ),
+        FightDriverStop::MissingClickTarget { action } => (
+            RunStatus::Failed,
+            "error",
+            "missing_click_target",
+            format!("missing mapped click target for {action:?}"),
+            Some(MaaCode::VisionError),
+        ),
+        FightDriverStop::InputRejected {
+            action,
+            status,
+            detail,
+        } => (
+            RunStatus::Failed,
+            "error",
+            "input_rejected",
+            format!("input rejected for {action:?} ({status:?}): {detail}"),
+            Some(MaaCode::DeviceError),
+        ),
+        FightDriverStop::MaxTicksExceeded { max_ticks } => (
+            RunStatus::Failed,
+            "error",
+            "max_ticks_exceeded",
+            format!("generic fight exceeded max_ticks={max_ticks}"),
+            Some(MaaCode::Timeout),
+        ),
+    };
+
+    emit_summary_trace(
+        ctx,
+        "GenericFightSummary",
+        status == RunStatus::Completed,
+        outcome_label,
+        reason_code,
+        reason_text.clone(),
+        json!({
+            "ticks": report.ticks,
+            "clicks_dispatched": report.clicks_dispatched,
+        }),
+        on_trace,
+    );
+
+    RunOutcome {
+        status,
+        last_node: Some("GenericFightSummary".to_string()),
+        steps: report.ticks,
+        traces: 1,
+        error: err_code.map(|code| {
+            err_data(
+                code,
+                reason_text.clone(),
+                json!({
+                    "reason_code": reason_code,
+                    "ticks": report.ticks,
+                    "clicks_dispatched": report.clicks_dispatched,
+                }),
+            )
+        }),
+        reason: Some(reason_text),
+    }
+}
+
+fn run_infrast_shift_task(
+    ctx: &EngineContext<'_>,
+    cfg: InfrastShiftConfig,
+    driver_cfg: InfrastDriverConfig,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let report = match run_infrast_shift_live(
+        ctx,
+        cfg,
+        driver_cfg,
+        |_ctx, _targets| {
+            Err("live RIIC snapshot OCR reader is not yet bound in CoreService".to_string())
+        },
+        |_ctx, _targets, op| {
+            Err(format!(
+                "live RIIC shift op executor is not yet bound for {op:?}"
+            ))
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = format!("infrast shift config error: {err}");
+            return RunOutcome {
+                status: RunStatus::Failed,
+                last_node: Some("InfrastShift".to_string()),
+                steps: 0,
+                traces: 0,
+                error: Some(err_data(
+                    MaaCode::InvalidParams,
+                    msg.clone(),
+                    json!({ "reason_code": "invalid_infrast_config" }),
+                )),
+                reason: Some(msg),
+            };
+        }
+    };
+
+    let (status, outcome_label, reason_code, reason_text, err_code) = match &report.stop {
+        InfrastDriverStop::Outcome(InfrastShiftOutcome::Completed {
+            ops_executed,
+            evicted_fatigued,
+            rested_in_dorm,
+        }) => (
+            RunStatus::Completed,
+            "matched",
+            "infrast_shift_completed",
+            format!(
+                "completed: ops={ops_executed}, evicted={evicted_fatigued}, rested={rested_in_dorm}"
+            ),
+            None,
+        ),
+        InfrastDriverStop::Outcome(InfrastShiftOutcome::Blocked {
+            reason,
+            ops_executed,
+        }) => (
+            RunStatus::Failed,
+            "error",
+            "infrast_shift_blocked",
+            format!("blocked ({reason:?}): ops={ops_executed}"),
+            Some(MaaCode::VisionError),
+        ),
+        InfrastDriverStop::Cancelled => (
+            RunStatus::Cancelled,
+            "unmatched",
+            "cancelled",
+            "infrast shift cancelled".to_string(),
+            None,
+        ),
+        InfrastDriverStop::CaptureFailed(msg) => (
+            RunStatus::Failed,
+            "error",
+            "capture_failed",
+            format!("capture failed: {msg}"),
+            Some(MaaCode::DeviceError),
+        ),
+        InfrastDriverStop::SnapshotFailed(msg) => (
+            RunStatus::Failed,
+            "error",
+            "snapshot_failed",
+            format!("infrast snapshot failed: {msg}"),
+            Some(MaaCode::VisionError),
+        ),
+        InfrastDriverStop::ExecutorFailed { op, detail } => (
+            RunStatus::Failed,
+            "error",
+            "executor_failed",
+            format!("infrast shift op {op:?} failed: {detail}"),
+            Some(MaaCode::VisionError),
+        ),
+        InfrastDriverStop::MaxTicksExceeded { max_ticks } => (
+            RunStatus::Failed,
+            "error",
+            "max_ticks_exceeded",
+            format!("infrast shift exceeded max_ticks={max_ticks}"),
+            Some(MaaCode::Timeout),
+        ),
+    };
+
+    emit_summary_trace(
+        ctx,
+        "InfrastShiftSummary",
+        status == RunStatus::Completed,
+        outcome_label,
+        reason_code,
+        reason_text.clone(),
+        json!({
+            "ticks": report.ticks,
+            "ops_dispatched": report.ops_dispatched,
+        }),
+        on_trace,
+    );
+
+    RunOutcome {
+        status,
+        last_node: Some("InfrastShiftSummary".to_string()),
+        steps: report.ticks,
+        traces: 1,
+        error: err_code.map(|code| {
+            err_data(
+                code,
+                reason_text.clone(),
+                json!({
+                    "reason_code": reason_code,
+                    "ticks": report.ticks,
+                    "ops_dispatched": report.ops_dispatched,
+                }),
+            )
+        }),
+        reason: Some(reason_text),
+    }
+}
+
+fn map_run_outcome_to_daily_step(step: DailyStepKind, outcome: RunOutcome) -> StepExecutionResult {
+    match outcome.status {
+        RunStatus::Completed => StepExecutionResult::Completed {
+            detail: outcome
+                .reason
+                .unwrap_or_else(|| format!("{step:?} completed")),
+        },
+        RunStatus::Cancelled => StepExecutionResult::Cancelled,
+        RunStatus::Failed => {
+            let reason = outcome
+                .reason
+                .or_else(|| outcome.error.as_ref().map(|e| e.message.clone()))
+                .unwrap_or_else(|| format!("{step:?} failed"));
+            if outcome
+                .error
+                .as_ref()
+                .is_some_and(|e| e.maa_code == MaaCode::DeviceError)
+            {
+                StepExecutionResult::Disconnected { detail: reason }
+            } else if step.is_consuming() {
+                StepExecutionResult::AmbiguousUnknown { detail: reason }
+            } else {
+                StepExecutionResult::TransientFailure { detail: reason }
+            }
+        }
+    }
+}
+
+fn checkpoint_path_for(state_dir: &Path, run_id: &str, explicit_id: Option<&str>) -> PathBuf {
+    let raw = explicit_id.unwrap_or(run_id);
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_CHECKPOINT_ID_LEN)
+        .collect();
+    let stem = if sanitized.is_empty() {
+        "daily_default".to_string()
+    } else {
+        sanitized
+    };
+    state_dir
+        .join("daily_checkpoints")
+        .join(format!("{stem}.json"))
+}
+
+fn run_daily_task(
+    ctx: &EngineContext<'_>,
+    plan: DailyPlan,
+    checkpoint_id: Option<String>,
+    fight_driver_cfg: FightDriverConfig,
+    infrast_driver_cfg: InfrastDriverConfig,
+    state_dir: &Path,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let checkpoint_path = checkpoint_path_for(state_dir, ctx.run_id, checkpoint_id.as_deref());
+    let mut checkpoint = if checkpoint_path.exists() {
+        match DailyCheckpoint::load_from_path(&checkpoint_path) {
+            Ok(cp) => cp,
+            Err(err) => {
+                let msg = format!("failed to load daily checkpoint: {err}");
+                return RunOutcome {
+                    status: RunStatus::Failed,
+                    last_node: Some("DailyCheckpoint".to_string()),
+                    steps: 0,
+                    traces: 0,
+                    error: Some(err_data(
+                        MaaCode::Internal,
+                        msg.clone(),
+                        json!({ "reason_code": "checkpoint_load_failed" }),
+                    )),
+                    reason: Some(msg),
+                };
+            }
+        }
+    } else {
+        DailyCheckpoint::new(ctx.run_id)
+    };
+
+    let fight_plan = plan.fight_plan.clone();
+    let infrast_cfg = plan.infrast_shift_config.clone();
+
+    let result = run_daily_plan_persisted(
+        &plan,
+        &mut checkpoint,
+        &checkpoint_path,
+        |step, _attempt| {
+            let outcome = match step {
+                DailyStepKind::StartUp => maa_task::run_startup(ctx, on_trace),
+                DailyStepKind::MailClaim => maa_task::run_mail_claim(ctx, on_trace),
+                DailyStepKind::InfrastCollect => maa_task::run_infrast_collect(ctx, on_trace),
+                DailyStepKind::MallCredit => maa_task::run_mall_buy_credit(ctx, on_trace),
+                DailyStepKind::Recruit => maa_task::run_recruit_start(ctx, on_trace),
+                DailyStepKind::Award => maa_task::run_award(ctx, on_trace),
+                DailyStepKind::GenericFight => match fight_plan.clone() {
+                    Some(fp) => run_generic_fight_task(ctx, fp, fight_driver_cfg.clone(), on_trace),
+                    None => RunOutcome {
+                        status: RunStatus::Failed,
+                        last_node: Some("GenericFight".to_string()),
+                        steps: 0,
+                        traces: 0,
+                        error: Some(err_data(
+                            MaaCode::InvalidParams,
+                            "GenericFight enabled without fight_plan",
+                            json!({ "reason_code": "missing_fight_plan" }),
+                        )),
+                        reason: Some("missing fight_plan".to_string()),
+                    },
+                },
+                DailyStepKind::InfrastShift => run_infrast_shift_task(
+                    ctx,
+                    infrast_cfg.clone().unwrap_or_default(),
+                    infrast_driver_cfg.clone(),
+                    on_trace,
+                ),
+            };
+            map_run_outcome_to_daily_step(step, outcome)
+        },
+    );
+
+    match result {
+        Ok(DailyRunOutcome::Completed {
+            steps_completed,
+            steps_skipped,
+        }) => {
+            let reason = format!(
+                "daily completed: steps_completed={steps_completed}, steps_skipped={steps_skipped}"
+            );
+            emit_summary_trace(
+                ctx,
+                "DailyRunSummary",
+                true,
+                "matched",
+                "daily_completed",
+                reason.clone(),
+                json!({
+                    "steps_completed": steps_completed,
+                    "steps_skipped": steps_skipped,
+                }),
+                on_trace,
+            );
+            RunOutcome {
+                status: RunStatus::Completed,
+                last_node: Some("DailyRunSummary".to_string()),
+                steps: steps_completed,
+                traces: 1,
+                error: None,
+                reason: Some(reason),
+            }
+        }
+        Ok(DailyRunOutcome::Cancelled { at_step }) => {
+            let reason = format!("daily cancelled at {at_step:?}");
+            emit_summary_trace(
+                ctx,
+                "DailyRunSummary",
+                false,
+                "unmatched",
+                "cancelled",
+                reason.clone(),
+                json!({ "at_step": format!("{at_step:?}") }),
+                on_trace,
+            );
+            RunOutcome {
+                status: RunStatus::Cancelled,
+                last_node: Some("DailyRunSummary".to_string()),
+                steps: checkpoint.audit_log.len(),
+                traces: 1,
+                error: None,
+                reason: Some(reason),
+            }
+        }
+        Ok(DailyRunOutcome::Aborted {
+            failed_step,
+            reason,
+            redline,
+        }) => {
+            let msg = format!("daily aborted at {failed_step:?} (redline={redline}): {reason}");
+            let reason_code = if redline {
+                "daily_redline_aborted"
+            } else {
+                "daily_aborted"
+            };
+            emit_summary_trace(
+                ctx,
+                "DailyRunSummary",
+                false,
+                "error",
+                reason_code,
+                msg.clone(),
+                json!({
+                    "failed_step": format!("{failed_step:?}"),
+                    "redline": redline,
+                }),
+                on_trace,
+            );
+            RunOutcome {
+                status: RunStatus::Failed,
+                last_node: Some("DailyRunSummary".to_string()),
+                steps: checkpoint.audit_log.len(),
+                traces: 1,
+                error: Some(err_data(
+                    MaaCode::VisionError,
+                    msg.clone(),
+                    json!({
+                        "reason_code": reason_code,
+                        "failed_step": format!("{failed_step:?}"),
+                        "redline": redline,
+                    }),
+                )),
+                reason: Some(msg),
+            }
+        }
+        Err(err) => {
+            let msg = format!("daily orchestrator failed: {err}");
+            RunOutcome {
+                status: RunStatus::Failed,
+                last_node: Some("DailyRunSummary".to_string()),
+                steps: 0,
+                traces: 0,
+                error: Some(err_data(
+                    MaaCode::Internal,
+                    msg.clone(),
+                    json!({ "reason_code": "daily_orchestrator_error" }),
+                )),
+                reason: Some(msg),
+            }
+        }
+    }
+}
+
+/// Dispatch a PC-first live task (`GenericFight`, `InfrastShift`, or `DailyRun`) inside `CoreService`.
+pub fn run_pc_task(
+    task_type: &str,
+    params: &Value,
+    state_dir: &Path,
+    ctx: &EngineContext<'_>,
+    on_trace: &mut dyn FnMut(NodeTrace),
+) -> RunOutcome {
+    let empty = Map::new();
+    let obj = params.as_object().unwrap_or(&empty);
+    match task_type {
+        "GenericFight" => match (parse_fight_plan(obj), parse_fight_driver_config(obj)) {
+            (Ok(plan), Ok(cfg)) => run_generic_fight_task(ctx, plan, cfg, on_trace),
+            (Err(e), _) | (_, Err(e)) => RunOutcome {
+                status: RunStatus::Failed,
+                last_node: Some("GenericFight".to_string()),
+                steps: 0,
+                traces: 0,
+                error: Some(e.data()),
+                reason: Some(e.message),
+            },
+        },
+        "InfrastShift" => match (parse_infrast_config(obj), parse_infrast_driver_config(obj)) {
+            (Ok(cfg), Ok(driver_cfg)) => run_infrast_shift_task(ctx, cfg, driver_cfg, on_trace),
+            (Err(e), _) | (_, Err(e)) => RunOutcome {
+                status: RunStatus::Failed,
+                last_node: Some("InfrastShift".to_string()),
+                steps: 0,
+                traces: 0,
+                error: Some(e.data()),
+                reason: Some(e.message),
+            },
+        },
+        "DailyRun" => match (
+            parse_daily_plan(obj),
+            parse_fight_driver_config(obj),
+            parse_infrast_driver_config(obj),
+        ) {
+            (Ok((plan, checkpoint_id)), Ok(fight_cfg), Ok(infrast_cfg)) => run_daily_task(
+                ctx,
+                plan,
+                checkpoint_id,
+                fight_cfg,
+                infrast_cfg,
+                state_dir,
+                on_trace,
+            ),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => RunOutcome {
+                status: RunStatus::Failed,
+                last_node: Some("DailyRun".to_string()),
+                steps: 0,
+                traces: 0,
+                error: Some(e.data()),
+                reason: Some(e.message),
+            },
+        },
+        other => RunOutcome {
+            status: RunStatus::Failed,
+            last_node: None,
+            steps: 0,
+            traces: 0,
+            error: Some(err_data(
+                MaaCode::InvalidParams,
+                format!("unsupported pc task `{other}`"),
+                json!({ "reason_code": "unsupported_capability" }),
+            )),
+            reason: Some(format!("unsupported pc task `{other}`")),
+        },
+    }
+}

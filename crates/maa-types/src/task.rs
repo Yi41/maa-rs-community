@@ -109,6 +109,27 @@ pub const TASK_POLICY_METADATA: &[TaskPolicyMetadata] = &[
         consuming: false,
         irreversible: false,
     },
+    // Multi-resolution generic stage battle driver; spends sanity and cannot be undone.
+    TaskPolicyMetadata {
+        task_type: "GenericFight",
+        capability: "fight:start",
+        consuming: true,
+        irreversible: true,
+    },
+    // Multi-resolution RIIC operator shift driver; reorganizes base assignments without spending sanity.
+    TaskPolicyMetadata {
+        task_type: "InfrastShift",
+        capability: "infrast:collect",
+        consuming: false,
+        irreversible: false,
+    },
+    // Crash-recoverable daily orchestrator; fail-closed as consuming because plans may spend resources.
+    TaskPolicyMetadata {
+        task_type: "DailyRun",
+        capability: "task:consuming",
+        consuming: true,
+        irreversible: true,
+    },
 ];
 
 pub fn task_policy_metadata(task_type: &str) -> Option<&'static TaskPolicyMetadata> {

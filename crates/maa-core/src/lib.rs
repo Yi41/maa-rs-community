@@ -11,6 +11,7 @@ mod coop;
 mod diagnosis;
 mod export;
 mod failure;
+pub mod pc_tasks;
 pub mod policy;
 #[cfg(test)]
 mod policy_hardening_tests;
@@ -2198,6 +2199,9 @@ impl CoreService {
                 }
                 return Ok(());
             }
+            "GenericFight" | "InfrastShift" | "DailyRun" => {
+                return pc_tasks::validate_pc_task_params(task_type, obj);
+            }
             "StartUp" => {}
             "Mission" => {
                 return Err(MaaError::new(
@@ -2806,6 +2810,13 @@ impl CoreService {
             "InfrastCollect" => maa_task::run_infrast_collect(&ctx, &mut on_trace),
             "SanityInspect" => maa_task::run_sanity_inspect(&ctx, &mut on_trace),
             "AwardInspect" => maa_task::run_award_inspect(&ctx, &mut on_trace),
+            "GenericFight" | "InfrastShift" | "DailyRun" => pc_tasks::run_pc_task(
+                entry.task_type.as_str(),
+                &entry.params,
+                &self.state_dir(),
+                &ctx,
+                &mut on_trace,
+            ),
             _ => maa_task::run_startup(&ctx, &mut on_trace),
         };
         surface.clear_cancel();

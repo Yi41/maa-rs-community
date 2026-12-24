@@ -5,17 +5,13 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::generic_fight_driver::adaptive_poll_delay;
+use crate::generic_fight_driver::{adaptive_poll_delay, TileWaitCache};
 use crate::infrast_shift::{
     BaseSnapshot, InfrastScreen, InfrastShiftAction, InfrastShiftConfig, InfrastShiftConfigError,
     InfrastShiftMachine, InfrastShiftOutcome, InfrastShiftState, InfrastStepResult, ShiftOp,
 };
-use crate::infrast_shift_vision::{observe_infrast_frame, InfrastObservation, InfrastTargets};
+use crate::infrast_shift_vision::{observe_infrast_frame, InfrastTargets};
 use crate::{EngineContext, TaskResolver};
-
-/// Maximum consecutive identical-fingerprint frames that [`run_infrast_shift_live`] may reuse
-/// a safe wait-only observation before forcing a fresh OpenCV pass.
-const STATIC_FRAME_CACHE_MAX_REUSE: u32 = 8;
 
 fn is_cacheable_infrast_wait_screen(screen: &InfrastScreen) -> bool {
     matches!(
@@ -101,7 +97,7 @@ where
     let max_ticks = driver_cfg.max_ticks.max(1);
     let mut audit = Vec::new();
     let mut ops_dispatched = 0usize;
-    let mut cached: Option<((u32, u32, u64), InfrastObservation, u32)> = None;
+    let mut cache = TileWaitCache::new();
     let mut last_wait_key: Option<(u32, u32, u64)> = None;
     let mut unchanged_wait_streak = 0u32;
 
@@ -130,23 +126,15 @@ where
         let frame_id = frame.id.clone();
         let frame_size = (frame.width, frame.height);
         let frame_key = (frame.width, frame.height, frame.sample_fingerprint());
-        let obs = if let Some((prev_key, prev_obs, reuse_count)) = cached.as_mut() {
-            if *prev_key == frame_key && *reuse_count < STATIC_FRAME_CACHE_MAX_REUSE {
-                *reuse_count += 1;
-                prev_obs.clone()
-            } else {
-                let fresh = observe_infrast_frame(ctx, &resolver, &frame);
-                if is_cacheable_infrast_wait_screen(&fresh.screen) {
-                    cached = Some((frame_key, fresh.clone(), 0));
-                } else {
-                    cached = None;
-                }
-                fresh
-            }
+        let tile_sig = frame.tile_signature();
+        let obs = if let Some(prev) = cache.try_reuse(&frame, &tile_sig) {
+            prev
         } else {
             let fresh = observe_infrast_frame(ctx, &resolver, &frame);
             if is_cacheable_infrast_wait_screen(&fresh.screen) {
-                cached = Some((frame_key, fresh.clone(), 0));
+                cache.store(&frame, tile_sig, fresh.clone(), false);
+            } else {
+                cache.clear();
             }
             fresh
         };
@@ -214,7 +202,7 @@ where
                 }
             }
             InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(op)) => {
-                cached = None;
+                cache.clear();
                 last_wait_key = None;
                 unchanged_wait_streak = 0;
                 if ctx.cancel.load(Ordering::SeqCst) {

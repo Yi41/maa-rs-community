@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use maa_controller::InputDispatchStatus;
-use maa_types::frame::Frame;
+use maa_types::frame::{Frame, FrameTileSignature};
 use maa_types::geometry::Rect;
 
 use crate::generic_fight::{
@@ -92,9 +92,85 @@ fn target_rect_for_action(action: FightAction, targets: &GenericFightTargets) ->
     }
 }
 
-/// Maximum consecutive identical-fingerprint frames that [`run_generic_fight_live`] may reuse
-/// a safe `Wait`-only observation before forcing a fresh full OpenCV pass.
-const STATIC_FRAME_CACHE_MAX_REUSE: u32 = 8;
+/// Maximum consecutive zero-dirty-tile frames that live drivers may reuse a safe `Wait`-only
+/// observation before forcing a fresh full OpenCV pass.
+pub(crate) const STATIC_FRAME_CACHE_MAX_REUSE: u32 = 8;
+
+/// Maximum consecutive frames that `FightScreen::InBattle` may reuse when only localized
+/// background animation changes `<= LOCAL_ANIMATION_MAX_DIRTY_TILES` tiles (out of 256).
+const LOCAL_ANIMATION_CACHE_MAX_REUSE: u32 = 4;
+
+/// Upper bound on dirty tiles (out of 256, ~1.5% of frame area) tolerated as localized in-battle
+/// animation (spinning skill/speed icons, subtle particles) before forcing an immediate full pass.
+const LOCAL_ANIMATION_MAX_DIRTY_TILES: u32 = 4;
+
+/// Bounded 256-tile dirty-mask observation cache for safe `Wait`-only driver frames.
+///
+/// - Static frames (`0` dirty tiles, identical dimensions): reuses up to `STATIC_FRAME_CACHE_MAX_REUSE`.
+/// - Optional localized-animation mode (strictly for `FightScreen::InBattle`): reuses up to
+///   `LOCAL_ANIMATION_CACHE_MAX_REUSE` when `<= LOCAL_ANIMATION_MAX_DIRTY_TILES` tiles changed.
+/// - Any larger change, dimension mismatch, or clickable/terminal screen invalidates immediately.
+pub(crate) struct TileWaitCache<T> {
+    entry: Option<TileWaitEntry<T>>,
+}
+
+struct TileWaitEntry<T> {
+    size: (u32, u32),
+    sig: FrameTileSignature,
+    value: T,
+    reuse_count: u32,
+    allow_local_animation: bool,
+}
+
+impl<T: Clone> TileWaitCache<T> {
+    pub(crate) fn new() -> Self {
+        Self { entry: None }
+    }
+
+    pub(crate) fn try_reuse(&mut self, frame: &Frame, sig: &FrameTileSignature) -> Option<T> {
+        let entry = self.entry.as_mut()?;
+        if entry.size != (frame.width, frame.height) {
+            return None;
+        }
+        let mask = entry.sig.diff(sig);
+        let dirty = mask.dirty_tile_count();
+        if dirty == 0 {
+            if entry.reuse_count < STATIC_FRAME_CACHE_MAX_REUSE {
+                entry.reuse_count += 1;
+                return Some(entry.value.clone());
+            }
+            return None;
+        }
+        if entry.allow_local_animation
+            && dirty <= LOCAL_ANIMATION_MAX_DIRTY_TILES
+            && entry.reuse_count < LOCAL_ANIMATION_CACHE_MAX_REUSE
+        {
+            entry.reuse_count += 1;
+            return Some(entry.value.clone());
+        }
+        None
+    }
+
+    pub(crate) fn store(
+        &mut self,
+        frame: &Frame,
+        sig: FrameTileSignature,
+        value: T,
+        allow_local_animation: bool,
+    ) {
+        self.entry = Some(TileWaitEntry {
+            size: (frame.width, frame.height),
+            sig,
+            value,
+            reuse_count: 0,
+            allow_local_animation,
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entry = None;
+    }
+}
 
 /// Bounded adaptive wait-poll delay: keeps `Duration::ZERO` instantaneous (for tests), preserves
 /// `base` for the first two unchanged wait frames, and relaxes to `2x base` (capped at 2s, never
@@ -115,26 +191,24 @@ fn is_cacheable_wait_screen(screen: &FightScreen) -> bool {
 }
 
 /// Drive [`GenericFightMachine`] live against `ctx.surface` using Milestone 2 multi-resolution
-/// vision (`observe_generic_fight_frame`) with bounded static-frame fingerprint short-circuiting.
+/// vision (`observe_generic_fight_frame`) with bounded 256-tile dirty-mask short-circuiting.
 pub fn run_generic_fight_live(
     ctx: &EngineContext<'_>,
     plan: GenericFightPlan,
     driver_cfg: FightDriverConfig,
 ) -> Result<FightDriverReport, GenericFightConfigError> {
-    let mut cached: Option<((u32, u32, u64), GenericFightObservation, u32)> = None;
+    let mut cache = TileWaitCache::new();
     run_generic_fight_with_observer(ctx, plan, driver_cfg, |c, r, f| {
-        let key = (f.width, f.height, f.sample_fingerprint());
-        if let Some((prev_key, prev_obs, reuse_count)) = cached.as_mut() {
-            if *prev_key == key && *reuse_count < STATIC_FRAME_CACHE_MAX_REUSE {
-                *reuse_count += 1;
-                return prev_obs.clone();
-            }
+        let sig = f.tile_signature();
+        if let Some(prev) = cache.try_reuse(f, &sig) {
+            return prev;
         }
         let obs = observe_generic_fight_frame(c, r, f);
         if is_cacheable_wait_screen(&obs.screen) {
-            cached = Some((key, obs.clone(), 0));
+            let allow_local = matches!(obs.screen, FightScreen::InBattle { .. });
+            cache.store(f, sig, obs.clone(), allow_local);
         } else {
-            cached = None;
+            cache.clear();
         }
         obs
     })
@@ -317,5 +391,59 @@ mod adaptive_poll_tests {
         assert_eq!(adaptive_poll_delay(large, 5), Duration::from_secs(2));
         let huge = Duration::from_secs(3);
         assert_eq!(adaptive_poll_delay(huge, 5), huge);
+    }
+}
+
+#[cfg(test)]
+mod tile_cache_tests {
+    use super::*;
+
+    fn solid_frame(id: &str, w: u32, h: u32, rgb: [u8; 3]) -> Frame {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        Frame::new(id, w, h, rgba)
+    }
+
+    #[test]
+    fn tile_wait_cache_handles_static_local_animation_and_large_invalidation() {
+        let mut cache = TileWaitCache::new();
+        let f0 = solid_frame("f0", 320, 160, [20, 30, 40]);
+        let s0 = f0.tile_signature();
+        cache.store(&f0, s0.clone(), "in_battle", true);
+
+        // Static frames reuse up to STATIC_FRAME_CACHE_MAX_REUSE (8) then expire.
+        for _ in 0..STATIC_FRAME_CACHE_MAX_REUSE {
+            assert_eq!(cache.try_reuse(&f0, &s0), Some("in_battle"));
+        }
+        assert_eq!(cache.try_reuse(&f0, &s0), None);
+
+        // Localized 1-tile animation during InBattle reuses up to LOCAL_ANIMATION_CACHE_MAX_REUSE (4).
+        cache.store(&f0, s0.clone(), "in_battle", true);
+        let mut f_anim = f0.clone();
+        for y in 0..10u32 {
+            for x in 0..20u32 {
+                let idx = ((y * 320 + x) * 4) as usize;
+                f_anim.rgba[idx] = 240;
+                f_anim.rgba[idx + 1] = 240;
+                f_anim.rgba[idx + 2] = 240;
+            }
+        }
+        let s_anim = f_anim.tile_signature();
+        assert!(s0.diff(&s_anim).dirty_tile_count() <= LOCAL_ANIMATION_MAX_DIRTY_TILES);
+        for _ in 0..LOCAL_ANIMATION_CACHE_MAX_REUSE {
+            assert_eq!(cache.try_reuse(&f_anim, &s_anim), Some("in_battle"));
+        }
+        assert_eq!(cache.try_reuse(&f_anim, &s_anim), None);
+
+        // Strict mode (allow_local_animation = false) invalidates even on 1 dirty tile.
+        cache.store(&f0, s0.clone(), "unknown", false);
+        assert_eq!(cache.try_reuse(&f_anim, &s_anim), None);
+
+        // Broad change (> 4 tiles, e.g. result screen banner) invalidates immediately even in InBattle.
+        cache.store(&f0, s0.clone(), "in_battle", true);
+        let f_banner = solid_frame("f_banner", 320, 160, [200, 200, 200]);
+        assert_eq!(cache.try_reuse(&f_banner, &f_banner.tile_signature()), None);
     }
 }

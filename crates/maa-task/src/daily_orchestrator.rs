@@ -13,6 +13,9 @@
 //!   already-`Completed` and `AmbiguousUnknown` steps and runs only remaining pending work.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -243,6 +246,79 @@ impl DailyCheckpoint {
             StepStatus::Completed | StepStatus::Skipped | StepStatus::AmbiguousUnknown
         )
     }
+
+    /// Atomically persist the checkpoint to `path` (write sibling temp file + `sync_all` + rename)
+    /// so a crash or power loss mid-write never corrupts an existing checkpoint.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create checkpoint dir {}: {e}", parent.display()))?;
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("serialize daily checkpoint: {e}"))?;
+        let mut tmp_name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("daily_checkpoint.json"));
+        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        let tmp_path: PathBuf = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+        {
+            let mut file = File::create(&tmp_path)
+                .map_err(|e| format!("create temp checkpoint {}: {e}", tmp_path.display()))?;
+            file.write_all(&bytes)
+                .map_err(|e| format!("write temp checkpoint {}: {e}", tmp_path.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("sync temp checkpoint {}: {e}", tmp_path.display()))?;
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_file(path);
+                if let Err(retry_err) = fs::rename(&tmp_path, path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "rename temp checkpoint {} -> {}: {retry_err}",
+                        tmp_path.display(),
+                        path.display()
+                    ));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "rename temp checkpoint {} -> {}: {err}",
+                    tmp_path.display(),
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Load and validate a checkpoint from `path`. Fails closed on any I/O or JSON parse error.
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        let raw =
+            fs::read(path).map_err(|e| format!("read daily checkpoint {}: {e}", path.display()))?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| format!("parse daily checkpoint {}: {e}", path.display()))
+    }
+
+    /// Load an existing checkpoint from `path`, or create a fresh one if `path` does not exist.
+    /// Corrupt or unreadable existing files fail closed instead of silently resetting state.
+    pub fn load_or_new(path: &Path, run_id: impl Into<String>) -> Result<Self, String> {
+        match fs::read(path) {
+            Ok(raw) => serde_json::from_slice(&raw)
+                .map_err(|e| format!("parse daily checkpoint {}: {e}", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::new(run_id)),
+            Err(e) => Err(format!("read daily checkpoint {}: {e}", path.display())),
+        }
+    }
 }
 
 /// Structured audit record for each daily step transition.
@@ -458,4 +534,27 @@ where
         steps_completed,
         steps_skipped,
     })
+}
+
+/// Execute (or resume) a [`DailyPlan`], atomically saving `checkpoint` to `checkpoint_path`
+/// before and after the run so crash recovery never replays completed or ambiguous steps.
+pub fn run_daily_plan_persisted<F>(
+    plan: &DailyPlan,
+    checkpoint: &mut DailyCheckpoint,
+    checkpoint_path: &Path,
+    mut execute_step: F,
+) -> Result<DailyRunOutcome, String>
+where
+    F: FnMut(DailyStepKind, u32) -> StepExecutionResult,
+{
+    plan.validate().map_err(|e| e.to_string())?;
+    checkpoint.save_atomic(checkpoint_path)?;
+
+    let outcome = run_daily_plan(plan, checkpoint, |step, attempt| {
+        execute_step(step, attempt)
+    })
+    .map_err(|e| e.to_string())?;
+
+    checkpoint.save_atomic(checkpoint_path)?;
+    Ok(outcome)
 }

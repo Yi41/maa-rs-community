@@ -166,6 +166,17 @@ pub fn tools() -> Vec<ToolDef> {
     ToolDef { name: "maa_observe_screenshot", method: "observe.screenshot", class: ToolClass::Read,
         description: "Read-only diagnostic capture of the current screen. No lease, never clicks, never changes state. Rate limited (2 s, shared); refused while a run owns the device.",
         schema: empty() },
+    ToolDef { name: "maa_discover_surfaces", method: "core.discover_surfaces", class: ToolClass::Read,
+        description: "Read-only discovery of connectable runtime surfaces (visible Windows desktop windows for provider=pc_window, or configured ADB target for provider=adb). No lease required.",
+        schema: json!({"type":"object","properties":{
+            "provider":{"type":"string","enum":["pc_window","adb"]}},"additionalProperties":false}) },
+    ToolDef { name: "maa_probe_surface", method: "core.probe_surface", class: ToolClass::Read,
+        description: "Read-only live health probe for the connected surface: on PC windows checks UIPI elevation mismatch, capture latency, black frames, letterbox bars, and actionable warnings. No lease required.",
+        schema: empty() },
+    ToolDef { name: "maa_dump_blackbox", method: "core.dump_blackbox", class: ToolClass::Read,
+        description: "Read-only diagnostic dump of the active surface's in-memory black-box keyframe ring buffer (up to 8 deduplicated thumbnails + manifest.json) into state_dir/blackbox/. No lease required.",
+        schema: json!({"type":"object","properties":{
+            "reason":{"type":"string"}},"additionalProperties":false}) },
     ToolDef { name: "maa_agent_state", method: "trace.runs+trace.query", class: ToolClass::Read,
         description: "Read-only account state projected from recorded runs. Every fact has a value, status (confirmed/observed/stale/unknown), confidence and source. Treat stale and unknown facts as not known.",
         schema: empty() },

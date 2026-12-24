@@ -124,6 +124,9 @@ fn read_only_by_default_lists_no_write_tools() {
         "maa_log_query",
         "maa_frame_get",
         "maa_observe_screenshot",
+        "maa_discover_surfaces",
+        "maa_probe_surface",
+        "maa_dump_blackbox",
         "maa_kill_switch",
     ] {
         assert!(names.iter().any(|n| n == read), "missing {read}");

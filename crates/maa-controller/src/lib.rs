@@ -32,7 +32,7 @@ pub use surface::{
 };
 pub use win32_backend::{
     ensure_windows_dpi_awareness, evaluate_uipi_elevation, uipi_mismatch_message,
-    UipiElevationStatus,
+    UipiElevationStatus, Win32CaptureStrategy,
 };
 
 use std::collections::VecDeque;

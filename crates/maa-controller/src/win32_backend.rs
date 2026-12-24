@@ -394,9 +394,68 @@ pub fn uipi_mismatch_message(mode: crate::pc_window::PcInputMode) -> String {
     )
 }
 
+/// Adaptive per-window GDI capture strategy with sticky preference.
+///
+/// Starts at `PrintWindowFirst` (`PW_RENDERFULLCONTENT`, works on occluded/background windows).
+/// When a window consistently returns blank/failed `PrintWindow` frames while `BitBlt` succeeds
+/// with non-black pixels, switches to `BitBltFirst` so subsequent frames skip the wasted
+/// `PrintWindow` + black-frame scan. Automatically falls back and re-probes on any black frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Win32CaptureStrategy {
+    #[default]
+    PrintWindowFirst,
+    BitBltFirst,
+}
+
+impl Win32CaptureStrategy {
+    /// Update sticky capture preference based on the outcome of a capture attempt.
+    pub fn record_outcome(
+        &mut self,
+        print_window_ok: bool,
+        print_window_black: bool,
+        bitblt_ok: bool,
+        bitblt_black: bool,
+    ) {
+        match *self {
+            Self::PrintWindowFirst => {
+                if (!print_window_ok || print_window_black) && bitblt_ok && !bitblt_black {
+                    *self = Self::BitBltFirst;
+                }
+            }
+            Self::BitBltFirst => {
+                if (!bitblt_ok || bitblt_black) && print_window_ok && !print_window_black {
+                    *self = Self::PrintWindowFirst;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticky_capture_strategy_switches_on_black_fallback_and_recovers() {
+        let mut s = Win32CaptureStrategy::default();
+        assert_eq!(s, Win32CaptureStrategy::PrintWindowFirst);
+
+        // PrintWindow succeeds non-black -> stay PrintWindowFirst
+        s.record_outcome(true, false, false, true);
+        assert_eq!(s, Win32CaptureStrategy::PrintWindowFirst);
+
+        // PrintWindow returns black, BitBlt succeeds non-black -> stick to BitBltFirst
+        s.record_outcome(true, true, true, false);
+        assert_eq!(s, Win32CaptureStrategy::BitBltFirst);
+
+        // BitBlt continues clean -> stay BitBltFirst
+        s.record_outcome(false, true, true, false);
+        assert_eq!(s, Win32CaptureStrategy::BitBltFirst);
+
+        // BitBlt returns black (e.g. window occluded), PrintWindow succeeds clean -> recover to PrintWindowFirst
+        s.record_outcome(true, false, true, true);
+        assert_eq!(s, Win32CaptureStrategy::PrintWindowFirst);
+    }
 
     #[test]
     fn ensure_windows_dpi_awareness_is_idempotent() {
@@ -651,8 +710,8 @@ mod win32_impl {
     use super::{
         bgra_top_down_to_rgba, evaluate_uipi_elevation, interpolate_drag_steps, map_key_to_vk,
         normalize_virtual_desktop_point, pack_win32_client_lparam, select_window,
-        uipi_mismatch_message, UipiElevationStatus, VirtualDesktopBounds, Win32WindowCandidate,
-        Win32WindowSelector,
+        uipi_mismatch_message, UipiElevationStatus, VirtualDesktopBounds, Win32CaptureStrategy,
+        Win32WindowCandidate, Win32WindowSelector,
     };
 
     const MK_LBUTTON_WPARAM: WPARAM = 0x0001;
@@ -996,6 +1055,11 @@ mod win32_impl {
         input_mode: PcInputMode,
         foreground_fallback: AtomicBool,
         dib_cache: Mutex<Option<CachedDibBuffer>>,
+        /// Cached `(window_id, hwnd)` for O(1) lookup without per-frame `EnumWindows`, with
+        /// automatic self-healing re-resolution when `IsWindow(hwnd) == 0`.
+        hwnd_cache: Mutex<Option<(String, usize)>>,
+        /// Sticky per-window capture strategy (`PrintWindowFirst` vs `BitBltFirst`).
+        capture_strategy: Mutex<Win32CaptureStrategy>,
     }
 
     impl std::fmt::Debug for Win32WindowBackend {
@@ -1029,7 +1093,46 @@ mod win32_impl {
                 input_mode,
                 foreground_fallback: AtomicBool::new(false),
                 dib_cache: Mutex::new(None),
+                hwnd_cache: Mutex::new(None),
+                capture_strategy: Mutex::new(Win32CaptureStrategy::PrintWindowFirst),
             }
+        }
+
+        /// Resolve `window_id` to a live `HWND` using the cached handle when still valid,
+        /// automatically self-healing by re-enumerating title-selected windows if the previous
+        /// handle became invalid (for example after game restart or launcher-to-client handoff).
+        fn resolve_hwnd_cached(&self, window_id: &str) -> Result<HWND, MaaError> {
+            let selector = Win32WindowSelector::parse(window_id)?;
+            if let Win32WindowSelector::Hwnd(_) = selector {
+                return resolve_hwnd(window_id);
+            }
+            {
+                let guard = self.hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((cached_id, cached_raw)) = guard.as_ref() {
+                    if cached_id == window_id {
+                        let hwnd = *cached_raw as HWND;
+                        let valid = unsafe { IsWindow(hwnd) } != 0;
+                        let visible = valid && unsafe { IsWindowVisible(hwnd) } != 0;
+                        if visible {
+                            return Ok(hwnd);
+                        }
+                    }
+                }
+            }
+            // Cache miss or stale HWND -> self-heal via fresh enumeration and reset sticky capture strategy.
+            let hwnd = resolve_hwnd(window_id)?;
+            {
+                let mut guard = self.hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((window_id.to_string(), hwnd as usize));
+            }
+            {
+                let mut strat = self
+                    .capture_strategy
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *strat = Win32CaptureStrategy::PrintWindowFirst;
+            }
+            Ok(hwnd)
         }
 
         pub fn input_mode(&self) -> PcInputMode {
@@ -1076,7 +1179,7 @@ mod win32_impl {
         }
 
         fn query_metrics(&self, window_id: &str) -> Result<PcWindowMetrics, MaaError> {
-            let hwnd = resolve_hwnd(window_id)?;
+            let hwnd = self.resolve_hwnd_cached(window_id)?;
             let (width, height) = read_client_size(hwnd);
             let mut origin = POINT { x: 0, y: 0 };
             let origin_ok = unsafe { ClientToScreen(hwnd, &mut origin) };
@@ -1116,7 +1219,7 @@ mod win32_impl {
         }
 
         fn capture_client_rgba(&self, window_id: &str) -> Result<Frame, MaaError> {
-            let hwnd = resolve_hwnd(window_id)?;
+            let hwnd = self.resolve_hwnd_cached(window_id)?;
             let (width, height) = read_client_size(hwnd);
             if width == 0 || height == 0 {
                 return Err(MaaError::new(
@@ -1150,46 +1253,90 @@ mod win32_impl {
                 .as_ref()
                 .ok_or_else(|| MaaError::new(MaaCode::DeviceError, "DIB cache unavailable"))?;
 
-            let printed = unsafe { PrintWindow(hwnd, dib.mem_dc, PW_RENDERFULLCONTENT) } != 0;
             let seq = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let frame_id = format!("win32-{seq}");
+            let strategy = *self
+                .capture_strategy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
 
-            let mut frame = if printed {
-                let rgba = bgra_top_down_to_rgba(dib.as_slice(), width, height)?;
-                Some(Frame::new(frame_id.clone(), width, height, rgba))
-            } else {
-                None
-            };
-
-            let need_bitblt = match frame.as_ref() {
-                None => true,
-                Some(f) => is_frame_all_black(f),
-            };
-            if need_bitblt {
-                let blt_ok = unsafe {
-                    BitBlt(
-                        dib.mem_dc,
-                        0,
-                        0,
-                        width as i32,
-                        height as i32,
-                        window_dc,
-                        0,
-                        0,
-                        SRCCOPY,
-                    )
-                } != 0;
-                if !blt_ok && !printed {
-                    return Err(MaaError::new(
-                        MaaCode::DeviceError,
-                        "both Win32 PrintWindow and BitBlt failed",
-                    ));
-                }
-                if blt_ok {
+            let run_print =
+                |dib: &CachedDibBuffer| -> Result<(bool, bool, Option<Frame>), MaaError> {
+                    let ok = unsafe { PrintWindow(hwnd, dib.mem_dc, PW_RENDERFULLCONTENT) } != 0;
+                    if !ok {
+                        return Ok((false, true, None));
+                    }
                     let rgba = bgra_top_down_to_rgba(dib.as_slice(), width, height)?;
-                    frame = Some(Frame::new(frame_id, width, height, rgba));
+                    let f = Frame::new(frame_id.clone(), width, height, rgba);
+                    let black = is_frame_all_black(&f);
+                    Ok((true, black, Some(f)))
+                };
+            let run_bitblt =
+                |dib: &CachedDibBuffer| -> Result<(bool, bool, Option<Frame>), MaaError> {
+                    let ok = unsafe {
+                        BitBlt(
+                            dib.mem_dc,
+                            0,
+                            0,
+                            width as i32,
+                            height as i32,
+                            window_dc,
+                            0,
+                            0,
+                            SRCCOPY,
+                        )
+                    } != 0;
+                    if !ok {
+                        return Ok((false, true, None));
+                    }
+                    let rgba = bgra_top_down_to_rgba(dib.as_slice(), width, height)?;
+                    let f = Frame::new(frame_id.clone(), width, height, rgba);
+                    let black = is_frame_all_black(&f);
+                    Ok((true, black, Some(f)))
+                };
+
+            let (pw_ok, pw_black, blt_ok, blt_black, frame) = match strategy {
+                Win32CaptureStrategy::PrintWindowFirst => {
+                    let (pw_ok, pw_black, mut f) = run_print(dib)?;
+                    if !pw_ok || pw_black {
+                        let (blt_ok, blt_black, bf) = run_bitblt(dib)?;
+                        if !blt_ok && !pw_ok {
+                            return Err(MaaError::new(
+                                MaaCode::DeviceError,
+                                "both Win32 PrintWindow and BitBlt failed",
+                            ));
+                        }
+                        if blt_ok {
+                            f = bf;
+                        }
+                        (pw_ok, pw_black, blt_ok, blt_black, f)
+                    } else {
+                        (pw_ok, pw_black, false, true, f)
+                    }
                 }
-            }
+                Win32CaptureStrategy::BitBltFirst => {
+                    let (blt_ok, blt_black, mut f) = run_bitblt(dib)?;
+                    if !blt_ok || blt_black {
+                        let (pw_ok, pw_black, pf) = run_print(dib)?;
+                        if !pw_ok && !blt_ok {
+                            return Err(MaaError::new(
+                                MaaCode::DeviceError,
+                                "both Win32 BitBlt and PrintWindow failed",
+                            ));
+                        }
+                        if pw_ok {
+                            f = pf;
+                        }
+                        (pw_ok, pw_black, blt_ok, blt_black, f)
+                    } else {
+                        (false, true, blt_ok, blt_black, f)
+                    }
+                }
+            };
+            self.capture_strategy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_outcome(pw_ok, pw_black, blt_ok, blt_black);
 
             frame.ok_or_else(|| {
                 MaaError::new(MaaCode::DeviceError, "Win32 capture produced no frame")
@@ -1197,7 +1344,7 @@ mod win32_impl {
         }
 
         fn send_tap(&self, window_id: &str, point: MappedPcPoint) -> InputDispatchResult {
-            let hwnd = match resolve_hwnd(window_id) {
+            let hwnd = match self.resolve_hwnd_cached(window_id) {
                 Ok(h) => h,
                 Err(e) => return InputDispatchResult::dropped(e.message),
             };
@@ -1248,7 +1395,7 @@ mod win32_impl {
             to: MappedPcPoint,
             duration_ms: u64,
         ) -> InputDispatchResult {
-            let hwnd = match resolve_hwnd(window_id) {
+            let hwnd = match self.resolve_hwnd_cached(window_id) {
                 Ok(h) => h,
                 Err(e) => return InputDispatchResult::dropped(e.message),
             };
@@ -1330,7 +1477,7 @@ mod win32_impl {
             let Some(vk) = map_key_to_vk(key) else {
                 return InputDispatchResult::unsupported(format!("unsupported Win32 key `{key}`"));
             };
-            let hwnd = match resolve_hwnd(window_id) {
+            let hwnd = match self.resolve_hwnd_cached(window_id) {
                 Ok(h) => h,
                 Err(e) => return InputDispatchResult::dropped(e.message),
             };
@@ -1381,7 +1528,9 @@ mod win32_impl {
         }
 
         fn probe_uipi_status(&self, window_id: &str) -> Option<UipiElevationStatus> {
-            resolve_hwnd(window_id).ok().map(check_hwnd_uipi_status)
+            self.resolve_hwnd_cached(window_id)
+                .ok()
+                .map(check_hwnd_uipi_status)
         }
     }
 }

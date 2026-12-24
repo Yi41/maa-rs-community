@@ -58,7 +58,12 @@ pub fn runtime_provider(
                     .or_else(|| request.options.get("window_title").and_then(|v| v.as_str()))
                     .unwrap_or("");
                 let _ = win32_backend::Win32WindowSelector::parse(target)?;
-                let backend = std::sync::Arc::new(win32_backend::Win32WindowBackend::new());
+                let input_mode = win32_backend::parse_pc_input_mode(
+                    request.options.get("input_mode").and_then(|v| v.as_str()),
+                )?;
+                let backend = std::sync::Arc::new(
+                    win32_backend::Win32WindowBackend::with_input_mode(input_mode),
+                );
                 Ok(Box::new(PcWindowRuntimeProvider::new(target, backend)))
             }
             #[cfg(not(target_os = "windows"))]

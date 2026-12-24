@@ -5,6 +5,8 @@
 //! `win32_impl` submodule behind RAII GDI guards so handles never leak on error paths.
 
 use maa_types::error::{MaaCode, MaaError};
+
+use crate::pc_window::PcInputMode;
 use serde_json::json;
 
 /// Candidate top-level window discovered on the desktop.
@@ -168,9 +170,47 @@ pub fn normalize_virtual_desktop_point(
     Some((nx.clamp(0, 65535), ny.clamp(0, 65535)))
 }
 
-/// Convert a top-down 32-bit BGRA DIB buffer (`biHeight = -(height as i32)`) into tightly packed
-/// RGBA with opaque alpha (`255`).
-pub fn bgra_top_down_to_rgba(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, MaaError> {
+/// Parse optional PC window input mode string (`"foreground"` / `"send_input"` default, or
+/// `"background"` / `"post_message"`). Fails closed on unknown values.
+pub fn parse_pc_input_mode(raw: Option<&str>) -> Result<PcInputMode, MaaError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("foreground") | Some("send_input") => Ok(PcInputMode::ForegroundOnly),
+        Some("background") | Some("post_message") => Ok(PcInputMode::BackgroundSupported),
+        Some(other) => Err(MaaError::new(
+            MaaCode::InvalidParams,
+            format!(
+                "unsupported pc_window input_mode `{other}` (expected `foreground` or `background`)"
+            ),
+        )
+        .context(json!({
+            "reason_code": "invalid_pc_input_mode",
+            "input_mode": other,
+        }))),
+    }
+}
+
+/// Pack client-relative `(client_x, client_y)` into a Win32 `WM_MOUSE*` `LPARAM`
+/// (`MAKELPARAM(x, y)`), rejecting negative or out-of-16-bit-signed-range coordinates.
+pub fn pack_win32_client_lparam(client_x: i32, client_y: i32) -> Option<isize> {
+    if client_x < 0
+        || client_y < 0
+        || client_x > i32::from(i16::MAX)
+        || client_y > i32::from(i16::MAX)
+    {
+        return None;
+    }
+    let packed = (((client_y as u32) & 0xFFFF) << 16) | ((client_x as u32) & 0xFFFF);
+    Some(packed as isize)
+}
+
+/// Convert a top-down 32-bit BGRA DIB buffer (`biHeight = -(height as i32)`) into an existing
+/// tightly packed RGBA buffer with opaque alpha (`255`), reusing capacity across captures.
+pub fn bgra_top_down_into_rgba(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    rgba: &mut Vec<u8>,
+) -> Result<(), MaaError> {
     if width == 0 || height == 0 {
         return Err(MaaError::new(
             MaaCode::DeviceError,
@@ -192,13 +232,21 @@ pub fn bgra_top_down_to_rgba(bgra: &[u8], width: u32, height: u32) -> Result<Vec
             ),
         ));
     }
-    let mut rgba = vec![0u8; expected];
+    rgba.resize(expected, 0);
     for i in (0..expected).step_by(4) {
         rgba[i] = bgra[i + 2];
         rgba[i + 1] = bgra[i + 1];
         rgba[i + 2] = bgra[i];
         rgba[i + 3] = 255;
     }
+    Ok(())
+}
+
+/// Convert a top-down 32-bit BGRA DIB buffer (`biHeight = -(height as i32)`) into tightly packed
+/// RGBA with opaque alpha (`255`).
+pub fn bgra_top_down_to_rgba(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, MaaError> {
+    let mut rgba = Vec::new();
+    bgra_top_down_into_rgba(bgra, width, height, &mut rgba)?;
     Ok(rgba)
 }
 
@@ -378,6 +426,60 @@ mod tests {
         assert_eq!(map_key_to_vk("F12"), Some(0x7B));
         assert_eq!(map_key_to_vk("unknown_key"), None);
     }
+
+    #[test]
+    fn input_mode_parsing_and_client_lparam_packing_fail_closed() {
+        assert_eq!(
+            parse_pc_input_mode(None).unwrap(),
+            PcInputMode::ForegroundOnly
+        );
+        assert_eq!(
+            parse_pc_input_mode(Some("")).unwrap(),
+            PcInputMode::ForegroundOnly
+        );
+        assert_eq!(
+            parse_pc_input_mode(Some("foreground")).unwrap(),
+            PcInputMode::ForegroundOnly
+        );
+        assert_eq!(
+            parse_pc_input_mode(Some("send_input")).unwrap(),
+            PcInputMode::ForegroundOnly
+        );
+        assert_eq!(
+            parse_pc_input_mode(Some("background")).unwrap(),
+            PcInputMode::BackgroundSupported
+        );
+        assert_eq!(
+            parse_pc_input_mode(Some("post_message")).unwrap(),
+            PcInputMode::BackgroundSupported
+        );
+        assert_eq!(
+            parse_pc_input_mode(Some("invalid_mode")).unwrap_err().code,
+            MaaCode::InvalidParams
+        );
+
+        assert_eq!(pack_win32_client_lparam(0, 0), Some(0));
+        assert_eq!(
+            pack_win32_client_lparam(640, 360),
+            Some(((360u32 << 16) | 640u32) as isize)
+        );
+        assert_eq!(pack_win32_client_lparam(-1, 100), None);
+        assert_eq!(pack_win32_client_lparam(100, -5), None);
+        assert_eq!(pack_win32_client_lparam(40_000, 100), None);
+    }
+
+    #[test]
+    fn bgra_top_down_into_rgba_reuses_buffer_across_sizes() {
+        let mut buf = Vec::new();
+        let bgra_1 = [10u8, 20, 30, 0, 40, 50, 60, 0];
+        bgra_top_down_into_rgba(&bgra_1, 2, 1, &mut buf).unwrap();
+        assert_eq!(buf, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+
+        let bgra_2 = [1u8, 2, 3, 0];
+        bgra_top_down_into_rgba(&bgra_2, 1, 1, &mut buf).unwrap();
+        assert_eq!(buf, vec![3, 2, 1, 255]);
+        assert!(buf.capacity() >= 8);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -385,13 +487,14 @@ mod win32_impl {
     use std::ffi::c_void;
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use maa_types::error::{MaaCode, MaaError};
     use maa_types::frame::Frame;
     use serde_json::json;
     use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
         GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -406,15 +509,19 @@ mod win32_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW,
-        GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     };
 
     use super::{
         bgra_top_down_to_rgba, interpolate_drag_steps, map_key_to_vk,
-        normalize_virtual_desktop_point, select_window, VirtualDesktopBounds, Win32WindowCandidate,
-        Win32WindowSelector,
+        normalize_virtual_desktop_point, pack_win32_client_lparam, select_window,
+        VirtualDesktopBounds, Win32WindowCandidate, Win32WindowSelector,
     };
+
+    const MK_LBUTTON_WPARAM: WPARAM = 0x0001;
+    const WM_KEYUP_LPARAM: LPARAM = 0xC000_0001u32 as isize;
     use crate::pc_window::{
         is_frame_all_black, MappedPcPoint, PcClientRect, PcInputMode, PcWindowBackend,
         PcWindowMetrics,
@@ -440,32 +547,107 @@ mod win32_impl {
         }
     }
 
-    struct MemDcGuard(HDC);
-    impl Drop for MemDcGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
+    /// Reusable top-down 32-bit DIB capture surface cached by `(width, height)` inside
+    /// `Win32WindowBackend` to avoid per-frame GDI DC/bitmap allocation churn.
+    struct CachedDibBuffer {
+        mem_dc: HDC,
+        bmp: HBITMAP,
+        old_bmp: HGDIOBJ,
+        bits: *mut c_void,
+        width: u32,
+        height: u32,
+        byte_len: usize,
+    }
+
+    // SAFETY: `CachedDibBuffer` is exclusively owned behind a `Mutex` inside `Win32WindowBackend`,
+    // never shared concurrently across threads, and its GDI handles are freed on `Drop`.
+    unsafe impl Send for CachedDibBuffer {}
+
+    impl CachedDibBuffer {
+        fn new(window_dc: HDC, width: u32, height: u32) -> Result<Self, MaaError> {
+            let byte_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| MaaError::new(MaaCode::DeviceError, "capture buffer overflow"))?;
+
+            let mem_dc = unsafe { CreateCompatibleDC(window_dc) };
+            if mem_dc.is_null() {
+                return Err(MaaError::new(
+                    MaaCode::DeviceError,
+                    "Win32 CreateCompatibleDC returned null",
+                ));
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [Default::default()],
+            };
+
+            let mut bits: *mut c_void = null_mut();
+            let bmp =
+                unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+            if bmp.is_null() || bits.is_null() {
                 unsafe {
-                    DeleteDC(self.0);
+                    DeleteDC(mem_dc);
+                }
+                return Err(MaaError::new(
+                    MaaCode::DeviceError,
+                    "Win32 CreateDIBSection failed",
+                ));
+            }
+            let old_bmp = unsafe { SelectObject(mem_dc, bmp as HGDIOBJ) };
+            Ok(Self {
+                mem_dc,
+                bmp,
+                old_bmp,
+                bits,
+                width,
+                height,
+                byte_len,
+            })
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.bits as *const u8, self.byte_len) }
+        }
+    }
+
+    impl Drop for CachedDibBuffer {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.old_bmp.is_null() {
+                    SelectObject(self.mem_dc, self.old_bmp);
+                }
+                if !self.bmp.is_null() {
+                    DeleteObject(self.bmp as HGDIOBJ);
+                }
+                if !self.mem_dc.is_null() {
+                    DeleteDC(self.mem_dc);
                 }
             }
         }
     }
 
-    struct SelectedBitmapGuard {
-        dc: HDC,
-        old: HGDIOBJ,
-        bmp: HBITMAP,
-    }
-    impl Drop for SelectedBitmapGuard {
-        fn drop(&mut self) {
-            unsafe {
-                if !self.old.is_null() {
-                    SelectObject(self.dc, self.old);
-                }
-                if !self.bmp.is_null() {
-                    DeleteObject(self.bmp as HGDIOBJ);
-                }
-            }
+    fn post_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Result<(), String> {
+        let ok = unsafe { PostMessageW(hwnd, msg, wparam, lparam) };
+        if ok == 0 {
+            Err(format!(
+                "Win32 PostMessageW(0x{msg:x}) failed (possibly blocked by UIPI/UAC or invalid window)"
+            ))
+        } else {
+            Ok(())
         }
     }
 
@@ -598,15 +780,44 @@ mod win32_impl {
     }
 
     /// Live Windows desktop backend implementing [`PcWindowBackend`] via GDI (`PrintWindow` with
-    /// `BitBlt` fallback) and `SendInput`.
-    #[derive(Debug, Default)]
+    /// `BitBlt` fallback + reusable DIB buffer cache) and either foreground `SendInput` (default)
+    /// or background `PostMessageW`.
     pub struct Win32WindowBackend {
         frame_seq: AtomicU64,
+        input_mode: PcInputMode,
+        dib_cache: Mutex<Option<CachedDibBuffer>>,
+    }
+
+    impl std::fmt::Debug for Win32WindowBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Win32WindowBackend")
+                .field("frame_seq", &self.frame_seq.load(Ordering::Relaxed))
+                .field("input_mode", &self.input_mode)
+                .finish()
+        }
+    }
+
+    impl Default for Win32WindowBackend {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl Win32WindowBackend {
         pub fn new() -> Self {
-            Self::default()
+            Self::with_input_mode(PcInputMode::ForegroundOnly)
+        }
+
+        pub fn with_input_mode(input_mode: PcInputMode) -> Self {
+            Self {
+                frame_seq: AtomicU64::new(0),
+                input_mode,
+                dib_cache: Mutex::new(None),
+            }
+        }
+
+        pub fn input_mode(&self) -> PcInputMode {
+            self.input_mode
         }
     }
 
@@ -660,7 +871,7 @@ mod win32_impl {
                     },
                     minimized: Some(minimized),
                 },
-                input_mode: PcInputMode::ForegroundOnly,
+                input_mode: self.input_mode,
                 key_input_supported: true,
             })
         }
@@ -687,70 +898,38 @@ mod win32_impl {
                 hdc: window_dc,
             };
 
-            let mem_dc = unsafe { CreateCompatibleDC(window_dc) };
-            if mem_dc.is_null() {
-                return Err(MaaError::new(
-                    MaaCode::DeviceError,
-                    "Win32 CreateCompatibleDC returned null",
-                ));
-            }
-            let _mem_dc_guard = MemDcGuard(mem_dc);
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    biHeight: -(height as i32), // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [Default::default()],
+            let mut cache = self.dib_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let need_realloc = match cache.as_ref() {
+                Some(buf) => buf.width != width || buf.height != height,
+                None => true,
             };
-
-            let mut bits: *mut c_void = null_mut();
-            let bmp =
-                unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
-            if bmp.is_null() || bits.is_null() {
-                return Err(MaaError::new(
-                    MaaCode::DeviceError,
-                    "Win32 CreateDIBSection failed",
-                ));
+            if need_realloc {
+                *cache = None;
+                *cache = Some(CachedDibBuffer::new(window_dc, width, height)?);
             }
-            let old = unsafe { SelectObject(mem_dc, bmp as HGDIOBJ) };
-            let _bmp_guard = SelectedBitmapGuard {
-                dc: mem_dc,
-                old,
-                bmp,
-            };
+            let dib = cache
+                .as_ref()
+                .ok_or_else(|| MaaError::new(MaaCode::DeviceError, "DIB cache unavailable"))?;
 
-            let byte_len = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|px| px.checked_mul(4))
-                .ok_or_else(|| MaaError::new(MaaCode::DeviceError, "capture buffer overflow"))?;
-
-            let printed = unsafe { PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) } != 0;
+            let printed = unsafe { PrintWindow(hwnd, dib.mem_dc, PW_RENDERFULLCONTENT) } != 0;
             let seq = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let frame_id = format!("win32-{seq}");
 
-            let mut rgba = if printed {
-                let raw = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
-                bgra_top_down_to_rgba(raw, width, height)?
+            let mut frame = if printed {
+                let rgba = bgra_top_down_to_rgba(dib.as_slice(), width, height)?;
+                Some(Frame::new(frame_id.clone(), width, height, rgba))
             } else {
-                Vec::new()
+                None
             };
 
-            let need_bitblt = !printed
-                || is_frame_all_black(&Frame::new(frame_id.clone(), width, height, rgba.clone()));
+            let need_bitblt = match frame.as_ref() {
+                None => true,
+                Some(f) => is_frame_all_black(f),
+            };
             if need_bitblt {
                 let blt_ok = unsafe {
                     BitBlt(
-                        mem_dc,
+                        dib.mem_dc,
                         0,
                         0,
                         width as i32,
@@ -768,15 +947,37 @@ mod win32_impl {
                     ));
                 }
                 if blt_ok {
-                    let raw = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
-                    rgba = bgra_top_down_to_rgba(raw, width, height)?;
+                    let rgba = bgra_top_down_to_rgba(dib.as_slice(), width, height)?;
+                    frame = Some(Frame::new(frame_id, width, height, rgba));
                 }
             }
 
-            Ok(Frame::new(frame_id, width, height, rgba))
+            frame.ok_or_else(|| {
+                MaaError::new(MaaCode::DeviceError, "Win32 capture produced no frame")
+            })
         }
 
-        fn send_tap(&self, _window_id: &str, point: MappedPcPoint) -> InputDispatchResult {
+        fn send_tap(&self, window_id: &str, point: MappedPcPoint) -> InputDispatchResult {
+            if self.input_mode == PcInputMode::BackgroundSupported {
+                let hwnd = match resolve_hwnd(window_id) {
+                    Ok(h) => h,
+                    Err(e) => return InputDispatchResult::dropped(e.message),
+                };
+                let Some(lparam) = pack_win32_client_lparam(point.client_x, point.client_y) else {
+                    return InputDispatchResult::dropped(format!(
+                        "client point ({}, {}) out of Win32 LPARAM range",
+                        point.client_x, point.client_y
+                    ));
+                };
+                if let Err(msg) = post_msg(hwnd, WM_MOUSEMOVE, 0, lparam)
+                    .and_then(|()| post_msg(hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, lparam))
+                    .and_then(|()| post_msg(hwnd, WM_LBUTTONUP, 0, lparam))
+                {
+                    return InputDispatchResult::permission_denied(msg);
+                }
+                return InputDispatchResult::accepted();
+            }
+
             let bounds = virtual_desktop_bounds();
             let Some((nx, ny)) =
                 normalize_virtual_desktop_point(point.desktop_x, point.desktop_y, bounds)
@@ -800,11 +1001,45 @@ mod win32_impl {
 
         fn send_swipe(
             &self,
-            _window_id: &str,
+            window_id: &str,
             from: MappedPcPoint,
             to: MappedPcPoint,
             duration_ms: u64,
         ) -> InputDispatchResult {
+            if self.input_mode == PcInputMode::BackgroundSupported {
+                let hwnd = match resolve_hwnd(window_id) {
+                    Ok(h) => h,
+                    Err(e) => return InputDispatchResult::dropped(e.message),
+                };
+                let Some(from_lp) = pack_win32_client_lparam(from.client_x, from.client_y) else {
+                    return InputDispatchResult::dropped("swipe start out of Win32 LPARAM range");
+                };
+                let Some(to_lp) = pack_win32_client_lparam(to.client_x, to.client_y) else {
+                    return InputDispatchResult::dropped("swipe end out of Win32 LPARAM range");
+                };
+                if let Err(msg) = post_msg(hwnd, WM_MOUSEMOVE, 0, from_lp)
+                    .and_then(|()| post_msg(hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, from_lp))
+                {
+                    return InputDispatchResult::permission_denied(msg);
+                }
+                for ((sx, sy), sleep_ms) in interpolate_drag_steps(
+                    (from.client_x, from.client_y),
+                    (to.client_x, to.client_y),
+                    duration_ms,
+                ) {
+                    if sleep_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+                    if let Some(lp) = pack_win32_client_lparam(sx, sy) {
+                        let _ = post_msg(hwnd, WM_MOUSEMOVE, MK_LBUTTON_WPARAM, lp);
+                    }
+                }
+                return match post_msg(hwnd, WM_LBUTTONUP, 0, to_lp) {
+                    Ok(()) => InputDispatchResult::accepted(),
+                    Err(msg) => InputDispatchResult::unknown(msg),
+                };
+            }
+
             let bounds = virtual_desktop_bounds();
             let Some((fx, fy)) =
                 normalize_virtual_desktop_point(from.desktop_x, from.desktop_y, bounds)
@@ -846,10 +1081,23 @@ mod win32_impl {
             }
         }
 
-        fn send_key(&self, _window_id: &str, key: &str) -> InputDispatchResult {
+        fn send_key(&self, window_id: &str, key: &str) -> InputDispatchResult {
             let Some(vk) = map_key_to_vk(key) else {
                 return InputDispatchResult::unsupported(format!("unsupported Win32 key `{key}`"));
             };
+            if self.input_mode == PcInputMode::BackgroundSupported {
+                let hwnd = match resolve_hwnd(window_id) {
+                    Ok(h) => h,
+                    Err(e) => return InputDispatchResult::dropped(e.message),
+                };
+                return match post_msg(hwnd, WM_KEYDOWN, WPARAM::from(vk), 1)
+                    .and_then(|()| post_msg(hwnd, WM_KEYUP, WPARAM::from(vk), WM_KEYUP_LPARAM))
+                {
+                    Ok(()) => InputDispatchResult::accepted(),
+                    Err(msg) => InputDispatchResult::permission_denied(msg),
+                };
+            }
+
             let down = INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {

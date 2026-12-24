@@ -5,6 +5,7 @@
 //! source-frame click targets (`GenericFightTargets`) using Milestone 2's dual-track vision
 //! (`observe_resolved` + `ViewportTransform`) and strict popup watchers (`fight_watch_popups`).
 
+use maa_controller::is_frame_all_black;
 use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
 use maa_vision::{
@@ -86,6 +87,19 @@ pub fn observe_generic_fight_frame(
             },
             targets: GenericFightTargets::default(),
             matched_node: None,
+        };
+    }
+
+    // 1b. PC all-black capture guard (e.g. Windows UAC / lock screen / fullscreen alt-tab):
+    // treat as bounded transient pause without wasting OpenCV template calls.
+    if is_frame_all_black(frame) {
+        return GenericFightObservation {
+            screen: FightScreen::TinyFrame {
+                width: 0,
+                height: 0,
+            },
+            targets: GenericFightTargets::default(),
+            matched_node: Some("pc_black_frame_guard".to_string()),
         };
     }
 

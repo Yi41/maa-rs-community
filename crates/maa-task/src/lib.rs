@@ -24,8 +24,9 @@ use maa_types::trace::{
     OcrObservation, OcrRegion,
 };
 use maa_vision::{
-    match_template_ex, normalize_ocr_text, ColorRange, MatchMethod, OcrEngine, OcrFullResult,
-    TemplateLibrary, TemplateMatchOptions,
+    match_template_ex, normalize_ocr_text, prepare_template_frame, ColorRange, MatchMethod,
+    OcrEngine, OcrFullResult, TemplateLibrary, TemplateMatchOptions, ViewportTransform,
+    MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH,
 };
 use serde_json::{json, Value};
 
@@ -143,12 +144,22 @@ fn observe_resolved(
     let started = Instant::now();
     let fw = frame.width as i32;
     let fh = frame.height as i32;
-    let scaled_roi = task
-        .roi
-        .map(|a| Rect::from_array(a).scale_from_baseline(fw, fh))
-        .and_then(|r| r.clamp_to(fw, fh));
+    let vp_transform = ViewportTransform::from_frame(frame).ok();
+    let scaled_roi = task.roi.and_then(|a| {
+        let base = Rect::from_array(a);
+        if let Some(vp) = vp_transform {
+            vp.baseline_rect_to_source_clamped(base, fw, fh)
+        } else {
+            base.scale_from_baseline_clamped(fw, fh)
+        }
+    });
 
     let mut params = serde_json::Map::new();
+    if let Some(vp) = vp_transform {
+        if vp.viewport != Rect::full(fw, fh) {
+            params.insert("viewport".to_string(), json!(vp.viewport.to_array()));
+        }
+    }
     let mut result = ObserveResult {
         matched: false,
         score: None,
@@ -226,82 +237,117 @@ fn observe_resolved(
 
                 let mut best_matched: Option<(f64, f64, Rect, String)> = None;
                 let mut best_any: Option<(f64, f64, Rect, String)> = None;
-                for (i, tname) in task.templates.iter().enumerate() {
-                    let thr = thresholds.get(i).copied().unwrap_or(0.8);
-                    let method = task.methods.get(i).copied().unwrap_or(MatchMethod::Ccoeff);
-                    let paths = ctx.resources.resolve_template_paths(tname);
-                    if paths.is_empty() {
-                        result.alternatives.push(Alternative {
-                            name: tname.clone(),
-                            score: 0.0,
-                            matched: false,
+                if frame.width < MIN_USABLE_FRAME_WIDTH || frame.height < MIN_USABLE_FRAME_HEIGHT {
+                    result.score = Some(0.0);
+                    result.threshold = thresholds.first().copied().or(Some(0.8));
+                    result.error = Some(format!(
+                        "frame_too_small: {}x{} below {}x{} minimum",
+                        frame.width, frame.height, MIN_USABLE_FRAME_WIDTH, MIN_USABLE_FRAME_HEIGHT
+                    ));
+                } else {
+                    let prepared = match prepare_template_frame(frame) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            result.error = Some(format!("vision error: {}", e.message));
+                            fatal = Some(FatalObservation {
+                                code: MaaCode::VisionError,
+                                reason_code: "recognition_error".to_string(),
+                                message: format!("vision error: {}", e.message),
+                            });
+                            None
+                        }
+                    };
+                    if let Some(prepared) = prepared {
+                        let match_frame = prepared.frame();
+                        let transform = prepared.transform();
+                        let norm_roi = task.roi.and_then(|a| {
+                            transform.baseline_roi_to_normalized_clamped(Rect::from_array(a))
                         });
-                        params.insert(
-                            format!("template_{i}_error"),
-                            json!("template file not found"),
-                        );
-                        continue;
-                    }
-                    let key = paths[0].to_string_lossy().to_string();
-                    match ctx.templates.get_or_load_scaled(
-                        &key,
-                        &paths[0],
-                        frame.width,
-                        frame.height,
-                    ) {
-                        Ok(tpl) => {
-                            let opts = TemplateMatchOptions {
-                                method,
-                                mask_range: task.mask_range,
-                                color_scales: task.color_scales.clone(),
-                                color_with_close: task.color_with_close,
-                                pure_color: task.pure_color,
-                            };
-                            match match_template_ex(frame, scaled_roi, &tpl, thr, &opts) {
-                                Ok(m) => {
-                                    result.alternatives.push(Alternative {
-                                        name: tname.clone(),
-                                        score: m.score,
-                                        matched: m.matched,
-                                    });
-                                    let rect = m.rect.unwrap_or(Rect::new(0, 0, 0, 0));
-                                    if best_any.as_ref().map(|b| m.score > b.0).unwrap_or(true) {
-                                        best_any = Some((m.score, thr, rect, tname.clone()));
-                                    }
-                                    if m.matched {
-                                        result.matched = true;
-                                        if best_matched
-                                            .as_ref()
-                                            .map(|b| m.score > b.0)
-                                            .unwrap_or(true)
-                                        {
-                                            best_matched =
-                                                Some((m.score, thr, rect, tname.clone()));
+                        for (i, tname) in task.templates.iter().enumerate() {
+                            let thr = thresholds.get(i).copied().unwrap_or(0.8);
+                            let method =
+                                task.methods.get(i).copied().unwrap_or(MatchMethod::Ccoeff);
+                            let paths = ctx.resources.resolve_template_paths(tname);
+                            if paths.is_empty() {
+                                result.alternatives.push(Alternative {
+                                    name: tname.clone(),
+                                    score: 0.0,
+                                    matched: false,
+                                });
+                                params.insert(
+                                    format!("template_{i}_error"),
+                                    json!("template file not found"),
+                                );
+                                continue;
+                            }
+                            let key = paths[0].to_string_lossy().to_string();
+                            match ctx.templates.get_or_load(&key, &paths[0]) {
+                                Ok(tpl) => {
+                                    let opts = TemplateMatchOptions {
+                                        method,
+                                        mask_range: task.mask_range,
+                                        color_scales: task.color_scales.clone(),
+                                        color_with_close: task.color_with_close,
+                                        pure_color: task.pure_color,
+                                    };
+                                    match match_template_ex(match_frame, norm_roi, &tpl, thr, &opts)
+                                    {
+                                        Ok(m) => {
+                                            result.alternatives.push(Alternative {
+                                                name: tname.clone(),
+                                                score: m.score,
+                                                matched: m.matched,
+                                            });
+                                            let rect = m
+                                                .rect
+                                                .map(|r| transform.rect_to_source(r))
+                                                .unwrap_or(Rect::new(0, 0, 0, 0));
+                                            if best_any
+                                                .as_ref()
+                                                .map(|b| m.score > b.0)
+                                                .unwrap_or(true)
+                                            {
+                                                best_any =
+                                                    Some((m.score, thr, rect, tname.clone()));
+                                            }
+                                            if m.matched {
+                                                result.matched = true;
+                                                if best_matched
+                                                    .as_ref()
+                                                    .map(|b| m.score > b.0)
+                                                    .unwrap_or(true)
+                                                {
+                                                    best_matched =
+                                                        Some((m.score, thr, rect, tname.clone()));
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            result.error =
+                                                Some(format!("vision error: {}", e.message));
+                                            fatal = Some(FatalObservation {
+                                                code: MaaCode::VisionError,
+                                                reason_code: "recognition_error".to_string(),
+                                                message: format!("vision error: {}", e.message),
+                                            });
                                         }
                                     }
                                 }
                                 Err(e) => {
-                                    result.error = Some(format!("vision error: {}", e.message));
+                                    result.alternatives.push(Alternative {
+                                        name: tname.clone(),
+                                        score: 0.0,
+                                        matched: false,
+                                    });
+                                    result.error =
+                                        Some(format!("template load error: {}", e.message));
                                     fatal = Some(FatalObservation {
                                         code: MaaCode::VisionError,
                                         reason_code: "recognition_error".to_string(),
-                                        message: format!("vision error: {}", e.message),
+                                        message: format!("template load error: {}", e.message),
                                     });
                                 }
                             }
-                        }
-                        Err(e) => {
-                            result.alternatives.push(Alternative {
-                                name: tname.clone(),
-                                score: 0.0,
-                                matched: false,
-                            });
-                            result.error = Some(format!("template load error: {}", e.message));
-                            fatal = Some(FatalObservation {
-                                code: MaaCode::VisionError,
-                                reason_code: "recognition_error".to_string(),
-                                message: format!("template load error: {}", e.message),
-                            });
                         }
                     }
                 }
@@ -513,6 +559,20 @@ fn color_scales_json(scales: &[ColorRange]) -> Value {
 // Actions
 // ---------------------------------------------------------------------------
 
+fn observation_viewport(observation: &Observation) -> Option<ViewportTransform> {
+    let arr = observation.params.get("viewport")?.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let rect = Rect::new(
+        arr[0].as_i64()? as i32,
+        arr[1].as_i64()? as i32,
+        arr[2].as_i64()? as i32,
+        arr[3].as_i64()? as i32,
+    );
+    ViewportTransform::from_viewport(rect).ok()
+}
+
 struct ActionOutcome {
     record: ActionRecord,
     /// `(reason_code, maa_code)` when `record.ok == false`.
@@ -550,7 +610,9 @@ fn execute_action_resolved(
                 .unwrap_or_else(|| Rect::full(fw, fh));
             let mut moved = false;
             if let Some(rm) = task.rect_move {
-                let mv = Rect::from_array(rm).scale_from_baseline(fw, fh);
+                let mv = observation_viewport(observation)
+                    .map(|vp| vp.baseline_offset_to_source(Rect::from_array(rm)))
+                    .unwrap_or_else(|| Rect::from_array(rm).scale_from_baseline(fw, fh));
                 target = Rect::new(target.x + mv.x, target.y + mv.y, mv.w, mv.h);
                 moved = true;
             }
@@ -569,7 +631,9 @@ fn execute_action_resolved(
         }
         "ClickRect" => {
             if let Some(specific) = task.specific_rect {
-                let target = Rect::from_array(specific).scale_from_baseline(fw, fh);
+                let target = observation_viewport(observation)
+                    .map(|vp| vp.baseline_rect_to_source(Rect::from_array(specific)))
+                    .unwrap_or_else(|| Rect::from_array(specific).scale_from_baseline(fw, fh));
                 let (x, y) = target.center();
                 rec.params =
                     json!({"target": "specificRect", "rect": target.to_array(), "frame": [fw, fh]});
@@ -598,8 +662,13 @@ fn execute_action_resolved(
                 ));
                 failure = Some(("unsupported_feature".to_string(), MaaCode::ResourceError));
             } else if let (Some(specific), Some(end_move)) = (task.specific_rect, task.rect_move) {
-                let start_rect = Rect::from_array(specific).scale_from_baseline(fw, fh);
-                let end_rect = Rect::from_array(end_move).scale_from_baseline(fw, fh);
+                let vp = observation_viewport(observation);
+                let start_rect = vp
+                    .map(|v| v.baseline_rect_to_source(Rect::from_array(specific)))
+                    .unwrap_or_else(|| Rect::from_array(specific).scale_from_baseline(fw, fh));
+                let end_rect = vp
+                    .map(|v| v.baseline_rect_to_source(Rect::from_array(end_move)))
+                    .unwrap_or_else(|| Rect::from_array(end_move).scale_from_baseline(fw, fh));
                 let from = start_rect.center();
                 let to = end_rect.center();
                 let duration = task
@@ -3508,18 +3577,52 @@ fn sanity_observe_lobby_anchor(
             }),
         );
     };
+    if frame.width < MIN_USABLE_FRAME_WIDTH || frame.height < MIN_USABLE_FRAME_HEIGHT {
+        result.score = Some(0.0);
+        result.error = Some(format!("frame_too_small: {}x{}", frame.width, frame.height));
+        let obs = Observation {
+            algorithm: "MatchTemplate".to_string(),
+            roi: Some(roi),
+            params: Value::Object(params),
+            result,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+        return (obs, None);
+    }
+    let prepared = match prepare_template_frame(frame) {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = format!("vision error: {}", e.message);
+            result.error = Some(msg.clone());
+            let obs = Observation {
+                algorithm: "MatchTemplate".to_string(),
+                roi: Some(roi),
+                params: Value::Object(params),
+                result,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+            return (
+                obs,
+                Some(FatalObservation {
+                    code: MaaCode::VisionError,
+                    reason_code: "recognition_error".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+    };
+    let norm_roi = prepared
+        .transform()
+        .baseline_roi_to_normalized_clamped(fight_roi_from_array(roi_arr));
     let key = path.to_string_lossy().to_string();
-    match ctx
-        .templates
-        .get_or_load_scaled(&key, &path, frame.width, frame.height)
-    {
+    match ctx.templates.get_or_load(&key, &path) {
         Ok(tpl) => {
             let opts = TemplateMatchOptions::default();
-            match match_template_ex(frame, Some(roi), &tpl, min_score, &opts) {
+            match match_template_ex(prepared.frame(), norm_roi, &tpl, min_score, &opts) {
                 Ok(m) => {
                     result.matched = m.matched;
                     result.score = Some(m.score);
-                    result.rect = m.rect;
+                    result.rect = m.rect.map(|r| prepared.transform().rect_to_source(r));
                     result.alternatives.push(Alternative {
                         name: template_rel.to_string(),
                         score: m.score,
@@ -3973,59 +4076,85 @@ fn fight_observe_terminal_entry(
     let mut fatal = None;
     let mut best_any: Option<(f64, Rect)> = None;
     let mut best_matched: Option<(f64, Rect, String)> = None;
-    for rel in [
-        "UiTheme/Default/Terminal.png",
-        "UiTheme/Default/Terminal-90.png",
-    ] {
-        let path = ctx.resources.root.join("template").join(rel);
-        let key = path.to_string_lossy().to_string();
-        match ctx
-            .templates
-            .get_or_load_scaled(&key, &path, frame.width, frame.height)
-        {
-            Ok(tpl) => {
-                let opts = TemplateMatchOptions {
-                    method: MatchMethod::Ccoeff,
-                    mask_range: Some((1, 255)),
-                    color_scales: Vec::new(),
-                    color_with_close: true,
-                    pure_color: false,
-                };
-                match match_template_ex(frame, Some(roi), &tpl, 0.8, &opts) {
-                    Ok(m) => {
-                        result.alternatives.push(Alternative {
-                            name: rel.to_string(),
-                            score: m.score,
-                            matched: m.matched,
-                        });
-                        let rect = m.rect.unwrap_or(Rect::new(0, 0, 0, 0));
-                        if best_any.map(|b| m.score > b.0).unwrap_or(true) {
-                            best_any = Some((m.score, rect));
-                        }
-                        if m.matched && best_matched.as_ref().map(|b| m.score > b.0).unwrap_or(true)
-                        {
-                            best_matched = Some((m.score, rect, rel.to_string()));
-                        }
-                    }
-                    Err(e) => {
-                        let msg = format!("vision error: {}", e.message);
-                        result.error = Some(msg.clone());
-                        fatal = Some(FatalObservation {
-                            code: MaaCode::VisionError,
-                            reason_code: "recognition_error".to_string(),
-                            message: msg,
-                        });
-                    }
+    let prepared_opt =
+        if frame.width < MIN_USABLE_FRAME_WIDTH || frame.height < MIN_USABLE_FRAME_HEIGHT {
+            result.score = Some(0.0);
+            result.error = Some(format!("frame_too_small: {}x{}", frame.width, frame.height));
+            None
+        } else {
+            match prepare_template_frame(frame) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    let msg = format!("vision error: {}", e.message);
+                    result.error = Some(msg.clone());
+                    fatal = Some(FatalObservation {
+                        code: MaaCode::VisionError,
+                        reason_code: "recognition_error".to_string(),
+                        message: msg,
+                    });
+                    None
                 }
             }
-            Err(e) => {
-                let msg = format!("template load error: {}", e.message);
-                result.error = Some(msg.clone());
-                fatal = Some(FatalObservation {
-                    code: MaaCode::VisionError,
-                    reason_code: "recognition_error".to_string(),
-                    message: msg,
-                });
+        };
+    if let Some(prepared) = prepared_opt {
+        let norm_roi = prepared
+            .transform()
+            .baseline_roi_to_normalized_clamped(base_roi);
+        for rel in [
+            "UiTheme/Default/Terminal.png",
+            "UiTheme/Default/Terminal-90.png",
+        ] {
+            let path = ctx.resources.root.join("template").join(rel);
+            let key = path.to_string_lossy().to_string();
+            match ctx.templates.get_or_load(&key, &path) {
+                Ok(tpl) => {
+                    let opts = TemplateMatchOptions {
+                        method: MatchMethod::Ccoeff,
+                        mask_range: Some((1, 255)),
+                        color_scales: Vec::new(),
+                        color_with_close: true,
+                        pure_color: false,
+                    };
+                    match match_template_ex(prepared.frame(), norm_roi, &tpl, 0.8, &opts) {
+                        Ok(m) => {
+                            result.alternatives.push(Alternative {
+                                name: rel.to_string(),
+                                score: m.score,
+                                matched: m.matched,
+                            });
+                            let rect = m
+                                .rect
+                                .map(|r| prepared.transform().rect_to_source(r))
+                                .unwrap_or(Rect::new(0, 0, 0, 0));
+                            if best_any.map(|b| m.score > b.0).unwrap_or(true) {
+                                best_any = Some((m.score, rect));
+                            }
+                            if m.matched
+                                && best_matched.as_ref().map(|b| m.score > b.0).unwrap_or(true)
+                            {
+                                best_matched = Some((m.score, rect, rel.to_string()));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("vision error: {}", e.message);
+                            result.error = Some(msg.clone());
+                            fatal = Some(FatalObservation {
+                                code: MaaCode::VisionError,
+                                reason_code: "recognition_error".to_string(),
+                                message: msg,
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("template load error: {}", e.message);
+                    result.error = Some(msg.clone());
+                    fatal = Some(FatalObservation {
+                        code: MaaCode::VisionError,
+                        reason_code: "recognition_error".to_string(),
+                        message: msg,
+                    });
+                }
             }
         }
     }

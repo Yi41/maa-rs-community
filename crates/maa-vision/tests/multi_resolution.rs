@@ -202,3 +202,86 @@ fn real_cn_template_matches_when_vendor_resource_is_present() {
         );
     }
 }
+
+fn embed_in_black_frame(
+    outer_w: u32,
+    outer_h: u32,
+    offset_x: u32,
+    offset_y: u32,
+    inner: &Frame,
+) -> Frame {
+    let mut rgba = vec![0u8; (outer_w * outer_h * 4) as usize];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let inner_stride = inner.width as usize * 4;
+    let outer_stride = outer_w as usize * 4;
+    for y in 0..inner.height as usize {
+        let dst = (offset_y as usize + y) * outer_stride + offset_x as usize * 4;
+        let src = y * inner_stride;
+        rgba[dst..dst + inner_stride].copy_from_slice(&inner.rgba[src..src + inner_stride]);
+    }
+    Frame::new(format!("boxed-{outer_w}x{outer_h}"), outer_w, outer_h, rgba)
+}
+
+#[test]
+fn pc_letterbox_16_10_and_pillarbox_21_9_viewport_detection_and_matching() {
+    let base_rect = Rect::new(560, 280, 96, 48);
+    let base_roi = Rect::new(500, 240, 240, 140);
+    let btn_rgb = synthetic_button_rgb(96, 48);
+    let base_tpl = TemplateData::from_rgb("btn.png", 96, 48, &btn_rgb);
+    let base_scene = make_1280x720_scene(base_rect, &btn_rgb);
+    let scene_1080 = resize_frame(&base_scene, 1920, 1080).unwrap();
+
+    // 1. 16:10 laptop (1920x1200) with 60px top/bottom black bars
+    let laptop = embed_in_black_frame(1920, 1200, 0, 60, &scene_1080);
+    let vp_laptop = maa_vision::detect_letterbox_viewport(&laptop);
+    assert_eq!(vp_laptop, Rect::new(0, 60, 1920, 1080));
+    let prep_laptop = maa_vision::prepare_template_frame(&laptop).unwrap();
+    assert_eq!(
+        (prep_laptop.frame().width, prep_laptop.frame().height),
+        (1280, 720)
+    );
+    let m1 = match_template(prep_laptop.frame(), Some(base_roi), &base_tpl, 0.90).unwrap();
+    assert!(m1.matched, "16:10 letterbox match failed: {}", m1.score);
+    let native_r1 = prep_laptop.transform().rect_to_source(m1.rect.unwrap());
+    let exp_1080 = base_rect.scale_from_baseline(1920, 1080);
+    assert!(
+        (native_r1.x - exp_1080.x).abs() <= 2 && (native_r1.y - (exp_1080.y + 60)).abs() <= 2,
+        "16:10 native rect mismatch: got {:?}, expected x={} y={}",
+        native_r1,
+        exp_1080.x,
+        exp_1080.y + 60
+    );
+
+    // 2. 21:9 ultrawide (2560x1080) with 320px left/right black bars
+    let ultrawide = embed_in_black_frame(2560, 1080, 320, 0, &scene_1080);
+    let vp_uw = maa_vision::detect_letterbox_viewport(&ultrawide);
+    assert_eq!(vp_uw, Rect::new(320, 0, 1920, 1080));
+    let prep_uw = maa_vision::prepare_template_frame(&ultrawide).unwrap();
+    assert_eq!((prep_uw.frame().width, prep_uw.frame().height), (1280, 720));
+    let m2 = match_template(prep_uw.frame(), Some(base_roi), &base_tpl, 0.90).unwrap();
+    assert!(m2.matched, "21:9 pillarbox match failed: {}", m2.score);
+    let native_r2 = prep_uw.transform().rect_to_source(m2.rect.unwrap());
+    assert!(
+        (native_r2.x - (exp_1080.x + 320)).abs() <= 2 && (native_r2.y - exp_1080.y).abs() <= 2,
+        "21:9 native rect mismatch: got {:?}, expected x={} y={}",
+        native_r2,
+        exp_1080.x + 320,
+        exp_1080.y
+    );
+
+    // 3. All-black loading screen on 21:9 must NEVER be cropped
+    let black_uw = Frame::new("black-uw", 2560, 1080, vec![0u8; 2560 * 1080 * 4]);
+    assert_eq!(
+        maa_vision::detect_letterbox_viewport(&black_uw),
+        Rect::full(2560, 1080)
+    );
+
+    // 4. 4K (3840x2160) downscales cleanly to 1280x720 via INTER_AREA and matches
+    let scene_4k = resize_frame(&base_scene, 3840, 2160).unwrap();
+    let prep_4k = maa_vision::prepare_template_frame(&scene_4k).unwrap();
+    assert_eq!((prep_4k.frame().width, prep_4k.frame().height), (1280, 720));
+    let m4k = match_template(prep_4k.frame(), Some(base_roi), &base_tpl, 0.90).unwrap();
+    assert!(m4k.matched, "4K match failed: {}", m4k.score);
+}

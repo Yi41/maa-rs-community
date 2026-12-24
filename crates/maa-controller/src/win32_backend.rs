@@ -379,3 +379,508 @@ mod tests {
         assert_eq!(map_key_to_vk("unknown_key"), None);
     }
 }
+
+#[cfg(target_os = "windows")]
+mod win32_impl {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use maa_types::error::{MaaCode, MaaError};
+    use maa_types::frame::Frame;
+    use serde_json::json;
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+        GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW,
+        GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+
+    use super::{
+        bgra_top_down_to_rgba, interpolate_drag_steps, map_key_to_vk,
+        normalize_virtual_desktop_point, select_window, VirtualDesktopBounds, Win32WindowCandidate,
+        Win32WindowSelector,
+    };
+    use crate::pc_window::{
+        is_frame_all_black, MappedPcPoint, PcClientRect, PcInputMode, PcWindowBackend,
+        PcWindowMetrics,
+    };
+    use crate::surface::{
+        InputDispatchResult, SurfaceTarget, WindowFocus, WindowState, WindowVisibility,
+    };
+
+    /// `PW_RENDERFULLCONTENT` (Windows 8.1+): asks DWM to render hardware-accelerated content.
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+
+    struct WindowDcGuard {
+        hwnd: HWND,
+        hdc: HDC,
+    }
+    impl Drop for WindowDcGuard {
+        fn drop(&mut self) {
+            if !self.hdc.is_null() {
+                unsafe {
+                    ReleaseDC(self.hwnd, self.hdc);
+                }
+            }
+        }
+    }
+
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct SelectedBitmapGuard {
+        dc: HDC,
+        old: HGDIOBJ,
+        bmp: HBITMAP,
+    }
+    impl Drop for SelectedBitmapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.old.is_null() {
+                    SelectObject(self.dc, self.old);
+                }
+                if !self.bmp.is_null() {
+                    DeleteObject(self.bmp as HGDIOBJ);
+                }
+            }
+        }
+    }
+
+    fn read_window_title(hwnd: HWND) -> String {
+        unsafe {
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if copied <= 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buf[..copied as usize])
+        }
+    }
+
+    fn read_client_size(hwnd: HWND) -> (u32, u32) {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let ok = unsafe { GetClientRect(hwnd, &mut rect) };
+        if ok == 0 {
+            return (0, 0);
+        }
+        let w = (rect.right - rect.left).max(0) as u32;
+        let h = (rect.bottom - rect.top).max(0) as u32;
+        (w, h)
+    }
+
+    unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let out = &mut *(lparam as *mut Vec<Win32WindowCandidate>);
+        let visible = IsWindowVisible(hwnd) != 0;
+        let title = read_window_title(hwnd);
+        if title.is_empty() {
+            return 1;
+        }
+        let (client_width, client_height) = read_client_size(hwnd);
+        out.push(Win32WindowCandidate {
+            hwnd: hwnd as usize,
+            title,
+            visible,
+            client_width,
+            client_height,
+        });
+        1
+    }
+
+    fn enumerate_candidates() -> Result<Vec<Win32WindowCandidate>, MaaError> {
+        let mut list: Vec<Win32WindowCandidate> = Vec::new();
+        let ok = unsafe { EnumWindows(Some(enum_windows_cb), (&mut list as *mut _) as LPARAM) };
+        if ok == 0 && list.is_empty() {
+            return Err(MaaError::new(
+                MaaCode::DeviceError,
+                "Win32 EnumWindows failed",
+            ));
+        }
+        Ok(list)
+    }
+
+    fn resolve_hwnd(window_id: &str) -> Result<HWND, MaaError> {
+        let selector = Win32WindowSelector::parse(window_id)?;
+        match selector {
+            Win32WindowSelector::Hwnd(raw) => {
+                let hwnd = raw as HWND;
+                let valid = unsafe { IsWindow(hwnd) } != 0;
+                if !valid {
+                    return Err(MaaError::new(
+                        MaaCode::NotFound,
+                        format!("pc window hwnd:0x{raw:x} is no longer valid"),
+                    )
+                    .context(json!({ "reason_code": "window_not_found" })));
+                }
+                Ok(hwnd)
+            }
+            Win32WindowSelector::Title(_) => {
+                let candidates = enumerate_candidates()?;
+                let matched = select_window(&candidates, &selector)?;
+                Ok(matched.hwnd as HWND)
+            }
+        }
+    }
+
+    fn virtual_desktop_bounds() -> VirtualDesktopBounds {
+        unsafe {
+            VirtualDesktopBounds {
+                left: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                top: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            }
+        }
+    }
+
+    fn mouse_input(dx: i32, dy: i32, flags: u32) -> INPUT {
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
+        let expected = inputs.len() as u32;
+        let sent = unsafe {
+            SendInput(
+                expected,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent != expected {
+            return Err(format!(
+                "Win32 SendInput dispatched {sent}/{expected} events (possibly blocked by UIPI/UAC)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Live Windows desktop backend implementing [`PcWindowBackend`] via GDI (`PrintWindow` with
+    /// `BitBlt` fallback) and `SendInput`.
+    #[derive(Debug, Default)]
+    pub struct Win32WindowBackend {
+        frame_seq: AtomicU64,
+    }
+
+    impl Win32WindowBackend {
+        pub fn new() -> Self {
+            Self::default()
+        }
+    }
+
+    impl PcWindowBackend for Win32WindowBackend {
+        fn discover_windows(&self) -> Result<Vec<SurfaceTarget>, MaaError> {
+            let candidates = enumerate_candidates()?;
+            Ok(candidates
+                .into_iter()
+                .filter(|c| c.visible && c.client_width > 0 && c.client_height > 0)
+                .map(|c| SurfaceTarget {
+                    surface_id: format!("hwnd:0x{:x}", c.hwnd),
+                    provider: "pc_window".to_string(),
+                    address: Some(format!("hwnd:0x{:x}", c.hwnd)),
+                    label: Some(c.title),
+                })
+                .collect())
+        }
+
+        fn query_metrics(&self, window_id: &str) -> Result<PcWindowMetrics, MaaError> {
+            let hwnd = resolve_hwnd(window_id)?;
+            let (width, height) = read_client_size(hwnd);
+            let mut origin = POINT { x: 0, y: 0 };
+            let origin_ok = unsafe { ClientToScreen(hwnd, &mut origin) };
+            if origin_ok == 0 {
+                return Err(MaaError::new(
+                    MaaCode::DeviceError,
+                    "Win32 ClientToScreen failed",
+                ));
+            }
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let dpi = if dpi == 0 { 96 } else { dpi };
+            let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+            let minimized = unsafe { IsIconic(hwnd) } != 0;
+            let focused = unsafe { GetForegroundWindow() } == hwnd;
+            let title = read_window_title(hwnd);
+
+            Ok(PcWindowMetrics {
+                window_id: format!("hwnd:0x{:x}", hwnd as usize),
+                title,
+                client_rect: PcClientRect::new(origin.x, origin.y, width, height, dpi),
+                window_state: WindowState {
+                    visibility: if visible {
+                        WindowVisibility::Visible
+                    } else {
+                        WindowVisibility::Hidden
+                    },
+                    focus: if focused {
+                        WindowFocus::Focused
+                    } else {
+                        WindowFocus::Unfocused
+                    },
+                    minimized: Some(minimized),
+                },
+                input_mode: PcInputMode::ForegroundOnly,
+                key_input_supported: true,
+            })
+        }
+
+        fn capture_client_rgba(&self, window_id: &str) -> Result<Frame, MaaError> {
+            let hwnd = resolve_hwnd(window_id)?;
+            let (width, height) = read_client_size(hwnd);
+            if width == 0 || height == 0 {
+                return Err(MaaError::new(
+                    MaaCode::DeviceError,
+                    format!("cannot capture zero-sized window client area {width}x{height}"),
+                ));
+            }
+
+            let window_dc = unsafe { GetDC(hwnd) };
+            if window_dc.is_null() {
+                return Err(MaaError::new(
+                    MaaCode::DeviceError,
+                    "Win32 GetDC returned null",
+                ));
+            }
+            let _window_dc_guard = WindowDcGuard {
+                hwnd,
+                hdc: window_dc,
+            };
+
+            let mem_dc = unsafe { CreateCompatibleDC(window_dc) };
+            if mem_dc.is_null() {
+                return Err(MaaError::new(
+                    MaaCode::DeviceError,
+                    "Win32 CreateCompatibleDC returned null",
+                ));
+            }
+            let _mem_dc_guard = MemDcGuard(mem_dc);
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [Default::default()],
+            };
+
+            let mut bits: *mut c_void = null_mut();
+            let bmp =
+                unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+            if bmp.is_null() || bits.is_null() {
+                return Err(MaaError::new(
+                    MaaCode::DeviceError,
+                    "Win32 CreateDIBSection failed",
+                ));
+            }
+            let old = unsafe { SelectObject(mem_dc, bmp as HGDIOBJ) };
+            let _bmp_guard = SelectedBitmapGuard {
+                dc: mem_dc,
+                old,
+                bmp,
+            };
+
+            let byte_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| MaaError::new(MaaCode::DeviceError, "capture buffer overflow"))?;
+
+            let printed = unsafe { PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) } != 0;
+            let seq = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let frame_id = format!("win32-{seq}");
+
+            let mut rgba = if printed {
+                let raw = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
+                bgra_top_down_to_rgba(raw, width, height)?
+            } else {
+                Vec::new()
+            };
+
+            let need_bitblt = !printed
+                || is_frame_all_black(&Frame::new(frame_id.clone(), width, height, rgba.clone()));
+            if need_bitblt {
+                let blt_ok = unsafe {
+                    BitBlt(
+                        mem_dc,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        window_dc,
+                        0,
+                        0,
+                        SRCCOPY,
+                    )
+                } != 0;
+                if !blt_ok && !printed {
+                    return Err(MaaError::new(
+                        MaaCode::DeviceError,
+                        "both Win32 PrintWindow and BitBlt failed",
+                    ));
+                }
+                if blt_ok {
+                    let raw = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
+                    rgba = bgra_top_down_to_rgba(raw, width, height)?;
+                }
+            }
+
+            Ok(Frame::new(frame_id, width, height, rgba))
+        }
+
+        fn send_tap(&self, _window_id: &str, point: MappedPcPoint) -> InputDispatchResult {
+            let bounds = virtual_desktop_bounds();
+            let Some((nx, ny)) =
+                normalize_virtual_desktop_point(point.desktop_x, point.desktop_y, bounds)
+            else {
+                return InputDispatchResult::dropped(format!(
+                    "screen point ({}, {}) outside virtual desktop {:?}",
+                    point.desktop_x, point.desktop_y, bounds
+                ));
+            };
+            let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            let inputs = [
+                mouse_input(nx, ny, move_flags),
+                mouse_input(nx, ny, MOUSEEVENTF_LEFTDOWN),
+                mouse_input(nx, ny, MOUSEEVENTF_LEFTUP),
+            ];
+            match send_inputs(&inputs) {
+                Ok(()) => InputDispatchResult::accepted(),
+                Err(msg) => InputDispatchResult::permission_denied(msg),
+            }
+        }
+
+        fn send_swipe(
+            &self,
+            _window_id: &str,
+            from: MappedPcPoint,
+            to: MappedPcPoint,
+            duration_ms: u64,
+        ) -> InputDispatchResult {
+            let bounds = virtual_desktop_bounds();
+            let Some((fx, fy)) =
+                normalize_virtual_desktop_point(from.desktop_x, from.desktop_y, bounds)
+            else {
+                return InputDispatchResult::dropped("swipe start outside virtual desktop");
+            };
+            if normalize_virtual_desktop_point(to.desktop_x, to.desktop_y, bounds).is_none() {
+                return InputDispatchResult::dropped("swipe end outside virtual desktop");
+            }
+            let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            if let Err(msg) = send_inputs(&[
+                mouse_input(fx, fy, move_flags),
+                mouse_input(fx, fy, MOUSEEVENTF_LEFTDOWN),
+            ]) {
+                return InputDispatchResult::permission_denied(msg);
+            }
+
+            for ((sx, sy), sleep_ms) in interpolate_drag_steps(
+                (from.desktop_x, from.desktop_y),
+                (to.desktop_x, to.desktop_y),
+                duration_ms,
+            ) {
+                if sleep_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                }
+                if let Some((nx, ny)) = normalize_virtual_desktop_point(sx, sy, bounds) {
+                    let _ = send_inputs(&[mouse_input(nx, ny, move_flags)]);
+                }
+            }
+
+            let Some((tx, ty)) =
+                normalize_virtual_desktop_point(to.desktop_x, to.desktop_y, bounds)
+            else {
+                return InputDispatchResult::unknown("swipe endpoint lost virtual desktop bounds");
+            };
+            match send_inputs(&[mouse_input(tx, ty, MOUSEEVENTF_LEFTUP)]) {
+                Ok(()) => InputDispatchResult::accepted(),
+                Err(msg) => InputDispatchResult::unknown(msg),
+            }
+        }
+
+        fn send_key(&self, _window_id: &str, key: &str) -> InputDispatchResult {
+            let Some(vk) = map_key_to_vk(key) else {
+                return InputDispatchResult::unsupported(format!("unsupported Win32 key `{key}`"));
+            };
+            let down = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let up = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            match send_inputs(&[down, up]) {
+                Ok(()) => InputDispatchResult::accepted(),
+                Err(msg) => InputDispatchResult::permission_denied(msg),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win32_impl::Win32WindowBackend;

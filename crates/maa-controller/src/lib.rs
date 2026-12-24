@@ -49,14 +49,30 @@ pub fn runtime_provider(
         .to_ascii_lowercase();
     match name.as_str() {
         "adb" => Ok(Box::new(AdbRuntimeProvider::from_request(request)?)),
-        "pc_window" => Err(MaaError::new(
-            MaaCode::InvalidParams,
-            "pc_window runtime provider requires a platform window backend (inject via PcWindowRuntimeProvider or enable a platform backend)",
-        )
-        .context(json!({
-            "reason_code": "pc_window_backend_unavailable",
-            "provider": "pc_window",
-        }))),
+        "pc_window" => {
+            #[cfg(target_os = "windows")]
+            {
+                let target = request
+                    .address
+                    .as_deref()
+                    .or_else(|| request.options.get("window_title").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                let _ = win32_backend::Win32WindowSelector::parse(target)?;
+                let backend = std::sync::Arc::new(win32_backend::Win32WindowBackend::new());
+                Ok(Box::new(PcWindowRuntimeProvider::new(target, backend)))
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Err(MaaError::new(
+                    MaaCode::InvalidParams,
+                    "pc_window runtime provider requires a platform window backend (inject via PcWindowRuntimeProvider or run on Windows)",
+                )
+                .context(json!({
+                    "reason_code": "pc_window_backend_unavailable",
+                    "provider": "pc_window",
+                })))
+            }
+        }
         other => Err(MaaError::new(
             MaaCode::InvalidParams,
             format!("unsupported runtime provider `{other}` (available: adb, pc_window)"),

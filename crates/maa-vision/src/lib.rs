@@ -21,6 +21,6 @@ pub use resolution::{
     MIN_USABLE_FRAME_WIDTH,
 };
 pub use template::{
-    match_template, match_template_ex, ColorRange, MatchMethod, TemplateData, TemplateLibrary,
-    TemplateMatch, TemplateMatchOptions,
+    match_template, match_template_ex, match_templates_batch, ColorRange, MatchMethod,
+    TemplateData, TemplateLibrary, TemplateMatch, TemplateMatchOptions,
 };

@@ -392,6 +392,101 @@ pub fn match_template(
     })
 }
 
+/// Batch-match multiple `(template, roi, threshold)` queries against a single `frame`,
+/// amortizing `RGBA -> RGB` conversion and 2D integral table construction through a shared
+/// [`crate::fast_match::FastMatchFrameCache`] for all tight-ROI queries in the batch.
+///
+/// Queries whose search window or template exceeds the tight-ROI fast-path bounds (or flat
+/// zero-energy templates) fall back seamlessly to [`match_template`] (OpenCV SIMD/FFT).
+pub fn match_templates_batch(
+    frame: &Frame,
+    queries: &[(&TemplateData, Option<Rect>, f64)],
+) -> Result<Vec<TemplateMatch>, MaaError> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !frame.is_valid() {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!(
+                "invalid frame {}: {}x{} but {} bytes",
+                frame.id,
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            ),
+        ));
+    }
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let full = Rect::full(fw, fh);
+
+    // Build the full-frame integral cache at most once when 2+ tight-ROI queries can share it.
+    let mut cache: Option<crate::fast_match::FastMatchFrameCache> = None;
+    if queries.len() >= 2 {
+        let fast_candidates = queries
+            .iter()
+            .filter(|(templ, roi, _)| {
+                let region = roi.and_then(|r| r.clamp_to(fw, fh)).unwrap_or(full);
+                templ.width > 0
+                    && templ.height > 0
+                    && region.w >= templ.width
+                    && region.h >= templ.height
+                    && should_use_fast_zncc_path(region, templ.width, templ.height)
+            })
+            .count();
+        if fast_candidates >= 2 {
+            cache = crate::fast_match::FastMatchFrameCache::from_frame(frame);
+        }
+    }
+
+    let mut results = Vec::with_capacity(queries.len());
+    for &(templ, roi, threshold) in queries {
+        if let Some(ref frame_cache) = cache {
+            let region = match roi {
+                Some(r) => r.clamp_to(fw, fh).ok_or_else(|| {
+                    MaaError::new(
+                        MaaCode::InvalidParams,
+                        format!("roi {:?} does not intersect frame {}x{}", r, fw, fh),
+                    )
+                })?,
+                None => full,
+            };
+            if templ.width > 0
+                && templ.height > 0
+                && templ.bgr.len() == (templ.width * templ.height * 3) as usize
+                && region.w >= templ.width
+                && region.h >= templ.height
+                && should_use_fast_zncc_path(region, templ.width, templ.height)
+            {
+                if let Some(prepared) = crate::fast_match::PreparedRgbTemplate::from_bgr(
+                    templ.width as u32,
+                    templ.height as u32,
+                    &templ.bgr,
+                ) {
+                    if prepared.energy() > 1e-12 {
+                        let fast = frame_cache.match_exact(&prepared, Some(region), threshold);
+                        if fast.rect.is_some() {
+                            results.push(TemplateMatch {
+                                template: templ.name.clone(),
+                                method: "MatchTemplate".to_string(),
+                                score: fast.score,
+                                threshold,
+                                matched: fast.matched,
+                                rect: fast.rect,
+                                note: None,
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        results.push(match_template(frame, roi, templ, threshold)?);
+    }
+    Ok(results)
+}
+
 /// Template matching method for one template entry in a task's `method` list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchMethod {
@@ -994,5 +1089,52 @@ mod cache_tests {
             hit.rect,
             Some(Rect::new(tx as i32, ty as i32, tw as i32, th as i32))
         );
+    }
+
+    #[test]
+    fn match_templates_batch_shares_frame_cache_and_matches_standalone_results() {
+        let (fw, fh) = (160u32, 120u32);
+        let mut rgba = vec![20u8; (fw * fh * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut make_tpl =
+            |name: &str, tw: u32, th: u32, tx: u32, ty: u32, seed: u32| -> TemplateData {
+                let mut bgr = Vec::with_capacity((tw * th * 3) as usize);
+                for y in 0..th {
+                    for x in 0..tw {
+                        let r = ((x * 7 + y * 5 + seed * 13) % 190 + 35) as u8;
+                        let g = ((x * 3 + y * 11 + seed * 7) % 180 + 40) as u8;
+                        let b = ((x * 9 + y * 2 + seed * 17) % 170 + 45) as u8;
+                        bgr.push(b);
+                        bgr.push(g);
+                        bgr.push(r);
+                        let dst = (((ty + y) * fw + (tx + x)) * 4) as usize;
+                        rgba[dst] = r;
+                        rgba[dst + 1] = g;
+                        rgba[dst + 2] = b;
+                        rgba[dst + 3] = 255;
+                    }
+                }
+                TemplateData {
+                    name: name.to_string(),
+                    width: tw as i32,
+                    height: th as i32,
+                    bgr,
+                }
+            };
+        let tpl_a = make_tpl("btn-a", 20, 16, 25, 18, 1);
+        let tpl_b = make_tpl("btn-b", 18, 20, 108, 72, 2);
+        let frame = Frame::new("batch", fw, fh, rgba);
+
+        let roi_a = Some(Rect::new(20, 14, 30, 24));
+        let roi_b = Some(Rect::new(102, 68, 28, 28));
+        let batch =
+            match_templates_batch(&frame, &[(&tpl_a, roi_a, 0.99), (&tpl_b, roi_b, 0.99)]).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(batch[0].matched);
+        assert_eq!(batch[0].rect, Some(Rect::new(25, 18, 20, 16)));
+        assert!(batch[1].matched);
+        assert_eq!(batch[1].rect, Some(Rect::new(108, 72, 18, 20)));
     }
 }

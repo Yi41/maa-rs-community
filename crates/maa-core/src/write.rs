@@ -204,18 +204,21 @@ impl DeviceWriteExecutor {
     }
 
     pub fn in_flight_unknown(&self) -> u64 {
-        self.inner.lock().unwrap().in_flight_unknown
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_unknown
     }
 
     /// Serialize a non-device write (config patch) with the same per-device queue.
     pub fn with_write_lock<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _guard = self.inner.lock().unwrap();
+        let _guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         f()
     }
 
     /// Audit/status snapshot (recent bounded; no credentials or frame bytes).
     pub fn snapshot(&self) -> Value {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let recent: Vec<&WriteOutcome> = inner.recent.iter().rev().take(20).collect();
         json!({
             "stop_generation": self.stop_generation.load(Ordering::SeqCst),
@@ -318,7 +321,7 @@ impl DeviceWriteExecutor {
         F: FnOnce(&DeviceWriteAction) -> InputDispatchResult,
     {
         let payload_hash = Self::payload_hash(&req);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         // 1. command_id ledger: replay same payload returns the stored final outcome; a
         // different payload under the same id is a conflict and never dispatches.

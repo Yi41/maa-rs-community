@@ -52,7 +52,7 @@ impl AutomationStore {
     }
 
     pub fn status(&self) -> Value {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         json!({"schema_version": 1, "config": g.config, "last_result": g.last_result,
             "defaults": {"reconnect_enabled": false, "notifications_enabled": false, "schedules": false},
             "read_only_status_endpoint": "not_implemented"})
@@ -70,7 +70,12 @@ impl AutomationStore {
                 s.id = format!("schedule-{i}");
             }
         }
-        let old = self.inner.lock().unwrap().config.clone();
+        let old = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .clone();
         let mut created = Vec::new();
         let result = (|| {
             if config.reconnect_enabled && !old.reconnect_enabled {
@@ -103,7 +108,7 @@ impl AutomationStore {
             }
         }
         self.persist(&config)?;
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.config = config;
         g.last_result = Some(format!(
             "configured by {owner} at {}",
@@ -137,7 +142,7 @@ impl AutomationStore {
     where
         F: FnOnce(&mut AutomationSchedule),
     {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = g.config.clone();
         let s = cfg
             .schedules
@@ -159,14 +164,22 @@ impl CoreService {
     /// One conservative worker pass. No missed schedule replay and no automatic resume.
     pub fn automation_tick(self: &Arc<Self>) {
         let (first, was_connected, cfg) = {
-            let g = self.automation.inner.lock().unwrap();
+            let g = self
+                .automation
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             (!g.initialized, g.was_connected, g.config.clone())
         };
         let status = serde_json::to_value(self.status()).unwrap_or_else(|_| json!({}));
         let connected = status["connection"]["state"].as_str() == Some("connected");
         let runs = self.trace_runs(Some(32));
         if first {
-            let mut g = self.automation.inner.lock().unwrap();
+            let mut g = self
+                .automation
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             g.initialized = true;
             g.was_connected = connected;
             g.seen_runs = runs
@@ -180,7 +193,11 @@ impl CoreService {
             self.recover_adb(&cfg);
         }
         {
-            let mut g = self.automation.inner.lock().unwrap();
+            let mut g = self
+                .automation
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             g.was_connected = connected;
         }
 
@@ -236,7 +253,11 @@ impl CoreService {
 
         let mut notices = Vec::new();
         {
-            let mut g = self.automation.inner.lock().unwrap();
+            let mut g = self
+                .automation
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for run in runs {
                 let terminal = matches!(run.status.as_str(), "completed" | "failed");
                 let changed = g.seen_runs.get(&run.run_id) != Some(&run.status);

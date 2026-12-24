@@ -115,38 +115,65 @@ impl MockController {
     }
 
     pub fn push_frame(&self, frame: Frame) {
-        self.state.lock().unwrap().frames.push_back(frame);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frames
+            .push_back(frame);
     }
 
     pub fn set_connected(&self, connected: bool) {
-        self.state.lock().unwrap().connected = connected;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connected = connected;
     }
 
     pub fn set_fail_capture(&self, fail: bool) {
-        self.state.lock().unwrap().fail_capture = fail;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_capture = fail;
     }
 
     pub fn set_fail_click(&self, fail: bool) {
-        self.state.lock().unwrap().fail_click = fail;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_click = fail;
     }
 
     /// Optional `reason_code` context attached to injected click failures so tests can exercise
     /// structured dispatch mappings (`unknown`, `permission_denied`, ...).
     pub fn set_fail_click_reason_code(&self, reason_code: Option<&str>) {
-        self.state.lock().unwrap().fail_click_reason_code = reason_code.map(str::to_string);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_click_reason_code = reason_code.map(str::to_string);
     }
 
     /// Fail clicks once `n` successful clicks have already been recorded (fault injection).
     pub fn set_fail_click_after(&self, n: usize) {
-        self.state.lock().unwrap().fail_click_after = Some(n);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_click_after = Some(n);
     }
 
     pub fn clicks(&self) -> Vec<(f64, f64)> {
-        self.state.lock().unwrap().clicks.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clicks
+            .clone()
     }
 
     pub fn swipes(&self) -> Vec<SwipeRecord> {
-        self.state.lock().unwrap().swipes.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .swipes
+            .clone()
     }
 }
 
@@ -158,20 +185,29 @@ impl Default for MockController {
 
 impl Controller for MockController {
     fn is_connected(&self) -> bool {
-        self.state.lock().unwrap().connected
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connected
     }
 
     fn connect(&self) -> Result<(), MaaError> {
-        self.state.lock().unwrap().connected = true;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connected = true;
         Ok(())
     }
 
     fn disconnect(&self) {
-        self.state.lock().unwrap().connected = false;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connected = false;
     }
 
     fn capture(&self) -> Result<Frame, MaaError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.connected {
             return Err(MaaError::new(
                 MaaCode::DeviceError,
@@ -191,7 +227,7 @@ impl Controller for MockController {
     }
 
     fn click(&self, x: f64, y: f64) -> Result<(), MaaError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.connected {
             return Err(MaaError::new(
                 MaaCode::DeviceError,
@@ -215,7 +251,7 @@ impl Controller for MockController {
     }
 
     fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.connected {
             return Err(MaaError::new(
                 MaaCode::DeviceError,

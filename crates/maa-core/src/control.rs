@@ -189,7 +189,11 @@ impl CoreService {
 
     pub fn control_status(&self) -> Result<Value, &'static str> {
         let g = self.admission.0.try_lock().map_err(|_| "busy")?;
-        let coop = self.coop.lock().unwrap().status(Utc::now());
+        let coop = self
+            .coop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status(Utc::now());
         Ok(json!({
             "owner": g.owner,
             "epoch": g.epoch,
@@ -213,18 +217,29 @@ impl CoreService {
     /// tasks and revokes the lease. Afterwards `control.acquire{owner:"ai"}` is refused.
     pub fn kill_switch(&self) -> Result<Value, &'static str> {
         self.write_executor.latch_kill();
-        let surface = self.inner.lock().unwrap().active_surface.clone();
+        let surface = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_surface
+            .clone();
         if let Some(surface) = surface {
             surface.cancel_inflight();
         }
         let mut g = self.admission.0.lock().map_err(|_| "closed")?;
         let already = g.killed;
         g.killed = true;
-        self.coop.lock().unwrap().clear();
+        self.coop.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let ai_held = matches!(g.owner.as_str(), "ai" | "automation");
         let mut run_stopped = false;
         if ai_held {
-            if self.inner.lock().unwrap().current_run.is_some() {
+            if self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .current_run
+                .is_some()
+            {
                 self.task_stop().map_err(|_| "stop_not_confirmed")?;
                 run_stopped = true;
             }
@@ -297,7 +312,7 @@ impl CoreService {
             .unwrap_or_default();
         let max_actions = params.get("max_actions").and_then(Value::as_u64);
         let ttl_seconds = params.get("ttl_seconds").and_then(Value::as_u64);
-        let grant = self.coop.lock().unwrap().create(
+        let grant = self.coop.lock().unwrap_or_else(|e| e.into_inner()).create(
             grantee,
             caps,
             max_actions,
@@ -341,7 +356,7 @@ impl CoreService {
 
     /// Revoke the active CoopGrant. Only removes privileges, so no lease is required.
     pub fn coop_revoke(&self) -> Result<Value, MaaError> {
-        let prior = self.coop.lock().unwrap().revoke();
+        let prior = self.coop.lock().unwrap_or_else(|e| e.into_inner()).revoke();
         self.policy.record_event(
             "control:coop_revoke",
             "human",
@@ -397,7 +412,7 @@ impl CoreService {
             ));
         }
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.current_run.is_some() || !inner.queue.is_empty() {
                 return Err(MaaError::new(
                     MaaCode::Busy,
@@ -433,7 +448,7 @@ impl CoreService {
                 chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
             );
             g.cache.clear();
-            self.coop.lock().unwrap().clear();
+            self.coop.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         let appended = match self.task_append(task_type, json!({"start_game_enabled": false})) {
             Ok(v) => v,
@@ -478,12 +493,19 @@ impl CoreService {
         let Ok(mut g) = self.admission.0.try_lock() else {
             return;
         };
-        if g.owner == "automation" && self.inner.lock().unwrap().current_run.is_none() {
+        if g.owner == "automation"
+            && self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .current_run
+                .is_none()
+        {
             g.owner.clear();
             g.lease.clear();
             g.cache.clear();
             g.closed = false;
-            self.coop.lock().unwrap().clear();
+            self.coop.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
 
@@ -510,7 +532,13 @@ impl CoreService {
             if !g.owner.is_empty() && (takeover.is_none() || owner == "ai") {
                 return Err("lease_held");
             }
-            if self.inner.lock().unwrap().current_run.is_some() {
+            if self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .current_run
+                .is_some()
+            {
                 self.task_stop().map_err(|_| "stop_not_confirmed")?;
             }
             if !g.owner.is_empty() {
@@ -525,7 +553,7 @@ impl CoreService {
             g.owner = owner.to_owned();
             g.cache.clear();
             // Any takeover / owner change / lease rotation invalidates a CoopGrant.
-            self.coop.lock().unwrap().clear();
+            self.coop.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         Ok(json!({"lease_id":g.lease,"epoch":g.epoch}))
     }
@@ -608,13 +636,12 @@ impl CoreService {
                     Err("command_id_conflict")
                 };
             }
-            if let Err(e) = self.coop.lock().unwrap().validate(
-                coop_grant_id,
-                grantee,
-                capability,
-                g.epoch,
-                Utc::now(),
-            ) {
+            if let Err(e) = self
+                .coop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .validate(coop_grant_id, grantee, capability, g.epoch, Utc::now())
+            {
                 let detail = e.message;
                 self.push_log(
                     "warn",
@@ -644,7 +671,11 @@ impl CoreService {
             };
             let result = run(&ctx);
             if result.get("Ok").is_some() {
-                let consumed = self.coop.lock().unwrap().consume(coop_grant_id, Utc::now());
+                let consumed = self
+                    .coop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .consume(coop_grant_id, Utc::now());
                 if let Some(cg) = consumed {
                     self.policy.record_event(
                         "control:coop_grant",
@@ -786,7 +817,7 @@ impl CoreService {
                 .and_then(|v| i32::try_from(v).ok())
                 .or_else(|| current.as_ref().map(|r| r.task_id));
             let queued_task_type = {
-                let inner = self.inner.lock().unwrap();
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 match method {
                     "task.start" => inner
                         .queue
@@ -892,7 +923,7 @@ impl CoreService {
             g.owner.clear();
             g.lease.clear();
             g.cache.clear();
-            self.coop.lock().unwrap().clear();
+            self.coop.lock().unwrap_or_else(|e| e.into_inner()).clear();
             return Ok(result);
         }
         if method == "daemon.shutdown" && result.get("Ok").is_some() {

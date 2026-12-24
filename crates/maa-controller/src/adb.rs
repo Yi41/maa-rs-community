@@ -195,7 +195,7 @@ struct ChildSlot {
 
 impl ChildSlot {
     fn kill(&self) {
-        let mut guard = self.child.lock().unwrap();
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -213,7 +213,10 @@ impl CancelToken {
     }
 
     fn register(&self, slot: Arc<ChildSlot>) {
-        self.procs.lock().unwrap().push(slot);
+        self.procs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(slot);
     }
 
     fn unregister(&self, slot: &Arc<ChildSlot>) {
@@ -225,7 +228,8 @@ impl CancelToken {
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        let slots: Vec<Arc<ChildSlot>> = self.procs.lock().unwrap().clone();
+        let slots: Vec<Arc<ChildSlot>> =
+            self.procs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for slot in slots {
             slot.kill();
         }
@@ -280,12 +284,18 @@ impl AdbController {
         let started = Instant::now();
         let result = self.capture_once();
         let ms = started.elapsed().as_millis() as u64;
-        self.metrics.lock().unwrap().record(ms, result.is_ok());
+        self.metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(ms, result.is_ok());
         match &result {
             Ok(frame) => {
                 self.consecutive_failures.store(0, Ordering::SeqCst);
-                *self.last_success.lock().unwrap() = Some(Instant::now());
-                *self.last_frame_size.lock().unwrap() = Some((frame.width, frame.height));
+                *self.last_success.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                *self
+                    .last_frame_size
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((frame.width, frame.height));
             }
             Err(_) => {
                 self.consecutive_failures.fetch_add(1, Ordering::SeqCst);
@@ -317,7 +327,7 @@ impl AdbController {
             return InputDispatchResult::dropped(format!("touch_init_failed_before_write: {e}"));
         }
         {
-            let mut st = self.touch.lock().unwrap();
+            let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(session) = st.session.as_mut() {
                 match session.tap(cx, cy) {
                     Ok(()) => return InputDispatchResult::accepted(),
@@ -390,7 +400,7 @@ impl AdbController {
             return InputDispatchResult::dropped(format!("touch_init_failed_before_write: {e}"));
         }
         {
-            let mut st = self.touch.lock().unwrap();
+            let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(session) = st.session.as_mut() {
                 match session.swipe((x1, y1), (x2, y2), duration_ms.max(1)) {
                     Ok(()) => return InputDispatchResult::accepted(),
@@ -459,7 +469,10 @@ impl AdbController {
             .lock()
             .unwrap()
             .map(|t| t.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-        let size = *self.last_frame_size.lock().unwrap();
+        let size = *self
+            .last_frame_size
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         FrameSourceHealth {
             connected: self.is_connected(),
             captures: metrics.captures,
@@ -562,7 +575,7 @@ impl AdbController {
     pub fn disconnect(&self) {
         self.connected.store(false, Ordering::SeqCst);
         self.cancel.cancel();
-        let mut st = self.touch.lock().unwrap();
+        let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
         st.session.take();
         st.initialized = false;
         st.backend = TouchBackend::Uninitialized;
@@ -579,23 +592,41 @@ impl AdbController {
     }
 
     pub fn capture_metrics(&self) -> CaptureMetrics {
-        self.metrics.lock().unwrap().clone()
+        self.metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn last_capture_ms(&self) -> Option<u64> {
-        self.metrics.lock().unwrap().last_ms
+        self.metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_ms
     }
 
     pub fn touch_backend(&self) -> TouchBackend {
-        self.touch.lock().unwrap().backend.clone()
+        self.touch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend
+            .clone()
     }
 
     pub fn touch_fallback_reason(&self) -> Option<String> {
-        self.touch.lock().unwrap().fallback_reason.clone()
+        self.touch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fallback_reason
+            .clone()
     }
 
     pub fn touch_abi(&self) -> Option<String> {
-        self.touch.lock().unwrap().abi.clone()
+        self.touch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .abi
+            .clone()
     }
 
     fn run_adb_raw(&self, args: &[&str], timeout_ms: u64) -> Result<RawOutput, ProcError> {
@@ -688,7 +719,7 @@ impl AdbController {
 
     /// Initialize touch backend lazily (queries ABI, pushes binaries, falls back to adb input).
     fn ensure_touch(&self) -> Result<(), MaaError> {
-        let mut st = self.touch.lock().unwrap();
+        let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
         if st.initialized {
             return Ok(());
         }
@@ -1358,7 +1389,7 @@ fn run_process_cancelable(
                 Failed(String),
             }
             let step = {
-                let mut guard = slot.child.lock().unwrap();
+                let mut guard = slot.child.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.as_mut() {
                     None => Step::Cancelled,
                     Some(proc) => match proc.try_wait() {
@@ -1552,7 +1583,7 @@ impl MinitouchSession {
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
-                let mut guard = err_buf_reader.lock().unwrap();
+                let mut guard = err_buf_reader.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.len() < 2048 {
                     guard.push_str(&line);
                     guard.push('\n');
@@ -1590,7 +1621,7 @@ impl MinitouchSession {
                 label,
             }),
             Ok(Err(e)) => {
-                let err = err_buf.lock().unwrap().clone();
+                let err = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let _ = child.kill();
                 let _ = child.wait();
                 Err(format!(
@@ -1599,7 +1630,7 @@ impl MinitouchSession {
                 ))
             }
             Err(_) => {
-                let err = err_buf.lock().unwrap().clone();
+                let err = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let _ = child.kill();
                 let _ = child.wait();
                 Err(format!(

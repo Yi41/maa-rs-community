@@ -1066,13 +1066,16 @@ impl ControllerSurface {
             .lock()
             .unwrap()
             .map(|t| t.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-        let last_size = *self.last_size.lock().unwrap();
+        let last_size = *self.last_size.lock().unwrap_or_else(|e| e.into_inner());
         FrameSourceHealth {
             connected,
             captures: self.captures.load(Ordering::SeqCst),
             failures: self.failures.load(Ordering::SeqCst),
             consecutive_failures: self.consecutive_failures.load(Ordering::SeqCst),
-            last_capture_ms: *self.last_capture_ms.lock().unwrap(),
+            last_capture_ms: *self
+                .last_capture_ms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
             last_frame_age_ms,
             last_frame_width: last_size.map(|s| s.0),
             last_frame_height: last_size.map(|s| s.1),
@@ -1088,9 +1091,16 @@ impl FrameSource for ControllerSurface {
                 let ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 self.captures.fetch_add(1, Ordering::SeqCst);
                 self.consecutive_failures.store(0, Ordering::SeqCst);
-                self.last_success.lock().unwrap().replace(Instant::now());
-                *self.last_size.lock().unwrap() = Some((frame.width, frame.height));
-                *self.last_capture_ms.lock().unwrap() = Some(ms);
+                self.last_success
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(Instant::now());
+                *self.last_size.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((frame.width, frame.height));
+                *self
+                    .last_capture_ms
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(ms);
                 Ok(frame)
             }
             Err(e) => {

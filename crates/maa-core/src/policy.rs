@@ -404,7 +404,7 @@ impl PolicyStore {
         {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // A checkpoint that has already been claimed by an authorized start cannot be
         // re-armed by re-recording the same checkpoint id; a retry after rollback must come
         // from a fresh SanityInspect run with a new checkpoint id.
@@ -438,7 +438,7 @@ impl PolicyStore {
 
     /// Durable daily mall ledger snapshot `(day, spent, pending_total)` for diagnostics/tests.
     pub fn mall_daily_ledger_snapshot(&self) -> (String, u64, u64) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
             inner.daily_ledger.day.clone(),
             inner.daily_ledger.mall_credit_spent,
@@ -450,7 +450,7 @@ impl PolicyStore {
     /// `unknown_committed`/`rolled_back`), keyed by trusted grant id and run id.
     pub fn mall_run_state(&self, grant_id: &str, run_id: &str) -> Option<&'static str> {
         let key = encode_run_lock_key(grant_id, run_id).ok()?;
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .daily_ledger
             .mall_run_states
@@ -462,7 +462,7 @@ impl PolicyStore {
     /// `unknown_committed`/`rolled_back`), keyed by trusted grant id and run id.
     pub fn fight_start_state(&self, grant_id: &str, run_id: &str) -> Option<&'static str> {
         let key = encode_run_lock_key(grant_id, run_id).ok()?;
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .fight_start_runs
             .get(&key)
@@ -472,7 +472,11 @@ impl PolicyStore {
 
     /// Number of durable fight start run records currently retained.
     pub fn fight_start_run_count(&self) -> usize {
-        self.inner.lock().unwrap().fight_start_runs.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fight_start_runs
+            .len()
     }
 
     /// Atomically prune expired, provably inactive `fight_start_runs` records.
@@ -486,7 +490,7 @@ impl PolicyStore {
 
     pub fn prune_expired_fight_start_runs_at(&self, now: DateTime<Utc>) -> Result<usize, MaaError> {
         let (backup, pruned_count) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.fight_start_state_untrusted {
                 return Err(policy_error(
                     "fight_state_untrusted",
@@ -511,7 +515,7 @@ impl PolicyStore {
             (backup, pruned_count)
         };
         if let Err(e) = self.persist() {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for (key, record) in backup {
                 inner.fight_start_runs.entry(key).or_insert(record);
             }
@@ -547,7 +551,7 @@ impl PolicyStore {
     }
 
     pub fn status(&self, audit_limit: usize) -> PolicyStatus {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut remaining = BTreeMap::new();
         for grant in &inner.grants {
             if !grant.revoked {
@@ -575,7 +579,10 @@ impl PolicyStore {
 
     /// Monotonic policy generation used for linearization-point checks.
     pub fn version(&self) -> u64 {
-        self.inner.lock().unwrap().policy_version
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .policy_version
     }
 
     pub fn grant(
@@ -802,7 +809,7 @@ impl PolicyStore {
                 "budgets must be positive and bounded",
             ));
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.grants.iter().filter(|g| !g.revoked).count() >= MAX_GRANTS {
             return Err(policy_error(
                 "grant_limit_reached",
@@ -873,7 +880,7 @@ impl PolicyStore {
     }
 
     pub fn revoke(&self, id: &str, authorized_by: &str) -> Result<Value, MaaError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let idx = inner
             .grants
             .iter()
@@ -924,7 +931,7 @@ impl PolicyStore {
     /// Kill switch wins over every grant. AI/client/automation grants are revoked, including
     /// persistent ones; human safety controls and read-only diagnostics remain available.
     pub fn on_kill_switch(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for grant in &mut inner.grants {
             if is_consuming_capability(&grant.capability)
                 || matches!(
@@ -959,7 +966,7 @@ impl PolicyStore {
         epoch: Option<u64>,
         remaining: PolicyRemaining,
     ) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.next_audit += 1;
         let audit_id = inner.next_audit;
         let policy_version = inner.policy_version;
@@ -993,7 +1000,11 @@ impl PolicyStore {
 
     /// Backward-compatible one-shot authorization: reserve + immediate commit.
     pub fn authorize(&self, request: &PolicyRequest) -> PolicyDecision {
-        match self.reserve(request, None) {
+        self.authorize_at(request, Utc::now())
+    }
+
+    pub fn authorize_at(&self, request: &PolicyRequest, now: DateTime<Utc>) -> PolicyDecision {
+        match self.reserve_at(request, None, now) {
             Ok((mut decision, ticket)) => {
                 if let Some(ticket) = ticket {
                     if let Some((used, remaining)) = self.commit_detailed(ticket) {
@@ -1043,7 +1054,7 @@ impl PolicyStore {
         expected_policy_version: Option<u64>,
         now: DateTime<Utc>,
     ) -> Result<(PolicyDecision, Option<u64>), MaaError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(expected) = expected_policy_version {
             if expected != inner.policy_version {
                 return Err(policy_error(
@@ -1583,7 +1594,7 @@ impl PolicyStore {
                 if persist_extra {
                     // Durable mall reservation could not be persisted: fail closed and undo
                     // the in-memory reservation so no device write happens without a ledger.
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(tid) = ticket {
                         inner.reservations.remove(&tid);
                     }
@@ -1647,7 +1658,7 @@ impl PolicyStore {
         unknown: bool,
     ) -> Option<(u64, PolicyRemaining)> {
         let (result, persist_needed) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let res = inner.reservations.remove(&ticket)?;
             let mut daily_persist = false;
             if res.capability == "recruit:start" {
@@ -1810,7 +1821,7 @@ impl PolicyStore {
 
     /// Roll back and return `(real committed used_count, remaining)` after the rollback.
     pub fn rollback_detailed(&self, ticket: u64) -> Option<(u64, PolicyRemaining)> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let res = inner.reservations.remove(&ticket)?;
         let mut ledger_changed = false;
         if res.capability == "mall:buy_credit" {
@@ -1932,9 +1943,9 @@ impl PolicyStore {
     }
 
     fn persist(&self) -> Result<(), MaaError> {
-        let mut state = self.persist_lock.lock().unwrap();
+        let mut state = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (grants, revision, ledger, fight_start_runs) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let grants: Vec<_> = inner
                 .grants
                 .iter()
@@ -3070,22 +3081,31 @@ mod tests {
     fn ask_then_budget_then_revoke() {
         let dir = tempfile::tempdir().unwrap();
         let p = PolicyStore::load(dir.path(), true);
+        let t0 = Utc::now();
         assert_eq!(
-            p.authorize(&req("human")).reason_code,
+            p.authorize_at(&req("human"), t0).reason_code,
             "policy_approval_required"
         );
         let g = p.grant(grant(GrantScope::Session), "human", None).unwrap();
-        assert!(p.authorize(&req("human")).allowed);
-        assert_eq!(p.authorize(&req("human")).reason_code, "policy_cooldown");
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        assert!(p.authorize(&req("human")).allowed);
+        assert!(p.authorize_at(&req("human"), t0).allowed);
         assert_eq!(
-            p.authorize(&req("human")).reason_code,
+            p.authorize_at(&req("human"), t0 + chrono::Duration::milliseconds(10))
+                .reason_code,
+            "policy_cooldown"
+        );
+        assert!(
+            p.authorize_at(&req("human"), t0 + chrono::Duration::milliseconds(60))
+                .allowed
+        );
+        assert_eq!(
+            p.authorize_at(&req("human"), t0 + chrono::Duration::milliseconds(120))
+                .reason_code,
             "policy_budget_exhausted"
         );
         p.revoke(&g.id, "human").unwrap();
         assert_eq!(
-            p.authorize(&req("human")).reason_code,
+            p.authorize_at(&req("human"), t0 + chrono::Duration::milliseconds(180))
+                .reason_code,
             "policy_approval_required"
         );
     }

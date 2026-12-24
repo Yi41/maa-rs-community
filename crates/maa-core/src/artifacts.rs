@@ -132,7 +132,7 @@ impl ArtifactStore {
         } else {
             sanitize_component(&frame.id)
         };
-        let mut guard = self.frames.lock().unwrap();
+        let mut guard = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidate = base.clone();
         let mut n = 2u32;
         while guard.contains_key(&candidate) {
@@ -218,7 +218,7 @@ impl ArtifactStore {
             ));
         }
         let stored = {
-            let guard = self.frames.lock().unwrap();
+            let guard = self.frames.lock().unwrap_or_else(|e| e.into_inner());
             guard.get(frame_id).cloned().ok_or_else(|| {
                 MaaError::new(MaaCode::NotFound, format!("frame not found: {frame_id}"))
                     .context(json!({"hint": "use core.screenshot / trace.query to obtain a current frame_id"}))

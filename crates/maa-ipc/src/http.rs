@@ -355,7 +355,26 @@ pub async fn write_json_response(
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(&payload).await?;
-    stream.flush().await
+    stream.flush().await?;
+    // RFC 9112 §9.6: half-close write side and drain bounded unread bytes on error responses
+    // so Windows Winsock does not emit TCP RST and discard the response (e.g. 413/431).
+    let _ = stream.shutdown().await;
+    if status >= 400 {
+        let mut sink = [0u8; 2048];
+        let mut drained = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        while drained < 64 * 1024 {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, stream.read(&mut sink)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => drained += n,
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

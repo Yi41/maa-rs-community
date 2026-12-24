@@ -243,7 +243,12 @@ fn observe_resolved(
                         continue;
                     }
                     let key = paths[0].to_string_lossy().to_string();
-                    match ctx.templates.get_or_load(&key, &paths[0]) {
+                    match ctx.templates.get_or_load_scaled(
+                        &key,
+                        &paths[0],
+                        frame.width,
+                        frame.height,
+                    ) {
                         Ok(tpl) => {
                             let opts = TemplateMatchOptions {
                                 method,
@@ -3460,7 +3465,11 @@ fn sanity_observe_lobby_anchor(
     min_score: f64,
 ) -> (Observation, Option<FatalObservation>) {
     let started = Instant::now();
-    let roi = fight_roi_from_array(roi_arr);
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let roi = fight_roi_from_array(roi_arr)
+        .scale_from_baseline_clamped(fw, fh)
+        .unwrap_or_else(|| fight_roi_from_array(roi_arr));
     let mut params = serde_json::Map::new();
     params.insert("templates".to_string(), json!([template_rel]));
     params.insert("thresholds".to_string(), json!([min_score]));
@@ -3500,7 +3509,10 @@ fn sanity_observe_lobby_anchor(
         );
     };
     let key = path.to_string_lossy().to_string();
-    match ctx.templates.get_or_load(&key, &path) {
+    match ctx
+        .templates
+        .get_or_load_scaled(&key, &path, frame.width, frame.height)
+    {
         Ok(tpl) => {
             let opts = TemplateMatchOptions::default();
             match match_template_ex(frame, Some(roi), &tpl, min_score, &opts) {
@@ -3932,7 +3944,12 @@ fn fight_observe_terminal_entry(
     frame: &Frame,
 ) -> (Observation, Option<FatalObservation>) {
     let started = Instant::now();
-    let roi = Rect::new(844, 58, 268, 272);
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let base_roi = Rect::new(844, 58, 268, 272);
+    let roi = base_roi
+        .scale_from_baseline_clamped(fw, fh)
+        .unwrap_or(base_roi);
     let mut params = serde_json::Map::new();
     params.insert(
         "templates".to_string(),
@@ -3962,7 +3979,10 @@ fn fight_observe_terminal_entry(
     ] {
         let path = ctx.resources.root.join("template").join(rel);
         let key = path.to_string_lossy().to_string();
-        match ctx.templates.get_or_load(&key, &path) {
+        match ctx
+            .templates
+            .get_or_load_scaled(&key, &path, frame.width, frame.height)
+        {
             Ok(tpl) => {
                 let opts = TemplateMatchOptions {
                     method: MatchMethod::Ccoeff,

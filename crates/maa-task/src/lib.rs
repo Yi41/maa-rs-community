@@ -5190,6 +5190,8 @@ struct RecruitTagAnalysis {
 }
 
 const RECRUIT_INPUT_CAPABILITY: &str = "recruit:start";
+const RECRUIT_TIMER_TARGET_HOUR: &str = "09";
+const RECRUIT_TIMER_TARGET_MINUTE: &str = "00";
 const RECRUIT_POLL_MS: u64 = 500;
 const RECRUIT_CONFIRM_MAX_WAIT_MS: u64 = 10_000;
 
@@ -5290,6 +5292,8 @@ const RECRUIT_REQUIRED_NODES: &[&str] = &[
     "RecruitTags",
     "StartRecruit",
     "RecruitConfirm",
+    "RecruitTimerH",
+    "RecruitTimerM",
     "RecruitNow",
     "RecruitContinue",
     "RecruitNowConfirm",
@@ -5406,6 +5410,18 @@ fn recruit_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
                 && task.templates.iter().any(|t| t == "RecruitConfirm.png")
                 && task.action == "ClickSelf"
         }
+        "RecruitTimerH" => {
+            task.algorithm == "OcrDetect"
+                && task.action == "DoNothing"
+                && task.roi.is_some()
+                && task.text.iter().any(|t| t == RECRUIT_TIMER_TARGET_HOUR)
+        }
+        "RecruitTimerM" => {
+            task.algorithm == "OcrDetect"
+                && task.action == "DoNothing"
+                && task.roi.is_some()
+                && task.text.iter().any(|t| t == RECRUIT_TIMER_TARGET_MINUTE)
+        }
         _ => false,
     }
 }
@@ -5421,6 +5437,8 @@ fn recruit_validate_resource(resolver: &TaskResolver) -> Result<(), (String, Str
                         | "RecruitTags"
                         | "StartRecruit"
                         | "RecruitConfirm"
+                        | "RecruitTimerH"
+                        | "RecruitTimerM"
                 ) && !recruit_validate_exec_node(name, &task)
                 {
                     return Err((
@@ -5688,9 +5706,16 @@ fn recruit_execute_action(
     success_reason: String,
     next: Option<&str>,
     candidates: Vec<Candidate>,
+    authorization: Option<&WriteAuthorization>,
 ) -> Result<ActionRecord, Box<RunOutcome>> {
-    let action_out =
-        execute_action_resolved(ctx, task, &obs, frame_size, Some(input_capability), None);
+    let action_out = execute_action_resolved(
+        ctx,
+        task,
+        &obs,
+        frame_size,
+        Some(input_capability),
+        authorization,
+    );
     let rec = action_out.record;
     let cancel = ctx.cancel.load(Ordering::SeqCst);
     if !rec.ok {
@@ -5983,6 +6008,7 @@ fn recruit_observe_flag_and_page(
                     ),
                     Some(NAV_RECRUIT_OVERVIEW_NODE),
                     candidates,
+                    None,
                 )?;
                 pending_nav = RecruitNavPending::LobbyToOverview;
                 transition_polls = 0;
@@ -6077,6 +6103,7 @@ fn recruit_observe_flag_and_page(
                     ),
                     Some(node),
                     candidates,
+                    None,
                 )?;
                 pending_nav = RecruitNavPending::OverviewToTags;
                 transition_polls = 0;
@@ -6245,6 +6272,131 @@ fn recruit_observe_and_parse_tags(
     Ok((obs, analysis))
 }
 
+fn recruit_timer_observed_lines(obs: &Observation) -> Vec<String> {
+    obs.result
+        .ocr
+        .as_ref()
+        .map(|o| {
+            o.regions
+                .iter()
+                .map(|r| normalize_ocr_text(&r.text))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Require live, exact OCR evidence of `09` hours and `00` minutes from the resource-defined
+/// timer ROIs before any recruit:start device write. Missing OCR, failed OCR, empty/extra
+/// lines, or any non-09h00m state fails closed with zero clicks.
+fn recruit_verify_nine_hour_timer(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    chain: &str,
+    sink: &mut TraceSink<'_>,
+    frame: &Frame,
+    frame_id: &str,
+) -> Result<(String, String), Box<RunOutcome>> {
+    let mut verified: Vec<String> = Vec::new();
+    for (node, expected, label, next) in [
+        (
+            "RecruitTimerH",
+            RECRUIT_TIMER_TARGET_HOUR,
+            "hour",
+            Some("RecruitTimerM"),
+        ),
+        (
+            "RecruitTimerM",
+            RECRUIT_TIMER_TARGET_MINUTE,
+            "minute",
+            Some("RecruitConfirm"),
+        ),
+    ] {
+        let mut task = match resolver.resolve(node) {
+            Ok(t) => t,
+            Err(e) => {
+                let detail = format!("node `{node}` unavailable: {e}");
+                return Err(Box::new(recruit_error_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    node,
+                    frame_id,
+                    recruit_unknown_obs(detail.clone()),
+                    "resource_incomplete",
+                    detail,
+                    MaaCode::ResourceError,
+                    "resource_incomplete",
+                )));
+            }
+        };
+        // Upstream timer nodes use `isAscii`/`withoutDet` as OCR optimizations unsupported by
+        // the frozen generic OCR engine; narrow task-level adaptation keeps the resource ROI
+        // and exact full-match text contract unchanged.
+        task.is_ascii = false;
+        task.without_det = false;
+        task.use_raw = false;
+        task.bin_threshold.clear();
+        task.ocr_replace.clear();
+        task.replace_full = false;
+        task.order_by = None;
+        task.full_match = true;
+        task.text = vec![expected.to_string()];
+        let (mut obs, fatal) = recruit_observe(ctx, node, &task, frame);
+        if let Some(f) = fatal {
+            let detail = format!(
+                "recruit_time_ocr_failed: {label} timer OCR failed before recruit start: {}; zero write",
+                f.message
+            );
+            return Err(Box::new(recruit_error_outcome(
+                ctx,
+                sink,
+                chain,
+                node,
+                frame_id,
+                obs,
+                "recruit_time_ocr_failed",
+                detail,
+                f.code,
+                "recruit_time_ocr_failed",
+            )));
+        }
+        let lines = recruit_timer_observed_lines(&obs);
+        let observed = lines.join("|");
+        if lines.len() != 1 || lines[0] != expected {
+            let reason_code = if lines.is_empty() {
+                "recruit_time_unverified"
+            } else {
+                "recruit_time_not_nine_hours"
+            };
+            let detail = format!(
+                "{reason_code}: {label} timer OCR must prove exact `{expected}` (09h00m); observed `{observed}`; zero action dispatched"
+            );
+            return Err(Box::new(recruit_error_outcome(
+                ctx,
+                sink,
+                chain,
+                node,
+                frame_id,
+                obs,
+                reason_code,
+                detail,
+                MaaCode::InvalidState,
+                reason_code,
+            )));
+        }
+        obs.result.matched = true;
+        obs.result.error = None;
+        let summary = format!("recruit_time_verified: {label}={expected} (09h00m required)");
+        let candidates = recruit_candidates(node, &obs);
+        recruit_emit_matched(
+            ctx, sink, chain, node, frame_id, obs, summary, next, candidates,
+        );
+        verified.push(expected.to_string());
+    }
+    Ok((verified[0].clone(), verified[1].clone()))
+}
+
 fn run_recruit_inspect_body(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
@@ -6313,6 +6465,15 @@ fn run_recruit_start_body(
             detail,
         );
     }
+    let (timer_hour, timer_minute) =
+        match recruit_verify_nine_hour_timer(ctx, resolver, chain, sink, &frame, &frame_id) {
+            Ok(v) => v,
+            Err(out) => return *out,
+        };
+    let recruit_authorization = WriteAuthorization::RecruitNineHourVerified {
+        hour: timer_hour,
+        minute: timer_minute,
+    };
     let confirm_task = match resolver.resolve("RecruitConfirm") {
         Ok(t) => t,
         Err(e) => {
@@ -6369,6 +6530,7 @@ fn run_recruit_start_body(
             format!("recruit_started: single slot confirmed ({confirm_summary})"),
             None,
             confirm_candidates,
+            Some(&recruit_authorization),
         ) {
             return *out;
         }
@@ -6439,6 +6601,7 @@ fn run_recruit_start_body(
         format!("start_recruit_clicked: {start_summary}; awaiting RecruitConfirm"),
         Some("RecruitConfirm"),
         start_candidates,
+        Some(&recruit_authorization),
     ) {
         return *out;
     }
@@ -6515,6 +6678,7 @@ fn run_recruit_start_body(
                 format!("recruit_started: single slot confirmed ({confirm_summary})"),
                 None,
                 confirm_candidates,
+                Some(&recruit_authorization),
             ) {
                 return *out;
             }
@@ -11212,6 +11376,67 @@ mod tests {
         assert!(RECRUIT_REQUIRED_NODES.contains(&"RecruitConfirm"));
         assert_eq!(RECRUIT_INPUT_CAPABILITY, "recruit:start");
         assert!(!RECRUIT_KNOWN_TAGS.contains(&"公开招募"));
+    }
+
+    #[test]
+    fn recruit_timer_guard_without_ocr_fails_closed_with_zero_write() {
+        use maa_controller::MockController;
+        use maa_resource::ClientVariant;
+
+        let vendor = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/MaaAssistantArknights/resource");
+        if !vendor.join("tasks.json").exists() {
+            return;
+        }
+        let resources =
+            ResourceSet::load(&vendor, ClientVariant::Cn, None).expect("vendor resource");
+        let templates = TemplateLibrary::new();
+        let ctrl = MockController::new(vec![]);
+        let cancel = AtomicBool::new(false);
+        let frame = Frame::new("timer-ocr-none", 1280, 720, vec![0u8; 1280 * 720 * 4]);
+        let ctx = EngineContext {
+            run_id: "run-timer-no-ocr",
+            task_id: 1,
+            task_type: "RecruitStart",
+            resources: &resources,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let resolver = TaskResolver::new(&resources);
+        let mut traces: Vec<NodeTrace> = Vec::new();
+        let mut on_trace = |t: NodeTrace| traces.push(t);
+        let mut sink = TraceSink::new(&mut on_trace);
+        let err = recruit_verify_nine_hour_timer(
+            &ctx,
+            &resolver,
+            "RecruitStart",
+            &mut sink,
+            &frame,
+            "timer-ocr-none",
+        )
+        .expect_err("missing OCR must reject the timer proof");
+        assert_eq!(err.status, RunStatus::Failed);
+        assert_eq!(err.reason.as_deref(), Some("recruit_time_ocr_failed"));
+        assert_eq!(
+            err.error
+                .as_ref()
+                .and_then(|e| e.context.get("reason_code"))
+                .and_then(|v| v.as_str()),
+            Some("recruit_time_ocr_failed")
+        );
+        let last = traces.last().expect("guard emits a failed trace");
+        assert_eq!(last.node, "RecruitTimerH");
+        assert_eq!(last.decision.reason_code, "recruit_time_ocr_failed");
+        assert!(
+            last.action.is_none(),
+            "timer guard must not dispatch a write"
+        );
+        assert!(ctrl.clicks().is_empty(), "zero device click");
     }
 }
 

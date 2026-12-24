@@ -837,6 +837,7 @@ impl PolicyStore {
         let mut decision = if redline_always || redline_markers {
             hard_redline_decision(request, audit_id)
         } else if let Some((code, reason)) = mall_proof_denial(request, &inner, &day)
+            .or_else(|| recruit_time_denial(request))
             .or_else(|| daily_budget_denial(&inner, request, &day))
         {
             PolicyDecision {
@@ -1722,6 +1723,26 @@ fn allocate_reservation(
         },
     );
     ticket
+}
+
+/// AI recruit starts require the task engine's verified 09h00m timer OCR proof. Human runs
+/// still carry the same proof at the RecordingSurface boundary, while direct Policy legacy
+/// projections without an AI lease keep their historical behavior.
+fn recruit_time_denial(request: &PolicyRequest) -> Option<(String, String)> {
+    if request.capability != "recruit:start" {
+        return None;
+    }
+    let ai_context = request.lease_holder.as_deref() == Some("ai")
+        || request.actor_kind.as_deref() == Some("ai");
+    if ai_context && request.recruit_time_verified != Some(true) {
+        return Some((
+            "recruit_nine_hour_unverified".into(),
+            "AI recruit:start requires daemon-verified 9-hour timer OCR evidence (09:00); \
+             unverified starts are read-only/denied"
+                .into(),
+        ));
+    }
+    None
 }
 
 fn mall_proof_denial(
@@ -2974,6 +2995,38 @@ mod tests {
             1,
             "only the human-authorized grant should exist (id={})",
             granted.id
+        );
+    }
+
+    #[test]
+    fn recruit_ai_start_requires_daemon_verified_nine_hour_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let base = PolicyRequest {
+            capability: "recruit:start".into(),
+            actor: "ai".into(),
+            actor_kind: Some("ai".into()),
+            lease_holder: Some("ai".into()),
+            epoch: Some(1),
+            source: "task_engine".into(),
+            task_type: Some("RecruitStart".into()),
+            resource_kind: Some("permit".into()),
+            ..PolicyRequest::default()
+        };
+        let denied = p.authorize(&base);
+        assert!(!denied.allowed, "{denied:?}");
+        assert_eq!(denied.reason_code, "recruit_nine_hour_unverified");
+        let mut unverified = base.clone();
+        unverified.recruit_time_verified = Some(false);
+        let denied_false = p.authorize(&unverified);
+        assert!(!denied_false.allowed);
+        assert_eq!(denied_false.reason_code, "recruit_nine_hour_unverified");
+        let mut verified = base;
+        verified.recruit_time_verified = Some(true);
+        let decision = p.authorize(&verified);
+        assert_ne!(
+            decision.reason_code, "recruit_nine_hour_unverified",
+            "daemon proof must pass the timer guard into normal policy checks: {decision:?}"
         );
     }
 

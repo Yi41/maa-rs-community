@@ -200,6 +200,10 @@ pub struct PolicyRequest {
     pub sanity_current: Option<u32>,
     #[serde(default)]
     pub checkpoint_run_id: Option<String>,
+    /// Daemon-trusted recruit timer proof: true only when the live tag page OCR showed 09h00m
+    /// immediately before the `recruit:start` tap (never accepted from Agent JSON).
+    #[serde(default)]
+    pub recruit_time_verified: Option<bool>,
 }
 
 /// Ordinary-material whitelist shared by the task validation and the daemon Policy gate.

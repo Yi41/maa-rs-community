@@ -227,6 +227,7 @@ impl RecordingSurface {
         let mut sanity_floor: Option<u32> = None;
         let mut sanity_current: Option<u32> = None;
         let mut checkpoint_run_id: Option<String> = None;
+        let mut recruit_time_verified: Option<bool> = None;
         match eff_capability {
             "mall:buy_credit" => {
                 let Some(maa_controller::WriteAuthorization::MallCreditPurchase { product, price }) =
@@ -298,6 +299,24 @@ impl RecordingSurface {
                     .and_then(Value::as_str)
                     .map(str::to_string);
             }
+            "recruit:start" => {
+                let Some(maa_controller::WriteAuthorization::RecruitNineHourVerified {
+                    hour,
+                    minute,
+                }) = authorization
+                else {
+                    return InputDispatchResult::permission_denied(
+                        "recruit_time_unverified: recruit start requires daemon-verified 9-hour timer evidence",
+                    );
+                };
+                if hour != "09" || minute != "00" {
+                    return InputDispatchResult::permission_denied(
+                        "recruit_time_not_nine_hours: recruit start requires verified 09h00m timer state",
+                    );
+                }
+                recruit_time_verified = Some(true);
+                resource_kind = Some("permit".into());
+            }
             _ => {}
         }
         let seq = self.action_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -324,6 +343,7 @@ impl RecordingSurface {
             sanity_floor,
             sanity_current,
             checkpoint_run_id,
+            recruit_time_verified,
             actor_kind: Some(self.actor_kind.clone()),
             lease_holder: Some(self.lease_holder.clone()),
             epoch: Some(self.lease_epoch),

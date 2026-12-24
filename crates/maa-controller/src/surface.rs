@@ -326,6 +326,12 @@ pub enum WriteAuthorization {
         phase: FightStartPhase,
         sanity_current: Option<u64>,
     },
+    /// Daemon-task proof that the live recruit tag page showed exactly 9h00m (`09` / `00`)
+    /// via the resource-defined timer OCR nodes before any `recruit:start` tap.
+    RecruitNineHourVerified {
+        hour: String,
+        minute: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -237,7 +237,11 @@ fn paste_rgb(rgba: &mut [u8], w: u32, image_path: &Path, x: u32, y: u32) {
     }
 }
 
-fn recruit_page_rgba(_vendor: &Path, tags_fixture: &str) -> Vec<u8> {
+fn recruit_page_rgba_with_timer(
+    _vendor: &Path,
+    tags_fixture: &str,
+    timer_fixtures: Option<(&str, &str)>,
+) -> Vec<u8> {
     let w = 1280u32;
     let mut rgba = base_rgba();
     paste_rgb(&mut rgba, w, &testdata("recruit_flag_roi.png"), 60, 110);
@@ -248,6 +252,10 @@ fn recruit_page_rgba(_vendor: &Path, tags_fixture: &str) -> Vec<u8> {
         220,
         200,
     );
+    if let Some((hour, minute)) = timer_fixtures {
+        paste_rgb(&mut rgba, w, &testdata(hour), 410, 195);
+        paste_rgb(&mut rgba, w, &testdata(minute), 575, 195);
+    }
     paste_rgb(&mut rgba, w, &testdata(tags_fixture), 375, 360);
     paste_rgb(
         &mut rgba,
@@ -259,8 +267,26 @@ fn recruit_page_rgba(_vendor: &Path, tags_fixture: &str) -> Vec<u8> {
     rgba
 }
 
+fn recruit_page_rgba(vendor: &Path, tags_fixture: &str) -> Vec<u8> {
+    recruit_page_rgba_with_timer(
+        vendor,
+        tags_fixture,
+        Some(("recruit_timer_9h_hour.png", "recruit_timer_9h_minute.png")),
+    )
+}
+
 fn recruit_page_frame(vendor: &Path, id: &str, tags_fixture: &str) -> Frame {
     let rgba = recruit_page_rgba(vendor, tags_fixture);
+    Frame::new(id, 1280, 720, rgba)
+}
+
+fn recruit_page_frame_with_timer(
+    vendor: &Path,
+    id: &str,
+    tags_fixture: &str,
+    timer_fixtures: Option<(&str, &str)>,
+) -> Frame {
+    let rgba = recruit_page_rgba_with_timer(vendor, tags_fixture, timer_fixtures);
     Frame::new(id, 1280, 720, rgba)
 }
 
@@ -788,6 +814,8 @@ fn recruit_start_completes_single_slot_with_two_clicks() {
         vec![
             "FromRecruitTagsPage",
             "RecruitTags",
+            "RecruitTimerH",
+            "RecruitTimerM",
             "StartRecruit",
             "RecruitConfirm"
         ]
@@ -863,7 +891,13 @@ fn recruit_start_prefers_direct_confirm_checkmark_single_click() {
     let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
     assert_eq!(
         nodes,
-        vec!["FromRecruitTagsPage", "RecruitTags", "RecruitConfirm"]
+        vec![
+            "FromRecruitTagsPage",
+            "RecruitTags",
+            "RecruitTimerH",
+            "RecruitTimerM",
+            "RecruitConfirm"
+        ]
     );
     let last = rows.last().unwrap();
     assert_eq!(last["decision"]["outcome"], "matched", "{last}");
@@ -939,7 +973,13 @@ fn recruit_start_stop_produces_unknown_trace_and_matches_query() {
     let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
     assert_eq!(
         nodes,
-        vec!["FromRecruitTagsPage", "RecruitTags", "StartRecruit"]
+        vec![
+            "FromRecruitTagsPage",
+            "RecruitTags",
+            "RecruitTimerH",
+            "RecruitTimerM",
+            "StartRecruit"
+        ]
     );
     let last = rows.last().unwrap();
     assert_eq!(last["decision"]["outcome"], "error");
@@ -963,4 +1003,97 @@ fn recruit_start_stop_produces_unknown_trace_and_matches_query() {
         1,
         "one unknown committed reservation"
     );
+}
+
+#[test]
+fn recruit_inspect_remains_available_without_timer_evidence() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![recruit_page_frame_with_timer(
+        &vendor,
+        "i0",
+        "recruit_tags_normal_roi.png",
+        None,
+    )]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    let run_id = start_task(&core, &mut sess, "RecruitInspect");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let nodes: Vec<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(nodes, vec!["FromRecruitTagsPage", "RecruitTags"]);
+    assert!(
+        ctrl.clicks().is_empty(),
+        "read-only Recruitment Inspect must never click even without timer evidence"
+    );
+}
+
+#[test]
+fn recruit_start_requires_verified_nine_hour_timer_before_any_policy_or_device_write() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let cases = [
+        ("unverified", None, "recruit_time_unverified"),
+        (
+            "non9h",
+            Some((
+                "recruit_timer_non9h_hour.png",
+                "recruit_timer_non9h_minute.png",
+            )),
+            "recruit_time_not_nine_hours",
+        ),
+    ];
+    for (label, timer, expected_reason) in cases {
+        let ctrl = Arc::new(MockController::new(vec![recruit_page_frame_with_timer(
+            &vendor,
+            label,
+            "recruit_tags_normal_roi.png",
+            timer,
+        )]));
+        let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+            return;
+        };
+        let grant = grant_recruit_start(&core, &mut sess, 10);
+        let grant_id = grant["id"].as_str().unwrap().to_string();
+        let run_id = start_task(&core, &mut sess, "RecruitStart");
+        assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+        let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "failed", "{label}: {q}");
+        let rows = assert_trace_rows_equal(&q);
+        let last = rows.last().unwrap();
+        assert_eq!(last["node"], "RecruitTimerH", "{label}: {last}");
+        assert_eq!(
+            last["decision"]["reason_code"], expected_reason,
+            "{label}: {last}"
+        );
+        assert!(
+            last.get("action").is_none() || last["action"].is_null(),
+            "{label}: timer guard must dispatch no action"
+        );
+        assert!(
+            ctrl.clicks().is_empty(),
+            "{label}: timer guard must be zero-click"
+        );
+        let policy = core.policy().status(500);
+        assert!(
+            policy
+                .recent_audit
+                .iter()
+                .all(|a| a.capability != "recruit:start"),
+            "{label}: timer guard must fail before any recruit:start policy request"
+        );
+        let g = policy
+            .grants
+            .iter()
+            .find(|g| g.id == grant_id)
+            .expect("grant visible");
+        assert_eq!(g.used_count, 0, "{label}: grant must not be consumed");
+    }
 }

@@ -67,6 +67,20 @@ fn recruit_page_frame(id: &str) -> Frame {
     paste_rgb(
         &mut rgba,
         w,
+        &testdata("recruit_timer_9h_hour.png"),
+        410,
+        195,
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &testdata("recruit_timer_9h_minute.png"),
+        575,
+        195,
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
         &testdata("recruit_start_button_roi.png"),
         1010,
         625,

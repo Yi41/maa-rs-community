@@ -168,3 +168,12 @@
 - [x] RecruitStart 在任何设备写前强制 vendor timer ROI 严格 OCR 证明 `09`/`00`；证据不足/非 9h 零写，`RecruitInspect` 保持可用；真机 9h 样本未验证。
 - [ ] 外部审计；审计通过前 `fix/daily-mvp-safety-closure` 不合 main，不将 Daily Tasks MVP 宣称为正式稳定版。
 - [ ] 真机单项与端到端验证仍待执行（本轮无 ADB/MuMu，不安装驱动、不伪造数据、不创建真实消耗 grant）。
+
+## 10. Daily Tasks MVP 最终 Policy 防御加固（fix/daily-mvp-policy-hardening，起始 32a14fb）
+
+- [x] Mall 同一购买 run 最多一个 `Accepted`/`Unknown` 有效购买：daemon Policy 以可信 `grant_id:run_id` 持久化 run 状态机（`reserved`/`committed`/`unknown_committed`/`rolled_back`）；同 run 换 `command_id`/`task_id` 第二次购买拒绝且零设备写，同 `command_id` 幂等；不同 run 独立计算每日预算；仅明确零写入 rollback 可释放预留且旧 `command_id` 不可重放。
+- [x] Fight 同一 `grant_id + run_id` 最多一次 `Accepted`/`Unknown` `phase=start`：daemon Policy 持久化 start 状态机；`phase=prepare` 允许且不扣预算/不占 start 槽；`Accepted`/`Unknown` 均永久禁止该 run 第二次 start，`Unknown` 同时停止后续局；明确零写入 rollback 后必须重新获取新 `SanityInspect` checkpoint 才能重试；不同 run 按 `count=N` 独立扣减。
+- [x] `policy.json` 中 Mall/Fight reservation/commit 状态跨 daemon 重启保持；状态损坏或无法解析时 fail-closed（不自动释放不确定消费）。
+- [x] 离线跨层测试（真实 `RecordingSurface` → `PolicyRequest` → Policy reservation → `DeviceWriteExecutor` + `MockController`，断言真实设备点击次数/账本/状态/reason code）与工程门禁；见 [`acceptance/daily-safety-closure.md`](acceptance/daily-safety-closure.md) §6 与 [`adr/ADR-010-policy-hardening.md`](adr/ADR-010-policy-hardening.md)。
+- [ ] 真机验证未执行：Mall 购买、RecruitStart（真实游戏 9h OCR 样本）、MailClaim、FightStart、多局与 Unknown 均待自然样本/设备；Daily Tasks 端到端仍待验证。
+- [ ] 下一轮独立审计；审计通过前不合 main，不宣称稳定版。

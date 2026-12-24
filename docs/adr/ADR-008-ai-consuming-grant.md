@@ -217,3 +217,9 @@
 - `MailClaim` 奖励 OCR 缺失/失败/超时/空/部分/未知/歧义/红线/危险按钮全部 fail-closed 并零设备写，生产路径无 OCR 合成夹具 fallback 已移除。
 - `RecruitStart` 在任何 `recruit:start` 写入前要求 vendor `RecruitTimerH`/`RecruitTimerM` ROI 严格 OCR 证据 `09`/`00`，证据不足零写；AI policy 额外要求 daemon proof `recruit_time_verified=Some(true)`；`RecruitInspect` 只读保持可用。
 - 详见 [`ADR-009-daily-safety-closure.md`](ADR-009-daily-safety-closure.md)。§8 的历史单局真机证据、§9/§10 的“仅离线”声明与所有未验证项不变；审计通过前不合 main。
+
+## 12. Policy 最终防御加固（fix/daily-mvp-policy-hardening，仅离线）
+
+- 在 §9 run-scoped 预算去重之上进一步禁止同一 run 重复消耗动作：`RunBindingKey=(grant_id, run_id)` 的预算去重不等于允许重复执行。Mall 同一购买 run 最多一个 `Accepted`/`Unknown` 有效购买（`mall_run_purchase_pending` / `mall_run_already_purchased`）；Fight 同一 `grant_id + run_id` 最多一次 `Accepted`/`Unknown` `phase=start`（`fight_run_already_started` / `fight_command_id_duplicate`），`phase=prepare` 允许且不占 start 槽。
+- 去重/锁定身份基于可信授权上下文与 `run_id`，不以 `task_id`、`command_id` 变化或 Agent 本地计数为授权证明；`command_id` 幂等语义保持。明确零写入 rollback 才可释放预留/start 槽；Fight rollback 后必须重新取得新 `SanityInspect` checkpoint。状态机与持久化、跨层测试和真机边界见 [`ADR-010-policy-hardening.md`](ADR-010-policy-hardening.md)。
+- 默认开关（`--allow-ai-consuming=false`、`--allow-ai-multi-run=false`）、`GrantLeaseBinding`、lease/epoch、人类 active lease 优先、硬红线、stop barrier、kill switch 及 §8 真机单局证据边界均不变；本轮真机未执行，§8.4 未验证项继续有效。

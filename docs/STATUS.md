@@ -199,3 +199,18 @@
 | 真机单项验证 | **未执行**（本轮环境无 ADB/MuMu 实例，未安装驱动、未伪造设备/截图/trace、未创建真实消耗 grant、未购买/招募/领取/开战）。 |
 | 真机端到端 | **未执行**。 |
 | 外部审计 | **待进行**；审计通过前不合 main，不宣称正式稳定版。 |
+
+## M8 Policy 最终防御加固（fix/daily-mvp-policy-hardening，仅离线实现与跨层测试）
+
+审计/起始基线 `32a14fb2db738d605029bfaf06ac3c7f43df088e`（`fix/daily-mvp-safety-closure` 保持只读）；本轮不新增业务模块、不改 RPC/schema 必选字段、OCR/视觉栈、1280×720 基准或默认开关。设计见 [`adr/ADR-010-policy-hardening.md`](adr/ADR-010-policy-hardening.md)，测试矩阵见 [`acceptance/daily-safety-closure.md`](acceptance/daily-safety-closure.md) §6。
+
+| 能力 | 状态 |
+| --- | --- |
+| Mall 同一购买 run 最多一次有效购买 | **离线跨层验证 PASS（真机未验证）**：Policy 维护持久化 run 状态机（`reserved`/`committed`/`unknown_committed`/`rolled_back`，按可信 `grant_id:run_id` 索引）；同一 run 换 `command_id` 或 `task_id` 第二次购买被拒绝（`mall_run_purchase_pending` / `mall_run_already_purchased`），零设备写；同 `command_id` 幂等，不重复扣账/不重复点击。 |
+| Mall 每日账本与并发 | **离线跨层验证 PASS（真机未验证）**：单件 1..=50、每日 `committed + pending + 本次 <= 100`；不同 run 独立计费，全部 Accepted/Unknown 购买都累计；两个不同 run 并发不超 100，同 run 两个并发 `command_id` 只有一个预留成功；`cost_units=0` fail-closed。 |
+| Mall rollback / 重启 | **离线跨层验证 PASS（真机未验证）**：仅明确零写入失败允许 rollback 清除 pending 并释放 run 占用，旧 `command_id` 永久不可重放，重试必须使用新 `command_id` 重新经过完整详情验证/Policy；`reserved`（pending）、`committed`、`unknown_committed` 与已消费金额在 daemon 重启后保持；`policy.json` 损坏/不可解析时 Mall 消费 fail-closed（`mall_state_untrusted`），不当作新的一天。 |
+| Fight 同一 `grant_id + run_id` 最多一次 `phase=start` | **离线跨层验证 PASS（真机未验证）**：Policy 持久化 fight start run 状态机（`reserved`/`committed`/`unknown_committed`/`rolled_back`，按可信 `grant_id:run_id` 索引并保存历史 `command_id`）；同一 run 第二次 `phase=start`（同或不同 `command_id`/`task_id`/新鲜 checkpoint）被拒绝（`fight_run_already_started` / `fight_command_id_duplicate`），零设备点击。 |
+| Fight prepare 与预算 | **离线跨层验证 PASS（真机未验证）**：`phase=prepare` 在授权范围内始终允许，不扣 run 预算、不占 start 槽、不领取 checkpoint；每局一次 `phase=start` 扣 1；`count=1` 第二 run 拒绝，`count=N` 不同 run 各扣 1；Accepted 后放弃返还理智不恢复 start 槽、不退款。 |
+| Fight Unknown / rollback / 重启 | **离线跨层验证 PASS（真机未验证）**：Unknown 保守标记 `unknown_committed`、消耗本局 1 并永久禁止该 run 再次 `phase=start`；明确零写入失败 rollback 后才释放 reservation，旧 checkpoint 保持已领取不可复用/不可用同 id 重录重新激活，重试必须重新 `SanityInspect` 获取新 checkpoint；`reserved`/`committed`/`unknown_committed` 状态跨 daemon 重启保持；`policy.json` 损坏时 AI fight start fail-closed（`fight_state_untrusted`）。 |
+| 既有安全机制 | **保持**：默认 `--allow-ai-consuming=false`、`--allow-ai-multi-run=false`；`GrantLeaseBinding`、lease/epoch、command_id 幂等、stop barrier、kill switch、人类 active lease 优先、未知界面 fail-closed、Mall 每日 100/单件 50、Fight 固定 1-7 每局理智 6、sanity floor、每局独立 run 与 `SanityInspect` checkpoint 均未弱化；revoke/epoch 改变/kill switch/人类 active lease 均立即拒绝且零点击。 |
+| 真机与审计 | **本轮未执行真机**（未安装驱动/改系统/伪造 ADB/创建真实消耗 grant/执行 Mall 购买、RecruitStart、MailClaim、FightStart）；Recruit 真实游戏 9h OCR 样本仍待验证；Daily Tasks 端到端仍待验证；所有离线测试不得写成真机通过。等待下一轮独立审计，审计通过前不合 main。 |

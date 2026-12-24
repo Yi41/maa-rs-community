@@ -16,11 +16,11 @@
 | 指标 | 数值 | 来源 / 校验命令 |
 | --- | --- | --- |
 | JSON Schema 数量 | **15** | `schemas/*.schema.json`；`cargo run -p xtask -- schemas --check` |
-| MCP 工具总数 | **25** | `crates/maa-mcp/src/policy.rs` 的 `ToolDef` 表 |
-| MCP 默认只读模式暴露工具 | **15**（14 个 `Read` + 1 个 `Safety`） | `ToolClass::enabled`；`cargo run -p maa-mcp` |
-| MCP 受控写（`--allow-write`） | **22**（15 + 7 个 `Write`） | 同上 |
-| MCP 直写（再加 `--direct-write`） | **24**（22 + 2 个 `Direct`） | 同上；daemon 侧还需 `--direct-input` |
-| MCP 配置补丁（再加 `--allow-config-patch`） | **23**（22 + 1 个 `ConfigPatch`；与 `--direct-write` 叠加时为 25，即全部工具） | 同上；daemon 侧还需 `--ai-allow-config-patch` |
+| MCP 工具总数 | **28** | `crates/maa-mcp/src/policy.rs` 的 `ToolDef` 表 |
+| MCP 默认只读模式暴露工具 | **18**（17 个 `Read` + 1 个 `Safety`） | `ToolClass::enabled`；`cargo run -p maa-mcp` |
+| MCP 受控写（`--allow-write`） | **25**（18 + 7 个 `Write`） | 同上 |
+| MCP 直写（再加 `--direct-write`） | **27**（25 + 2 个 `Direct`） | 同上；daemon 侧还需 `--direct-input` |
+| MCP 配置补丁（再加 `--allow-config-patch`） | **26**（25 + 1 个 `ConfigPatch`；与 `--direct-write` 叠加时为 28，即全部工具） | 同上；daemon 侧还需 `--ai-allow-config-patch` |
 | hash-manifest 受控文件 | **24** | `docs/release/hash-manifest.json`；`cargo run -p xtask -- hash-manifest --check` |
 | hash-manifest pins | **3**（onnxruntime / opencv / resource） | 同上 |
 | 资源快照规模 | 91 文件 / **4076 节点** / **2918 模板** | 快照 `bf524a2`（CN）；`cargo run -p xtask -- validate-resource --json` |

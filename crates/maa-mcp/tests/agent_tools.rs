@@ -58,8 +58,8 @@ fn agent_tools_are_listed_as_read_only_by_default() {
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{name}");
         assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");
     }
-    assert_eq!(tools.len(), 15, "docs/STATUS.md quotes this number");
-    assert_eq!(maa_mcp::policy::tools().len(), 25);
+    assert_eq!(tools.len(), 18, "docs/STATUS.md quotes this number");
+    assert_eq!(maa_mcp::policy::tools().len(), 28);
     assert!(tools.iter().all(|t| t["name"] != "maa_agent_run"));
 }
 

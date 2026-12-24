@@ -128,7 +128,7 @@ fn mcp_http_sse_enforces_security_and_matches_stdio_policy() {
     assert_eq!(st, 200);
     assert_eq!(body["result"]["serverInfo"]["name"], "maa-mcp");
 
-    // 5. tools/list returns exact same 15 read-only tools as stdio
+    // 5. tools/list returns exact same 18 read-only tools as stdio
     let list_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
     let (st, _, body) = raw_http(
         addr,
@@ -138,7 +138,7 @@ fn mcp_http_sse_enforces_security_and_matches_stdio_policy() {
         ),
     );
     assert_eq!(st, 200);
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 18);
 
     // 6. Write tool is refused identically to stdio (tool_not_enabled)
     let write_body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"maa_task_append","arguments":{"type":"StartUp"}}}"#;

@@ -282,7 +282,7 @@ impl DailyCheckpoint {
                 if let Err(retry_err) = fs::rename(&tmp_path, path) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(format!(
-                        "rename temp checkpoint {} -> {}: {retry_err}",
+                        "rename temp checkpoint {} -> {}: {retry_err} (initial: {err})",
                         tmp_path.display(),
                         path.display()
                     ));

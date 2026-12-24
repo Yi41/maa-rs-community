@@ -639,6 +639,7 @@ td.ver-none { color: var(--muted); }
   line-height: 1.5;
 }
 .warn-hint[hidden] { display: none; }
+.conn-fields[hidden] { display: none; }
 
 .capture-row { align-items: center; flex-wrap: nowrap; gap: 8px; }
 .capture-row button { flex: none; }

@@ -75,22 +75,45 @@
             <summary><h2>设备连接</h2><span id="core-state" class="state-badge">—</span></summary>
             <div id="device-hint" class="hint warn-hint" hidden></div>
             <label class="field">
-              <span>ADB 路径</span>
-              <input id="adb-path" type="text" spellcheck="false" placeholder="adb 或 D:\MuMuPlayer\nx_main\adb.exe" />
-            </label>
-            <label class="field">
-              <span>序列号 / 地址</span>
-              <input id="serial" type="text" spellcheck="false" placeholder="127.0.0.1:16384" />
-            </label>
-            <label class="field">
-              <span>触控模式</span>
-              <select id="touch-mode">
-                <option value="auto">auto（minitouch/maatouch 优先，回退 adb input）</option>
-                <option value="minitouch">minitouch</option>
-                <option value="maatouch">maatouch</option>
-                <option value="adbinput">adbinput</option>
+              <span>连接方式</span>
+              <select id="conn-provider">
+                <option value="adb">ADB / 模拟器（MuMu / 雷电等）</option>
+                <option value="pc_window">PC 桌面窗口（Windows 原生）</option>
               </select>
             </label>
+            <div id="adb-fields" class="conn-fields">
+              <label class="field">
+                <span>ADB 路径</span>
+                <input id="adb-path" type="text" spellcheck="false" placeholder="adb 或 D:\MuMuPlayer\nx_main\adb.exe" />
+              </label>
+              <label class="field">
+                <span>序列号 / 地址</span>
+                <input id="serial" type="text" spellcheck="false" placeholder="127.0.0.1:16384" />
+              </label>
+              <label class="field">
+                <span>触控模式</span>
+                <select id="touch-mode">
+                  <option value="auto">auto（minitouch/maatouch 优先，回退 adb input）</option>
+                  <option value="minitouch">minitouch</option>
+                  <option value="maatouch">maatouch</option>
+                  <option value="adbinput">adbinput</option>
+                </select>
+              </label>
+            </div>
+            <div id="pc-window-fields" class="conn-fields" hidden>
+              <label class="field">
+                <span>窗口标题 / HWND</span>
+                <input id="pc-window-target" type="text" spellcheck="false" placeholder="明日方舟 或 hwnd:0x1A04" />
+              </label>
+              <label class="field">
+                <span>输入模式</span>
+                <select id="pc-input-mode">
+                  <option value="auto">auto（后台 PostMessage 优先，卡顿时自动热切前台）</option>
+                  <option value="background">background（仅后台 PostMessage，不抢鼠标）</option>
+                  <option value="foreground">foreground（前台 SendInput，需窗口在前台）</option>
+                </select>
+              </label>
+            </div>
             <div class="row">
               <button id="btn-connect" class="primary">连接</button>
               <button id="btn-disconnect">断开</button>

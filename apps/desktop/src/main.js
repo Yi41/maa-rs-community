@@ -1321,11 +1321,21 @@ async function pollStream() {
 }
 
 // ------------------------------------------------------------------ inputs / bindings
+function syncProviderFields() {
+  const provider = $("conn-provider")?.value || "adb";
+  const isPc = provider === "pc_window";
+  if ($("adb-fields")) $("adb-fields").hidden = isPc;
+  if ($("pc-window-fields")) $("pc-window-fields").hidden = !isPc;
+}
+
 function saveInputs() {
   try {
+    localStorage.setItem("maa.connProvider", $("conn-provider")?.value || "adb");
     localStorage.setItem("maa.adbPath", $("adb-path").value.trim());
     localStorage.setItem("maa.serial", $("serial").value.trim());
     localStorage.setItem("maa.touchMode", $("touch-mode").value);
+    localStorage.setItem("maa.pcWindowTarget", $("pc-window-target")?.value.trim() || "");
+    localStorage.setItem("maa.pcInputMode", $("pc-input-mode")?.value || "auto");
     localStorage.setItem("maa.logKeep", String(state.logKeep));
     localStorage.setItem("maa.logLevel", state.logLevel);
   } catch (_) {
@@ -1341,9 +1351,13 @@ function initInputs() {
       return d;
     }
   };
+  if ($("conn-provider")) $("conn-provider").value = get("maa.connProvider", "adb");
   $("adb-path").value = get("maa.adbPath", "D:\\MuMuPlayer\\nx_main\\adb.exe");
   $("serial").value = get("maa.serial", "127.0.0.1:16384");
   $("touch-mode").value = get("maa.touchMode", "auto");
+  if ($("pc-window-target")) $("pc-window-target").value = get("maa.pcWindowTarget", "");
+  if ($("pc-input-mode")) $("pc-input-mode").value = get("maa.pcInputMode", "auto");
+  syncProviderFields();
   state.logKeep = Number(get("maa.logKeep", "500")) || 500;
   state.logLevel = get("maa.logLevel", "info");
   $("log-keep").value = String(state.logKeep);
@@ -1444,11 +1458,37 @@ function bindEvents() {
     await pollCoreNow();
     $("refresh").title = `最近刷新 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
   });
+  if ($("conn-provider")) {
+    $("conn-provider").addEventListener("change", () => {
+      syncProviderFields();
+      saveInputs();
+    });
+  }
   $("btn-connect").addEventListener("click", () => {
     saveInputs();
-    const params = { adb_path: $("adb-path").value.trim(), serial: $("serial").value.trim(), touch_mode: $("touch-mode").value };
+    const provider = $("conn-provider")?.value || "adb";
+    let params;
+    if (provider === "pc_window") {
+      const target = $("pc-window-target")?.value.trim() || "";
+      if (!target) {
+        toast("请输入目标窗口标题或 hwnd:0x...", "err");
+        return;
+      }
+      params = {
+        provider: "pc_window",
+        address: target,
+        input_mode: $("pc-input-mode")?.value || "auto",
+      };
+    } else {
+      params = {
+        provider: "adb",
+        adb_path: $("adb-path").value.trim(),
+        serial: $("serial").value.trim(),
+        touch_mode: $("touch-mode").value,
+      };
+    }
     action("core.connect", params, async () => {
-      toast("设备已连接", "ok");
+      toast(provider === "pc_window" ? "PC 窗口已连接" : "设备已连接", "ok");
       await pollDaemon(false);
       await loadCoreAll();
       await loadConfig(true);

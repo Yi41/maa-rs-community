@@ -5,12 +5,24 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::generic_fight_driver::adaptive_poll_delay;
 use crate::infrast_shift::{
     BaseSnapshot, InfrastScreen, InfrastShiftAction, InfrastShiftConfig, InfrastShiftConfigError,
     InfrastShiftMachine, InfrastShiftOutcome, InfrastShiftState, InfrastStepResult, ShiftOp,
 };
-use crate::infrast_shift_vision::{observe_infrast_frame, InfrastTargets};
+use crate::infrast_shift_vision::{observe_infrast_frame, InfrastObservation, InfrastTargets};
 use crate::{EngineContext, TaskResolver};
+
+/// Maximum consecutive identical-fingerprint frames that [`run_infrast_shift_live`] may reuse
+/// a safe wait-only observation before forcing a fresh OpenCV pass.
+const STATIC_FRAME_CACHE_MAX_REUSE: u32 = 8;
+
+fn is_cacheable_infrast_wait_screen(screen: &InfrastScreen) -> bool {
+    matches!(
+        screen,
+        InfrastScreen::TinyFrame { .. } | InfrastScreen::Unknown { .. }
+    )
+}
 
 /// Configuration for [`run_infrast_shift_live`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +101,9 @@ where
     let max_ticks = driver_cfg.max_ticks.max(1);
     let mut audit = Vec::new();
     let mut ops_dispatched = 0usize;
+    let mut cached: Option<((u32, u32, u64), InfrastObservation, u32)> = None;
+    let mut last_wait_key: Option<(u32, u32, u64)> = None;
+    let mut unchanged_wait_streak = 0u32;
 
     for tick in 1..=max_ticks {
         if ctx.cancel.load(Ordering::SeqCst) {
@@ -114,7 +129,27 @@ where
 
         let frame_id = frame.id.clone();
         let frame_size = (frame.width, frame.height);
-        let obs = observe_infrast_frame(ctx, &resolver, &frame);
+        let frame_key = (frame.width, frame.height, frame.sample_fingerprint());
+        let obs = if let Some((prev_key, prev_obs, reuse_count)) = cached.as_mut() {
+            if *prev_key == frame_key && *reuse_count < STATIC_FRAME_CACHE_MAX_REUSE {
+                *reuse_count += 1;
+                prev_obs.clone()
+            } else {
+                let fresh = observe_infrast_frame(ctx, &resolver, &frame);
+                if is_cacheable_infrast_wait_screen(&fresh.screen) {
+                    cached = Some((frame_key, fresh.clone(), 0));
+                } else {
+                    cached = None;
+                }
+                fresh
+            }
+        } else {
+            let fresh = observe_infrast_frame(ctx, &resolver, &frame);
+            if is_cacheable_infrast_wait_screen(&fresh.screen) {
+                cached = Some((frame_key, fresh.clone(), 0));
+            }
+            fresh
+        };
         let matched_node = obs.matched_node.clone();
         let targets = obs.targets.clone();
 
@@ -160,6 +195,12 @@ where
                 });
             }
             InfrastStepResult::Continue(InfrastShiftAction::Wait) => {
+                if last_wait_key == Some(frame_key) {
+                    unchanged_wait_streak = unchanged_wait_streak.saturating_add(1);
+                } else {
+                    last_wait_key = Some(frame_key);
+                    unchanged_wait_streak = 0;
+                }
                 audit.push(InfrastDriverAuditEntry {
                     tick,
                     frame_id,
@@ -167,11 +208,15 @@ where
                     matched_node,
                     action: Some(InfrastShiftAction::Wait),
                 });
-                if !driver_cfg.poll_interval.is_zero() {
-                    std::thread::sleep(driver_cfg.poll_interval);
+                let delay = adaptive_poll_delay(driver_cfg.poll_interval, unchanged_wait_streak);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
                 }
             }
             InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(op)) => {
+                cached = None;
+                last_wait_key = None;
+                unchanged_wait_streak = 0;
                 if ctx.cancel.load(Ordering::SeqCst) {
                     return Ok(InfrastDriverReport {
                         stop: InfrastDriverStop::Cancelled,
@@ -212,4 +257,32 @@ where
         ops_dispatched,
         audit,
     })
+}
+
+#[cfg(test)]
+mod cache_guard_tests {
+    use super::*;
+    use crate::infrast_shift::InfrastPopup;
+
+    #[test]
+    fn only_safe_wait_screens_are_cacheable() {
+        assert!(is_cacheable_infrast_wait_screen(
+            &InfrastScreen::TinyFrame {
+                width: 10,
+                height: 10,
+            }
+        ));
+        assert!(is_cacheable_infrast_wait_screen(&InfrastScreen::Unknown {
+            detail: "loading".to_string(),
+        }));
+        assert!(!is_cacheable_infrast_wait_screen(
+            &InfrastScreen::OverviewReady
+        ));
+        assert!(!is_cacheable_infrast_wait_screen(&InfrastScreen::Popup(
+            InfrastPopup::Offline
+        )));
+        assert!(!is_cacheable_infrast_wait_screen(&InfrastScreen::Popup(
+            InfrastPopup::OriginitePrompt
+        )));
+    }
 }

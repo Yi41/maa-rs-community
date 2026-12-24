@@ -6,7 +6,7 @@
 //! - Safe on flat/all-black patches (never produces `NaN`).
 //! - Lays the foundation for optional OpenCV-free builds and fast small-ROI button matching.
 
-use maa_types::frame::Frame;
+use maa_types::frame::{DirtyTileMask, Frame};
 use maa_types::geometry::Rect;
 
 /// Result of a pure-Rust ZNCC template match.
@@ -462,6 +462,27 @@ pub fn match_template_zncc_pyramid(
     }
 }
 
+/// Dirty-tile-aware pure-Rust ZNCC matching: if `cached` is present and none of the 256 frame
+/// tiles overlapping `roi` changed in `dirty_mask`, reuses `cached` with zero pixel work.
+///
+/// Returns `(result, reused_cache)`.
+pub fn match_template_zncc_if_dirty(
+    frame: &Frame,
+    template: &PreparedRgbTemplate,
+    roi: Rect,
+    dirty_mask: &DirtyTileMask,
+    cached: Option<&FastMatchResult>,
+    threshold: f64,
+) -> (FastMatchResult, bool) {
+    if let Some(prev) = cached {
+        if !dirty_mask.intersects_rect(roi, frame.width, frame.height) {
+            return (prev.clone(), true);
+        }
+    }
+    let res = match_template_zncc_exact(frame, template, Some(roi), threshold);
+    (res, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,5 +571,84 @@ mod tests {
         let res_black = match_template_zncc_exact(&black, &tmpl, None, 0.5);
         assert!(!res_black.matched);
         assert_eq!(res_black.score, 0.0);
+    }
+
+    #[test]
+    fn from_bgr_and_dirty_tile_skip_reuse_clean_roi_and_rematch_dirty_roi() {
+        let (fw, fh) = (256u32, 128u32);
+        let mut rgba = vec![24u8; (fw * fh * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let (tw, th) = (24u32, 16u32);
+        let (tx, ty) = (180u32, 72u32);
+        let mut bgr = Vec::with_capacity((tw * th * 3) as usize);
+        for y in 0..th {
+            for x in 0..tw {
+                let r = ((x * 7 + y * 5) % 200 + 30) as u8;
+                let g = ((x * 3 + y * 11) % 180 + 40) as u8;
+                let b = ((x * 9 + y * 2) % 190 + 25) as u8;
+                bgr.push(b);
+                bgr.push(g);
+                bgr.push(r);
+                let dst = (((ty + y) * fw + (tx + x)) * 4) as usize;
+                rgba[dst] = r;
+                rgba[dst + 1] = g;
+                rgba[dst + 2] = b;
+                rgba[dst + 3] = 255;
+            }
+        }
+        let frame1 = Frame::new("f1", fw, fh, rgba.clone());
+        let sig1 = frame1.tile_signature();
+        let tmpl = PreparedRgbTemplate::from_bgr(tw, th, &bgr).unwrap();
+        let roi = Rect::new(160, 60, 64, 48);
+
+        // Cold match
+        let full_dirty = DirtyTileMask::ALL;
+        let (hit1, reused1) =
+            match_template_zncc_if_dirty(&frame1, &tmpl, roi, &full_dirty, None, 0.95);
+        assert!(!reused1);
+        assert!(hit1.matched);
+        assert_eq!(
+            hit1.rect,
+            Some(Rect::new(tx as i32, ty as i32, tw as i32, th as i32))
+        );
+
+        // Mutate top-left corner far outside ROI -> ROI tiles stay clean -> 0-work cache reuse!
+        let mut rgba2 = rgba.clone();
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let dst = ((y * fw + x) * 4) as usize;
+                rgba2[dst] = 250;
+                rgba2[dst + 1] = 250;
+                rgba2[dst + 2] = 250;
+            }
+        }
+        let frame2 = Frame::new("f2", fw, fh, rgba2);
+        let mask_clean_roi = sig1.diff(&frame2.tile_signature());
+        let (hit2, reused2) =
+            match_template_zncc_if_dirty(&frame2, &tmpl, roi, &mask_clean_roi, Some(&hit1), 0.95);
+        assert!(
+            reused2,
+            "clean ROI must reuse cached match without scanning"
+        );
+        assert_eq!(hit2, hit1);
+
+        // Erase template inside ROI -> ROI becomes dirty -> re-matches and sees non-match
+        let mut rgba3 = rgba;
+        for y in ty..ty + th {
+            for x in tx..tx + tw {
+                let dst = ((y * fw + x) * 4) as usize;
+                rgba3[dst] = 24;
+                rgba3[dst + 1] = 24;
+                rgba3[dst + 2] = 24;
+            }
+        }
+        let frame3 = Frame::new("f3", fw, fh, rgba3);
+        let mask_dirty_roi = sig1.diff(&frame3.tile_signature());
+        let (hit3, reused3) =
+            match_template_zncc_if_dirty(&frame3, &tmpl, roi, &mask_dirty_roi, Some(&hit1), 0.95);
+        assert!(!reused3, "dirty ROI must invalidate cache and re-scan");
+        assert!(!hit3.matched);
     }
 }

@@ -10,7 +10,8 @@ pub mod resolution;
 pub mod template;
 
 pub use fast_match::{
-    match_template_zncc_exact, match_template_zncc_pyramid, FastMatchResult, PreparedRgbTemplate,
+    match_template_zncc_exact, match_template_zncc_if_dirty, match_template_zncc_pyramid,
+    FastMatchResult, PreparedRgbTemplate,
 };
 pub use ocr::{normalize_ocr_text, OcrEngine, OcrFullResult, OcrLine};
 pub use resolution::{

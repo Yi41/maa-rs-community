@@ -842,4 +842,58 @@ mod cache_tests {
             Some(Rect::new(tx as i32, ty as i32, tw as i32, th as i32))
         );
     }
+
+    #[test]
+    fn pure_rust_zncc_matches_opencv_ccoeff_normed_within_tolerance() {
+        let (fw, fh) = (320u32, 180u32);
+        let mut rgba = vec![18u8; (fw * fh * 4) as usize];
+        for y in 0..fh {
+            for x in 0..fw {
+                let dst = ((y * fw + x) * 4) as usize;
+                rgba[dst] = ((x * 3 + y) % 90 + 20) as u8;
+                rgba[dst + 1] = ((x + y * 5) % 90 + 20) as u8;
+                rgba[dst + 2] = ((x * 2 + y * 3) % 90 + 20) as u8;
+                rgba[dst + 3] = 255;
+            }
+        }
+        let (tw, th) = (36u32, 24u32);
+        let (tx, ty) = (190u32, 95u32);
+        let mut tpl_bgr = Vec::with_capacity((tw * th * 3) as usize);
+        for y in 0..th {
+            for x in 0..tw {
+                let r = ((x * 7 + y * 3) % 180 + 50) as u8;
+                let g = ((x * 2 + y * 9) % 170 + 55) as u8;
+                let b = ((x * 5 + y * 4) % 160 + 60) as u8;
+                tpl_bgr.push(b);
+                tpl_bgr.push(g);
+                tpl_bgr.push(r);
+                let dst = (((ty + y) * fw + (tx + x)) * 4) as usize;
+                rgba[dst] = r.saturating_sub(4);
+                rgba[dst + 1] = g.saturating_add(3);
+                rgba[dst + 2] = b.saturating_sub(2);
+                rgba[dst + 3] = 255;
+            }
+        }
+        let frame = Frame::new("parity", fw, fh, rgba);
+        let tpl = TemplateData {
+            name: "parity-patch".to_string(),
+            width: tw as i32,
+            height: th as i32,
+            bgr: tpl_bgr.clone(),
+        };
+        let roi = Rect::new(150, 70, 120, 80);
+        let cv_hit = match_template(&frame, Some(roi), &tpl, 0.90).unwrap();
+        let fast_tmpl = crate::fast_match::PreparedRgbTemplate::from_bgr(tw, th, &tpl_bgr).unwrap();
+        let fast_hit =
+            crate::fast_match::match_template_zncc_exact(&frame, &fast_tmpl, Some(roi), 0.90);
+
+        assert!(cv_hit.matched && fast_hit.matched);
+        assert_eq!(cv_hit.rect, fast_hit.rect);
+        assert!(
+            (cv_hit.score - fast_hit.score).abs() <= 0.01,
+            "OpenCV ({}) vs pure-Rust ({}) ZNCC diverged",
+            cv_hit.score,
+            fast_hit.score
+        );
+    }
 }

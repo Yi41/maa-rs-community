@@ -7,10 +7,12 @@
 
 use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
-use maa_vision::{MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH};
+use maa_vision::{
+    prepare_template_frame, PreparedTemplateFrame, MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH,
+};
 
 use crate::infrast_shift::{BaseSnapshot, InfrastPopup, InfrastScreen, MAX_DRONES};
-use crate::{fight_observe, EngineContext, TaskResolver};
+use crate::{fight_observe_prepared, EngineContext, TaskResolver};
 
 /// Required dangerous/redline popup nodes checked before any RIIC base screen is accepted.
 /// Missing or failing to evaluate any required watch node fails closed as `UnknownPopup`.
@@ -84,9 +86,10 @@ fn try_observe_node(
     resolver: &TaskResolver,
     node: &str,
     frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
 ) -> Option<Rect> {
     let task = resolver.resolve(node).ok()?;
-    let (obs, fatal) = fight_observe(ctx, node, &task, frame);
+    let (obs, fatal) = fight_observe_prepared(ctx, node, &task, frame, prepared);
     if fatal.is_some() || !obs.result.matched {
         return None;
     }
@@ -99,9 +102,10 @@ fn try_observe_pair(
     primary: &str,
     fallback: &str,
     frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
 ) -> Option<Rect> {
-    try_observe_node(ctx, resolver, primary, frame)
-        .or_else(|| try_observe_node(ctx, resolver, fallback, frame))
+    try_observe_node(ctx, resolver, primary, frame, prepared)
+        .or_else(|| try_observe_node(ctx, resolver, fallback, frame, prepared))
 }
 
 /// Observe a live RGBA frame and classify it into an [`InfrastObservation`] suitable for
@@ -130,6 +134,10 @@ pub fn observe_infrast_frame(
         };
     }
 
+    // Prepare letterbox/viewport transform once for all nodes evaluated on this frame.
+    let prepared = prepare_template_frame(frame).ok();
+    let prep = prepared.as_ref();
+
     // 2. Required dangerous/redline popup watcher (strictly fail-closed)
     for &node in INFRAST_WATCH_NODES {
         let task = match resolver.resolve(node) {
@@ -142,7 +150,7 @@ pub fn observe_infrast_frame(
                 };
             }
         };
-        let (obs, fatal) = fight_observe(ctx, node, &task, frame);
+        let (obs, fatal) = fight_observe_prepared(ctx, node, &task, frame, prep);
         if fatal.is_some() {
             return InfrastObservation {
                 screen: InfrastScreen::Popup(InfrastPopup::UnknownPopup),
@@ -160,18 +168,34 @@ pub fn observe_infrast_frame(
     }
 
     // 3. RIIC overview confirmation (`InfrastEnteredFlag`) + facility anchors
-    if let Some(overview_rect) = try_observe_node(ctx, resolver, "InfrastEnteredFlag", frame) {
+    if let Some(overview_rect) = try_observe_node(ctx, resolver, "InfrastEnteredFlag", frame, prep)
+    {
         let targets = InfrastTargets {
             overview: Some(overview_rect),
-            control: try_observe_pair(ctx, resolver, "InfrastControl", "InfrastControlMini", frame),
-            dorm: try_observe_pair(ctx, resolver, "InfrastDorm", "InfrastDormMini", frame),
-            office: try_observe_pair(ctx, resolver, "InfrastOffice", "InfrastOfficeMini", frame),
+            control: try_observe_pair(
+                ctx,
+                resolver,
+                "InfrastControl",
+                "InfrastControlMini",
+                frame,
+                prep,
+            ),
+            dorm: try_observe_pair(ctx, resolver, "InfrastDorm", "InfrastDormMini", frame, prep),
+            office: try_observe_pair(
+                ctx,
+                resolver,
+                "InfrastOffice",
+                "InfrastOfficeMini",
+                frame,
+                prep,
+            ),
             reception: try_observe_pair(
                 ctx,
                 resolver,
                 "InfrastReception",
                 "InfrastReceptionMini",
                 frame,
+                prep,
             ),
             training: try_observe_pair(
                 ctx,
@@ -179,6 +203,7 @@ pub fn observe_infrast_frame(
                 "InfrastTraining",
                 "InfrastTrainingMini",
                 frame,
+                prep,
             ),
         };
         return InfrastObservation {

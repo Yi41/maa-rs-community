@@ -30,8 +30,8 @@ use maa_types::trace::{
 };
 use maa_vision::{
     match_template_ex, normalize_ocr_text, prepare_template_frame, ColorRange, MatchMethod,
-    OcrEngine, OcrFullResult, TemplateLibrary, TemplateMatchOptions, ViewportTransform,
-    MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH,
+    OcrEngine, OcrFullResult, PreparedTemplateFrame, TemplateLibrary, TemplateMatchOptions,
+    ViewportTransform, MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH,
 };
 use serde_json::{json, Value};
 
@@ -146,10 +146,23 @@ fn observe_resolved(
     frame: &Frame,
     ocr_cache: &mut Option<&mut OcrCacheMap>,
 ) -> (Observation, Option<FatalObservation>) {
+    observe_resolved_with_prepared(ctx, name, task, frame, ocr_cache, None)
+}
+
+fn observe_resolved_with_prepared(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    task: &ResolvedTask,
+    frame: &Frame,
+    ocr_cache: &mut Option<&mut OcrCacheMap>,
+    prepared_hint: Option<&PreparedTemplateFrame<'_>>,
+) -> (Observation, Option<FatalObservation>) {
     let started = Instant::now();
     let fw = frame.width as i32;
     let fh = frame.height as i32;
-    let vp_transform = ViewportTransform::from_frame(frame).ok();
+    let vp_transform = prepared_hint
+        .map(|p| *p.transform())
+        .or_else(|| ViewportTransform::from_frame(frame).ok());
     let scaled_roi = task.roi.and_then(|a| {
         let base = Rect::from_array(a);
         if let Some(vp) = vp_transform {
@@ -250,19 +263,23 @@ fn observe_resolved(
                         frame.width, frame.height, MIN_USABLE_FRAME_WIDTH, MIN_USABLE_FRAME_HEIGHT
                     ));
                 } else {
-                    let prepared = match prepare_template_frame(frame) {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            result.error = Some(format!("vision error: {}", e.message));
-                            fatal = Some(FatalObservation {
-                                code: MaaCode::VisionError,
-                                reason_code: "recognition_error".to_string(),
-                                message: format!("vision error: {}", e.message),
-                            });
-                            None
+                    let owned_prepared = if prepared_hint.is_some() {
+                        None
+                    } else {
+                        match prepare_template_frame(frame) {
+                            Ok(p) => Some(p),
+                            Err(e) => {
+                                result.error = Some(format!("vision error: {}", e.message));
+                                fatal = Some(FatalObservation {
+                                    code: MaaCode::VisionError,
+                                    reason_code: "recognition_error".to_string(),
+                                    message: format!("vision error: {}", e.message),
+                                });
+                                None
+                            }
                         }
                     };
-                    if let Some(prepared) = prepared {
+                    if let Some(prepared) = prepared_hint.or(owned_prepared.as_ref()) {
                         let match_frame = prepared.frame();
                         let transform = prepared.transform();
                         let norm_roi = task.roi.and_then(|a| {
@@ -2794,10 +2811,36 @@ fn fight_observe(
     observe_resolved(ctx, name, task, frame, &mut no_cache)
 }
 
+fn fight_observe_prepared(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    task: &ResolvedTask,
+    frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
+) -> (Observation, Option<FatalObservation>) {
+    let mut no_cache: Option<&mut OcrCacheMap> = None;
+    observe_resolved_with_prepared(ctx, name, task, frame, &mut no_cache, prepared)
+}
+
 fn fight_watch_popups(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
     frame: &Frame,
+) -> FightWatch {
+    let prepared =
+        if frame.width >= MIN_USABLE_FRAME_WIDTH && frame.height >= MIN_USABLE_FRAME_HEIGHT {
+            prepare_template_frame(frame).ok()
+        } else {
+            None
+        };
+    fight_watch_popups_prepared(ctx, resolver, frame, prepared.as_ref())
+}
+
+fn fight_watch_popups_prepared(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
 ) -> FightWatch {
     for name in FIGHT_WATCH_TEMPLATE_NODES {
         let task = match resolver.resolve(name) {
@@ -2807,7 +2850,7 @@ fn fight_watch_popups(
                 return FightWatch::Fatal(name.to_string(), fight_unknown_obs(msg.clone()), msg);
             }
         };
-        let (obs, fatal) = fight_observe(ctx, name, &task, frame);
+        let (obs, fatal) = fight_observe_prepared(ctx, name, &task, frame, prepared);
         if let Some(f) = fatal {
             return FightWatch::Fatal(name.to_string(), obs, f.message);
         }
@@ -2828,7 +2871,7 @@ fn fight_watch_popups(
                     );
                 }
             };
-            let (obs, fatal) = fight_observe(ctx, name, &task, frame);
+            let (obs, fatal) = fight_observe_prepared(ctx, name, &task, frame, prepared);
             if let Some(f) = fatal {
                 return FightWatch::Fatal(name.to_string(), obs, f.message);
             }
@@ -10458,11 +10501,24 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                 };
                 let frame_id = frame.id.clone();
                 let frame_size = (frame.width as i32, frame.height as i32);
+                let prepared_frame = if frame.width >= MIN_USABLE_FRAME_WIDTH
+                    && frame.height >= MIN_USABLE_FRAME_HEIGHT
+                {
+                    prepare_template_frame(&frame).ok()
+                } else {
+                    None
+                };
                 if !watch_tasks.is_empty() {
                     for (wname, wtask) in &watch_tasks {
                         let mut no_cache: Option<&mut OcrCacheMap> = None;
-                        let (obs, fatal) =
-                            observe_resolved(self.ctx, wname, wtask, &frame, &mut no_cache);
+                        let (obs, fatal) = observe_resolved_with_prepared(
+                            self.ctx,
+                            wname,
+                            wtask,
+                            &frame,
+                            &mut no_cache,
+                            prepared_frame.as_ref(),
+                        );
                         if fatal.is_none() && obs.result.matched {
                             let reason = format!(
                                 "blocked_node: deny-listed node `{wname}` matched (score={:?}); no action dispatched",
@@ -10491,8 +10547,14 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                         *entry
                     };
                     let mut cache_opt = Some(&mut ocr_cache);
-                    let (obs, fatal) =
-                        observe_resolved(self.ctx, cname, ctask, &frame, &mut cache_opt);
+                    let (obs, fatal) = observe_resolved_with_prepared(
+                        self.ctx,
+                        cname,
+                        ctask,
+                        &frame,
+                        &mut cache_opt,
+                        prepared_frame.as_ref(),
+                    );
                     if self.ctx.cancel.load(Ordering::SeqCst) {
                         return self.abort_outcome("stopped");
                     }

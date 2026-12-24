@@ -7,13 +7,15 @@
 
 use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
-use maa_vision::{MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH};
+use maa_vision::{
+    prepare_template_frame, PreparedTemplateFrame, MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH,
+};
 
 use crate::generic_fight::{FightPopup, FightScreen};
 use crate::{
-    fight_observe, fight_ocr_read, fight_parse_cost, fight_parse_sanity_pair, fight_roi_from_array,
-    fight_watch_popups, EngineContext, FightWatch, TaskResolver, FIGHT_SANITY_COST_ROI,
-    FIGHT_SANITY_ROI, FIGHT_STAGE_TITLE_ROI,
+    fight_observe_prepared, fight_ocr_read, fight_parse_cost, fight_parse_sanity_pair,
+    fight_roi_from_array, fight_watch_popups_prepared, EngineContext, FightWatch, TaskResolver,
+    FIGHT_SANITY_COST_ROI, FIGHT_SANITY_ROI, FIGHT_STAGE_TITLE_ROI,
 };
 
 /// Mapped click rectangles in source-frame pixel coordinates for the current observation.
@@ -53,9 +55,10 @@ fn try_observe_node(
     resolver: &TaskResolver,
     node: &str,
     frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
 ) -> Option<Rect> {
     let task = resolver.resolve(node).ok()?;
-    let (obs, fatal) = fight_observe(ctx, node, &task, frame);
+    let (obs, fatal) = fight_observe_prepared(ctx, node, &task, frame, prepared);
     if fatal.is_some() || !obs.result.matched {
         return None;
     }
@@ -86,14 +89,19 @@ pub fn observe_generic_fight_frame(
         };
     }
 
+    // Prepare letterbox/viewport transform once for all nodes evaluated on this frame.
+    let prepared = prepare_template_frame(frame).ok();
+    let prep = prepared.as_ref();
+
     // 2. Global dangerous/redline popup watcher (runs before any screen click target is accepted)
-    match fight_watch_popups(ctx, resolver, frame) {
+    match fight_watch_popups_prepared(ctx, resolver, frame, prep) {
         FightWatch::Matched(node, obs) => {
             let popup = map_popup_node(&node);
             let mut targets = GenericFightTargets::default();
             if popup == FightPopup::UseMedicine {
                 targets.medicine_confirm =
-                    try_observe_node(ctx, resolver, "MedicineConfirm", frame).or(obs.result.rect);
+                    try_observe_node(ctx, resolver, "MedicineConfirm", frame, prep)
+                        .or(obs.result.rect);
             }
             return GenericFightObservation {
                 screen: FightScreen::Popup(popup),
@@ -112,7 +120,7 @@ pub fn observe_generic_fight_frame(
     }
 
     // 3. Level-up popup
-    if let Some(rect) = try_observe_node(ctx, resolver, "CheckLevelUp", frame) {
+    if let Some(rect) = try_observe_node(ctx, resolver, "CheckLevelUp", frame, prep) {
         return GenericFightObservation {
             screen: FightScreen::LevelUpPopup,
             targets: GenericFightTargets {
@@ -124,8 +132,9 @@ pub fn observe_generic_fight_frame(
     }
 
     // 4. Battle settlement (`EndOfAction` or `ClickCorner`)
-    if let Some(end_rect) = try_observe_node(ctx, resolver, "EndOfAction", frame) {
-        let corner = try_observe_node(ctx, resolver, "ClickCorner", frame).unwrap_or(end_rect);
+    if let Some(end_rect) = try_observe_node(ctx, resolver, "EndOfAction", frame, prep) {
+        let corner =
+            try_observe_node(ctx, resolver, "ClickCorner", frame, prep).unwrap_or(end_rect);
         return GenericFightObservation {
             screen: FightScreen::ResultSettlement,
             targets: GenericFightTargets {
@@ -137,7 +146,7 @@ pub fn observe_generic_fight_frame(
     }
 
     // 5. Squad confirmation (`StartButton2`)
-    if let Some(rect) = try_observe_node(ctx, resolver, "StartButton2", frame) {
+    if let Some(rect) = try_observe_node(ctx, resolver, "StartButton2", frame, prep) {
         return GenericFightObservation {
             screen: FightScreen::SquadConfirm {
                 start_button2_visible: true,
@@ -151,14 +160,14 @@ pub fn observe_generic_fight_frame(
     }
 
     // 6. In-battle (`PRTS1` / `PrtsStillLoading`)
-    if try_observe_node(ctx, resolver, "PrtsStillLoading", frame).is_some() {
+    if try_observe_node(ctx, resolver, "PrtsStillLoading", frame, prep).is_some() {
         return GenericFightObservation {
             screen: FightScreen::InBattle { loading: true },
             targets: GenericFightTargets::default(),
             matched_node: Some("PrtsStillLoading".to_string()),
         };
     }
-    if try_observe_node(ctx, resolver, "PRTS1", frame).is_some() {
+    if try_observe_node(ctx, resolver, "PRTS1", frame, prep).is_some() {
         return GenericFightObservation {
             screen: FightScreen::InBattle { loading: false },
             targets: GenericFightTargets::default(),
@@ -167,9 +176,9 @@ pub fn observe_generic_fight_frame(
     }
 
     // 7. Stage detail (`StartButton1` + PRTS proxy + OCR stage/sanity/cost)
-    if let Some(start1_rect) = try_observe_node(ctx, resolver, "StartButton1", frame) {
+    if let Some(start1_rect) = try_observe_node(ctx, resolver, "StartButton1", frame, prep) {
         let auto_deploy_enabled =
-            try_observe_node(ctx, resolver, "UsePrtsSuccessCheck", frame).is_some();
+            try_observe_node(ctx, resolver, "UsePrtsSuccessCheck", frame, prep).is_some();
 
         let stage_code = if ctx.ocr.is_some() {
             let (obs, fatal) =

@@ -9,6 +9,7 @@
 
 pub mod daily_orchestrator;
 pub mod generic_fight;
+pub mod generic_fight_driver;
 pub mod generic_fight_vision;
 pub mod infrast_shift;
 pub mod infrast_shift_vision;

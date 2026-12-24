@@ -1,0 +1,554 @@
+//! Pure-Rust zero-OpenCV 3-channel `TM_CCOEFF_NORMED` (ZNCC) template matching fast-path.
+//!
+//! Mathematically matches OpenCV's 3-channel `TM_CCOEFF_NORMED` formula using 2D integral images
+//! (O(1) patch variance per candidate) plus an optional 2× coarse-to-fine pyramid accelerator:
+//! - Zero OpenCV FFI calls, zero `Mat` copies, zero `unsafe`.
+//! - Safe on flat/all-black patches (never produces `NaN`).
+//! - Lays the foundation for optional OpenCV-free builds and fast small-ROI button matching.
+
+use maa_types::frame::Frame;
+use maa_types::geometry::Rect;
+
+/// Result of a pure-Rust ZNCC template match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastMatchResult {
+    pub score: f64,
+    pub threshold: f64,
+    pub matched: bool,
+    pub rect: Option<Rect>,
+    pub used_pyramid: bool,
+}
+
+/// Precomputed zero-mean 3-channel RGB template for repeated ZNCC matching.
+#[derive(Debug, Clone)]
+pub struct PreparedRgbTemplate {
+    pub width: usize,
+    pub height: usize,
+    /// Interleaved zero-mean RGB values (`[r0, g0, b0, r1, g1, b1, ...]`).
+    zero_mean_rgb: Vec<f32>,
+    /// Total zero-mean energy across all 3 channels: `sum_c sum_{u,v} (T_c - mean_c)^2`.
+    energy: f64,
+}
+
+impl PreparedRgbTemplate {
+    /// Build a zero-mean template from interleaved RGB bytes (`width * height * 3`).
+    pub fn from_rgb(width: u32, height: u32, rgb: &[u8]) -> Option<Self> {
+        let w = width as usize;
+        let h = height as usize;
+        let n = w.checked_mul(h)?;
+        if n == 0 || rgb.len() != n.checked_mul(3)? {
+            return None;
+        }
+
+        let mut sum = [0.0f64; 3];
+        for i in 0..n {
+            let base = i * 3;
+            sum[0] += f64::from(rgb[base]);
+            sum[1] += f64::from(rgb[base + 1]);
+            sum[2] += f64::from(rgb[base + 2]);
+        }
+        let inv_n = 1.0 / (n as f64);
+        let mean = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n];
+
+        let mut zero_mean_rgb = Vec::with_capacity(n * 3);
+        let mut energy = 0.0f64;
+        for i in 0..n {
+            let base = i * 3;
+            for c in 0..3 {
+                let d = f64::from(rgb[base + c]) - mean[c];
+                energy += d * d;
+                zero_mean_rgb.push(d as f32);
+            }
+        }
+
+        Some(Self {
+            width: w,
+            height: h,
+            zero_mean_rgb,
+            energy,
+        })
+    }
+
+    /// Build a zero-mean template from interleaved BGR bytes (`TemplateData.bgr`).
+    pub fn from_bgr(width: u32, height: u32, bgr: &[u8]) -> Option<Self> {
+        let w = width as usize;
+        let h = height as usize;
+        let n = w.checked_mul(h)?;
+        if n == 0 || bgr.len() != n.checked_mul(3)? {
+            return None;
+        }
+        let mut rgb = Vec::with_capacity(bgr.len());
+        for i in 0..n {
+            let base = i * 3;
+            rgb.push(bgr[base + 2]);
+            rgb.push(bgr[base + 1]);
+            rgb.push(bgr[base]);
+        }
+        Self::from_rgb(width, height, &rgb)
+    }
+
+    pub fn energy(&self) -> f64 {
+        self.energy
+    }
+}
+
+/// 2D summed-area tables (sum and sum-of-squares) for an RGB ROI, enabling O(1) patch variance.
+struct RgbIntegral {
+    width: usize,
+    height: usize,
+    stride: usize,
+    sum: [Vec<f64>; 3],
+    sq_sum: [Vec<f64>; 3],
+    /// Contiguous RGB copy of the ROI for cache-friendly inner dot products.
+    rgb: Vec<u8>,
+}
+
+impl RgbIntegral {
+    fn from_frame_roi(frame: &Frame, roi: Rect) -> Option<Self> {
+        if !frame.is_valid() || roi.w <= 0 || roi.h <= 0 || roi.x < 0 || roi.y < 0 {
+            return None;
+        }
+        let rx = roi.x as usize;
+        let ry = roi.y as usize;
+        let rw = roi.w as usize;
+        let rh = roi.h as usize;
+        if rx + rw > frame.width as usize || ry + rh > frame.height as usize {
+            return None;
+        }
+
+        let fw = frame.width as usize;
+        let mut rgb = Vec::with_capacity(rw * rh * 3);
+        for y in 0..rh {
+            let row_start = ((ry + y) * fw + rx) * 4;
+            for x in 0..rw {
+                let idx = row_start + x * 4;
+                rgb.push(frame.rgba[idx]);
+                rgb.push(frame.rgba[idx + 1]);
+                rgb.push(frame.rgba[idx + 2]);
+            }
+        }
+        Some(Self::from_rgb(rw, rh, rgb))
+    }
+
+    fn from_rgb(width: usize, height: usize, rgb: Vec<u8>) -> Self {
+        let stride = width + 1;
+        let table_len = stride * (height + 1);
+        let mut sum = [
+            vec![0.0f64; table_len],
+            vec![0.0f64; table_len],
+            vec![0.0f64; table_len],
+        ];
+        let mut sq_sum = [
+            vec![0.0f64; table_len],
+            vec![0.0f64; table_len],
+            vec![0.0f64; table_len],
+        ];
+
+        for y in 0..height {
+            let mut row_s = [0.0f64; 3];
+            let mut row_sq = [0.0f64; 3];
+            for x in 0..width {
+                let px_base = (y * width + x) * 3;
+                let dst = (y + 1) * stride + (x + 1);
+                let above = y * stride + (x + 1);
+                for c in 0..3 {
+                    let v = f64::from(rgb[px_base + c]);
+                    row_s[c] += v;
+                    row_sq[c] += v * v;
+                    sum[c][dst] = sum[c][above] + row_s[c];
+                    sq_sum[c][dst] = sq_sum[c][above] + row_sq[c];
+                }
+            }
+        }
+
+        Self {
+            width,
+            height,
+            stride,
+            sum,
+            sq_sum,
+            rgb,
+        }
+    }
+
+    #[inline]
+    fn rect_sum(table: &[f64], stride: usize, x: usize, y: usize, w: usize, h: usize) -> f64 {
+        let x2 = x + w;
+        let y2 = y + h;
+        table[y2 * stride + x2] - table[y * stride + x2] - table[y2 * stride + x]
+            + table[y * stride + x]
+    }
+
+    #[inline]
+    fn zncc_at(&self, tmpl: &PreparedRgbTemplate, ox: usize, oy: usize) -> f64 {
+        if tmpl.energy <= 1e-12 {
+            return 0.0;
+        }
+        let tw = tmpl.width;
+        let th = tmpl.height;
+        let n = (tw * th) as f64;
+
+        let mut img_var = 0.0f64;
+        for c in 0..3 {
+            let s = Self::rect_sum(&self.sum[c], self.stride, ox, oy, tw, th);
+            let sq = Self::rect_sum(&self.sq_sum[c], self.stride, ox, oy, tw, th);
+            let var_c = (sq - (s * s) / n).max(0.0);
+            img_var += var_c;
+        }
+        let denom = (tmpl.energy * img_var).sqrt();
+        if denom <= 1e-12 || !denom.is_finite() {
+            return 0.0;
+        }
+
+        let mut dot = 0.0f64;
+        let img_row_stride = self.width * 3;
+        let tmpl_row_stride = tw * 3;
+        for ty in 0..th {
+            let img_row = (oy + ty) * img_row_stride + ox * 3;
+            let tmpl_row = ty * tmpl_row_stride;
+            let i_slice = &self.rgb[img_row..img_row + tmpl_row_stride];
+            let t_slice = &tmpl.zero_mean_rgb[tmpl_row..tmpl_row + tmpl_row_stride];
+            for (&iv, &tv) in i_slice.iter().zip(t_slice.iter()) {
+                dot += f64::from(iv) * f64::from(tv);
+            }
+        }
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
+fn box_downsample_2x_rgb(width: usize, height: usize, rgb: &[u8]) -> (usize, usize, Vec<u8>) {
+    let dw = (width / 2).max(1);
+    let dh = (height / 2).max(1);
+    let mut out = Vec::with_capacity(dw * dh * 3);
+    for dy in 0..dh {
+        let y0 = (dy * 2).min(height - 1);
+        let y1 = (y0 + 1).min(height - 1);
+        for dx in 0..dw {
+            let x0 = (dx * 2).min(width - 1);
+            let x1 = (x0 + 1).min(width - 1);
+            let p00 = (y0 * width + x0) * 3;
+            let p10 = (y0 * width + x1) * 3;
+            let p01 = (y1 * width + x0) * 3;
+            let p11 = (y1 * width + x1) * 3;
+            for c in 0..3 {
+                let avg = (u16::from(rgb[p00 + c])
+                    + u16::from(rgb[p10 + c])
+                    + u16::from(rgb[p01 + c])
+                    + u16::from(rgb[p11 + c])
+                    + 2)
+                    / 4;
+                out.push(avg as u8);
+            }
+        }
+    }
+    (dw, dh, out)
+}
+
+fn box_downsample_2x_template(width: u32, height: u32, rgb: &[u8]) -> Option<PreparedRgbTemplate> {
+    let (dw, dh, down) = box_downsample_2x_rgb(width as usize, height as usize, rgb);
+    PreparedRgbTemplate::from_rgb(dw as u32, dh as u32, &down)
+}
+
+/// Exact exhaustive 3-channel `TM_CCOEFF_NORMED` (ZNCC) template match in pure Rust.
+pub fn match_template_zncc_exact(
+    frame: &Frame,
+    tmpl: &PreparedRgbTemplate,
+    roi: Option<Rect>,
+    threshold: f64,
+) -> FastMatchResult {
+    let region = match roi {
+        Some(r) => match r.clamp_to(frame.width as i32, frame.height as i32) {
+            Some(c) => c,
+            None => {
+                return FastMatchResult {
+                    score: 0.0,
+                    threshold,
+                    matched: false,
+                    rect: None,
+                    used_pyramid: false,
+                }
+            }
+        },
+        None => Rect::new(0, 0, frame.width as i32, frame.height as i32),
+    };
+
+    let Some(integral) = RgbIntegral::from_frame_roi(frame, region) else {
+        return FastMatchResult {
+            score: 0.0,
+            threshold,
+            matched: false,
+            rect: None,
+            used_pyramid: false,
+        };
+    };
+    if tmpl.width > integral.width || tmpl.height > integral.height || tmpl.energy <= 1e-12 {
+        return FastMatchResult {
+            score: 0.0,
+            threshold,
+            matched: false,
+            rect: None,
+            used_pyramid: false,
+        };
+    }
+
+    let max_ox = integral.width - tmpl.width;
+    let max_oy = integral.height - tmpl.height;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_pos = (0usize, 0usize);
+
+    for oy in 0..=max_oy {
+        for ox in 0..=max_ox {
+            let s = integral.zncc_at(tmpl, ox, oy);
+            if s > best_score {
+                best_score = s;
+                best_pos = (ox, oy);
+            }
+        }
+    }
+
+    if !best_score.is_finite() {
+        best_score = 0.0;
+    }
+    let matched = best_score >= threshold;
+    let rect = Some(Rect::new(
+        region.x + best_pos.0 as i32,
+        region.y + best_pos.1 as i32,
+        tmpl.width as i32,
+        tmpl.height as i32,
+    ));
+    FastMatchResult {
+        score: best_score,
+        threshold,
+        matched,
+        rect,
+        used_pyramid: false,
+    }
+}
+
+/// 2× coarse-to-fine pyramid 3-channel ZNCC template match in pure Rust.
+///
+/// Automatically falls back to [`match_template_zncc_exact`] when the template (`<16×16`) or
+/// search area (`<24×24`) is already tiny. Otherwise scans a 2× box-downsampled pyramid to find
+/// the top 6 distinct coarse peaks and verifies exact full-resolution ZNCC in a `±3px` window
+/// around each peak.
+pub fn match_template_zncc_pyramid(
+    frame: &Frame,
+    tmpl_width: u32,
+    tmpl_height: u32,
+    tmpl_rgb: &[u8],
+    roi: Option<Rect>,
+    threshold: f64,
+) -> FastMatchResult {
+    let Some(full_tmpl) = PreparedRgbTemplate::from_rgb(tmpl_width, tmpl_height, tmpl_rgb) else {
+        return FastMatchResult {
+            score: 0.0,
+            threshold,
+            matched: false,
+            rect: None,
+            used_pyramid: false,
+        };
+    };
+
+    let region = match roi {
+        Some(r) => match r.clamp_to(frame.width as i32, frame.height as i32) {
+            Some(c) => c,
+            None => {
+                return FastMatchResult {
+                    score: 0.0,
+                    threshold,
+                    matched: false,
+                    rect: None,
+                    used_pyramid: false,
+                }
+            }
+        },
+        None => Rect::new(0, 0, frame.width as i32, frame.height as i32),
+    };
+
+    if full_tmpl.width < 16
+        || full_tmpl.height < 16
+        || (region.w as usize) < full_tmpl.width + 8
+        || (region.h as usize) < full_tmpl.height + 8
+    {
+        return match_template_zncc_exact(frame, &full_tmpl, Some(region), threshold);
+    }
+
+    let Some(full_integral) = RgbIntegral::from_frame_roi(frame, region) else {
+        return FastMatchResult {
+            score: 0.0,
+            threshold,
+            matched: false,
+            rect: None,
+            used_pyramid: false,
+        };
+    };
+    let Some(coarse_tmpl) = box_downsample_2x_template(tmpl_width, tmpl_height, tmpl_rgb) else {
+        return match_template_zncc_exact(frame, &full_tmpl, Some(region), threshold);
+    };
+    let (cw, ch, coarse_rgb) = box_downsample_2x_rgb(
+        full_integral.width,
+        full_integral.height,
+        &full_integral.rgb,
+    );
+    if coarse_tmpl.width > cw || coarse_tmpl.height > ch || coarse_tmpl.energy <= 1e-12 {
+        return match_template_zncc_exact(frame, &full_tmpl, Some(region), threshold);
+    }
+    let coarse_integral = RgbIntegral::from_rgb(cw, ch, coarse_rgb);
+
+    // Keep top 6 well-separated coarse peaks (minimum 4 coarse pixels apart)
+    let max_cx = cw - coarse_tmpl.width;
+    let max_cy = ch - coarse_tmpl.height;
+    let mut peaks: Vec<(f64, usize, usize)> = Vec::with_capacity(8);
+
+    for cy in 0..=max_cy {
+        for cx in 0..=max_cx {
+            let s = coarse_integral.zncc_at(&coarse_tmpl, cx, cy);
+            if peaks.len() < 6 || s > peaks.last().map_or(f64::NEG_INFINITY, |p| p.0) {
+                if let Some(existing) = peaks
+                    .iter_mut()
+                    .find(|p| p.1.abs_diff(cx) <= 2 && p.2.abs_diff(cy) <= 2)
+                {
+                    if s > existing.0 {
+                        *existing = (s, cx, cy);
+                    }
+                } else {
+                    peaks.push((s, cx, cy));
+                }
+                peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+                peaks.truncate(6);
+            }
+        }
+    }
+
+    let max_ox = full_integral.width - full_tmpl.width;
+    let max_oy = full_integral.height - full_tmpl.height;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_pos = (0usize, 0usize);
+
+    for &(_, cx, cy) in &peaks {
+        let center_x = (cx * 2).min(max_ox);
+        let center_y = (cy * 2).min(max_oy);
+        let x0 = center_x.saturating_sub(3);
+        let x1 = (center_x + 3).min(max_ox);
+        let y0 = center_y.saturating_sub(3);
+        let y1 = (center_y + 3).min(max_oy);
+        for oy in y0..=y1 {
+            for ox in x0..=x1 {
+                let s = full_integral.zncc_at(&full_tmpl, ox, oy);
+                if s > best_score {
+                    best_score = s;
+                    best_pos = (ox, oy);
+                }
+            }
+        }
+    }
+
+    if !best_score.is_finite() {
+        best_score = 0.0;
+    }
+    let matched = best_score >= threshold;
+    let rect = Some(Rect::new(
+        region.x + best_pos.0 as i32,
+        region.y + best_pos.1 as i32,
+        full_tmpl.width as i32,
+        full_tmpl.height as i32,
+    ));
+    FastMatchResult {
+        score: best_score,
+        threshold,
+        matched,
+        rect,
+        used_pyramid: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_textured_pattern(w: usize, h: usize) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (((x * 13 + y * 7) % 200) + 25) as u8;
+                let g = (((x * 5 + y * 19) % 180) + 40) as u8;
+                let b = ((((x ^ y) * 11) % 190) + 30) as u8;
+                rgb.push(r);
+                rgb.push(g);
+                rgb.push(b);
+            }
+        }
+        rgb
+    }
+
+    fn embed_pattern_in_frame(
+        fw: usize,
+        fh: usize,
+        pat_w: usize,
+        pat_h: usize,
+        pat_rgb: &[u8],
+        ox: usize,
+        oy: usize,
+    ) -> Frame {
+        let mut rgba = vec![0u8; fw * fh * 4];
+        for y in 0..fh {
+            for x in 0..fw {
+                let idx = (y * fw + x) * 4;
+                // Deterministic textured background distinct from pattern
+                rgba[idx] = ((x * 3 + 17) % 90) as u8;
+                rgba[idx + 1] = ((y * 4 + 29) % 90) as u8;
+                rgba[idx + 2] = (((x + y) * 2 + 11) % 90) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+        for py in 0..pat_h {
+            for px in 0..pat_w {
+                let src = (py * pat_w + px) * 3;
+                let dst = ((oy + py) * fw + (ox + px)) * 4;
+                rgba[dst] = pat_rgb[src];
+                rgba[dst + 1] = pat_rgb[src + 1];
+                rgba[dst + 2] = pat_rgb[src + 2];
+                rgba[dst + 3] = 255;
+            }
+        }
+        Frame::new("test", fw as u32, fh as u32, rgba)
+    }
+
+    #[test]
+    fn exact_and_pyramid_zncc_find_exact_coordinates_with_unity_score() {
+        let pat = make_textured_pattern(24, 24);
+        let frame = embed_pattern_in_frame(160, 120, 24, 24, &pat, 73, 41);
+        let tmpl = PreparedRgbTemplate::from_rgb(24, 24, &pat).unwrap();
+
+        let exact = match_template_zncc_exact(&frame, &tmpl, None, 0.95);
+        assert!(exact.matched);
+        assert!(!exact.used_pyramid);
+        assert!(exact.score > 0.9999, "exact score={}", exact.score);
+        assert_eq!(exact.rect, Some(Rect::new(73, 41, 24, 24)));
+
+        let pyr = match_template_zncc_pyramid(&frame, 24, 24, &pat, None, 0.95);
+        assert!(pyr.matched);
+        assert!(pyr.used_pyramid);
+        assert!(pyr.score > 0.9999, "pyramid score={}", pyr.score);
+        assert_eq!(pyr.rect, Some(Rect::new(73, 41, 24, 24)));
+    }
+
+    #[test]
+    fn zncc_is_invariant_to_linear_brightness_shift_and_safe_on_flat_frames() {
+        let pat = make_textured_pattern(16, 16);
+        let brightened: Vec<u8> = pat.iter().map(|&v| v.saturating_add(15)).collect();
+        let frame = embed_pattern_in_frame(96, 96, 16, 16, &brightened, 30, 20);
+        let tmpl = PreparedRgbTemplate::from_rgb(16, 16, &pat).unwrap();
+
+        let res = match_template_zncc_exact(&frame, &tmpl, None, 0.95);
+        assert!(res.matched);
+        assert!(res.score > 0.98, "shifted score={}", res.score);
+        assert_eq!(res.rect, Some(Rect::new(30, 20, 16, 16)));
+
+        // Flat / all-black frame must never NaN or match
+        let black = Frame::new("black", 64, 64, vec![0u8; 64 * 64 * 4]);
+        let res_black = match_template_zncc_exact(&black, &tmpl, None, 0.5);
+        assert!(!res_black.matched);
+        assert_eq!(res_black.score, 0.0);
+    }
+}

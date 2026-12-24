@@ -353,6 +353,67 @@ fn catalog() -> Value {
                 "description": "InfrastCollect slice accepts an empty params object"
             },
         }));
+        let generic_fight = maa_types::task::task_policy_metadata("GenericFight").unwrap();
+        list.push(json!({
+            "type": "GenericFight",
+            "display_name": "通用代理作战 / GenericFight（多分辨率通用刷图驱动，消耗理智，需人工授权 fight:start）",
+            "implemented": true,
+            "policy_capability": generic_fight.capability,
+            "consuming": generic_fight.consuming,
+            "irreversible": generic_fight.irreversible,
+            "params_schema": {
+                "type": "object",
+                "properties": {
+                    "plan": {"type": "object", "description": "完整 GenericFightPlan 对象（传 plan 时可省略 stage_code/max_runs）"},
+                    "stage_code": {"type": "string", "minLength": 1, "description": "关卡代号（如 1-7）"},
+                    "max_runs": {"type": "integer", "minimum": 1, "description": "最大作战次数"},
+                    "max_sanity_spend": {"type": "integer", "minimum": 0},
+                    "min_remaining_sanity": {"type": "integer", "minimum": 0},
+                    "allow_medicine": {"type": "boolean"},
+                    "max_medicine_uses": {"type": "integer", "minimum": 0},
+                    "require_auto_deploy": {"type": "boolean"},
+                    "max_ticks": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "poll_interval_ms": {"type": "integer", "minimum": 0, "maximum": 10000}
+                },
+                "additionalProperties": false
+            },
+        }));
+        let infrast_shift = maa_types::task::task_policy_metadata("InfrastShift").unwrap();
+        list.push(json!({
+            "type": "InfrastShift",
+            "display_name": "基建换班 / InfrastShift（多分辨率基建排班驱动，不消耗理智，需人工授权 infrast:collect）",
+            "implemented": true,
+            "policy_capability": infrast_shift.capability,
+            "consuming": infrast_shift.consuming,
+            "irreversible": infrast_shift.irreversible,
+            "params_schema": {
+                "type": "object",
+                "properties": {
+                    "config": {"type": "object", "description": "可选 InfrastShiftConfig，省略时使用默认配置"},
+                    "max_ticks": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "poll_interval_ms": {"type": "integer", "minimum": 0, "maximum": 10000}
+                },
+                "additionalProperties": false
+            },
+        }));
+        let daily_run = maa_types::task::task_policy_metadata("DailyRun").unwrap();
+        list.push(json!({
+            "type": "DailyRun",
+            "display_name": "日常编排 / DailyRun（支持断点续跑的日常计划编排，默认按消耗型 fail-closed）",
+            "implemented": true,
+            "policy_capability": daily_run.capability,
+            "consuming": daily_run.consuming,
+            "irreversible": daily_run.irreversible,
+            "params_schema": {
+                "type": "object",
+                "required": ["plan"],
+                "properties": {
+                    "plan": {"type": "object", "description": "显式 DailyPlan 对象（fail-closed：拒绝空参数）"},
+                    "checkpoint_id": {"type": "string", "minLength": 1, "description": "可选断点续跑 checkpoint ID"}
+                },
+                "additionalProperties": false
+            },
+        }));
     }
     entries
 }
@@ -376,13 +437,13 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name": "events.subscribe", "introduced": "M0", "description": "订阅 event/log 推送并可按 since_seq 补发；logs 可传 {level}"},
         {"name": "events.unsubscribe", "introduced": "M0", "description": "取消订阅"},
         {"name": "config.get", "introduced": "M0", "description": "当前生效配置"},
-        {"name": "core.connect", "introduced": "M1-A2", "description": "连接设备（ADB 或测试注入 Mock）；参数 {adb_path?, address?|serial?, touch_mode?, minitouch_root?}"},
+        {"name": "core.connect", "introduced": "M1-A2", "description": "连接设备（ADB、PC 桌面窗口或测试注入 Mock）；参数 {provider? (\"adb\"|\"pc_window\"), window_title?, input_mode? (\"auto\"|\"background\"|\"foreground\"), adb_path?, address?|serial?, touch_mode?, minitouch_root?}"},
         {"name": "core.disconnect", "introduced": "M1-A2", "description": "断开设备（运行中先 stop 再断开），回到 idle"},
         {"name": "core.screenshot", "introduced": "M1-A2", "description": "抓取一帧并落盘，返回 FrameInfo（frame_id/width/height/path/metadata_path）"},
         {"name": "core.discover_surfaces", "introduced": "M3-PC", "read_only": true, "description": "只读枚举：列出可连接的桌面窗口（provider=pc_window）或 ADB 目标（provider=adb）"},
         {"name": "core.probe_surface", "introduced": "M3-PC", "read_only": true, "description": "只读诊断：检查当前已连接表面（PC 窗口返回 UIPI 提权、截屏耗时、黑屏、黑边裁剪与告警）"},
         {"name": "core.dump_blackbox", "introduced": "M3-PC", "read_only": true, "description": "只读诊断：将当前内存黑匣子关键帧环形缓冲导出到 state_dir/blackbox/，参数 {reason?}"},
-        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（M2 切片：StartUp / Award / MailInspect / MailClaim / FightInspect / FightStart / RecruitInspect / RecruitStart / MallInspect / MallBuyCredit / InfrastInspect；拒绝 start_game_enabled=true、账号切换、Mission→请用 Award；通用 Fight / 通用 Recruit / 通用 Mall / 通用 Infrast 仍 unsupported）"},
+        {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（已实现：StartUp / Award / AwardInspect / SanityInspect / MailInspect / MailClaim / FightInspect / FightStart / GenericFight / RecruitInspect / RecruitStart / MallInspect / MallBuyCredit / InfrastInspect / InfrastCollect / InfrastShift / DailyRun；拒绝 start_game_enabled=true、账号切换、Mission→请用 Award；通用 Fight / 通用 Recruit / 通用 Mall / 通用 Infrast 仍 unsupported）"},
         {"name": "task.update", "introduced": "M1-A2", "description": "更新 pending 任务参数 {task_id, params}"},
         {"name": "task.remove", "introduced": "M1-A2", "description": "移除 pending 任务 {task_id}"},
         {"name": "task.list", "introduced": "M1-A2", "description": "查看任务队列"},
@@ -1167,4 +1228,42 @@ pub async fn serve_stdio(core: Arc<CoreService>) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_covers_all_policy_metadata_tasks_including_pc_live_drivers() {
+        let entries = catalog();
+        let list = entries.as_array().expect("catalog must be JSON array");
+        let types: std::collections::HashSet<&str> = list
+            .iter()
+            .filter_map(|e| e.get("type").and_then(Value::as_str))
+            .collect();
+
+        for required in [
+            "GenericFight",
+            "InfrastShift",
+            "DailyRun",
+            "SanityInspect",
+            "AwardInspect",
+            "InfrastCollect",
+        ] {
+            assert!(types.contains(required), "catalog missing {required}");
+        }
+
+        for meta in maa_types::task::TASK_POLICY_METADATA {
+            // `Mission` is intentionally rejected as a legacy alias for `Award`.
+            if meta.task_type == "Mission" {
+                continue;
+            }
+            assert!(
+                types.contains(meta.task_type),
+                "catalog out of sync with TASK_POLICY_METADATA: missing {}",
+                meta.task_type
+            );
+        }
+    }
 }

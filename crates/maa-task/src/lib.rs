@@ -7,6 +7,7 @@
 //! Any unimplemented field or algorithm is surfaced as an explicit `unsupported_*` trace/error;
 //! it is never silently downgraded.
 
+pub mod daily_orchestrator;
 pub mod generic_fight;
 pub mod infrast_shift;
 mod resolve;

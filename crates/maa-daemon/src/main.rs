@@ -41,6 +41,9 @@ struct Args {
     /// 127.0.0.1 port for the WebSocket endpoint (0 = ephemeral).
     #[arg(long, default_value_t = 0)]
     ws_port: u16,
+    /// Optional 127.0.0.1 port for loopback HTTP/SSE transport (0 = ephemeral, off by default).
+    #[arg(long)]
+    http_port: Option<u16>,
     /// Replace an already running daemon (sends daemon.shutdown, waits up to 1 s).
     #[arg(long)]
     replace: bool,
@@ -503,6 +506,40 @@ async fn main() {
         format!("listening on {ws_url} pid={}", std::process::id()),
         json!({"ws_url": ws_url, "pid": std::process::id(), "variant": variant.as_str()}),
     );
+
+    if let Some(http_port) = args.http_port {
+        let http_listener = match tokio::net::TcpListener::bind(("127.0.0.1", http_port)).await {
+            Ok(l) => l,
+            Err(e) => fail(
+                EXIT_INTERNAL,
+                "Internal",
+                &format!("cannot bind loopback HTTP 127.0.0.1:{http_port}: {e}"),
+                Some(json!({"http_port": http_port})),
+            ),
+        };
+        let http_addr = http_listener.local_addr().ok();
+        if let Some(a) = http_addr {
+            core.push_log(
+                "info",
+                "maad",
+                format!("loopback HTTP/SSE listening on http://{a}/rpc"),
+                json!({"http_url": format!("http://{a}/rpc"), "sse_url": format!("http://{a}/events")}),
+            );
+        }
+        let http_core = core.clone();
+        let http_token = token.clone();
+        let http_sd = core.shutdown_rx();
+        tokio::spawn(async move {
+            let _ = maa_ipc::serve_http(
+                http_core,
+                http_listener,
+                http_token,
+                maa_ipc::HttpServerConfig::default(),
+                http_sd,
+            )
+            .await;
+        });
+    }
 
     let shutdown_rx = core.shutdown_rx();
     tokio::select! {

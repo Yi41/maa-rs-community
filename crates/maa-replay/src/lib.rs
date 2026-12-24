@@ -63,16 +63,25 @@ impl ReplayController {
     }
     /// Actions the engine *would* have sent. Recorded only.
     pub fn clicks(&self) -> Vec<(f64, f64)> {
-        self.clicks.lock().unwrap().clone()
+        self.clicks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub fn swipes(&self) -> Vec<Swipe> {
-        self.swipes.lock().unwrap().clone()
+        self.swipes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub fn remaining(&self) -> usize {
-        self.frames.lock().unwrap().len()
+        self.frames.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
     pub fn suppressed_unknown(&self) -> usize {
-        *self.suppressed_unknown.lock().unwrap()
+        *self
+            .suppressed_unknown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
     fn suppress_if_recorded_unknown(&self) -> Result<(), MaaError> {
         let is_unknown = self
@@ -82,7 +91,10 @@ impl ReplayController {
             .as_ref()
             .is_some_and(|id| self.unknown_frame_ids.contains(id));
         if is_unknown {
-            *self.suppressed_unknown.lock().unwrap() += 1;
+            *self
+                .suppressed_unknown
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) += 1;
             return Err(MaaError::new(
                 MaaCode::DeviceError,
                 "replay_recorded_action_unknown: recorded action had dispatch_status=unknown; no click synthesized",
@@ -98,23 +110,37 @@ impl Controller for ReplayController {
         true
     }
     fn capture(&self) -> Result<Frame, MaaError> {
-        let frame = self.frames.lock().unwrap().pop_front().ok_or_else(|| {
-            MaaError::new(
-                MaaCode::DeviceError,
-                format!("{EXHAUSTED}: no recorded frame left"),
-            )
-        })?;
-        *self.current_frame_id.lock().unwrap() = Some(frame.id.clone());
+        let frame = self
+            .frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .ok_or_else(|| {
+                MaaError::new(
+                    MaaCode::DeviceError,
+                    format!("{EXHAUSTED}: no recorded frame left"),
+                )
+            })?;
+        *self
+            .current_frame_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(frame.id.clone());
         Ok(frame)
     }
     fn click(&self, x: f64, y: f64) -> Result<(), MaaError> {
         self.suppress_if_recorded_unknown()?;
-        self.clicks.lock().unwrap().push((x, y));
+        self.clicks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((x, y));
         Ok(())
     }
     fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
         self.suppress_if_recorded_unknown()?;
-        self.swipes.lock().unwrap().push((from, to, duration_ms));
+        self.swipes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((from, to, duration_ms));
         Ok(())
     }
 }

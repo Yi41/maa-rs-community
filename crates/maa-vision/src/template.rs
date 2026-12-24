@@ -108,6 +108,9 @@ pub struct TemplateMatch {
     pub note: Option<String>,
 }
 
+/// Upper bound on cached scaled template variants to keep memory bounded during PC window resizing.
+pub const MAX_SCALED_TEMPLATE_CACHE: usize = 512;
+
 /// Template library caching decoded templates by key (relative path or basename).
 #[derive(Default)]
 pub struct TemplateLibrary {
@@ -121,11 +124,16 @@ impl TemplateLibrary {
     }
 
     pub fn get_or_load(&self, key: &str, path: &Path) -> Result<Arc<TemplateData>, MaaError> {
-        if let Some(t) = self.templates.read().unwrap().get(key) {
+        if let Some(t) = self
+            .templates
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
             return Ok(t.clone());
         }
         let loaded = Arc::new(TemplateData::from_png(path)?);
-        let mut w = self.templates.write().unwrap();
+        let mut w = self.templates.write().unwrap_or_else(|e| e.into_inner());
         let entry = w.entry(key.to_string()).or_insert_with(|| loaded.clone());
         Ok(entry.clone())
     }
@@ -149,11 +157,19 @@ impl TemplateLibrary {
             return Ok(base);
         }
         let cache_key = (key.to_string(), tw, th);
-        if let Some(t) = self.scaled.read().unwrap().get(&cache_key) {
+        if let Some(t) = self
+            .scaled
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
             return Ok(t.clone());
         }
         let resized = Arc::new(crate::resolution::scale_template(&base, tw, th)?);
-        let mut w = self.scaled.write().unwrap();
+        let mut w = self.scaled.write().unwrap_or_else(|e| e.into_inner());
+        if w.len() >= MAX_SCALED_TEMPLATE_CACHE && !w.contains_key(&cache_key) {
+            w.clear();
+        }
         let entry = w.entry(cache_key).or_insert_with(|| resized.clone());
         Ok(entry.clone())
     }
@@ -166,11 +182,18 @@ impl TemplateLibrary {
     }
 
     pub fn len(&self) -> usize {
-        self.templates.read().unwrap().len()
+        self.templates
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn scaled_cache_len(&self) -> usize {
+        self.scaled.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -734,4 +757,30 @@ pub fn match_template_ex(
         )),
         ..base
     })
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn scaled_template_cache_stays_bounded_across_repeated_resizes() {
+        let lib = TemplateLibrary::new();
+        let rgb = vec![120u8; 64 * 32 * 3];
+        lib.insert("btn.png", TemplateData::from_rgb("btn.png", 64, 32, &rgb));
+        let dummy = Path::new("unused.png");
+        for i in 0..(MAX_SCALED_TEMPLATE_CACHE + 40) {
+            let fw = 1280 + ((i as u32 + 1) * 4);
+            let fh = 720 + ((i as u32 + 1) * 2);
+            let _ = lib
+                .get_or_load_scaled("btn.png", dummy, fw, fh)
+                .expect("scale succeeds");
+            assert!(
+                lib.scaled_cache_len() <= MAX_SCALED_TEMPLATE_CACHE,
+                "scaled cache exceeded cap: {}",
+                lib.scaled_cache_len()
+            );
+        }
+        assert!(lib.scaled_cache_len() > 0);
+    }
 }

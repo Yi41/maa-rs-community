@@ -37,7 +37,7 @@ fn ort_env() -> Result<&'static Environment, MaaError> {
         return Ok(env);
     }
     static INIT_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = INIT_LOCK.lock().unwrap();
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(env) = ORT_ENV.get() {
         return Ok(env);
     }
@@ -187,7 +187,7 @@ impl OcrEngine {
         let steps_map: (usize, usize);
         {
             let tensor = Tensor::<f32>::from_array(([1usize, 3, rh, rw], data)).map_err(ort_err)?;
-            let mut det = self.det.lock().unwrap();
+            let mut det = self.det.lock().unwrap_or_else(|e| e.into_inner());
             let outputs = det.run(ort::inputs![tensor]).map_err(ort_err)?;
             let (shape, values) = outputs[0].try_extract_tensor::<f32>().map_err(ort_err)?;
             let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
@@ -354,7 +354,7 @@ impl OcrEngine {
         let (text, score) = {
             let tensor = Tensor::<f32>::from_array(([1usize, 3, REC_HEIGHT, target_w], data))
                 .map_err(ort_err)?;
-            let mut rec = self.rec.lock().unwrap();
+            let mut rec = self.rec.lock().unwrap_or_else(|e| e.into_inner());
             let outputs = rec.run(ort::inputs![tensor]).map_err(ort_err)?;
             let (shape, logits) = outputs[0].try_extract_tensor::<f32>().map_err(ort_err)?;
             let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();

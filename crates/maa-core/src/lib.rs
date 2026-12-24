@@ -63,6 +63,49 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Minimum spacing between read-only `observe.screenshot` captures (shared by all clients).
 pub const OBSERVE_MIN_INTERVAL: Duration = Duration::from_millis(2000);
+pub const PROBE_MIN_INTERVAL: Duration = Duration::from_millis(1000);
+pub const BLACKBOX_DUMP_MIN_INTERVAL: Duration = Duration::from_millis(2000);
+pub const MAX_BLACKBOX_BUNDLES: usize = 20;
+const MAX_BLACKBOX_REASON_CHARS: usize = 128;
+
+fn sanitize_blackbox_reason(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or("manual")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "manual".to_string();
+    }
+    trimmed.chars().take(MAX_BLACKBOX_REASON_CHARS).collect()
+}
+
+fn prune_old_blackbox_bundles(root: &Path, max_keep: usize) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = entry.metadata().ok()?;
+            if !meta.is_dir() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if dirs.len() <= max_keep {
+        return;
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let remove_count = dirs.len() - max_keep;
+    for (_, path) in dirs.into_iter().take(remove_count) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
 
 struct Inner {
     state: CoreState,
@@ -530,6 +573,8 @@ pub struct CoreService {
     operation: Mutex<()>,
     /// Last accepted `observe.screenshot`; global rate gate for read-only captures.
     observe_gate: Mutex<Option<Instant>>,
+    probe_gate: Mutex<Option<Instant>>,
+    blackbox_gate: Mutex<Option<Instant>>,
     inner: Mutex<Inner>,
     state_cv: Condvar,
     events_tx: broadcast::Sender<EventEnvelope>,
@@ -690,6 +735,8 @@ impl CoreService {
             admission: Default::default(),
             operation: Mutex::new(()),
             observe_gate: Mutex::new(None),
+            probe_gate: Mutex::new(None),
+            blackbox_gate: Mutex::new(None),
             state_cv: Condvar::new(),
             events_tx,
             logs_tx,
@@ -1714,8 +1761,38 @@ impl CoreService {
     }
 
     pub fn probe_surface(&self) -> Result<Value, MaaError> {
+        {
+            let mut gate = self.probe_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = *gate {
+                let elapsed = last.elapsed();
+                if elapsed < PROBE_MIN_INTERVAL {
+                    let retry_after_ms = (PROBE_MIN_INTERVAL - elapsed).as_millis() as u64;
+                    return Err(MaaError::new(
+                        MaaCode::Busy,
+                        "probe_rate_limited: surface health probe is rate limited",
+                    )
+                    .context(json!({
+                        "reason_code": "probe_rate_limited",
+                        "retry_after_ms": retry_after_ms,
+                        "min_interval_ms": PROBE_MIN_INTERVAL.as_millis() as u64,
+                    })));
+                }
+            }
+            *gate = Some(Instant::now());
+        }
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let surface = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.current_run.is_some() || inner.run_finish_pending {
+                return Err(MaaError::new(
+                    MaaCode::Busy,
+                    "cannot probe surface while a run owns capture",
+                )
+                .context(json!({ "reason_code": "run_in_progress" })));
+            }
             inner.active_surface.clone()
         }
         .ok_or_else(|| {
@@ -1747,6 +1824,25 @@ impl CoreService {
     /// Dump the active surface's in-memory black-box keyframe ring buffer into
     /// `<state_dir>/blackbox/<dir>/` for post-mortem diagnosis without affecting device state.
     pub fn dump_blackbox(&self, reason: Option<&str>) -> Result<Value, MaaError> {
+        {
+            let mut gate = self.blackbox_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = *gate {
+                let elapsed = last.elapsed();
+                if elapsed < BLACKBOX_DUMP_MIN_INTERVAL {
+                    let retry_after_ms = (BLACKBOX_DUMP_MIN_INTERVAL - elapsed).as_millis() as u64;
+                    return Err(MaaError::new(
+                        MaaCode::Busy,
+                        "blackbox_rate_limited: blackbox dump is rate limited",
+                    )
+                    .context(json!({
+                        "reason_code": "blackbox_rate_limited",
+                        "retry_after_ms": retry_after_ms,
+                        "min_interval_ms": BLACKBOX_DUMP_MIN_INTERVAL.as_millis() as u64,
+                    })));
+                }
+            }
+            *gate = Some(Instant::now());
+        }
         let surface = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.active_surface.clone()
@@ -1758,15 +1854,11 @@ impl CoreService {
             )
         })?;
 
-        let reason_str = reason
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("manual");
+        let reason_owned = sanitize_blackbox_reason(reason);
+        let reason_str = reason_owned.as_str();
         let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
-        let out_dir = self
-            .state_dir()
-            .join("blackbox")
-            .join(format!("manual-{ts}"));
+        let blackbox_root = self.state_dir().join("blackbox");
+        let out_dir = blackbox_root.join(format!("manual-{ts}"));
         let summary = match surface.dump_blackbox(&out_dir, reason_str) {
             Some(res) => res?,
             None => {
@@ -1779,6 +1871,7 @@ impl CoreService {
                 ));
             }
         };
+        prune_old_blackbox_bundles(&blackbox_root, MAX_BLACKBOX_BUNDLES);
         self.push_log(
             "info",
             "maa-core",
@@ -3364,7 +3457,8 @@ impl CoreService {
         }
         if outcome.status == RunStatus::Failed {
             if let Some(surface) = active_surface.as_ref() {
-                let out_dir = self.state_dir().join("blackbox").join(run_id);
+                let blackbox_root = self.state_dir().join("blackbox");
+                let out_dir = blackbox_root.join(run_id);
                 let reason = summary
                     .failed_reason_code
                     .as_deref()
@@ -3373,6 +3467,7 @@ impl CoreService {
                 if let Some(res) = surface.dump_blackbox(&out_dir, reason) {
                     match res {
                         Ok(dump) => {
+                            prune_old_blackbox_bundles(&blackbox_root, MAX_BLACKBOX_BUNDLES);
                             self.push_log(
                                 "warn",
                                 "maa-core",
@@ -3448,5 +3543,45 @@ fn deep_merge(base: &mut Value, patch: &Value) {
             }
         }
         (b, p) => *b = p.clone(),
+    }
+}
+
+#[cfg(test)]
+mod blackbox_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_blackbox_reason_strips_control_chars_and_bounds_length() {
+        assert_eq!(sanitize_blackbox_reason(None), "manual");
+        assert_eq!(sanitize_blackbox_reason(Some("  \n\t  ")), "manual");
+        assert_eq!(
+            sanitize_blackbox_reason(Some("stuck\non\rbutton")),
+            "stuckonbutton"
+        );
+        let long = "a".repeat(300);
+        assert_eq!(
+            sanitize_blackbox_reason(Some(&long)).chars().count(),
+            MAX_BLACKBOX_REASON_CHARS
+        );
+    }
+
+    #[test]
+    fn prune_old_blackbox_bundles_keeps_newest_n_directories() {
+        let dir = std::env::temp_dir().join(format!("maa_bb_prune_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..5 {
+            let sub = dir.join(format!("manual-20261224T00000{i}Z"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("manifest.json"), "{}").unwrap();
+        }
+        prune_old_blackbox_bundles(&dir, 3);
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(remaining.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

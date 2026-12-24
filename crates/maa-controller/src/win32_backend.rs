@@ -109,6 +109,18 @@ impl Win32WindowSelector {
         }
         Ok(Self::Title(title.to_string()))
     }
+
+    /// Check whether a live window title still satisfies this selector (case-insensitive substring),
+    /// guarding cached `HWND` hits against Windows handle recycling after process restart.
+    pub fn matches_title(&self, title: &str) -> bool {
+        match self {
+            Self::Hwnd(_) => true,
+            Self::Title(needle) => {
+                let n = needle.trim().to_lowercase();
+                !n.is_empty() && title.to_lowercase().contains(&n)
+            }
+        }
+    }
 }
 
 /// Deterministically choose a matching window from discovered candidates.
@@ -434,6 +446,18 @@ impl Win32CaptureStrategy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_selector_matches_title_rejects_recycled_hwnd_with_different_title() {
+        let sel = Win32WindowSelector::parse("Arknights").unwrap();
+        assert!(sel.matches_title("Arknights - MuMu Player 12"));
+        assert!(sel.matches_title("arknights"));
+        assert!(!sel.matches_title("Notepad"));
+        assert!(!sel.matches_title(""));
+
+        let hwnd_sel = Win32WindowSelector::parse("hwnd:0x1234").unwrap();
+        assert!(hwnd_sel.matches_title("Any Title"));
+    }
 
     #[test]
     fn sticky_capture_strategy_switches_on_black_fallback_and_recovers() {
@@ -1113,7 +1137,7 @@ mod win32_impl {
                         let hwnd = *cached_raw as HWND;
                         let valid = unsafe { IsWindow(hwnd) } != 0;
                         let visible = valid && unsafe { IsWindowVisible(hwnd) } != 0;
-                        if visible {
+                        if visible && selector.matches_title(&read_window_title(hwnd)) {
                             return Ok(hwnd);
                         }
                     }

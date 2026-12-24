@@ -70,6 +70,12 @@ enum Cmd {
         address: Option<String>,
         #[arg(long)]
         touch_mode: Option<String>,
+        /// PC window input mode (`foreground`, `background`, or `auto`)
+        #[arg(long)]
+        input_mode: Option<String>,
+        /// PC window title substring selector (alternative to `--address`)
+        #[arg(long)]
+        window_title: Option<String>,
         #[arg(long)]
         minitouch_root: Option<String>,
     },
@@ -355,6 +361,8 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
             serial,
             address,
             touch_mode,
+            input_mode,
+            window_title,
             minitouch_root,
         } => {
             let mut p = json!({});
@@ -372,6 +380,12 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
             }
             if let Some(v) = touch_mode {
                 p["touch_mode"] = json!(v);
+            }
+            if let Some(v) = input_mode {
+                p["input_mode"] = json!(v);
+            }
+            if let Some(v) = window_title {
+                p["window_title"] = json!(v);
             }
             if let Some(v) = minitouch_root {
                 p["minitouch_root"] = json!(v);
@@ -686,6 +700,21 @@ mod tests {
         assert_eq!(m, "core.connect");
         assert_eq!(p["provider"], "adb");
         assert_eq!(p["serial"], "mock-block");
+
+        let (m, p) = call_parts(&[
+            "maa",
+            "connect",
+            "--provider",
+            "pc_window",
+            "--window-title",
+            "Arknights",
+            "--input-mode",
+            "auto",
+        ]);
+        assert_eq!(m, "core.connect");
+        assert_eq!(p["provider"], "pc_window");
+        assert_eq!(p["window_title"], "Arknights");
+        assert_eq!(p["input_mode"], "auto");
     }
 
     #[test]

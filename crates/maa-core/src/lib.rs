@@ -1450,8 +1450,22 @@ impl CoreService {
         let injected_ctrl = self.injected_controller.is_some();
         let injected_prov = self.injected_provider.is_some();
         let mut options = serde_json::Map::new();
-        if let Some(mode) = param_str("touch_mode") {
+        let nested_opt_str = |key: &str| -> Option<String> {
+            p.and_then(|m| m.get("options"))
+                .and_then(|v| v.as_object())
+                .and_then(|o| o.get(key))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(mode) = param_str("touch_mode").or_else(|| nested_opt_str("touch_mode")) {
             options.insert("touch_mode".into(), json!(mode));
+        }
+        if let Some(mode) = param_str("input_mode").or_else(|| nested_opt_str("input_mode")) {
+            options.insert("input_mode".into(), json!(mode));
+        }
+        if let Some(title) = param_str("window_title").or_else(|| nested_opt_str("window_title")) {
+            options.insert("window_title".into(), json!(title));
         }
         if let Some(root) = &minitouch_root {
             options.insert("minitouch_root".into(), json!(root.display().to_string()));

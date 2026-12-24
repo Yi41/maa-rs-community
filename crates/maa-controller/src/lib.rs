@@ -14,7 +14,8 @@ pub use adb::{
 pub use pc_window::{
     is_frame_all_black, map_surface_point_to_pc, MappedPcPoint, PcClientRect, PcInputMode,
     PcWindowBackend, PcWindowMetrics, PcWindowRuntimeProvider, PcWindowSurface,
-    PC_MIN_CLIENT_HEIGHT, PC_MIN_CLIENT_WIDTH, STANDARD_DPI,
+    PostClickStallDetector, PC_DEFAULT_CLICK_STALL_THRESHOLD, PC_MIN_CLIENT_HEIGHT,
+    PC_MIN_CLIENT_WIDTH, STANDARD_DPI,
 };
 pub use surface::{
     validate_surface_point, FightStartPhase, FrameSource, FrameSourceHealth, InputDispatchResult,
@@ -24,6 +25,7 @@ pub use surface::{
     WindowState, WindowVisibility, WriteAuthorization, FRAME_STALL_THRESHOLD,
     SURFACE_BASELINE_HEIGHT, SURFACE_BASELINE_WIDTH,
 };
+pub use win32_backend::{evaluate_uipi_elevation, uipi_mismatch_message, UipiElevationStatus};
 
 use std::collections::VecDeque;
 use std::sync::Mutex;

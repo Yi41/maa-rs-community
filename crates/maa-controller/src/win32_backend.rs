@@ -315,6 +315,50 @@ pub fn map_key_to_vk(key: &str) -> Option<u16> {
     }
 }
 
+/// Result of checking Windows UIPI (User Interface Privilege Isolation) elevation compatibility
+/// between the current process (`maa-daemon`) and a target window's owning process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UipiElevationStatus {
+    /// Current process can send input to the target window without UIPI privilege blocking.
+    Compatible,
+    /// Target window belongs to an elevated (Administrator) process while this process is not
+    /// elevated; Windows UIPI will silently drop `SendInput` and `PostMessageW` calls.
+    TargetElevatedMismatch,
+    /// Elevation could not be conclusively determined.
+    Unknown,
+}
+
+/// Pure decision function mapping process token elevation facts to [`UipiElevationStatus`].
+pub fn evaluate_uipi_elevation(
+    self_elevated: bool,
+    target_elevated: Option<bool>,
+    access_denied: bool,
+) -> UipiElevationStatus {
+    if self_elevated {
+        return UipiElevationStatus::Compatible;
+    }
+    if target_elevated == Some(true) || access_denied {
+        return UipiElevationStatus::TargetElevatedMismatch;
+    }
+    match target_elevated {
+        Some(false) => UipiElevationStatus::Compatible,
+        None => UipiElevationStatus::Unknown,
+        Some(true) => UipiElevationStatus::TargetElevatedMismatch,
+    }
+}
+
+/// Actionable diagnostic message returned when UIPI elevation mismatch blocks PC input.
+pub fn uipi_mismatch_message(mode: crate::pc_window::PcInputMode) -> String {
+    let api = match mode {
+        crate::pc_window::PcInputMode::ForegroundOnly => "SendInput",
+        crate::pc_window::PcInputMode::BackgroundSupported => "PostMessageW",
+    };
+    format!(
+        "UIPI elevation mismatch: target window is running as Administrator while maa-daemon is not elevated; Windows will silently block {api}. Restart maa-daemon as Administrator or run the game without elevation."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,6 +524,37 @@ mod tests {
         assert_eq!(buf, vec![3, 2, 1, 255]);
         assert!(buf.capacity() >= 8);
     }
+
+    #[test]
+    fn uipi_elevation_evaluation_detects_mismatch_and_allows_compatible() {
+        assert_eq!(
+            evaluate_uipi_elevation(true, Some(true), false),
+            UipiElevationStatus::Compatible
+        );
+        assert_eq!(
+            evaluate_uipi_elevation(true, None, true),
+            UipiElevationStatus::Compatible
+        );
+        assert_eq!(
+            evaluate_uipi_elevation(false, Some(false), false),
+            UipiElevationStatus::Compatible
+        );
+        assert_eq!(
+            evaluate_uipi_elevation(false, Some(true), false),
+            UipiElevationStatus::TargetElevatedMismatch
+        );
+        assert_eq!(
+            evaluate_uipi_elevation(false, None, true),
+            UipiElevationStatus::TargetElevatedMismatch
+        );
+        assert_eq!(
+            evaluate_uipi_elevation(false, None, false),
+            UipiElevationStatus::Unknown
+        );
+        let msg = uipi_mismatch_message(crate::pc_window::PcInputMode::BackgroundSupported);
+        assert!(msg.contains("PostMessageW"));
+        assert!(msg.contains("Administrator"));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -494,13 +569,22 @@ mod win32_impl {
     use maa_types::frame::Frame;
     use serde_json::json;
     use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
         GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         HBITMAP, HDC, HGDIOBJ, SRCCOPY,
     };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -509,15 +593,16 @@ mod win32_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW,
-        GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     };
 
     use super::{
-        bgra_top_down_to_rgba, interpolate_drag_steps, map_key_to_vk,
+        bgra_top_down_to_rgba, evaluate_uipi_elevation, interpolate_drag_steps, map_key_to_vk,
         normalize_virtual_desktop_point, pack_win32_client_lparam, select_window,
-        VirtualDesktopBounds, Win32WindowCandidate, Win32WindowSelector,
+        uipi_mismatch_message, UipiElevationStatus, VirtualDesktopBounds, Win32WindowCandidate,
+        Win32WindowSelector,
     };
 
     const MK_LBUTTON_WPARAM: WPARAM = 0x0001;
@@ -638,6 +723,80 @@ mod win32_impl {
                 }
             }
         }
+    }
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn query_process_elevation(process: HANDLE) -> Result<bool, u32> {
+        let mut token: HANDLE = null_mut();
+        let ok = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+        if ok == 0 || token.is_null() {
+            return Err(unsafe { GetLastError() });
+        }
+        let _token_guard = OwnedHandle(token);
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned: u32 = 0;
+        let info_ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        };
+        if info_ok == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        Ok(elevation.TokenIsElevated != 0)
+    }
+
+    fn check_hwnd_uipi_status(hwnd: HWND) -> UipiElevationStatus {
+        let self_elevated = match query_process_elevation(unsafe { GetCurrentProcess() }) {
+            Ok(v) => v,
+            Err(_) => return UipiElevationStatus::Unknown,
+        };
+        if self_elevated {
+            return UipiElevationStatus::Compatible;
+        }
+        let mut target_pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut target_pid);
+        }
+        if target_pid == 0 {
+            return UipiElevationStatus::Unknown;
+        }
+        if target_pid == unsafe { GetCurrentProcessId() } {
+            return UipiElevationStatus::Compatible;
+        }
+        let target_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, target_pid) };
+        if target_proc.is_null() {
+            let err = unsafe { GetLastError() };
+            return evaluate_uipi_elevation(false, None, err == ERROR_ACCESS_DENIED);
+        }
+        let _proc_guard = OwnedHandle(target_proc);
+        match query_process_elevation(target_proc) {
+            Ok(elev) => evaluate_uipi_elevation(false, Some(elev), false),
+            Err(err) => evaluate_uipi_elevation(false, None, err == ERROR_ACCESS_DENIED),
+        }
+    }
+
+    fn ensure_uipi_compatible(hwnd: HWND, mode: PcInputMode) -> Result<(), InputDispatchResult> {
+        if check_hwnd_uipi_status(hwnd) == UipiElevationStatus::TargetElevatedMismatch {
+            return Err(InputDispatchResult::permission_denied(
+                uipi_mismatch_message(mode),
+            ));
+        }
+        Ok(())
     }
 
     fn post_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Result<(), String> {
@@ -819,6 +978,16 @@ mod win32_impl {
         pub fn input_mode(&self) -> PcInputMode {
             self.input_mode
         }
+
+        /// Check whether the target window is running at a higher UIPI privilege level than this
+        /// process, which would silently block `SendInput` and `PostMessageW`.
+        pub fn check_uipi_elevation(
+            &self,
+            window_id: &str,
+        ) -> Result<UipiElevationStatus, MaaError> {
+            let hwnd = resolve_hwnd(window_id)?;
+            Ok(check_hwnd_uipi_status(hwnd))
+        }
     }
 
     impl PcWindowBackend for Win32WindowBackend {
@@ -958,11 +1127,14 @@ mod win32_impl {
         }
 
         fn send_tap(&self, window_id: &str, point: MappedPcPoint) -> InputDispatchResult {
+            let hwnd = match resolve_hwnd(window_id) {
+                Ok(h) => h,
+                Err(e) => return InputDispatchResult::dropped(e.message),
+            };
+            if let Err(denied) = ensure_uipi_compatible(hwnd, self.input_mode) {
+                return denied;
+            }
             if self.input_mode == PcInputMode::BackgroundSupported {
-                let hwnd = match resolve_hwnd(window_id) {
-                    Ok(h) => h,
-                    Err(e) => return InputDispatchResult::dropped(e.message),
-                };
                 let Some(lparam) = pack_win32_client_lparam(point.client_x, point.client_y) else {
                     return InputDispatchResult::dropped(format!(
                         "client point ({}, {}) out of Win32 LPARAM range",
@@ -1006,11 +1178,14 @@ mod win32_impl {
             to: MappedPcPoint,
             duration_ms: u64,
         ) -> InputDispatchResult {
+            let hwnd = match resolve_hwnd(window_id) {
+                Ok(h) => h,
+                Err(e) => return InputDispatchResult::dropped(e.message),
+            };
+            if let Err(denied) = ensure_uipi_compatible(hwnd, self.input_mode) {
+                return denied;
+            }
             if self.input_mode == PcInputMode::BackgroundSupported {
-                let hwnd = match resolve_hwnd(window_id) {
-                    Ok(h) => h,
-                    Err(e) => return InputDispatchResult::dropped(e.message),
-                };
                 let Some(from_lp) = pack_win32_client_lparam(from.client_x, from.client_y) else {
                     return InputDispatchResult::dropped("swipe start out of Win32 LPARAM range");
                 };
@@ -1085,11 +1260,14 @@ mod win32_impl {
             let Some(vk) = map_key_to_vk(key) else {
                 return InputDispatchResult::unsupported(format!("unsupported Win32 key `{key}`"));
             };
+            let hwnd = match resolve_hwnd(window_id) {
+                Ok(h) => h,
+                Err(e) => return InputDispatchResult::dropped(e.message),
+            };
+            if let Err(denied) = ensure_uipi_compatible(hwnd, self.input_mode) {
+                return denied;
+            }
             if self.input_mode == PcInputMode::BackgroundSupported {
-                let hwnd = match resolve_hwnd(window_id) {
-                    Ok(h) => h,
-                    Err(e) => return InputDispatchResult::dropped(e.message),
-                };
                 return match post_msg(hwnd, WM_KEYDOWN, WPARAM::from(vk), 1)
                     .and_then(|()| post_msg(hwnd, WM_KEYUP, WPARAM::from(vk), WM_KEYUP_LPARAM))
                 {

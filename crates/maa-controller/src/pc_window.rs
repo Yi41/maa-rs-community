@@ -35,6 +35,8 @@ pub const PC_MIN_CLIENT_WIDTH: u32 = 64;
 pub const PC_MIN_CLIENT_HEIGHT: u32 = 64;
 /// Standard Windows baseline DPI (100% scaling).
 pub const STANDARD_DPI: u32 = 96;
+/// Default number of consecutive clicks with zero frame-fingerprint change before flagging stall.
+pub const PC_DEFAULT_CLICK_STALL_THRESHOLD: u32 = 3;
 
 /// Input delivery mode supported by a PC window backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +239,8 @@ pub struct PcWindowSurface {
     last_success: Mutex<Option<Instant>>,
     last_capture_ms: Mutex<Option<u64>>,
     last_black_frame: Mutex<Option<bool>>,
+    last_frame_fp: Mutex<Option<u64>>,
+    stall_detector: Mutex<PostClickStallDetector>,
 }
 
 impl PcWindowSurface {
@@ -253,11 +257,58 @@ impl PcWindowSurface {
             last_success: Mutex::new(None),
             last_capture_ms: Mutex::new(None),
             last_black_frame: Mutex::new(None),
+            last_frame_fp: Mutex::new(None),
+            stall_detector: Mutex::new(PostClickStallDetector::new(
+                PC_DEFAULT_CLICK_STALL_THRESHOLD,
+            )),
         }
+    }
+
+    /// Override the consecutive unchanged-click stall threshold (clamped to >= 1).
+    pub fn with_click_stall_threshold(self, threshold: u32) -> Self {
+        *self
+            .stall_detector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = PostClickStallDetector::new(threshold);
+        self
     }
 
     pub fn window_id(&self) -> &str {
         &self.window_id
+    }
+
+    /// Returns `true` when consecutive accepted clicks/swipes produced zero frame-fingerprint
+    /// change up to the configured stall threshold (e.g. background `PostMessageW` silently
+    /// ignored by the target window).
+    pub fn is_click_stalled(&self) -> bool {
+        self.stall_detector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_stalled()
+    }
+
+    pub fn consecutive_unchanged_clicks(&self) -> u32 {
+        self.stall_detector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .consecutive_unchanged()
+    }
+
+    pub fn reset_click_stall(&self) {
+        self.stall_detector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+    }
+
+    fn record_accepted_input_for_stall(&self) {
+        let last_fp = *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fp) = last_fp {
+            self.stall_detector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_pre_click_fp(fp);
+        }
     }
 
     /// Evaluate all pre-input safety gates and return live [`PcWindowMetrics`] if input is allowed.
@@ -320,6 +371,7 @@ impl FrameSource for PcWindowSurface {
             Ok(frame) => {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let black = is_frame_all_black(&frame);
+                let fp = frame.sample_fingerprint();
                 self.captures.fetch_add(1, Ordering::Relaxed);
                 self.consecutive_failures.store(0, Ordering::Relaxed);
                 *self
@@ -335,6 +387,11 @@ impl FrameSource for PcWindowSurface {
                     .last_black_frame
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(black);
+                *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+                self.stall_detector
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe_post_click_fp(fp);
                 Ok(frame)
             }
             Err(e) => {
@@ -408,7 +465,11 @@ impl InputSink for PcWindowSurface {
             Ok(p) => p,
             Err(reason) => return InputDispatchResult::dropped(reason),
         };
-        self.backend.send_tap(&self.window_id, point)
+        let res = self.backend.send_tap(&self.window_id, point);
+        if res.is_accepted() {
+            self.record_accepted_input_for_stall();
+        }
+        res
     }
 
     fn dispatch_swipe(
@@ -430,8 +491,13 @@ impl InputSink for PcWindowSurface {
             Ok(p) => p,
             Err(reason) => return InputDispatchResult::dropped(reason),
         };
-        self.backend
-            .send_swipe(&self.window_id, p_from, p_to, duration_ms)
+        let res = self
+            .backend
+            .send_swipe(&self.window_id, p_from, p_to, duration_ms);
+        if res.is_accepted() {
+            self.record_accepted_input_for_stall();
+        }
+        res
     }
 
     fn dispatch_key(&self, key: &str) -> InputDispatchResult {
@@ -507,12 +573,16 @@ impl SurfaceLifecycle for PcWindowSurface {
     fn connect(&self) -> Result<(), MaaError> {
         let _ = self.backend.query_metrics(&self.window_id)?;
         self.cancel_requested.store(false, Ordering::Release);
+        *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.reset_click_stall();
         self.connected.store(true, Ordering::Release);
         Ok(())
     }
 
     fn disconnect(&self) {
         self.connected.store(false, Ordering::Release);
+        *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.reset_click_stall();
     }
 
     fn cancel_inflight(&self) {
@@ -606,16 +676,27 @@ impl PostClickStallDetector {
 
     /// Record the frame fingerprint immediately before dispatching a click/tap.
     pub fn record_pre_click(&mut self, frame: &Frame) {
-        self.pending_pre_click_fp = Some(frame.sample_fingerprint());
+        self.record_pre_click_fp(frame.sample_fingerprint());
+    }
+
+    /// Record a pre-computed frame fingerprint before dispatching a click/tap.
+    pub fn record_pre_click_fp(&mut self, fingerprint: u64) {
+        self.pending_pre_click_fp = Some(fingerprint);
     }
 
     /// Observe the next captured frame after a click. Returns `true` if the stall threshold has
     /// been reached.
     pub fn observe_post_click(&mut self, frame: &Frame) -> bool {
+        self.observe_post_click_fp(frame.sample_fingerprint())
+    }
+
+    /// Observe a pre-computed frame fingerprint after a click. Returns `true` if the stall
+    /// threshold has been reached.
+    pub fn observe_post_click_fp(&mut self, fingerprint: u64) -> bool {
         let Some(pre_fp) = self.pending_pre_click_fp.take() else {
             return false;
         };
-        if frame.sample_fingerprint() == pre_fp {
+        if fingerprint == pre_fp {
             self.consecutive_unchanged = self.consecutive_unchanged.saturating_add(1);
         } else {
             self.consecutive_unchanged = 0;
@@ -659,5 +740,81 @@ mod stall_detector_tests {
         assert!(!det.observe_post_click(&f_b));
         assert_eq!(det.consecutive_unchanged(), 0);
         assert!(!det.is_stalled());
+    }
+
+    struct StaticFlipBackend {
+        pixel: Mutex<[u8; 4]>,
+    }
+
+    impl PcWindowBackend for StaticFlipBackend {
+        fn discover_windows(&self) -> Result<Vec<SurfaceTarget>, MaaError> {
+            Ok(vec![])
+        }
+
+        fn query_metrics(&self, window_id: &str) -> Result<PcWindowMetrics, MaaError> {
+            Ok(PcWindowMetrics {
+                window_id: window_id.to_string(),
+                title: "TestGame".to_string(),
+                client_rect: PcClientRect::new(0, 0, 128, 128, 96),
+                window_state: WindowState {
+                    visibility: WindowVisibility::Visible,
+                    focus: WindowFocus::Focused,
+                    minimized: Some(false),
+                },
+                input_mode: PcInputMode::BackgroundSupported,
+                key_input_supported: true,
+            })
+        }
+
+        fn capture_client_rgba(&self, _window_id: &str) -> Result<Frame, MaaError> {
+            let px = *self.pixel.lock().unwrap();
+            Ok(Frame::new("f", 128, 128, px.repeat(128 * 128)))
+        }
+
+        fn send_tap(&self, _window_id: &str, _point: MappedPcPoint) -> InputDispatchResult {
+            InputDispatchResult::accepted()
+        }
+
+        fn send_swipe(
+            &self,
+            _window_id: &str,
+            _from: MappedPcPoint,
+            _to: MappedPcPoint,
+            _duration_ms: u64,
+        ) -> InputDispatchResult {
+            InputDispatchResult::accepted()
+        }
+    }
+
+    #[test]
+    fn pc_window_surface_tracks_post_click_stall_end_to_end() {
+        let backend = Arc::new(StaticFlipBackend {
+            pixel: Mutex::new([40, 50, 60, 255]),
+        });
+        let surface =
+            PcWindowSurface::new("hwnd:0x99", backend.clone()).with_click_stall_threshold(2);
+        surface.connect().unwrap();
+
+        let _ = surface.capture().unwrap();
+        assert!(!surface.is_click_stalled());
+
+        // Click 1 -> identical frame
+        assert!(surface.dispatch_tap(10.0, 10.0).is_accepted());
+        let _ = surface.capture().unwrap();
+        assert_eq!(surface.consecutive_unchanged_clicks(), 1);
+        assert!(!surface.is_click_stalled());
+
+        // Click 2 -> identical frame -> trips threshold 2
+        assert!(surface.dispatch_tap(10.0, 10.0).is_accepted());
+        let _ = surface.capture().unwrap();
+        assert_eq!(surface.consecutive_unchanged_clicks(), 2);
+        assert!(surface.is_click_stalled());
+
+        // Click 3 -> frame actually changes -> clears stall
+        assert!(surface.dispatch_tap(10.0, 10.0).is_accepted());
+        *backend.pixel.lock().unwrap() = [200, 180, 160, 255];
+        let _ = surface.capture().unwrap();
+        assert_eq!(surface.consecutive_unchanged_clicks(), 0);
+        assert!(!surface.is_click_stalled());
     }
 }

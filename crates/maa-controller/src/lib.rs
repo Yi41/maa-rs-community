@@ -48,9 +48,17 @@ pub fn runtime_provider(
         .to_ascii_lowercase();
     match name.as_str() {
         "adb" => Ok(Box::new(AdbRuntimeProvider::from_request(request)?)),
+        "pc_window" => Err(MaaError::new(
+            MaaCode::InvalidParams,
+            "pc_window runtime provider requires a platform window backend (inject via PcWindowRuntimeProvider or enable a platform backend)",
+        )
+        .context(json!({
+            "reason_code": "pc_window_backend_unavailable",
+            "provider": "pc_window",
+        }))),
         other => Err(MaaError::new(
             MaaCode::InvalidParams,
-            format!("unsupported runtime provider `{other}` (available: adb)"),
+            format!("unsupported runtime provider `{other}` (available: adb, pc_window)"),
         )
         .context(json!({"reason_code": "unsupported_provider", "provider": other}))),
     }

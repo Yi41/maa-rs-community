@@ -34,8 +34,8 @@ use artifacts::ArtifactStore;
 use coop::CoopStore;
 use maa_controller::{
     runtime_provider, Controller, FrameSource, FrameSourceHealth, InputDispatchResult,
-    InputDispatchStatus, InputSink, Supervisor, SupervisorReport, SurfaceIo, SurfaceOpenRequest,
-    SurfaceRef, SurfaceSession,
+    InputDispatchStatus, InputSink, PcWindowBackend, PcWindowRuntimeProvider, RuntimeProvider,
+    Supervisor, SupervisorReport, SurfaceIo, SurfaceOpenRequest, SurfaceRef, SurfaceSession,
 };
 use maa_resource::{OcrAssets, ResourceLock, ResourceSet};
 use maa_task::{BoundaryAction, EngineContext, RunOutcome, RunStatus};
@@ -547,6 +547,7 @@ pub struct CoreService {
     automation: automation::AutomationStore,
     vision: Arc<VisionRuntime>,
     injected_controller: Option<Arc<dyn Controller>>,
+    injected_provider: Option<Arc<dyn RuntimeProvider>>,
 }
 
 fn now_ts() -> String {
@@ -601,6 +602,58 @@ impl CoreService {
         lock: Option<ResourceLock>,
         injected_controller: Option<Arc<dyn Controller>>,
     ) -> Arc<Self> {
+        Self::new_internal(
+            config,
+            resources,
+            validation,
+            lock,
+            injected_controller,
+            None,
+        )
+    }
+
+    /// Construct a `CoreService` bound to an injected `RuntimeProvider` (for example
+    /// [`PcWindowRuntimeProvider`] or a custom test/platform surface provider).
+    pub fn new_with_runtime_provider(
+        config: CoreConfig,
+        resources: ResourceSet,
+        validation: ValidationReport,
+        lock: Option<ResourceLock>,
+        injected_provider: Arc<dyn RuntimeProvider>,
+    ) -> Arc<Self> {
+        Self::new_internal(
+            config,
+            resources,
+            validation,
+            lock,
+            None,
+            Some(injected_provider),
+        )
+    }
+
+    /// Convenience constructor binding `CoreService` to a [`PcWindowBackend`] via
+    /// [`PcWindowRuntimeProvider`].
+    pub fn new_with_pc_window_backend(
+        config: CoreConfig,
+        resources: ResourceSet,
+        validation: ValidationReport,
+        lock: Option<ResourceLock>,
+        window_id: impl Into<String>,
+        backend: Arc<dyn PcWindowBackend>,
+    ) -> Arc<Self> {
+        let provider: Arc<dyn RuntimeProvider> =
+            Arc::new(PcWindowRuntimeProvider::new(window_id, backend));
+        Self::new_with_runtime_provider(config, resources, validation, lock, provider)
+    }
+
+    fn new_internal(
+        config: CoreConfig,
+        resources: ResourceSet,
+        validation: ValidationReport,
+        lock: Option<ResourceLock>,
+        injected_controller: Option<Arc<dyn Controller>>,
+        injected_provider: Option<Arc<dyn RuntimeProvider>>,
+    ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(256);
         let (logs_tx, _) = broadcast::channel(256);
         let (shutdown_tx, _) = watch::channel(false);
@@ -652,6 +705,7 @@ impl CoreService {
             automation: automation::AutomationStore::load(&state_dir),
             vision,
             injected_controller,
+            injected_provider,
         });
         let nodes = svc.resources.nodes.len();
         let templates = svc.resources.template_count();
@@ -1392,7 +1446,8 @@ impl CoreService {
                 let p = self.resources.root.join("minitouch");
                 p.is_dir().then_some(p)
             });
-        let injected = self.injected_controller.is_some();
+        let injected_ctrl = self.injected_controller.is_some();
+        let injected_prov = self.injected_provider.is_some();
         let mut options = serde_json::Map::new();
         if let Some(mode) = param_str("touch_mode") {
             options.insert("touch_mode".into(), json!(mode));
@@ -1413,12 +1468,14 @@ impl CoreService {
         };
         // Resolve/validate the provider (e.g. touch_mode) before touching core state, matching
         // the pre-surface behavior where invalid touch_mode left the state unchanged.
-        let provider = if injected {
+        let provider = if injected_ctrl || injected_prov {
             None
         } else {
             Some(runtime_provider(&request)?)
         };
-        let backend = if injected {
+        let backend = if let Some(p) = &self.injected_provider {
+            p.provider().to_string()
+        } else if injected_ctrl {
             "mock".to_string()
         } else {
             provider
@@ -1449,7 +1506,9 @@ impl CoreService {
         self.set_connection(ConnectionStatus {
             state: "connecting".to_string(),
             address: requested_address.clone(),
-            config: Some(if injected {
+            config: Some(if let Some(p) = &self.injected_provider {
+                p.provider().to_string()
+            } else if injected_ctrl {
                 "mock".to_string()
             } else {
                 adb_path.clone()
@@ -1459,7 +1518,10 @@ impl CoreService {
         self.set_state(CoreState::Connecting, None);
 
         let build_result: Result<Arc<SurfaceSession>, MaaError> = (|| {
-            if let Some(mock) = &self.injected_controller {
+            if let Some(injected_provider) = &self.injected_provider {
+                let session = injected_provider.open()?;
+                Ok(Arc::new(session))
+            } else if let Some(mock) = &self.injected_controller {
                 let session = SurfaceSession::from_controller(
                     "mock",
                     serial.clone().or_else(|| Some("mock".to_string())),

@@ -209,3 +209,11 @@
 - 单局 run-scoped 授权 `plan_id` 如存在则必须匹配当前 plan（防止跨 plan 借用）；`(grant_id, run_id)` 去重、Unknown 扣预算后停止、rollback、revoke/kill/epoch 语义与 §9 相同。
 - `maa-agent run` Report 增加可审计字段：`objectives`、`grant_drafts`、`initial_state`/`final_state`（仅 Agent facts，不是真机七资源快照）、每步 `grant_id`、`lease_released`、`active_grants_after`、`revoke_status`；跳过/暂停/失败不计成功。`NodeTrace`/schema 必填字段与 JSON-RPC 方法未改。
 - 离线测试：`crates/maa-agent/tests/daily.rs`。**真机未执行**：M1–M6 单项与端到端日常链均无本轮真机证据；历史 §8 单局 1-7 记录不适用于多局或全部任务。
+
+## 11. 后续安全闭环修订（fix/daily-mvp-safety-closure，审计基线 1bc5223）
+
+- 本节为审计后补充：§9/§10 的 `plan_id`/`plan_hash`/`stage`/`sanity_cost`/`sanity_floor`/`max_runs`、每局 `SanityInspect` checkpoint 与 `current >= floor + 6` 原先主要依赖 Agent/planner 预检；现已在 daemon 最终设备写入边界由 `RecordingSurface` + `PolicyRequest` + `Policy` 强制（plan 元数据仅接受与人类 grant 记录逐项相等；checkpoint 由 daemon 在 `SanityInspect` 完成时记录并绑定 plan/lease/epoch/run，TTL 120s；缺失/不匹配/过期/复用/非 AI proof 均拒绝）。
+- `MallBuyCredit` 的真实商品详情价格通过 `WriteAuthorization::MallCreditPurchase { product, price }` 进入 `PolicyRequest.cost_units`，Policy 预留/提交/回滚并持久化每日账本（单件 1..=50、每日累计 ≤100、`command_id` 幂等、Accepted/Unknown 提交、明确零写入失败回滚）。
+- `MailClaim` 奖励 OCR 缺失/失败/超时/空/部分/未知/歧义/红线/危险按钮全部 fail-closed 并零设备写，生产路径无 OCR 合成夹具 fallback 已移除。
+- `RecruitStart` 在任何 `recruit:start` 写入前要求 vendor `RecruitTimerH`/`RecruitTimerM` ROI 严格 OCR 证据 `09`/`00`，证据不足零写；AI policy 额外要求 daemon proof `recruit_time_verified=Some(true)`；`RecruitInspect` 只读保持可用。
+- 详见 [`ADR-009-daily-safety-closure.md`](ADR-009-daily-safety-closure.md)。§8 的历史单局真机证据、§9/§10 的“仅离线”声明与所有未验证项不变；审计通过前不合 main。

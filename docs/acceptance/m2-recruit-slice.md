@@ -21,9 +21,9 @@
   - 任何加急许可（`RecruitNow` / `RecruitNowConfirm`）、刷新确认弹窗（`RecruitRefreshConfirm`）、刷新耗尽（`RecruitNoRefresh`）、许可不足（`RecruitNoPermit`）、招募完成/跳过（`RecruitFinish` / `RecruitSkip`）、继续招募（`RecruitContinue`）、掉线/通用确认弹窗（`OfflineConfirm`）、未知弹窗/未知界面全部零点击 fail-closed。
   - Policy 红线标记 `expedite` / `urgency` / `sanity` / `medicine` / `stone` / `originium` / `orundum` / `mall` / `store` / `purchase` / `recruit` 等对 `recruit:start` 直接 `ERR_POLICY_DENY_HARD_REDLINE`，grant 不解锁也不消耗。
 - 上游闭包扫描关键结论：
-  - 核心执行节点：`FromRecruitTagsPage`（OCR「招募时限」）、`RecruitTags`（ROI `[375,360,480,120]`，上游 `ocrReplace` 两条正则）、`RecruitConfirm`（模板 `RecruitConfirm.png`）；`StartRecruit`（OCR「开始招」）仅作为兼容旧布局的可选前一步。`RecruitFlag`（OCR「公开招募」，总览页）不用于标签页入口判断。
+  - 核心执行节点：`FromRecruitTagsPage`（OCR「招募时限」）、`RecruitTags`（ROI `[375,360,480,120]`，上游 `ocrReplace` 两条正则）、`RecruitConfirm`（模板 `RecruitConfirm.png`）；`StartRecruit`（OCR「开始招」）仅作为兼容旧布局的可选前一步。`RecruitFlag`（OCR「公开招募」，总览页）不用于标签页入口判断。**M7 安全闭环起**增加 `RecruitTimerH`（vendor ROI `[410,195,85,60]`、期望精确 `09`）与 `RecruitTimerM`（vendor ROI `[575,195,85,60]`、期望精确 `00`）只读 OCR 证据门禁，证据不足/非 9h 零写；`RecruitInspect` 不需要 timer 证据。
   - 危险/终态观察节点：`RecruitNow`、`RecruitNowConfirm`、`RecruitRefreshConfirm`（`PopupConfirm.png`）、`RecruitFinish`、`RecruitSkip`、`RecruitNoPermit`、`RecruitNoRefresh`、`OfflineConfirm`、`RecruitContinue`；`RecruitRefresh` 是每个正常标签页都可见的蓝色「点击刷新标签」按钮，刻意不纳入 watch，避免正常页面误拦截。
-  - 特殊字段/未执行节点：`RecruitTags.ocrReplace` 属冻结 OCR 引擎不支持的通用字段；本切片在 task 层对克隆任务做窄规范化（`高级… -> 高级资深干员`、`资深… -> 资深干员`）并以 30 个合法标签闭集严格校验（数量必须 5、不可重复、未知标签 fail-closed），trace 标注 `tagNormalization=task_level_narrow_upstream_ocrReplace` 与 `unsupportedFeaturePolicy=fail_closed`；`RecruitTimerH/M`（`isAscii/withoutDet`）与 `RecruitPermitCount`（`baseTask: NumberOcrReplace`）不支持且本切片不执行，计时/许可数量 OCR 不在能力内（异常界面按未知界面 fail-closed）。
+  - 特殊字段/未执行节点：`RecruitTags.ocrReplace` 属冻结 OCR 引擎不支持的通用字段；本切片在 task 层对克隆任务做窄规范化（`高级… -> 高级资深干员`、`资深… -> 资深干员`）并以 30 个合法标签闭集严格校验（数量必须 5、不可重复、未知标签 fail-closed），trace 标注 `tagNormalization=task_level_narrow_upstream_ocrReplace` 与 `unsupportedFeaturePolicy=fail_closed`；`RecruitPermitCount`（`baseTask: NumberOcrReplace`）不支持且本切片不执行，许可数量 OCR 不在能力内（异常界面按未知界面 fail-closed）。**M7 更新**：`RecruitTimerH/M` 的 `isAscii`/`withoutDet` 仍属冻结 OCR 引擎不支持字段；task 层仅对克隆任务清掉这些优化字段、保留 vendor ROI 与 text 契约并设 `full_match=true`，不修改冻结 OCR 栈，要求严格单行 `09`/`00`，否则零写拒绝；真机 9h 样本仍未验证。
 - 确认等待：旧布局点击 `StartRecruit` 后最多等待 10s（500ms 轮询、无状态变化不刷 trace），超时 `timeout` fail-closed 且零重试；点击途中 `task.stop` 沿用既有 stop barrier / Unknown 语义（`dispatch_status=unknown`、`in_flight_unknown` 递增、不重试、不合成点击）。
 
 ## 2. 离线实现与测试结果（全部 PASS）
@@ -36,6 +36,8 @@
 | `crates/maa-replay/tests/recruit_matrix.rs`（1 test） | `StartRecruit` 首次点击 Unknown：回放识别 `unknown_actions==1`、不合成任何点击（`clicks==0`）、trace diff identical、末条 `dispatch_status=unknown`、lint 无 error | 1 passed |
 | `maa-core` Policy 单测（2 个 Recruit 用例） | `recruit:inspect=AutoAllow`、`recruit:start=Ask`、human-only 授权；expedite/urgency/sanity/medicine/stone/originium/orundum/mall/store/purchase/recruit 标记在 grant 下仍拒绝；通用 `Recruit` task_type 仍硬红线；`recruit:inspect` 连续 2 次 reserve/commit 为 `used=1/2`、`remaining=63/62`（单次计数） | 2 passed |
 | `maa-task` 单测（2 个 Recruit 用例） | 30 标签闭集、高资/资深/缩写红线、稀有标签人工复核、未知/数量错误/重复标签 fail-closed；watch 列表不含正常 `RecruitRefresh` 按钮、包含加急与未知弹窗节点 | 2 passed |
+
+**M7 安全闭环补充（离线，2026-12-24）**：`recruit_slice.rs` 扩至 7 tests（含 `recruit_inspect_remains_available_without_timer_evidence`、`recruit_start_requires_verified_nine_hour_timer_before_any_policy_or_device_write`，覆盖 9h 正向授权、空白/非 9h 零写、只读 Inspect 不受影响）；`maa-task` 新增 `recruit_timer_guard_without_ocr_fails_closed_with_zero_write`（真实 `recruit_verify_nine_hour_timer` + `ctx.ocr=None` 零写）；`maa-core` Policy 新增 `recruit_ai_start_requires_daemon_verified_nine_hour_proof`；`maa-replay recruit_matrix.rs` 1 test 通过。真机 9h 样本仍未验证，不得将离线 OCR 门禁写成真机通过。详见 [`daily-safety-closure.md`](daily-safety-closure.md)。
 
 全量离线门禁：
 

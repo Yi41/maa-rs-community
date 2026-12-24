@@ -9,6 +9,35 @@ use maa_types::error::{MaaCode, MaaError};
 use crate::pc_window::PcInputMode;
 use serde_json::json;
 
+/// Enable Per-Monitor V2 DPI awareness once per process on Windows so Win32 client-rect
+/// queries (`GetClientRect`, `ClientToScreen`, `GetDpiForWindow`) and `SendInput` virtual-desktop
+/// coordinates operate in true physical pixels rather than DWM-virtualized 96 DPI coordinates.
+///
+/// Safe to call multiple times from any thread; returns `false` on non-Windows targets or if
+/// Windows rejected the call (for example when DPI awareness was already configured by a host
+/// manifest or earlier call).
+pub fn ensure_windows_dpi_awareness() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        static DPI_INIT: OnceLock<bool> = OnceLock::new();
+        *DPI_INIT.get_or_init(|| {
+            // SAFETY: `SetProcessDpiAwarenessContext` takes a predefined pseudo-handle constant
+            // and is process-wide; calling it once via `OnceLock` is thread-safe and never panics.
+            unsafe {
+                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0
+            }
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Candidate top-level window discovered on the desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Win32WindowCandidate {
@@ -368,6 +397,13 @@ pub fn uipi_mismatch_message(mode: crate::pc_window::PcInputMode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_windows_dpi_awareness_is_idempotent() {
+        let first = ensure_windows_dpi_awareness();
+        let second = ensure_windows_dpi_awareness();
+        assert_eq!(first, second);
+    }
 
     #[test]
     fn selector_parses_hwnd_hex_decimal_and_title() {
@@ -987,6 +1023,7 @@ mod win32_impl {
         }
 
         pub fn with_input_mode(input_mode: PcInputMode) -> Self {
+            super::ensure_windows_dpi_awareness();
             Self {
                 frame_seq: AtomicU64::new(0),
                 input_mode,

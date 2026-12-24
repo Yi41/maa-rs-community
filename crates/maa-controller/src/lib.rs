@@ -30,7 +30,10 @@ pub use surface::{
     WindowState, WindowVisibility, WriteAuthorization, FRAME_STALL_THRESHOLD,
     SURFACE_BASELINE_HEIGHT, SURFACE_BASELINE_WIDTH,
 };
-pub use win32_backend::{evaluate_uipi_elevation, uipi_mismatch_message, UipiElevationStatus};
+pub use win32_backend::{
+    ensure_windows_dpi_awareness, evaluate_uipi_elevation, uipi_mismatch_message,
+    UipiElevationStatus,
+};
 
 use std::collections::VecDeque;
 use std::sync::Mutex;

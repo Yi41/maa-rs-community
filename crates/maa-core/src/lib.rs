@@ -655,6 +655,7 @@ impl CoreService {
         injected_controller: Option<Arc<dyn Controller>>,
         injected_provider: Option<Arc<dyn RuntimeProvider>>,
     ) -> Arc<Self> {
+        maa_controller::ensure_windows_dpi_awareness();
         let (events_tx, _) = broadcast::channel(256);
         let (logs_tx, _) = broadcast::channel(256);
         let (shutdown_tx, _) = watch::channel(false);

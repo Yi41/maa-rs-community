@@ -5,6 +5,7 @@
 pub mod adb;
 pub mod pc_window;
 pub mod surface;
+pub mod win32_backend;
 
 pub use adb::{
     AdbConfig, AdbController, AdbRuntimeProvider, CaptureMetrics, TouchBackend, TouchMode,

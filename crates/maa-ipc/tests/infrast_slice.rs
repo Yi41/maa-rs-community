@@ -321,14 +321,14 @@ fn infrast_catalog_inspect_budget_zero_clicks_and_generic_unsupported() {
     assert_eq!(bad["data"]["reason_code"], "unsupported_capability");
     // Even an AutoAllow read-only task has no shift capability and rejects unknown tasks.
     assert!(!policy0.capabilities.contains_key("infrast:shift"));
-    let shift = write(
+    let unknown = write(
         &core,
         &mut sess,
         "task.append",
-        json!({"type": "InfrastShift", "params": {}}),
+        json!({"type": "InfrastCustom", "params": {}}),
     )
     .unwrap_err();
-    assert_eq!(shift["data"]["reason_code"], "unsupported_capability");
+    assert_eq!(unknown["data"]["reason_code"], "unsupported_capability");
 
     let run_id = start_task(&core, &mut sess, "InfrastInspect");
     assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
@@ -609,7 +609,7 @@ fn infrast_collect_catalog_ask_nothing_to_collect_and_unsupported_generic() {
     assert_eq!(collect["params_schema"]["additionalProperties"], false);
     for bad in [
         json!({"type":"Infrast", "params":{}}),
-        json!({"type":"InfrastShift", "params":{}}),
+        json!({"type":"InfrastCustom", "params":{}}),
         json!({"type":"InfrastCollect", "params":{"drone":true}}),
     ] {
         let err = write(&core, &mut sess, "task.append", bad).unwrap_err();

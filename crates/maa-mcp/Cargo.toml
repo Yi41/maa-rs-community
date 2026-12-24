@@ -23,6 +23,7 @@ hex.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+maa-ipc = { workspace = true, features = ["server"] }
 maa-core.workspace = true
 maa-controller.workspace = true
 maa-resource.workspace = true

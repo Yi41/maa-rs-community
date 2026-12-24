@@ -434,27 +434,7 @@ fn discover_doc(core: &CoreService) -> Value {
     })
 }
 
-pub const WRITES: &[&str] = &[
-    "control.release",
-    "daemon.shutdown",
-    "config.patch",
-    "core.connect",
-    "core.disconnect",
-    "core.screenshot",
-    "task.append",
-    "task.update",
-    "task.remove",
-    "task.start",
-    "task.pause",
-    "task.resume",
-    "task.stop",
-    "input.tap",
-    "input.swipe",
-    "policy.grant",
-    "policy.revoke",
-    "automation.configure",
-    "control.coop_grant",
-];
+pub use crate::jsonrpc::WRITES;
 fn denied(code: &str) -> RpcError {
     RpcError::new(-32001, code).with_data(json!({
         "category":"control",

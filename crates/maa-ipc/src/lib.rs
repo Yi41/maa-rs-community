@@ -6,10 +6,14 @@ pub mod client;
 pub mod discovery;
 pub mod http;
 pub mod jsonrpc;
+#[cfg(feature = "server")]
 pub mod server;
 
 pub use backend::{Backend, BackendError, WsBackend};
 pub use discovery::{DiscoveryFile, PROTOCOL_VERSION};
-pub use http::{serve_http, validate_loopback_addr, HttpServerConfig};
-pub use jsonrpc::{RpcError, RpcRequest, RpcResponse};
+#[cfg(feature = "server")]
+pub use http::serve_http;
+pub use http::{validate_loopback_addr, HttpServerConfig};
+pub use jsonrpc::{RpcError, RpcRequest, RpcResponse, WRITES};
+#[cfg(feature = "server")]
 pub use server::{handle_json, serve_stdio, serve_ws, ConnSession};

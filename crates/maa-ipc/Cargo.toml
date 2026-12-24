@@ -6,11 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["server"]
+server = ["dep:maa-core", "dep:maa-resource", "dep:maa-schema"]
+
 [dependencies]
 maa-types.workspace = true
-maa-core.workspace = true
-maa-resource.workspace = true
-maa-schema.workspace = true
+maa-core = { workspace = true, optional = true }
+maa-resource = { workspace = true, optional = true }
+maa-schema = { workspace = true, optional = true }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

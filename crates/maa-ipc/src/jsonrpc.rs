@@ -134,3 +134,26 @@ impl RpcResponse {
 pub fn notification(method: &str, params: Value) -> String {
     json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string()
 }
+
+/// JSON-RPC methods that mutate daemon/device/policy state and require a control lease.
+pub const WRITES: &[&str] = &[
+    "control.release",
+    "daemon.shutdown",
+    "config.patch",
+    "core.connect",
+    "core.disconnect",
+    "core.screenshot",
+    "task.append",
+    "task.update",
+    "task.remove",
+    "task.start",
+    "task.pause",
+    "task.resume",
+    "task.stop",
+    "input.tap",
+    "input.swipe",
+    "policy.grant",
+    "policy.revoke",
+    "automation.configure",
+    "control.coop_grant",
+];

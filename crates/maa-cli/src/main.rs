@@ -560,7 +560,7 @@ async fn main() -> Result<()> {
 
     match request_spec(&cli.cmd)? {
         RequestSpec::Call { method, params } => {
-            let response = if maa_ipc::server::WRITES.contains(&method.as_str()) {
+            let response = if maa_ipc::WRITES.contains(&method.as_str()) {
                 maa_ipc::client::local_write(
                     &_path,
                     &url,

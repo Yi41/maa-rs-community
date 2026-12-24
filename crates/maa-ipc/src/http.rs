@@ -15,13 +15,18 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "server")]
 use maa_core::CoreService;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch, Semaphore};
+#[cfg(feature = "server")]
+use tokio::sync::broadcast;
+use tokio::sync::{watch, Semaphore};
 
+#[cfg(feature = "server")]
 use crate::discovery::PROTOCOL_VERSION;
+#[cfg(feature = "server")]
 use crate::server::{handle_json, kind_allowed, ConnSession};
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -537,6 +542,7 @@ pub async fn write_parse_error(stream: &mut TcpStream, err: HttpParseError) {
     .await;
 }
 
+#[cfg(feature = "server")]
 /// Serves loopback HTTP/1.1 JSON-RPC (`POST /rpc`, `GET /health`) and SSE (`GET /events`)
 /// on an already-bound loopback `TcpListener` until `shutdown` flips to `true`.
 pub async fn serve_http(
@@ -581,6 +587,7 @@ pub async fn serve_http(
     Ok(())
 }
 
+#[cfg(feature = "server")]
 async fn handle_ipc_http_conn(
     core: Arc<CoreService>,
     mut stream: TcpStream,
@@ -797,6 +804,7 @@ pub async fn write_sse_event(
     stream.flush().await
 }
 
+#[cfg(feature = "server")]
 fn parse_events_query(query: &str) -> (Option<u64>, Option<Vec<String>>) {
     let mut since_seq = None;
     let mut kinds = None;

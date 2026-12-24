@@ -10,7 +10,7 @@ use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
 
 use crate::generic_fight::{
-    FightAction, GenericFightConfigError, GenericFightMachine, GenericFightOutcome,
+    FightAction, FightScreen, GenericFightConfigError, GenericFightMachine, GenericFightOutcome,
     GenericFightPlan, StepResult,
 };
 use crate::generic_fight_vision::{
@@ -92,15 +92,40 @@ fn target_rect_for_action(action: FightAction, targets: &GenericFightTargets) ->
     }
 }
 
+/// Maximum consecutive identical-fingerprint frames that [`run_generic_fight_live`] may reuse
+/// a safe `Wait`-only observation before forcing a fresh full OpenCV pass.
+const STATIC_FRAME_CACHE_MAX_REUSE: u32 = 8;
+
+fn is_cacheable_wait_screen(screen: &FightScreen) -> bool {
+    matches!(
+        screen,
+        FightScreen::InBattle { .. } | FightScreen::TinyFrame { .. } | FightScreen::Unknown { .. }
+    )
+}
+
 /// Drive [`GenericFightMachine`] live against `ctx.surface` using Milestone 2 multi-resolution
-/// vision (`observe_generic_fight_frame`).
+/// vision (`observe_generic_fight_frame`) with bounded static-frame fingerprint short-circuiting.
 pub fn run_generic_fight_live(
     ctx: &EngineContext<'_>,
     plan: GenericFightPlan,
     driver_cfg: FightDriverConfig,
 ) -> Result<FightDriverReport, GenericFightConfigError> {
+    let mut cached: Option<((u32, u32, u64), GenericFightObservation, u32)> = None;
     run_generic_fight_with_observer(ctx, plan, driver_cfg, |c, r, f| {
-        observe_generic_fight_frame(c, r, f)
+        let key = (f.width, f.height, f.sample_fingerprint());
+        if let Some((prev_key, prev_obs, reuse_count)) = cached.as_mut() {
+            if *prev_key == key && *reuse_count < STATIC_FRAME_CACHE_MAX_REUSE {
+                *reuse_count += 1;
+                return prev_obs.clone();
+            }
+        }
+        let obs = observe_generic_fight_frame(c, r, f);
+        if is_cacheable_wait_screen(&obs.screen) {
+            cached = Some((key, obs.clone(), 0));
+        } else {
+            cached = None;
+        }
+        obs
     })
 }
 

@@ -582,3 +582,82 @@ impl RuntimeProvider for PcWindowRuntimeProvider {
         ))
     }
 }
+
+/// Tracks consecutive dispatched clicks whose subsequent captured frame had an identical
+/// [`Frame::sample_fingerprint`], helping PC background-input callers detect silently dropped
+/// window messages (e.g. DX12/Vulkan/Unity windows ignoring `PostMessageW`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostClickStallDetector {
+    threshold: u32,
+    pending_pre_click_fp: Option<u64>,
+    consecutive_unchanged: u32,
+}
+
+impl PostClickStallDetector {
+    /// Create a detector that trips once `threshold` consecutive clicks produce zero visible
+    /// change (clamped to at least 1).
+    pub fn new(threshold: u32) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            pending_pre_click_fp: None,
+            consecutive_unchanged: 0,
+        }
+    }
+
+    /// Record the frame fingerprint immediately before dispatching a click/tap.
+    pub fn record_pre_click(&mut self, frame: &Frame) {
+        self.pending_pre_click_fp = Some(frame.sample_fingerprint());
+    }
+
+    /// Observe the next captured frame after a click. Returns `true` if the stall threshold has
+    /// been reached.
+    pub fn observe_post_click(&mut self, frame: &Frame) -> bool {
+        let Some(pre_fp) = self.pending_pre_click_fp.take() else {
+            return false;
+        };
+        if frame.sample_fingerprint() == pre_fp {
+            self.consecutive_unchanged = self.consecutive_unchanged.saturating_add(1);
+        } else {
+            self.consecutive_unchanged = 0;
+        }
+        self.is_stalled()
+    }
+
+    pub fn consecutive_unchanged(&self) -> u32 {
+        self.consecutive_unchanged
+    }
+
+    pub fn is_stalled(&self) -> bool {
+        self.consecutive_unchanged >= self.threshold
+    }
+
+    pub fn reset(&mut self) {
+        self.pending_pre_click_fp = None;
+        self.consecutive_unchanged = 0;
+    }
+}
+
+#[cfg(test)]
+mod stall_detector_tests {
+    use super::*;
+
+    #[test]
+    fn post_click_stall_detector_trips_on_threshold_and_resets_on_change() {
+        let mut det = PostClickStallDetector::new(2);
+        let f_a = Frame::new("a", 64, 64, [20u8, 30, 40, 255].repeat(64 * 64));
+        let f_b = Frame::new("b", 64, 64, [200u8, 30, 40, 255].repeat(64 * 64));
+
+        det.record_pre_click(&f_a);
+        assert!(!det.observe_post_click(&f_a));
+        assert_eq!(det.consecutive_unchanged(), 1);
+
+        det.record_pre_click(&f_a);
+        assert!(det.observe_post_click(&f_a));
+        assert!(det.is_stalled());
+
+        det.record_pre_click(&f_a);
+        assert!(!det.observe_post_click(&f_b));
+        assert_eq!(det.consecutive_unchanged(), 0);
+        assert!(!det.is_stalled());
+    }
+}

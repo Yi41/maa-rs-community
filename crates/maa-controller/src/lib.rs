@@ -3,11 +3,17 @@
 //! and the unified Runtime Surface layer (ADR-006: `RuntimeProvider` / `SurfaceSession`).
 
 pub mod adb;
+pub mod pc_window;
 pub mod surface;
 
 pub use adb::{
     AdbConfig, AdbController, AdbRuntimeProvider, CaptureMetrics, TouchBackend, TouchMode,
     BASELINE_HEIGHT, BASELINE_WIDTH,
+};
+pub use pc_window::{
+    is_frame_all_black, map_surface_point_to_pc, MappedPcPoint, PcClientRect, PcInputMode,
+    PcWindowBackend, PcWindowMetrics, PcWindowRuntimeProvider, PcWindowSurface,
+    PC_MIN_CLIENT_HEIGHT, PC_MIN_CLIENT_WIDTH, STANDARD_DPI,
 };
 pub use surface::{
     validate_surface_point, FightStartPhase, FrameSource, FrameSourceHealth, InputDispatchResult,

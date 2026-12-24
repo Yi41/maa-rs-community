@@ -27,6 +27,9 @@ const MAX_BUDGET: u64 = 100_000;
 const SANITY_CHECKPOINT_TTL_SECS: i64 = 120;
 const FIGHT_APPROVED_STAGE: &str = "1-7";
 const FIGHT_FIXED_SANITY_COST: u32 = 6;
+/// Hard cap on durable fight start run records kept in `policy.json`; overflow fails closed
+/// rather than evicting a safety lock.
+const MAX_FIGHT_START_RUNS: usize = 512;
 
 /// Durable per-run consuming action state for Mall purchase runs. `Reserved` means a daemon
 /// reservation is in flight or was interrupted by a crash; only an explicit proven zero-write
@@ -45,6 +48,26 @@ struct MallRunRecord {
     state: PurchaseRunState,
     command_id: String,
     cost: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct FightStartRunRecord {
+    state: Option<PurchaseRunState>,
+    /// Every command_id ever seen for a phase=start attempt on this grant+run. Retained across
+    /// rollback so an old command id can never be replayed into a second reservation.
+    #[serde(default)]
+    command_ids: Vec<String>,
+}
+
+struct CheckpointClaimUndo {
+    checkpoint_id: String,
+    previous_claim: Option<String>,
+}
+
+struct FightReserveUndo {
+    lock_key: String,
+    previous_state: Option<FightStartRunRecord>,
+    checkpoint_claim: Option<CheckpointClaimUndo>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,8 +128,6 @@ struct Reservation {
     mall_cost: u64,
     /// Trusted `grant_id:run_id` identity for a Mall purchase run.
     mall_run_key: Option<String>,
-    /// For fight:start reservations: the checkpoint claimed by this run start.
-    checkpoint_run_id: Option<String>,
     /// Daemon-generated command id bound to this reservation (for run-state verification).
     command_id: Option<String>,
 }
@@ -172,6 +193,15 @@ struct PolicyInner {
     persist_revision: u64,
     /// Daemon-persisted daily budget ledger (recruit permits/day, mall credit/day).
     daily_ledger: DailyLedger,
+    /// True when persisted daily ledgers exist but could not be decoded; Mall requests fail
+    /// closed instead of treating the ledger as empty.
+    daily_ledger_untrusted: bool,
+    /// Durable per-(grant_id, run_id) fight start state. Kept outside the daily ledger so a
+    /// committed/unknown start stays locked across day rollover and daemon restart.
+    fight_start_runs: BTreeMap<String, FightStartRunRecord>,
+    /// True when persisted fight-start state exists but could not be decoded; all AI fight
+    /// starts fail closed in this state.
+    fight_start_state_untrusted: bool,
     /// In-memory daemon-recorded SanityInspect checkpoints keyed by SanityInspect run_id.
     checkpoints: HashMap<String, SanityCheckpoint>,
 }
@@ -200,36 +230,51 @@ impl PolicyStore {
         let mut grants = Vec::new();
         let mut persist_revision = 0u64;
         let mut daily_ledger = DailyLedger::default();
+        let mut fight_start_runs: BTreeMap<String, FightStartRunRecord> = BTreeMap::new();
+        let mut fight_start_state_untrusted = false;
+        let mut daily_ledger_untrusted = false;
         if retain_persistent && path.exists() {
-            if let Ok(meta) = std::fs::metadata(&path) {
-                if meta.len() <= MAX_POLICY_FILE {
-                    if let Ok(text) = std::fs::read_to_string(&path) {
-                        if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                            persist_revision = value
-                                .get("persist_revision")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            if let Some(v) = value.get("daily_ledger") {
-                                if let Ok(l) = serde_json::from_value::<DailyLedger>(v.clone()) {
-                                    daily_ledger = l;
-                                }
-                            }
-                            if let Ok(saved) = serde_json::from_value::<Vec<AutoGrant>>(
-                                value.get("grants").cloned().unwrap_or(json!([])),
-                            ) {
-                                grants = saved
-                                    .into_iter()
-                                    .filter(|g| {
-                                        g.scope == GrantScope::Persistent
-                                            && !g.revoked
-                                            && !is_consuming_capability(&g.capability)
-                                    })
-                                    .take(MAX_GRANTS)
-                                    .collect();
-                            }
-                        }
+            let parsed = std::fs::metadata(&path)
+                .ok()
+                .filter(|meta| meta.len() <= MAX_POLICY_FILE)
+                .and_then(|_| std::fs::read_to_string(&path).ok())
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            if let Some(value) = parsed {
+                persist_revision = value
+                    .get("persist_revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if let Some(v) = value.get("daily_ledger") {
+                    match serde_json::from_value::<DailyLedger>(v.clone()) {
+                        Ok(l) => daily_ledger = l,
+                        Err(_) => daily_ledger_untrusted = true,
                     }
                 }
+                if let Some(v) = value.get("fight_start_runs") {
+                    match serde_json::from_value::<BTreeMap<String, FightStartRunRecord>>(v.clone())
+                    {
+                        Ok(r) => fight_start_runs = r,
+                        Err(_) => fight_start_state_untrusted = true,
+                    }
+                }
+                if let Ok(saved) = serde_json::from_value::<Vec<AutoGrant>>(
+                    value.get("grants").cloned().unwrap_or(json!([])),
+                ) {
+                    grants = saved
+                        .into_iter()
+                        .filter(|g| {
+                            g.scope == GrantScope::Persistent
+                                && !g.revoked
+                                && !is_consuming_capability(&g.capability)
+                        })
+                        .take(MAX_GRANTS)
+                        .collect();
+                }
+            } else {
+                // policy.json exists but is unreadable or corrupt: persisted consuming state
+                // cannot be trusted, so consuming reservations fail closed rather than reset.
+                daily_ledger_untrusted = true;
+                fight_start_state_untrusted = true;
             }
         }
         Self {
@@ -238,6 +283,9 @@ impl PolicyStore {
                 next_audit: 1,
                 persist_revision,
                 daily_ledger,
+                daily_ledger_untrusted,
+                fight_start_runs,
+                fight_start_state_untrusted,
                 ..PolicyInner::default()
             }),
             path,
@@ -306,6 +354,13 @@ impl PolicyStore {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
+        // A checkpoint that has already been claimed by an authorized start cannot be
+        // re-armed by re-recording the same checkpoint id; a retry after rollback must come
+        // from a fresh SanityInspect run with a new checkpoint id.
+        let claimed_by = inner
+            .checkpoints
+            .get(run_id)
+            .and_then(|cp| cp.claimed_by.clone());
         inner.checkpoints.insert(
             run_id.to_string(),
             SanityCheckpoint {
@@ -315,7 +370,7 @@ impl PolicyStore {
                 lease_holder: lease_holder.to_string(),
                 epoch,
                 recorded_at,
-                claimed_by: None,
+                claimed_by,
             },
         );
     }
@@ -349,6 +404,17 @@ impl PolicyStore {
             .mall_run_states
             .get(&run_lock_key(grant_id, run_id))
             .map(|r| r.state.as_str())
+    }
+
+    /// Diagnostic view of a Fight start run state (`reserved`/`committed`/
+    /// `unknown_committed`/`rolled_back`), keyed by trusted grant id and run id.
+    pub fn fight_start_state(&self, grant_id: &str, run_id: &str) -> Option<&'static str> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .fight_start_runs
+            .get(&run_lock_key(grant_id, run_id))
+            .and_then(|r| r.state)
+            .map(|s| s.as_str())
     }
 
     pub fn defaults() -> BTreeMap<String, PolicyMode> {
@@ -875,6 +941,7 @@ impl PolicyStore {
         let mut ticket: Option<u64> = None;
         let mut persist_extra = false;
         let mut mall_undo: Option<(String, Option<MallRunRecord>)> = None;
+        let mut fight_undo: Option<FightReserveUndo> = None;
 
         // Hard redlines are unconditional and are evaluated before grant lookup, budget,
         // cooldown or conditions so a configured/custom grant can never mask the redline code.
@@ -999,6 +1066,11 @@ impl PolicyStore {
                     } else {
                         None
                     };
+                    let fight_run_check = if fight_ai {
+                        fight_start_run_denial(&inner, &grant.id, request, run_key.as_ref())
+                    } else {
+                        None
+                    };
                     let claim_key = run_key
                         .as_ref()
                         .map(|k| format!("{}:{}", k.grant_id, k.run_id));
@@ -1007,7 +1079,7 @@ impl PolicyStore {
                             .checkpoints
                             .get(cp_id)
                             .and_then(|cp| cp.claimed_by.as_ref())
-                            .is_some_and(|claimed| Some(claimed) != claim_key.as_ref())
+                            .is_some()
                     } else {
                         false
                     };
@@ -1019,6 +1091,8 @@ impl PolicyStore {
                             "AI consuming grant requires run_id".into(),
                         )
                     } else if let Some((code, reason)) = mall_run_check {
+                        denied(&code, reason)
+                    } else if let Some((code, reason)) = fight_run_check {
                         denied(&code, reason)
                     } else if checkpoint_claim_denied {
                         denied(
@@ -1123,6 +1197,37 @@ impl PolicyStore {
                                 } else {
                                     None
                                 };
+                                let fight_run_key = if fight_ai
+                                    && request.fight_phase.as_deref() == Some("start")
+                                {
+                                    run_key
+                                        .as_ref()
+                                        .map(|k| run_lock_key(&k.grant_id, &k.run_id))
+                                } else {
+                                    None
+                                };
+                                let mut previous_fight_state: Option<FightStartRunRecord> = None;
+                                if let Some(lock_key) = fight_run_key.as_deref() {
+                                    previous_fight_state =
+                                        inner.fight_start_runs.get(lock_key).cloned();
+                                    let record = inner
+                                        .fight_start_runs
+                                        .entry(lock_key.to_string())
+                                        .or_default();
+                                    record.state = Some(PurchaseRunState::Reserved);
+                                    if let Some(cmd) = request
+                                        .command_id
+                                        .as_deref()
+                                        .filter(|c| !c.trim().is_empty())
+                                    {
+                                        if !record.command_ids.iter().any(|c| c == cmd) {
+                                            record.command_ids.push(cmd.to_string());
+                                        }
+                                    }
+                                    inner.persist_revision =
+                                        inner.persist_revision.saturating_add(1);
+                                    persist_extra = true;
+                                }
                                 let fight_checkpoint = if fight_ai {
                                     validate_ai_fight_request(&inner, request, &grant, now)
                                         .ok()
@@ -1130,12 +1235,25 @@ impl PolicyStore {
                                 } else {
                                     None
                                 };
+                                let mut previous_checkpoint_claim: Option<CheckpointClaimUndo> =
+                                    None;
                                 if let (Some(cp_id), Some(claim)) =
                                     (fight_checkpoint.as_ref(), claim_key.as_ref())
                                 {
                                     if let Some(cp) = inner.checkpoints.get_mut(cp_id) {
+                                        previous_checkpoint_claim = Some(CheckpointClaimUndo {
+                                            checkpoint_id: cp_id.clone(),
+                                            previous_claim: cp.claimed_by.clone(),
+                                        });
                                         cp.claimed_by = Some(claim.clone());
                                     }
+                                }
+                                if let Some(lock_key) = fight_run_key {
+                                    fight_undo = Some(FightReserveUndo {
+                                        lock_key,
+                                        previous_state: previous_fight_state,
+                                        checkpoint_claim: previous_checkpoint_claim,
+                                    });
                                 }
                                 let tid = allocate_reservation(
                                     &mut inner,
@@ -1151,7 +1269,6 @@ impl PolicyStore {
                                     mall_pending,
                                     mall_run_key,
                                     request.command_id.clone(),
-                                    fight_checkpoint,
                                 );
                                 let remaining = remaining_for_with_reserved(
                                     &inner.grants[idx],
@@ -1216,7 +1333,6 @@ impl PolicyStore {
                                 None,
                                 &request.capability,
                                 request.run_id.as_deref(),
-                                None,
                                 None,
                                 None,
                                 None,
@@ -1336,6 +1452,21 @@ impl PolicyStore {
                             }
                         }
                     }
+                    if let Some(undo) = fight_undo {
+                        match undo.previous_state {
+                            Some(prev) => {
+                                inner.fight_start_runs.insert(undo.lock_key, prev);
+                            }
+                            None => {
+                                inner.fight_start_runs.remove(&undo.lock_key);
+                            }
+                        }
+                        if let Some(claim) = undo.checkpoint_claim {
+                            if let Some(cp) = inner.checkpoints.get_mut(&claim.checkpoint_id) {
+                                cp.claimed_by = claim.previous_claim;
+                            }
+                        }
+                    }
                     return Err(e);
                 }
             }
@@ -1377,6 +1508,31 @@ impl PolicyStore {
                     {
                         inner.daily_ledger.recruit_permit_runs.push(rid.to_string());
                         daily_persist = true;
+                    }
+                }
+            } else if res.capability == "fight:start" {
+                if let Some(run_key) = res
+                    .run_binding
+                    .as_ref()
+                    .map(|k| run_lock_key(&k.grant_id, &k.run_id))
+                {
+                    let command_matches = match res.command_id.as_deref() {
+                        Some(cmd) => inner
+                            .fight_start_runs
+                            .get(&run_key)
+                            .is_some_and(|r| r.command_ids.iter().any(|c| c == cmd)),
+                        None => true,
+                    };
+                    if let Some(record) = inner.fight_start_runs.get_mut(&run_key) {
+                        if command_matches && record.state == Some(PurchaseRunState::Reserved) {
+                            record.state = Some(if unknown {
+                                PurchaseRunState::UnknownCommitted
+                            } else {
+                                PurchaseRunState::Committed
+                            });
+                            inner.persist_revision = inner.persist_revision.saturating_add(1);
+                            daily_persist = true;
+                        }
                     }
                 }
             } else if res.capability == "mall:buy_credit" {
@@ -1542,15 +1698,30 @@ impl PolicyStore {
                 }
             }
         }
-        if let Some(cp_id) = res.checkpoint_run_id.as_deref() {
-            let claim = res.grant_idx.and_then(|idx| {
-                res.run_id
-                    .as_deref()
-                    .map(|rid| format!("{}:{}", inner.grants[idx].id, rid))
-            });
-            if let Some(cp) = inner.checkpoints.get_mut(cp_id) {
-                if cp.claimed_by.is_some() && cp.claimed_by == claim {
-                    cp.claimed_by = None;
+        // FightStart phase=start: only an explicit proven zero-write rollback releases the run
+        // start reservation. The sanity checkpoint deliberately stays claimed/consumed: a retry
+        // must obtain a new SanityInspect checkpoint before a second start attempt.
+        if res.capability == "fight:start" {
+            if let Some(run_key) = res
+                .run_binding
+                .as_ref()
+                .map(|k| run_lock_key(&k.grant_id, &k.run_id))
+            {
+                let command_matches = match res.command_id.as_deref() {
+                    Some(cmd) => inner
+                        .fight_start_runs
+                        .get(&run_key)
+                        .is_some_and(|r| r.command_ids.iter().any(|c| c == cmd)),
+                    None => true,
+                };
+                if command_matches {
+                    if let Some(record) = inner.fight_start_runs.get_mut(&run_key) {
+                        if record.state == Some(PurchaseRunState::Reserved) {
+                            record.state = Some(PurchaseRunState::RolledBack);
+                            inner.persist_revision = inner.persist_revision.saturating_add(1);
+                            ledger_changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -1607,7 +1778,7 @@ impl PolicyStore {
 
     fn persist(&self) -> Result<(), MaaError> {
         let mut state = self.persist_lock.lock().unwrap();
-        let (grants, revision, ledger) = {
+        let (grants, revision, ledger, fight_start_runs) = {
             let inner = self.inner.lock().unwrap();
             let grants: Vec<_> = inner
                 .grants
@@ -1615,7 +1786,12 @@ impl PolicyStore {
                 .filter(|g| g.scope == GrantScope::Persistent)
                 .cloned()
                 .collect();
-            (grants, inner.persist_revision, inner.daily_ledger.clone())
+            (
+                grants,
+                inner.persist_revision,
+                inner.daily_ledger.clone(),
+                inner.fight_start_runs.clone(),
+            )
         };
         // Defensive monotonic guard: never overwrite a newer persisted revision with an older
         // snapshot. Because snapshot + write are serialized by `persist_lock`, this is mostly a
@@ -1628,6 +1804,7 @@ impl PolicyStore {
             "persist_revision": revision,
             "grants": grants,
             "daily_ledger": ledger,
+            "fight_start_runs": fight_start_runs,
         }))?;
         if text.len() as u64 > MAX_POLICY_FILE {
             return Err(policy_error(
@@ -1863,7 +2040,6 @@ fn allocate_reservation(
     mall_pending: Option<(String, u64)>,
     mall_run_key: Option<String>,
     command_id: Option<String>,
-    checkpoint_run_id: Option<String>,
 ) -> u64 {
     inner.next_reservation = inner.next_reservation.saturating_add(1);
     let ticket = inner.next_reservation;
@@ -1890,7 +2066,6 @@ fn allocate_reservation(
             mall_cost,
             mall_run_key,
             command_id,
-            checkpoint_run_id,
         },
     );
     ticket
@@ -2016,6 +2191,13 @@ fn mall_run_denial(
     if request.capability != "mall:buy_credit" {
         return None;
     }
+    if inner.daily_ledger_untrusted {
+        return Some((
+            "mall_state_untrusted".into(),
+            "persisted mall daily ledger/run state is unreadable; refusing all mall purchases"
+                .into(),
+        ));
+    }
     let Some(run_id) = request.run_id.as_deref().filter(|r| !r.trim().is_empty()) else {
         return Some((
             "mall_run_untrusted".into(),
@@ -2048,6 +2230,84 @@ fn mall_run_denial(
         // Reusing the rolled-back command_id is already denied by mall_proof_denial.
         PurchaseRunState::RolledBack => None,
     }
+}
+
+/// Durable one-start-per-(grant_id, run_id) guard for AI `fight:start` phase=start. Preparation
+/// writes (phase=prepare) never call this helper and therefore never occupy the start slot.
+fn fight_start_run_denial(
+    inner: &PolicyInner,
+    grant_id: &str,
+    request: &PolicyRequest,
+    run_key: Option<&RunBindingKey>,
+) -> Option<(String, String)> {
+    if request.capability != "fight:start" || request.fight_phase.as_deref() != Some("start") {
+        return None;
+    }
+    if inner.fight_start_state_untrusted {
+        return Some((
+            "fight_state_untrusted".into(),
+            "persisted fight start run state is unreadable; refusing all AI fight starts".into(),
+        ));
+    }
+    let Some(run_key) = run_key else {
+        return Some((
+            "fight_run_untrusted".into(),
+            "fight:start phase=start requires a trusted grant_id+run_id identity".into(),
+        ));
+    };
+    let lock_key = run_lock_key(grant_id, &run_key.run_id);
+    if let Some(record) = inner.fight_start_runs.get(&lock_key) {
+        if let Some(cmd) = request
+            .command_id
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+        {
+            if record.command_ids.iter().any(|c| c == cmd) {
+                return Some((
+                    "fight_command_id_duplicate".into(),
+                    "fight start command_id was already used for this grant/run; refusing replay"
+                        .into(),
+                ));
+            }
+        }
+        match record.state {
+            Some(PurchaseRunState::Reserved) => {
+                return Some((
+                    "fight_run_already_started".into(),
+                    "this fight run already has an in-flight start reservation; refusing a \
+                     second phase=start"
+                        .into(),
+                ));
+            }
+            Some(PurchaseRunState::Committed) => {
+                return Some((
+                    "fight_run_already_started".into(),
+                    "this fight run already started (Accepted); one phase=start per grant/run \
+                     is enforced by the daemon"
+                        .into(),
+                ));
+            }
+            Some(PurchaseRunState::UnknownCommitted) => {
+                return Some((
+                    "fight_run_already_started".into(),
+                    "this fight run start outcome is Unknown and conservatively locked; \
+                     refusing a second phase=start"
+                        .into(),
+                ));
+            }
+            Some(PurchaseRunState::RolledBack) | None => {}
+        }
+        return None;
+    }
+    if inner.fight_start_runs.len() >= MAX_FIGHT_START_RUNS {
+        return Some((
+            "fight_state_capacity_exhausted".into(),
+            "durable fight start run ledger is full; refusing new start rather than evicting a \
+             safety lock"
+                .into(),
+        ));
+    }
+    None
 }
 
 /// Strict daemon-side validation for an AI-lease-bound `fight:start` write. The request's
@@ -3766,14 +4026,16 @@ mod tests {
                 epoch,
             );
         };
-        // Same run with a different task_id must not charge a second count.
+        // Same run with a different task_id must not charge a second count AND must be denied:
+        // one grant+run permits at most one effective phase=start.
         cp("run-1", 7, 30);
         let (d1, t1) = p.reserve(&mk("run-1", 1, 7, "ai"), None).unwrap();
         assert!(d1.allowed);
         p.commit(t1.unwrap());
         let (d1b, t1b) = p.reserve(&mk("run-1", 99, 7, "ai"), None).unwrap();
-        assert!(d1b.allowed, "{}", d1b.reason_code);
-        assert!(t1b.is_none(), "covered run must not reserve another count");
+        assert!(!d1b.allowed);
+        assert_eq!(d1b.reason_code, "fight_run_already_started");
+        assert!(t1b.is_none());
         // Rollback of a zero-write failure does not spend a run.
         cp("run-zero", 7, 30);
         let (dr, tr) = p.reserve(&mk("run-zero", 2, 7, "ai"), None).unwrap();

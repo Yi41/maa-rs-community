@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maa_controller::{
-    Controller, InputDispatchResult, InputDispatchStatus, MockController, SurfaceSession,
-    WriteAuthorization,
+    Controller, FightStartPhase, InputDispatchResult, InputDispatchStatus, MockController,
+    SurfaceSession, WriteAuthorization,
 };
 use maa_types::policy::{
     AutoGrant, GrantConditions, GrantRequest, GrantScope, PolicyBudget, PolicyRequest,
@@ -172,7 +172,6 @@ fn last_audit_reason(policy: &PolicyStore, capability: &str) -> String {
     status
         .recent_audit
         .iter()
-        .rev()
         .find(|a| a.capability == capability && a.decision != "allowed")
         .map(|a| a.reason_code.clone())
         .unwrap_or_default()
@@ -507,6 +506,29 @@ fn mall_unknown_commits_conservatively_locks_run_and_rejects_second_command() {
 }
 
 #[test]
+fn mall_zero_cost_units_still_fails_closed_with_zero_write() {
+    let env = MallEnv::new();
+    let run = "mall-zero";
+    let surface = env.surface(run, 1, 0);
+    let r = run_mall(&surface, 0, DispatchMode::Accepted);
+    assert_eq!(r.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 0);
+    let (_, spent, pending) = env.policy.mall_daily_ledger_snapshot();
+    assert_eq!((spent, pending), (0, 0));
+    assert_eq!(env.policy.mall_run_state(&env.grant.id, run), None);
+
+    // Even if a zero cost_units request reaches Policy, it fails closed before reserving.
+    let direct = env
+        .policy
+        .reserve(&mall_request(&env.holder, run, "cmd-zero", 0.0), None);
+    assert!(direct.is_err() || !direct.unwrap().0.allowed);
+    assert_eq!(env.controller.clicks().len(), 0);
+    let (_, spent, pending) = env.policy.mall_daily_ledger_snapshot();
+    assert_eq!((spent, pending), (0, 0));
+    assert_eq!(env.policy.mall_run_state(&env.grant.id, run), None);
+}
+
+#[test]
 fn mall_restart_preserves_reserved_pending_and_committed_spend() {
     let env = MallEnv::new();
     let run = "mall-run-restart";
@@ -568,4 +590,812 @@ fn mall_restart_preserves_reserved_pending_and_committed_spend() {
         None,
     );
     assert!(after_over.is_err() || !after_over.unwrap().0.allowed);
+}
+
+const FIGHT_PLAN_ID: &str = "plan-a";
+const FIGHT_PLAN_HASH: &str = "hash-a";
+const FIGHT_EPOCH: u64 = 7;
+
+fn issue_fight_grant(policy: &PolicyStore, count: u64) -> AutoGrant {
+    if count > 1 {
+        policy.set_allow_ai_multi_run(true);
+    }
+    let req = GrantRequest {
+        capability: "fight:start".into(),
+        subject: "ai".into(),
+        scope: GrantScope::TimeWindow,
+        ttl_seconds: Some(300),
+        budget: PolicyBudget {
+            count: Some(count),
+            ..PolicyBudget::default()
+        },
+        conditions: GrantConditions {
+            allowed_task_types: vec!["FightStart".into()],
+            ..GrantConditions::default()
+        },
+        plan_id: Some(FIGHT_PLAN_ID.into()),
+        plan_hash: Some(FIGHT_PLAN_HASH.into()),
+        max_runs: Some(count as u32),
+        sanity_cost: Some(6),
+        sanity_floor: Some(20),
+        stage: Some("1-7".into()),
+        ..GrantRequest::default()
+    };
+    policy
+        .grant_bound(
+            req,
+            "human",
+            None,
+            Some(GrantLeaseBinding {
+                lease_holder: "ai".into(),
+                epoch: FIGHT_EPOCH,
+            }),
+        )
+        .expect("fight grant")
+}
+
+struct FightEnv {
+    _state: tempfile::TempDir,
+    state_dir: PathBuf,
+    policy: Arc<PolicyStore>,
+    executor: Arc<DeviceWriteExecutor>,
+    artifacts: Arc<ArtifactStore>,
+    session: Arc<SurfaceSession>,
+    controller: Arc<MockController>,
+    grant: AutoGrant,
+}
+
+impl FightEnv {
+    fn new(count: u64) -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let policy = Arc::new(PolicyStore::load(state.path(), true));
+        let executor = Arc::new(DeviceWriteExecutor::new(policy.clone()));
+        let artifacts = Arc::new(ArtifactStore::new(state.path()));
+        let controller = Arc::new(MockController::new(Vec::new()));
+        let dyn_ctrl: Arc<dyn Controller> = controller.clone();
+        let session = Arc::new(SurfaceSession::from_controller(
+            "mock",
+            Some("mock".into()),
+            dyn_ctrl,
+        ));
+        session.connect().unwrap();
+        let grant = issue_fight_grant(&policy, count);
+        Self {
+            state_dir: state.path().to_path_buf(),
+            _state: state,
+            policy,
+            executor,
+            artifacts,
+            session,
+            controller,
+            grant,
+        }
+    }
+
+    fn record_checkpoint(&self, checkpoint_id: &str, current: u32) {
+        self.policy.record_sanity_checkpoint(
+            checkpoint_id,
+            FIGHT_PLAN_ID,
+            FIGHT_PLAN_HASH,
+            current,
+            "ai",
+            FIGHT_EPOCH,
+        );
+    }
+
+    fn surface(
+        &self,
+        run_id: &str,
+        task_id: i32,
+        seq: u64,
+        checkpoint_id: &str,
+    ) -> Arc<RecordingSurface> {
+        self.surface_on(
+            &self.policy,
+            &self.executor,
+            run_id,
+            task_id,
+            seq,
+            checkpoint_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn surface_on(
+        &self,
+        policy: &Arc<PolicyStore>,
+        executor: &Arc<DeviceWriteExecutor>,
+        run_id: &str,
+        task_id: i32,
+        seq: u64,
+        checkpoint_id: &str,
+    ) -> Arc<RecordingSurface> {
+        self.surface_with_lease(
+            policy,
+            executor,
+            run_id,
+            task_id,
+            seq,
+            checkpoint_id,
+            "ai",
+            "ai",
+            FIGHT_EPOCH,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn surface_with_lease(
+        &self,
+        policy: &Arc<PolicyStore>,
+        executor: &Arc<DeviceWriteExecutor>,
+        run_id: &str,
+        task_id: i32,
+        seq: u64,
+        checkpoint_id: &str,
+        lease_holder: &str,
+        actor_kind: &str,
+        lease_epoch: u64,
+    ) -> Arc<RecordingSurface> {
+        Arc::new(RecordingSurface {
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            inner: self.session.clone(),
+            artifacts: self.artifacts.clone(),
+            policy: policy.clone(),
+            executor: executor.clone(),
+            run_id: run_id.into(),
+            task_id,
+            task_type: "FightStart".into(),
+            actor: actor_kind.into(),
+            actor_kind: actor_kind.into(),
+            lease_holder: lease_holder.into(),
+            lease_epoch,
+            run_barrier: executor.stop_generation(),
+            action_seq: std::sync::atomic::AtomicU64::new(seq),
+            task_params: serde_json::json!({
+                "plan_id": FIGHT_PLAN_ID,
+                "plan_hash": FIGHT_PLAN_HASH,
+                "stage": "1-7",
+                "sanity_cost": 6,
+                "sanity_floor": 20,
+                "checkpoint_run_id": checkpoint_id,
+            }),
+        })
+    }
+}
+
+fn run_fight(
+    surface: &Arc<RecordingSurface>,
+    phase: FightStartPhase,
+    sanity_current: Option<u64>,
+    mode: DispatchMode,
+) -> InputDispatchResult {
+    let auth = WriteAuthorization::FightStart {
+        phase,
+        sanity_current,
+    };
+    let session = surface.inner.clone();
+    let action = DeviceWriteAction::Tap { x: 110.0, y: 110.0 };
+    match mode {
+        DispatchMode::Accepted => {
+            surface.execute_input("fight:start", action, Some(&auth), move |_| {
+                session.dispatch_tap(110.0, 110.0)
+            })
+        }
+        DispatchMode::Unknown => surface.execute_input("fight:start", action, Some(&auth), |_| {
+            InputDispatchResult::unknown("injected unknown fight dispatch")
+        }),
+        DispatchMode::Dropped => surface.execute_input("fight:start", action, Some(&auth), |_| {
+            InputDispatchResult::dropped("injected zero-write fight failure")
+        }),
+    }
+}
+
+fn fight_grant_used(policy: &PolicyStore, grant_id: &str) -> u64 {
+    policy
+        .status(10)
+        .grants
+        .into_iter()
+        .find(|g| g.id == grant_id)
+        .map(|g| g.used_count)
+        .unwrap_or(0)
+}
+
+#[test]
+fn corrupt_persisted_policy_state_fails_closed_for_mall_and_fight_reservations() {
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(state.path().join("policy.json"), b"{ not valid json").unwrap();
+    let policy = PolicyStore::load(state.path(), true);
+
+    // Mall: corrupt daily ledger/run state must not look like a fresh zero-spend day.
+    let _mall_grant = issue_mall_grant(&policy, "human", "human", 1);
+    let (mall_decision, mall_ticket) = policy
+        .reserve(
+            &mall_request("human", "mall-corrupt", "cmd-corrupt", 30.0),
+            None,
+        )
+        .unwrap();
+    assert!(!mall_decision.allowed);
+    assert_eq!(mall_decision.reason_code, "mall_state_untrusted");
+    assert!(mall_ticket.is_none());
+
+    // Fight: corrupt persisted run state must refuse every phase=start.
+    let fight_grant = issue_fight_grant(&policy, 1);
+    policy.record_sanity_checkpoint("cp-corrupt", FIGHT_PLAN_ID, FIGHT_PLAN_HASH, 30, "ai", 7);
+    let req = PolicyRequest {
+        capability: "fight:start".into(),
+        actor: "ai".into(),
+        source: "task_engine".into(),
+        run_id: Some("fight-corrupt".into()),
+        task_id: Some(1),
+        task_type: Some("FightStart".into()),
+        command_id: Some("cmd-fight-corrupt".into()),
+        actor_kind: Some("ai".into()),
+        lease_holder: Some("ai".into()),
+        epoch: Some(FIGHT_EPOCH),
+        resource_kind: Some("fight_run".into()),
+        fight_phase: Some("start".into()),
+        plan_id: Some(FIGHT_PLAN_ID.into()),
+        plan_hash: Some(FIGHT_PLAN_HASH.into()),
+        stage: Some("1-7".into()),
+        sanity_cost: Some(6),
+        sanity_floor: Some(20),
+        sanity_current: Some(30),
+        checkpoint_run_id: Some("cp-corrupt".into()),
+        ..PolicyRequest::default()
+    };
+    let (fight_decision, fight_ticket) = policy.reserve(&req, None).unwrap();
+    assert!(!fight_decision.allowed);
+    assert_eq!(fight_decision.reason_code, "fight_state_untrusted");
+    assert!(fight_ticket.is_none());
+    assert_eq!(
+        policy.fight_start_state(&fight_grant.id, "fight-corrupt"),
+        None
+    );
+}
+
+#[test]
+fn fight_prepare_is_free_and_does_not_consume_start_slot() {
+    let env = FightEnv::new(1);
+    env.record_checkpoint("cp-prep", 30);
+    let prep = env.surface("fight-prep", 1, 0, "cp-prep");
+    for _ in 0..3 {
+        let r = run_fight(
+            &prep,
+            FightStartPhase::Prepare,
+            Some(30),
+            DispatchMode::Accepted,
+        );
+        assert_eq!(r.status, InputDispatchStatus::Accepted);
+    }
+    assert_eq!(
+        env.controller.clicks().len(),
+        3,
+        "prepare taps are normal UI writes"
+    );
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 0);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, "fight-prep"),
+        None,
+        "prepare must not reserve a start slot"
+    );
+
+    let start = env.surface("fight-prep", 1, 10, "cp-prep");
+    let r = run_fight(
+        &start,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r.status, InputDispatchStatus::Accepted);
+    assert_eq!(env.controller.clicks().len(), 4);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, "fight-prep"),
+        Some("committed")
+    );
+}
+
+#[test]
+fn fight_same_run_second_start_with_changed_command_or_task_is_denied_with_zero_click() {
+    let env = FightEnv::new(1);
+    env.record_checkpoint("cp-one", 30);
+    let run = "fight-dup";
+    let first = env.surface(run, 1, 0, "cp-one");
+    let r1 = run_fight(
+        &first,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r1.status, InputDispatchStatus::Accepted);
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, run),
+        Some("committed")
+    );
+
+    // Exact same command_id replay: executor ledger returns the stored Accepted outcome with
+    // no second click and no second Policy charge.
+    let replay = env.surface(run, 1, 0, "cp-one");
+    let replay_result = run_fight(
+        &replay,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(replay_result.status, InputDispatchStatus::Accepted);
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+
+    // Different command_id (same run/task, next action_seq).
+    let second_cmd = env.surface(run, 1, 1, "cp-one");
+    let r2 = run_fight(
+        &second_cmd,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r2.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(
+        last_audit_reason(&env.policy, "fight:start"),
+        "fight_run_already_started"
+    );
+
+    // Different task_id (also different command_id).
+    let second_task = env.surface(run, 2, 0, "cp-one");
+    let r3 = run_fight(
+        &second_task,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r3.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(
+        last_audit_reason(&env.policy, "fight:start"),
+        "fight_run_already_started"
+    );
+
+    // Different task_id and command_id, plus a fresh checkpoint with sanity restored as if the
+    // fight had been abandoned and sanity refunded: the started run still may not restart.
+    env.record_checkpoint("cp-two", 36);
+    let second_both = env.surface(run, 3, 5, "cp-two");
+    let r4 = run_fight(
+        &second_both,
+        FightStartPhase::Start,
+        Some(36),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r4.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(
+        last_audit_reason(&env.policy, "fight:start"),
+        "fight_run_already_started"
+    );
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, run),
+        Some("committed")
+    );
+}
+
+#[test]
+fn fight_unknown_start_permanently_locks_run_and_never_auto_retries() {
+    let env = FightEnv::new(1);
+    env.record_checkpoint("cp-unknown", 30);
+    let run = "fight-unknown";
+    let first = env.surface(run, 1, 0, "cp-unknown");
+    let r1 = run_fight(
+        &first,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Unknown,
+    );
+    assert_eq!(r1.status, InputDispatchStatus::Unknown);
+    assert_eq!(env.controller.clicks().len(), 0);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, run),
+        Some("unknown_committed")
+    );
+
+    let replay = env.surface(run, 1, 0, "cp-unknown");
+    let replay_result = run_fight(
+        &replay,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Unknown,
+    );
+    assert_eq!(replay_result.status, InputDispatchStatus::Unknown);
+    assert_eq!(env.controller.clicks().len(), 0);
+
+    let second = env.surface(run, 2, 1, "cp-unknown");
+    let r2 = run_fight(
+        &second,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r2.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 0);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+    assert_eq!(
+        last_audit_reason(&env.policy, "fight:start"),
+        "fight_run_already_started"
+    );
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, run),
+        Some("unknown_committed")
+    );
+}
+
+#[test]
+fn fight_rollback_requires_fresh_checkpoint_and_allows_new_command_retry() {
+    let env = FightEnv::new(1);
+    env.record_checkpoint("cp-old", 30);
+    let run = "fight-rb";
+    let first = env.surface(run, 1, 0, "cp-old");
+    let r1 = run_fight(
+        &first,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Dropped,
+    );
+    assert_eq!(r1.status, InputDispatchStatus::Dropped);
+    assert_eq!(env.controller.clicks().len(), 0);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 0);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, run),
+        Some("rolled_back")
+    );
+
+    // Same rolled-back command_id replay cannot execute again (executor ledger terminal state).
+    let replay_old = env.surface(run, 1, 0, "cp-old");
+    let r2 = run_fight(
+        &replay_old,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r2.status, InputDispatchStatus::Dropped);
+    assert_eq!(env.controller.clicks().len(), 0);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 0);
+
+    // New command_id after zero-write rollback still needs a fresh checkpoint: the old one
+    // stays claimed/consumed.
+    let retry_old_cp = env.surface(run, 1, 1, "cp-old");
+    let r3 = run_fight(
+        &retry_old_cp,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r3.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 0);
+    assert_eq!(
+        last_audit_reason(&env.policy, "fight:start"),
+        "fight_checkpoint_reused"
+    );
+
+    // Re-recording the exact same checkpoint id cannot re-arm it.
+    env.record_checkpoint("cp-old", 27);
+    let retry_rearmed = env.surface(run, 1, 2, "cp-old");
+    let r4 = run_fight(
+        &retry_rearmed,
+        FightStartPhase::Start,
+        Some(27),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r4.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 0);
+    assert_eq!(
+        last_audit_reason(&env.policy, "fight:start"),
+        "fight_checkpoint_reused"
+    );
+
+    // A fresh SanityInspect checkpoint plus a new command_id is admitted after the proven
+    // zero-write rollback.
+    env.record_checkpoint("cp-new", 30);
+    let retry_new = env.surface(run, 1, 3, "cp-new");
+    let r5 = run_fight(
+        &retry_new,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r5.status, InputDispatchStatus::Accepted);
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, run),
+        Some("committed")
+    );
+}
+
+#[test]
+fn fight_different_runs_are_independent_and_count_one_blocks_second_run() {
+    let env = FightEnv::new(1);
+    env.record_checkpoint("cp-run-a", 30);
+    env.record_checkpoint("cp-run-b", 30);
+    let a = env.surface("fight-run-a", 1, 0, "cp-run-a");
+    let ra = run_fight(&a, FightStartPhase::Start, Some(30), DispatchMode::Accepted);
+    assert_eq!(ra.status, InputDispatchStatus::Accepted);
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, "fight-run-a"),
+        Some("committed")
+    );
+
+    let b = env.surface("fight-run-b", 1, 0, "cp-run-b");
+    let rb = run_fight(&b, FightStartPhase::Start, Some(30), DispatchMode::Accepted);
+    assert_eq!(rb.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+    assert_eq!(
+        last_audit_reason(&env.policy, "fight:start"),
+        "policy_budget_exhausted"
+    );
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, "fight-run-b"),
+        None
+    );
+}
+
+#[test]
+fn fight_multi_run_grant_charges_each_run_once_and_blocks_replay_separately() {
+    let env = FightEnv::new(2);
+    env.record_checkpoint("cp-r1", 30);
+    env.record_checkpoint("cp-r2", 30);
+    env.record_checkpoint("cp-r3", 30);
+    let r1 = env.surface("fight-n1", 1, 0, "cp-r1");
+    let d1 = run_fight(
+        &r1,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(d1.status, InputDispatchStatus::Accepted);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+
+    let r2 = env.surface("fight-n2", 1, 0, "cp-r2");
+    let d2 = run_fight(
+        &r2,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(d2.status, InputDispatchStatus::Accepted);
+    assert_eq!(env.controller.clicks().len(), 2);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 2);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, "fight-n1"),
+        Some("committed")
+    );
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, "fight-n2"),
+        Some("committed")
+    );
+
+    // The already-started first run cannot be replayed with a new task/command.
+    let replay1 = env.surface("fight-n1", 7, 4, "cp-r1");
+    let dr = run_fight(
+        &replay1,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(dr.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 2);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 2);
+    assert_eq!(
+        last_audit_reason(&env.policy, "fight:start"),
+        "fight_run_already_started"
+    );
+
+    // A third run is rejected by the grant's count budget, zero write.
+    let r3 = env.surface("fight-n3", 1, 0, "cp-r3");
+    let d3 = run_fight(
+        &r3,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(d3.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 2);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 2);
+    assert_eq!(
+        last_audit_reason(&env.policy, "fight:start"),
+        "policy_budget_exhausted"
+    );
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, "fight-n3"),
+        None
+    );
+}
+
+#[test]
+fn fight_revoke_epoch_change_kill_switch_and_human_active_lease_deny_with_zero_click() {
+    // Revoked grant.
+    let revoked = FightEnv::new(1);
+    revoked.record_checkpoint("cp-revoked", 30);
+    revoked.policy.revoke(&revoked.grant.id, "human").unwrap();
+    let s = revoked.surface("fight-revoked", 1, 0, "cp-revoked");
+    let r = run_fight(&s, FightStartPhase::Start, Some(30), DispatchMode::Accepted);
+    assert_eq!(r.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(revoked.controller.clicks().len(), 0);
+    assert_eq!(fight_grant_used(&revoked.policy, &revoked.grant.id), 0);
+    assert_eq!(
+        revoked
+            .policy
+            .fight_start_state(&revoked.grant.id, "fight-revoked"),
+        None
+    );
+
+    // Epoch changed after the grant/checkpoint were recorded.
+    let epoch = FightEnv::new(1);
+    epoch.record_checkpoint("cp-epoch", 30);
+    let s = epoch.surface_with_lease(
+        &epoch.policy,
+        &epoch.executor,
+        "fight-epoch",
+        1,
+        0,
+        "cp-epoch",
+        "ai",
+        "ai",
+        FIGHT_EPOCH + 1,
+    );
+    let r = run_fight(&s, FightStartPhase::Start, Some(30), DispatchMode::Accepted);
+    assert_eq!(r.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(epoch.controller.clicks().len(), 0);
+    assert_eq!(fight_grant_used(&epoch.policy, &epoch.grant.id), 0);
+    assert_eq!(
+        epoch
+            .policy
+            .fight_start_state(&epoch.grant.id, "fight-epoch"),
+        None
+    );
+
+    // Kill switch latched.
+    let killed = FightEnv::new(1);
+    killed.record_checkpoint("cp-kill", 30);
+    killed.policy.on_kill_switch();
+    let s = killed.surface("fight-kill", 1, 0, "cp-kill");
+    let r = run_fight(&s, FightStartPhase::Start, Some(30), DispatchMode::Accepted);
+    assert_eq!(r.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(killed.controller.clicks().len(), 0);
+    assert_eq!(fight_grant_used(&killed.policy, &killed.grant.id), 0);
+    assert_eq!(
+        killed
+            .policy
+            .fight_start_state(&killed.grant.id, "fight-kill"),
+        None
+    );
+
+    // Human holds the active lease: an AI write is rejected at the executor guard.
+    let human = FightEnv::new(1);
+    human.record_checkpoint("cp-human", 30);
+    let s = human.surface_with_lease(
+        &human.policy,
+        &human.executor,
+        "fight-human",
+        1,
+        0,
+        "cp-human",
+        "human",
+        "ai",
+        FIGHT_EPOCH,
+    );
+    let r = run_fight(&s, FightStartPhase::Start, Some(30), DispatchMode::Accepted);
+    assert_eq!(r.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(human.controller.clicks().len(), 0);
+    assert_eq!(fight_grant_used(&human.policy, &human.grant.id), 0);
+    assert!(r
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("ERR_HUMAN_LEASE_ACTIVE")));
+}
+
+#[test]
+fn fight_restart_preserves_reserved_committed_and_unknown_start_locks() {
+    let env = FightEnv::new(1);
+    env.record_checkpoint("cp-restart", 30);
+    let run = "fight-restart";
+    let surface = env.surface(run, 1, 0, "cp-restart");
+    let auth = WriteAuthorization::FightStart {
+        phase: FightStartPhase::Start,
+        sanity_current: Some(30),
+    };
+    let session = surface.inner.clone();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let join = std::thread::spawn(move || {
+        surface.execute_input(
+            "fight:start",
+            DeviceWriteAction::Tap { x: 110.0, y: 110.0 },
+            Some(&auth),
+            move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                session.dispatch_tap(110.0, 110.0)
+            },
+        )
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fight start reservation persisted before dispatch");
+
+    // Restart while the start is Reserved.
+    let during = Arc::new(PolicyStore::load(&env.state_dir, true));
+    assert_eq!(
+        during.fight_start_state(&env.grant.id, run),
+        Some("reserved")
+    );
+    let during_exec = Arc::new(DeviceWriteExecutor::new(during.clone()));
+    let s = env.surface_on(&during, &during_exec, run, 2, 0, "cp-restart");
+    let denied = run_fight(&s, FightStartPhase::Start, Some(30), DispatchMode::Accepted);
+    assert_eq!(denied.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 0);
+    assert_eq!(
+        during.fight_start_state(&env.grant.id, run),
+        Some("reserved")
+    );
+
+    release_tx.send(()).unwrap();
+    let outcome = join.join().unwrap();
+    assert_eq!(outcome.status, InputDispatchStatus::Accepted);
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, run),
+        Some("committed")
+    );
+
+    // Restart after Accepted: the committed run start remains durable and locked.
+    let after = Arc::new(PolicyStore::load(&env.state_dir, true));
+    assert_eq!(
+        after.fight_start_state(&env.grant.id, run),
+        Some("committed")
+    );
+    let after_exec = Arc::new(DeviceWriteExecutor::new(after.clone()));
+    let s = env.surface_on(&after, &after_exec, run, 2, 1, "cp-restart");
+    let denied = run_fight(&s, FightStartPhase::Start, Some(30), DispatchMode::Accepted);
+    assert_eq!(denied.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(
+        after.fight_start_state(&env.grant.id, run),
+        Some("committed")
+    );
+
+    // Restart after Unknown: the conservative unknown-committed lock also survives.
+    let unknown_env = FightEnv::new(1);
+    unknown_env.record_checkpoint("cp-restart-unknown", 30);
+    let u = unknown_env.surface("fight-restart-unknown", 1, 0, "cp-restart-unknown");
+    let ru = run_fight(&u, FightStartPhase::Start, Some(30), DispatchMode::Unknown);
+    assert_eq!(ru.status, InputDispatchStatus::Unknown);
+    assert_eq!(unknown_env.controller.clicks().len(), 0);
+    let unknown_after = Arc::new(PolicyStore::load(&unknown_env.state_dir, true));
+    assert_eq!(
+        unknown_after.fight_start_state(&unknown_env.grant.id, "fight-restart-unknown"),
+        Some("unknown_committed")
+    );
+    let unknown_exec = Arc::new(DeviceWriteExecutor::new(unknown_after.clone()));
+    let s = unknown_env.surface_on(
+        &unknown_after,
+        &unknown_exec,
+        "fight-restart-unknown",
+        2,
+        0,
+        "cp-restart-unknown",
+    );
+    let denied = run_fight(&s, FightStartPhase::Start, Some(30), DispatchMode::Accepted);
+    assert_eq!(denied.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(unknown_env.controller.clicks().len(), 0);
+    assert_eq!(
+        unknown_after.fight_start_state(&unknown_env.grant.id, "fight-restart-unknown"),
+        Some("unknown_committed")
+    );
 }

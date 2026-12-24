@@ -213,8 +213,9 @@ fn experimental_human_grant_binds_ai_lease_epoch_and_single_use() {
     assert_eq!(st.grants.len(), 1);
     assert_eq!(core.control_status().unwrap()["epoch"], epoch);
 
-    // Bound to actor ai + lease holder ai + current epoch and charged once per task run:
-    // several device writes inside the same run are covered, but the count is charged once.
+    // Bound to actor ai + lease holder ai + current epoch and charged once per task run.
+    // A grant+run permits at most one effective phase=start; repeated starts inside the same
+    // run are denied (even with another task_id) instead of being treated as covered clicks.
     record_cp(&core, epoch, "run-1", 30);
     let d1 = core
         .policy()
@@ -223,19 +224,27 @@ fn experimental_human_grant_binds_ai_lease_epoch_and_single_use() {
     assert_eq!(d1.grant_id.as_deref(), Some(gid.as_str()));
     assert_eq!(d1.used_count, Some(1));
     for click in 0..3 {
-        let same = core
-            .policy()
-            .authorize(&ai_request_for_run(epoch, "run-1", 1));
+        let mut same = ai_request_for_run(epoch, "run-1", 1 + click);
+        same.fight_phase = Some("prepare".into());
+        let prep = core.policy().authorize(&same);
         assert!(
-            same.allowed,
-            "same-run click {click} must stay covered: {}",
-            same.reason_code
+            prep.allowed,
+            "same-run prepare {click} must stay allowed: {}",
+            prep.reason_code
         );
-        assert_eq!(same.grant_id.as_deref(), Some(gid.as_str()));
+        let dup = core
+            .policy()
+            .authorize(&ai_request_for_run(epoch, "run-1", 1 + click));
+        assert!(
+            !dup.allowed,
+            "same-run second phase=start {click} must be denied"
+        );
+        assert_eq!(dup.reason_code, "fight_run_already_started");
+        assert_eq!(dup.grant_id.as_deref(), Some(gid.as_str()));
         assert_eq!(
-            same.used_count,
+            dup.used_count,
             Some(1),
-            "run clicks must not charge count again"
+            "denied start must not charge count again"
         );
     }
     let st_after = core.policy().status(10);
@@ -489,11 +498,13 @@ fn multi_run_grant_rpc_requires_independent_flag_metadata_and_bounds_runs() {
         .authorize(&ai_request_for_run(epoch, "run-m1", 1));
     assert!(r1.allowed, "{}", r1.reason_code);
     assert_eq!(r1.grant_id.as_deref(), Some(mgid.as_str()));
-    // Same run with another task_id stays covered without charging again.
+    // Same run with another task_id must not start again; the first start stays the only one.
     let r1b = core
         .policy()
         .authorize(&ai_request_for_run(epoch, "run-m1", 2));
-    assert!(r1b.allowed, "{}", r1b.reason_code);
+    assert!(!r1b.allowed, "same-run second start must be denied");
+    assert_eq!(r1b.reason_code, "fight_run_already_started");
+    assert_eq!(r1b.used_count, Some(1));
     record_cp(&core, epoch, "run-m2", 30);
     let r2 = core
         .policy()

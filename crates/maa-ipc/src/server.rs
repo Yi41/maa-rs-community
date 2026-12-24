@@ -1044,7 +1044,29 @@ async fn ws_connection(
             msg = rx.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        let outs = handle_json(&core, &mut session, text.as_str());
+                        let core_for_blocking = Arc::clone(&core);
+                        let text_owned = text.to_string();
+                        let session_for_blocking = session;
+                        let (next_session, outs) = match tokio::task::spawn_blocking(move || {
+                            let mut sess = session_for_blocking;
+                            let outs =
+                                handle_json(&core_for_blocking, &mut sess, text_owned.as_str());
+                            (sess, outs)
+                        })
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(e) => {
+                                core.push_log(
+                                    "error",
+                                    "maa-ipc",
+                                    format!("ws blocking handler failed: {e}"),
+                                    json!({}),
+                                );
+                                return;
+                            }
+                        };
+                        session = next_session;
                         for o in outs {
                             if send_text(&mut sink, o).await.is_err() { return; }
                         }

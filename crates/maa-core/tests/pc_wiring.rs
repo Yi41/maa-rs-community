@@ -110,7 +110,7 @@ fn core_service_connects_and_disconnects_via_pc_window_backend() {
     let disc = svc
         .disconnect()
         .expect("pc window disconnect should succeed");
-    assert_eq!(disc["state"], "disconnected");
+    assert_eq!(disc["state"], "idle");
     assert_eq!(svc.status().state, CoreState::Idle);
 }
 

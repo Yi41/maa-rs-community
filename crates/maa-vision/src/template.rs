@@ -217,7 +217,7 @@ impl TemplateLibrary {
     pub fn insert(&self, key: impl Into<String>, data: TemplateData) {
         self.templates
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(key.into(), Arc::new(data));
     }
 

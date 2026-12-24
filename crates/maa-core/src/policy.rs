@@ -430,7 +430,7 @@ impl PolicyStore {
     pub fn sanity_checkpoint_current(&self, run_id: &str) -> Option<u32> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .checkpoints
             .get(run_id)
             .map(|c| c.current)

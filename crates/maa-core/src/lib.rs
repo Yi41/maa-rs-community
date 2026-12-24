@@ -112,7 +112,7 @@ impl Default for RunControl {
 
 impl RunControl {
     fn request_pause(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.stop {
             st.pause_requested = true;
         }
@@ -120,14 +120,14 @@ impl RunControl {
     }
 
     fn request_resume(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.pause_requested = false;
         self.cv.notify_all();
     }
 
     fn request_stop(&self) {
         self.cancel.store(true, Ordering::SeqCst);
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.stop = true;
         st.pause_requested = false;
         self.cv.notify_all();
@@ -153,7 +153,7 @@ impl VisionRuntime {
         &self,
         cfg: &maa_types::config::OcrConfig,
     ) -> Result<Option<Arc<OcrEngine>>, MaaError> {
-        let mut guard = self.ocr.lock().unwrap();
+        let mut guard = self.ocr.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = guard.as_ref() {
             return Ok(Some(e.clone()));
         }
@@ -717,7 +717,10 @@ impl CoreService {
     }
 
     pub fn config(&self) -> CoreConfig {
-        self.config.lock().unwrap().clone()
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -764,7 +767,7 @@ impl CoreService {
         let _ = self.shutdown_tx.send(true);
         self.write_executor.request_stop_barrier();
         let (ctrl, surface) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (inner.run_control.clone(), inner.active_surface.clone())
         };
         if let Some(ctrl) = ctrl {
@@ -788,7 +791,7 @@ impl CoreService {
         data: Value,
     ) -> EventEnvelope {
         let data = redact_value(&data);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.seq += 1;
         let env = EventEnvelope {
             seq: inner.seq,
@@ -811,7 +814,7 @@ impl CoreService {
     pub fn push_log(&self, level: &str, target: &str, message: impl Into<String>, fields: Value) {
         let message = redact_text(&message.into());
         let fields = redact_value(&fields);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.log_seq += 1;
         let rec = LogRecord {
             seq: inner.log_seq,
@@ -830,7 +833,7 @@ impl CoreService {
     }
 
     pub fn status(&self) -> StatusSnapshot {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let last_error = inner.last_error.clone().map(|e| {
             serde_json::to_value(&e)
                 .ok()
@@ -850,7 +853,7 @@ impl CoreService {
     }
 
     fn set_state(&self, to: CoreState, extra: Option<Value>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let prev = inner.state;
         if prev == to {
             return;
@@ -871,7 +874,7 @@ impl CoreService {
 
     fn set_connection(&self, conn: ConnectionStatus) {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.connection = conn.clone();
         }
         self.emit_event(
@@ -1006,7 +1009,7 @@ impl CoreService {
     ) -> Vec<LogRecord> {
         let min_rank = level.map(level_rank).unwrap_or(0);
         let limit = limit.unwrap_or(200).clamp(1, 1000);
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .logs
             .iter()
@@ -1022,7 +1025,7 @@ impl CoreService {
         since_seq: Option<u64>,
         kinds: Option<&[String]>,
     ) -> Vec<EventEnvelope> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .events
             .iter()
@@ -1044,7 +1047,7 @@ impl CoreService {
 
     pub fn trace_last(&self, limit: Option<usize>) -> Vec<NodeTrace> {
         let limit = limit.unwrap_or(50).clamp(1, 500);
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let n = inner.traces.len();
         inner
             .traces
@@ -1069,7 +1072,7 @@ impl CoreService {
     /// without scanning trace rows or reading trace.jsonl.
     pub fn trace_runs(&self, limit: Option<usize>) -> Vec<RunSummary> {
         let limit = limit.unwrap_or(20).clamp(1, 200);
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .run_order
             .iter()
@@ -1093,7 +1096,7 @@ impl CoreService {
         tail: bool,
     ) -> Result<TraceQueryResult, MaaError> {
         let limit = limit.unwrap_or(200).clamp(1, 2000);
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let summary = if let Some(rid) = run_id {
             Some(inner.runs.get(rid).cloned().ok_or_else(|| {
                 MaaError::new(MaaCode::NotFound, format!("run not found: {rid}"))
@@ -1260,7 +1263,13 @@ impl CoreService {
                 ("trace", Value::Object(m)) => {
                     for (sk, sv) in m {
                         if sk == "trace_dir" {
-                            let current = self.config.lock().unwrap().trace.trace_dir.clone();
+                            let current = self
+                                .config
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .trace
+                                .trace_dir
+                                .clone();
                             if sv.as_str().map(|s| s.to_string()) != current
                                 && !(sv.is_null() && current.is_none())
                             {
@@ -1297,7 +1306,7 @@ impl CoreService {
                 }
             }
         }
-        let mut guard = self.config.lock().unwrap();
+        let mut guard = self.config.lock().unwrap_or_else(|e| e.into_inner());
         let mut base = serde_json::to_value(&*guard)
             .map_err(|e| MaaError::new(MaaCode::Internal, e.to_string()))?;
         deep_merge(&mut base, patch);
@@ -1419,7 +1428,7 @@ impl CoreService {
         };
 
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(inner.state, CoreState::Idle | CoreState::Error) {
                 return Err(MaaError::new(
                     MaaCode::InvalidState,
@@ -1478,12 +1487,17 @@ impl CoreService {
             Err(e) => {
                 let data = e.data();
                 {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner.last_error = Some(data);
                     inner.connection.state = "error".to_string();
                     inner.connection.device = None;
                 }
-                let conn = self.inner.lock().unwrap().connection.clone();
+                let conn = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .connection
+                    .clone();
                 self.set_connection(conn);
                 self.set_state(CoreState::Error, None);
                 self.push_log(
@@ -1513,7 +1527,7 @@ impl CoreService {
             device: Some(device.clone()),
         };
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.active_surface = Some(surface);
             inner.last_error = None;
         }
@@ -1550,7 +1564,7 @@ impl CoreService {
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(inner.state, CoreState::Running | CoreState::Paused) {
                 drop(inner);
                 if !self.stop_run_and_wait(Duration::from_secs(2)) {
@@ -1562,14 +1576,14 @@ impl CoreService {
             }
         }
         let surface = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.active_surface.take()
         };
         if let Some(s) = &surface {
             s.disconnect();
         }
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.last_error = None;
             inner.connection = ConnectionStatus::default();
         }
@@ -1585,7 +1599,7 @@ impl CoreService {
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let surface = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.current_run.is_some() || inner.run_finish_pending {
                 return Err(MaaError::new(MaaCode::Busy, "capture owned by task"));
             }
@@ -1606,11 +1620,16 @@ impl CoreService {
             Err(e) => {
                 let data = e.data();
                 {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner.last_error = Some(data);
                     inner.connection.state = "error".to_string();
                 }
-                let conn = self.inner.lock().unwrap().connection.clone();
+                let conn = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .connection
+                    .clone();
                 self.set_connection(conn);
                 self.set_state(CoreState::Error, None);
                 self.push_log(
@@ -1646,7 +1665,7 @@ impl CoreService {
     /// trace frame ids + `frame.get` instead). Globally rate limited by [`OBSERVE_MIN_INTERVAL`].
     pub fn observe_screenshot(&self) -> Result<FrameInfo, MaaError> {
         {
-            let mut gate = self.observe_gate.lock().unwrap();
+            let mut gate = self.observe_gate.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(last) = *gate {
                 let elapsed = last.elapsed();
                 if elapsed < OBSERVE_MIN_INTERVAL {
@@ -1670,7 +1689,7 @@ impl CoreService {
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let surface =
             {
-                let inner = self.inner.lock().unwrap();
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.current_run.is_some() || inner.run_finish_pending {
                     return Err(MaaError::new(MaaCode::Busy, "capture owned by task").context(
                     json!({
@@ -1730,7 +1749,7 @@ impl CoreService {
     /// and returns the device size for bounds checks. Admission (lease + `--direct-input`) is
     /// enforced before this is reached.
     fn direct_input_target(&self) -> Result<(Arc<SurfaceSession>, u32, u32), MaaError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.current_run.is_some() || inner.run_finish_pending {
             return Err(
                 MaaError::new(MaaCode::Busy, "device owned by task").context(json!({
@@ -2179,7 +2198,7 @@ impl CoreService {
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         Self::validate_task_params(task_type, &params)?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
             inner.state,
             CoreState::Running | CoreState::Paused | CoreState::Connecting
@@ -2212,7 +2231,7 @@ impl CoreService {
             .operation
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
             inner.state,
             CoreState::Running | CoreState::Paused | CoreState::Connecting
@@ -2252,7 +2271,7 @@ impl CoreService {
             .operation
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
             inner.state,
             CoreState::Running | CoreState::Paused | CoreState::Connecting
@@ -2290,7 +2309,11 @@ impl CoreService {
     }
 
     pub fn task_list(&self) -> Vec<TaskEntry> {
-        self.inner.lock().unwrap().queue.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .clone()
     }
 
     pub fn task_start(self: &Arc<Self>) -> Result<Value, MaaError> {
@@ -2327,7 +2350,7 @@ impl CoreService {
         let run_id;
         let control = Arc::new(RunControl::default());
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.run_finish_pending || inner.state != CoreState::Connected {
                 return Err(MaaError::new(
                     MaaCode::InvalidState,
@@ -2485,7 +2508,7 @@ impl CoreService {
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let (control, state) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(inner.state, CoreState::Running | CoreState::Paused) {
                 return Err(MaaError::new(
                     MaaCode::InvalidState,
@@ -2516,7 +2539,7 @@ impl CoreService {
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         let (control, state) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.state != CoreState::Paused {
                 return Err(MaaError::new(
                     MaaCode::InvalidState,
@@ -2547,7 +2570,7 @@ impl CoreService {
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(inner.state, CoreState::Running | CoreState::Paused) {
                 return Err(MaaError::new(
                     MaaCode::InvalidState,
@@ -2560,7 +2583,7 @@ impl CoreService {
         }
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .queue
             .retain(|e| e.state != "pending");
         if !self.stop_run_and_wait(Duration::from_secs(2)) {
@@ -2578,7 +2601,7 @@ impl CoreService {
 
     fn stop_run_and_wait(&self, timeout: Duration) -> bool {
         let (control, surface) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (inner.run_control.clone(), inner.active_surface.clone())
         };
         let Some(control) = control else {
@@ -2604,7 +2627,7 @@ impl CoreService {
         F: FnMut(&Inner) -> bool,
     {
         let deadline = Instant::now() + timeout;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if pred(&inner) {
                 return true;
@@ -2688,7 +2711,10 @@ impl CoreService {
         let control_t = control.clone();
         let run_id_t = run_id.clone();
         let mut on_trace = |trace: NodeTrace| {
-            *control_t.last_node.lock().unwrap() = Some(trace.node.clone());
+            *control_t
+                .last_node
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(trace.node.clone());
             core_t.ingest_trace(&run_id_t, trace);
         };
         let ctx = EngineContext {
@@ -2726,7 +2752,7 @@ impl CoreService {
             // own SanityOcr trace (never from Agent-supplied task params) and bind it to the
             // plan metadata + active lease/epoch. Policy later requires a matching grant.
             let current = {
-                let inner = self.inner.lock().unwrap();
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner
                     .traces
                     .iter()
@@ -2761,7 +2787,7 @@ impl CoreService {
     }
 
     fn boundary_check(&self, run_id: &str, control: &RunControl) -> BoundaryAction {
-        let mut st = control.state.lock().unwrap();
+        let mut st = control.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if st.stop {
                 return BoundaryAction::Stop;
@@ -2770,9 +2796,13 @@ impl CoreService {
                 if !st.paused {
                     st.paused = true;
                     drop(st);
-                    let node = control.last_node.lock().unwrap().clone();
+                    let node = control
+                        .last_node
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     self.on_run_paused(run_id, node);
-                    st = control.state.lock().unwrap();
+                    st = control.state.lock().unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
                 st = control.cv.wait(st).unwrap();
@@ -2781,7 +2811,11 @@ impl CoreService {
             if st.paused {
                 st.paused = false;
                 drop(st);
-                let node = control.last_node.lock().unwrap().clone();
+                let node = control
+                    .last_node
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 self.on_run_resumed(run_id, node);
                 return BoundaryAction::Continue;
             }
@@ -2791,7 +2825,7 @@ impl CoreService {
 
     fn on_run_paused(&self, run_id: &str, node: Option<String>) {
         let task_id = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(cr) = inner.current_run.as_mut() else {
                 return;
             };
@@ -2826,7 +2860,7 @@ impl CoreService {
 
     fn on_run_resumed(&self, run_id: &str, node: Option<String>) {
         let task_id = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(cr) = inner.current_run.as_mut() else {
                 return;
             };
@@ -2868,7 +2902,7 @@ impl CoreService {
             }
         }
         let trace_file = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.trace_seq += 1;
             trace.seq = inner.trace_seq;
             if let Some(previous) = inner.traces.back() {
@@ -2948,11 +2982,11 @@ impl CoreService {
         let finished_at = now_ts();
         let _ = &control;
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.run_finish_pending = true;
         }
         let (summary, prev_state, next_state, device_fail, conn_update) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let prev_state = inner.state;
             let last_trace = inner
                 .traces
@@ -3117,7 +3151,7 @@ impl CoreService {
             }),
         );
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.run_finish_pending = false;
         }
         self.state_cv.notify_all();

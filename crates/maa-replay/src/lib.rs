@@ -87,7 +87,7 @@ impl ReplayController {
         let is_unknown = self
             .current_frame_id
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|id| self.unknown_frame_ids.contains(id));
         if is_unknown {

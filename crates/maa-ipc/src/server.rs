@@ -1152,7 +1152,16 @@ pub async fn serve_stdio(core: Arc<CoreService>) -> anyhow::Result<()> {
         if line.is_empty() {
             continue;
         }
-        let outs = handle_json(&core, &mut session, line);
+        let line_owned = line.to_string();
+        let core_for_blocking = Arc::clone(&core);
+        let mut sess = std::mem::take(&mut session);
+        let (sess_back, outs) = tokio::task::spawn_blocking(move || {
+            let outs = handle_json(&core_for_blocking, &mut sess, line_owned.as_str());
+            (sess, outs)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("stdio rpc dispatch task failed: {e}"))?;
+        session = sess_back;
         for o in outs {
             stdout.write_all(o.as_bytes()).await?;
             stdout.write_all(b"\n").await?;

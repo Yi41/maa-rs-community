@@ -1064,7 +1064,7 @@ impl ControllerSurface {
         let last_frame_age_ms = self
             .last_success
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .map(|t| t.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
         let last_size = *self.last_size.lock().unwrap_or_else(|e| e.into_inner());
         FrameSourceHealth {

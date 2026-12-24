@@ -245,7 +245,7 @@ impl CoreService {
             }
             self.inner
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .queue
                 .retain(|e| e.state != "pending");
             g.owner.clear();
@@ -385,7 +385,7 @@ impl CoreService {
     pub fn coop_status(&self) -> Value {
         self.coop
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .status(Utc::now())
             .map(|g| serde_json::to_value(g).unwrap_or(Value::Null))
             .unwrap_or(Value::Null)
@@ -544,7 +544,7 @@ impl CoreService {
             if !g.owner.is_empty() {
                 self.inner
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .queue
                     .retain(|e| e.state != "pending");
             }
@@ -917,7 +917,7 @@ impl CoreService {
         if method == "control.release" && result.get("Ok").is_some() {
             self.inner
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .queue
                 .retain(|e| e.state != "pending");
             g.owner.clear();

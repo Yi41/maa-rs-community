@@ -168,7 +168,7 @@ impl RateLimiter {
 
     pub fn allow(&self) -> bool {
         let now = Instant::now();
-        let mut hits = self.hits.lock().unwrap();
+        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(&front) = hits.front() {
             if now.saturating_duration_since(front) >= self.window {
                 hits.pop_front();
@@ -638,8 +638,27 @@ async fn handle_ipc_http_conn(
                 .await;
                 return;
             };
-            let mut session = ConnSession::default();
-            let outs = handle_json(&core, &mut session, text);
+            let text_owned = text.to_string();
+            let core_for_blocking = Arc::clone(&core);
+            let outs = match tokio::task::spawn_blocking(move || {
+                let mut session = ConnSession::default();
+                handle_json(&core_for_blocking, &mut session, text_owned.as_str())
+            })
+            .await
+            {
+                Ok(outs) => outs,
+                Err(err) => {
+                    let _ = write_json_response(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &[],
+                        &json!({"error": "rpc_worker_error", "message": format!("rpc dispatch task failed: {err}")}),
+                    )
+                    .await;
+                    return;
+                }
+            };
             if let Some(first) = outs.into_iter().next() {
                 let body: Value = serde_json::from_str(&first).unwrap_or_else(|_| json!({}));
                 let _ = write_json_response(&mut stream, 200, "OK", &[], &body).await;

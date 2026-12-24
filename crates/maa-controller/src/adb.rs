@@ -222,7 +222,7 @@ impl CancelToken {
     fn unregister(&self, slot: &Arc<ChildSlot>) {
         self.procs
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|candidate| !Arc::ptr_eq(candidate, slot));
     }
 
@@ -467,7 +467,7 @@ impl AdbController {
         let last_frame_age_ms = self
             .last_success
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .map(|t| t.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
         let size = *self
             .last_frame_size

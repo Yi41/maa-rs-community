@@ -34,6 +34,8 @@ const MAX_FIGHT_START_RUNS: usize = 512;
 /// fight start run record may be pruned. Active grants, pending reservations, and records
 /// without a valid timestamp are never pruned.
 pub const FIGHT_START_RETENTION_SECS: i64 = 7 * 24 * 3600;
+/// Maximum UTF-8 byte length of either `grant_id` or `run_id` in a canonical run lock key.
+pub const MAX_LOCK_KEY_FIELD_BYTES: usize = 256;
 
 /// Durable per-run consuming action state for Mall purchase runs. `Reserved` means a daemon
 /// reservation is in flight or was interrupted by a crash; only an explicit proven zero-write
@@ -258,7 +260,19 @@ impl PolicyStore {
                     .unwrap_or(0);
                 if let Some(v) = value.get("daily_ledger") {
                     match serde_json::from_value::<DailyLedger>(v.clone()) {
-                        Ok(l) => daily_ledger = l,
+                        Ok(mut l) => {
+                            match (
+                                migrate_lock_key_map(std::mem::take(&mut l.mall_run_states)),
+                                migrate_lock_key_map(std::mem::take(&mut l.mall_credit_runs)),
+                            ) {
+                                (Some(states), Some(runs)) => {
+                                    l.mall_run_states = states;
+                                    l.mall_credit_runs = runs;
+                                    daily_ledger = l;
+                                }
+                                _ => daily_ledger_untrusted = true,
+                            }
+                        }
                         Err(_) => daily_ledger_untrusted = true,
                     }
                 }
@@ -271,8 +285,22 @@ impl PolicyStore {
                                     .as_deref()
                                     .is_none_or(|ts| DateTime::parse_from_rfc3339(ts).is_ok())
                             });
-                            if timestamps_valid {
-                                fight_start_runs = r;
+                            if let (true, Some(migrated)) =
+                                (timestamps_valid, migrate_lock_key_map(r))
+                            {
+                                let owners_consistent = migrated.iter().all(|(k, rec)| {
+                                    let decoded = decode_run_lock_key(k);
+                                    match (decoded, rec.grant_id.as_deref()) {
+                                        (Some((gid, _)), Some(rec_gid)) => gid == rec_gid,
+                                        (Some(_), None) => true,
+                                        (None, _) => false,
+                                    }
+                                });
+                                if owners_consistent {
+                                    fight_start_runs = migrated;
+                                } else {
+                                    fight_start_state_untrusted = true;
+                                }
                             } else {
                                 fight_start_state_untrusted = true;
                             }
@@ -421,21 +449,23 @@ impl PolicyStore {
     /// Diagnostic view of a Mall purchase run state (`reserved`/`committed`/
     /// `unknown_committed`/`rolled_back`), keyed by trusted grant id and run id.
     pub fn mall_run_state(&self, grant_id: &str, run_id: &str) -> Option<&'static str> {
+        let key = encode_run_lock_key(grant_id, run_id).ok()?;
         let inner = self.inner.lock().unwrap();
         inner
             .daily_ledger
             .mall_run_states
-            .get(&run_lock_key(grant_id, run_id))
+            .get(&key)
             .map(|r| r.state.as_str())
     }
 
     /// Diagnostic view of a Fight start run state (`reserved`/`committed`/
     /// `unknown_committed`/`rolled_back`), keyed by trusted grant id and run id.
     pub fn fight_start_state(&self, grant_id: &str, run_id: &str) -> Option<&'static str> {
+        let key = encode_run_lock_key(grant_id, run_id).ok()?;
         let inner = self.inner.lock().unwrap();
         inner
             .fight_start_runs
-            .get(&run_lock_key(grant_id, run_id))
+            .get(&key)
             .and_then(|r| r.state)
             .map(|s| s.as_str())
     }
@@ -1179,7 +1209,7 @@ impl PolicyStore {
                     };
                     let claim_key = run_key
                         .as_ref()
-                        .map(|k| format!("{}:{}", k.grant_id, k.run_id));
+                        .and_then(|k| encode_run_lock_key(&k.grant_id, &k.run_id).ok());
                     let checkpoint_claim_denied = if let Ok(Some(cp_id)) = &fight_check {
                         inner
                             .checkpoints
@@ -1269,19 +1299,16 @@ impl PolicyStore {
                                 let mall_pending = if grant.capability == "mall:buy_credit" {
                                     let cost = request.cost_units.round() as u64;
                                     let cmd = request.command_id.clone().unwrap_or_default();
-                                    let run_key = request
+                                    let Some(run_key) = request
                                         .run_id
                                         .as_deref()
-                                        .map(|rid| run_lock_key(&grant.id, rid))
-                                        .unwrap_or_default();
-                                    if run_key.is_empty() {
-                                        // Defensive fail-closed: mall proof requires run_id, so
-                                        // this branch is unreachable for validated requests.
+                                        .and_then(|rid| encode_run_lock_key(&grant.id, rid).ok())
+                                    else {
                                         return Err(policy_error(
                                             "mall_run_untrusted",
-                                            "mall purchase requires a trusted run identity",
+                                            "mall purchase requires a valid bounded grant_id+run_id identity",
                                         ));
-                                    }
+                                    };
                                     inner.daily_ledger.normalize(&day);
                                     let previous =
                                         inner.daily_ledger.mall_run_states.get(&run_key).cloned();
@@ -1306,9 +1333,15 @@ impl PolicyStore {
                                 let fight_run_key = if fight_ai
                                     && request.fight_phase.as_deref() == Some("start")
                                 {
-                                    run_key
-                                        .as_ref()
-                                        .map(|k| run_lock_key(&k.grant_id, &k.run_id))
+                                    let Some(encoded) = run_key.as_ref().and_then(|k| {
+                                        encode_run_lock_key(&k.grant_id, &k.run_id).ok()
+                                    }) else {
+                                        return Err(policy_error(
+                                            "fight_run_untrusted",
+                                            "fight:start phase=start requires a valid bounded grant_id+run_id identity",
+                                        ));
+                                    };
+                                    Some(encoded)
                                 } else {
                                     None
                                 };
@@ -1634,7 +1667,7 @@ impl PolicyStore {
                 if let Some(run_key) = res
                     .run_binding
                     .as_ref()
-                    .map(|k| run_lock_key(&k.grant_id, &k.run_id))
+                    .and_then(|k| encode_run_lock_key(&k.grant_id, &k.run_id).ok())
                 {
                     let command_matches = match res.command_id.as_deref() {
                         Some(cmd) => inner
@@ -1826,7 +1859,7 @@ impl PolicyStore {
             if let Some(run_key) = res
                 .run_binding
                 .as_ref()
-                .map(|k| run_lock_key(&k.grant_id, &k.run_id))
+                .and_then(|k| encode_run_lock_key(&k.grant_id, &k.run_id).ok())
             {
                 let command_matches = match res.command_id.as_deref() {
                     Some(cmd) => inner
@@ -1990,8 +2023,100 @@ impl PurchaseRunState {
     }
 }
 
-fn run_lock_key(grant_id: &str, run_id: &str) -> String {
-    format!("{grant_id}:{run_id}")
+/// Canonical, collision-free, cross-process deterministic encoding for `(grant_id, run_id)`
+/// durable lock keys: `v1:<grant_utf8_len>:<grant_id>|<run_utf8_len>:<run_id>`.
+///
+/// Rejects empty/whitespace-only fields and fields exceeding `MAX_LOCK_KEY_FIELD_BYTES`.
+pub fn encode_run_lock_key(grant_id: &str, run_id: &str) -> Result<String, &'static str> {
+    if grant_id.trim().is_empty() {
+        return Err("empty_grant_id");
+    }
+    if run_id.trim().is_empty() {
+        return Err("empty_run_id");
+    }
+    if grant_id.len() > MAX_LOCK_KEY_FIELD_BYTES {
+        return Err("grant_id_too_long");
+    }
+    if run_id.len() > MAX_LOCK_KEY_FIELD_BYTES {
+        return Err("run_id_too_long");
+    }
+    Ok(format!(
+        "v1:{}:{}|{}:{}",
+        grant_id.len(),
+        grant_id,
+        run_id.len(),
+        run_id
+    ))
+}
+
+/// Strictly decode a canonical `v1` run lock key back into `(grant_id, run_id)`.
+pub fn decode_run_lock_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix("v1:")?;
+    let (g_len_str, rest) = rest.split_once(':')?;
+    if g_len_str.is_empty()
+        || !g_len_str.bytes().all(|b| b.is_ascii_digit())
+        || (g_len_str.len() > 1 && g_len_str.starts_with('0'))
+    {
+        return None;
+    }
+    let g_len: usize = g_len_str.parse().ok()?;
+    if g_len == 0 || g_len > MAX_LOCK_KEY_FIELD_BYTES || rest.len() < g_len {
+        return None;
+    }
+    if !rest.is_char_boundary(g_len) {
+        return None;
+    }
+    let (grant_id, rest) = rest.split_at(g_len);
+    let rest = rest.strip_prefix('|')?;
+    let (r_len_str, rest) = rest.split_once(':')?;
+    if r_len_str.is_empty()
+        || !r_len_str.bytes().all(|b| b.is_ascii_digit())
+        || (r_len_str.len() > 1 && r_len_str.starts_with('0'))
+    {
+        return None;
+    }
+    let r_len: usize = r_len_str.parse().ok()?;
+    if r_len == 0 || r_len > MAX_LOCK_KEY_FIELD_BYTES || rest.len() != r_len {
+        return None;
+    }
+    if grant_id.trim().is_empty() || rest.trim().is_empty() {
+        return None;
+    }
+    Some((grant_id, rest))
+}
+
+/// Migrate a persisted lock-keyed map to canonical `v1` keys.
+///
+/// - Valid canonical `v1` keys are preserved as-is.
+/// - Unambiguous single-colon legacy keys (`<grant_id>:<run_id>` with no additional `:` and valid
+///   bounded non-empty fields) are upgraded to `v1`.
+/// - Ambiguous legacy keys (0 or >=2 colons), malformed `v1` keys, empty/overlong fields, or
+///   duplicate keys that collapse onto the same canonical key fail closed (`None`).
+fn migrate_lock_key_map<V>(raw: BTreeMap<String, V>) -> Option<BTreeMap<String, V>> {
+    let mut out = BTreeMap::new();
+    for (raw_key, value) in raw {
+        let canonical = if raw_key.starts_with("v1:") {
+            let (g, r) = decode_run_lock_key(&raw_key)?;
+            let reencoded = encode_run_lock_key(g, r).ok()?;
+            if reencoded != raw_key {
+                return None;
+            }
+            raw_key
+        } else {
+            let (g, r) = raw_key.split_once(':')?;
+            if r.contains(':') {
+                // Ambiguous multi-colon legacy key: fail closed instead of guessing split point.
+                return None;
+            }
+            encode_run_lock_key(g, r).ok()?
+        };
+        if out.contains_key(&canonical) {
+            // Two persisted entries mapped to the same canonical key: fail closed.
+            return None;
+        }
+        out.insert(canonical, value);
+    }
+    Some(out)
 }
 
 fn fight_record_owner_grant_id<'a>(
@@ -2001,13 +2126,7 @@ fn fight_record_owner_grant_id<'a>(
     if let Some(gid) = record.grant_id.as_deref().filter(|g| !g.trim().is_empty()) {
         return Some(gid);
     }
-    // Unambiguous single-colon legacy fallback only; multi-colon keys return None so they are
-    // never speculatively pruned.
-    let (gid, rest) = lock_key.split_once(':')?;
-    if rest.contains(':') || gid.trim().is_empty() || rest.trim().is_empty() {
-        return None;
-    }
-    Some(gid)
+    decode_run_lock_key(lock_key).map(|(gid, _)| gid)
 }
 
 fn is_fight_grant_active(inner: &PolicyInner, grant_id: &str, now: DateTime<Utc>) -> bool {
@@ -2033,7 +2152,8 @@ fn has_pending_fight_reservation(inner: &PolicyInner, lock_key: &str) -> bool {
             && res
                 .run_binding
                 .as_ref()
-                .is_some_and(|k| run_lock_key(&k.grant_id, &k.run_id) == lock_key)
+                .and_then(|k| encode_run_lock_key(&k.grant_id, &k.run_id).ok())
+                .is_some_and(|k| k == lock_key)
     })
 }
 
@@ -2411,7 +2531,15 @@ fn mall_run_denial(
             "mall:buy_credit requires a daemon run_id".into(),
         ));
     };
-    let key = run_lock_key(grant_id, run_id);
+    let key = match encode_run_lock_key(grant_id, run_id) {
+        Ok(k) => k,
+        Err(reason) => {
+            return Some((
+                "mall_run_untrusted".into(),
+                format!("mall:buy_credit has invalid grant_id/run_id lock key ({reason})"),
+            ));
+        }
+    };
     let record = inner.daily_ledger.mall_run_states.get(&key)?;
     let command_id = request.command_id.as_deref().unwrap_or_default();
     if record.command_id == command_id {
@@ -2462,7 +2590,15 @@ fn fight_start_run_denial(
             "fight:start phase=start requires a trusted grant_id+run_id identity".into(),
         ));
     };
-    let lock_key = run_lock_key(grant_id, &run_key.run_id);
+    let lock_key = match encode_run_lock_key(grant_id, &run_key.run_id) {
+        Ok(k) => k,
+        Err(reason) => {
+            return Some((
+                "fight_run_untrusted".into(),
+                format!("fight:start phase=start has invalid grant_id/run_id lock key ({reason})"),
+            ));
+        }
+    };
     if let Some(record) = inner.fight_start_runs.get(&lock_key) {
         if let Some(cmd) = request
             .command_id

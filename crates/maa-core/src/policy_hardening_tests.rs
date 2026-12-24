@@ -2121,3 +2121,543 @@ fn fight_retention_concurrent_prune_and_execution_is_safe() {
         Some("committed")
     );
 }
+
+// ============================================================================
+// Step 3: Canonical Collision-Safe `run_lock_key` & Legacy Migration Tests
+// ============================================================================
+
+fn make_fight_surface_for(
+    policy: &Arc<PolicyStore>,
+    art_dir: &std::path::Path,
+    run_id: &str,
+    checkpoint_id: &str,
+    task_id: i32,
+) -> (Arc<RecordingSurface>, Arc<MockController>) {
+    let ctl = Arc::new(MockController::new(Vec::new()));
+    let exec = Arc::new(DeviceWriteExecutor::new(policy.clone()));
+    let session = Arc::new(SurfaceSession::from_controller("mock", None, ctl.clone()));
+    let surface = Arc::new(RecordingSurface {
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        inner: session,
+        artifacts: Arc::new(ArtifactStore::new(art_dir)),
+        policy: policy.clone(),
+        executor: exec,
+        run_id: run_id.into(),
+        task_id,
+        task_type: "FightStart".into(),
+        actor: "ai".into(),
+        actor_kind: "ai".into(),
+        lease_holder: "ai".into(),
+        lease_epoch: FIGHT_EPOCH,
+        run_barrier: 1,
+        action_seq: std::sync::atomic::AtomicU64::new(0),
+        task_params: serde_json::json!({
+            "plan_id": FIGHT_PLAN_ID,
+            "plan_hash": FIGHT_PLAN_HASH,
+            "stage": "1-7",
+            "sanity_cost": 6,
+            "sanity_floor": 20,
+            "checkpoint_run_id": checkpoint_id,
+        }),
+    });
+    (surface, ctl)
+}
+
+#[test]
+fn lock_key_delimiter_injection_never_collides() {
+    use crate::policy::{decode_run_lock_key, encode_run_lock_key};
+
+    let pairs = [
+        (("a:b", "c"), ("a", "b:c")),
+        (("a|1:b", "c"), ("a", "1:b|c")),
+        (("g1:2:r1", "x"), ("g1", "2:r1:x")),
+        (("v1:1:a", "b"), ("v1", "1:a|1:b")),
+        (("g:1|2:r", "k:v"), ("g:1", "2:r|k:v")),
+    ];
+    for ((g1, r1), (g2, r2)) in pairs {
+        let k1 = encode_run_lock_key(g1, r1).unwrap();
+        let k2 = encode_run_lock_key(g2, r2).unwrap();
+        assert_ne!(
+            k1, k2,
+            "delimiter injection collided: ({g1},{r1}) vs ({g2},{r2})"
+        );
+        assert_eq!(decode_run_lock_key(&k1), Some((g1, r1)));
+        assert_eq!(decode_run_lock_key(&k2), Some((g2, r2)));
+    }
+}
+
+#[test]
+fn lock_key_empty_and_whitespace_fields_fail_closed() {
+    use crate::policy::encode_run_lock_key;
+
+    for (g, r) in [
+        ("", "run-1"),
+        ("   ", "run-1"),
+        ("\t\n", "run-1"),
+        ("grant-1", ""),
+        ("grant-1", "   "),
+        ("", ""),
+    ] {
+        assert!(
+            encode_run_lock_key(g, r).is_err(),
+            "empty/whitespace field must be rejected: ({g:?}, {r:?})"
+        );
+    }
+
+    // End-to-end: empty/whitespace run_id fails closed with zero device writes.
+    let state = tempfile::tempdir().unwrap();
+    let policy = Arc::new(PolicyStore::load(state.path(), true));
+    let _grant = issue_fight_grant(&policy, 1);
+    policy.record_sanity_checkpoint(
+        "cp-empty",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    let (surface, ctl) =
+        make_fight_surface_for(&policy, &state.path().join("art"), "   ", "cp-empty", 1);
+    let r = run_fight(
+        &surface,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(ctl.clicks().len(), 0);
+}
+
+#[test]
+fn lock_key_unicode_roundtrip_and_distinctness() {
+    use crate::policy::{decode_run_lock_key, encode_run_lock_key};
+
+    let cases = [
+        ("授权:主线", "任务|1-7🚀"),
+        ("授权", "主线:任务|1-7🚀"),
+        ("café", "naïve\u{200b}run"),
+        ("日本語:キー", "한국어|실행"),
+    ];
+    let mut keys = std::collections::BTreeSet::new();
+    for (g, r) in cases {
+        let k = encode_run_lock_key(g, r).unwrap();
+        assert_eq!(decode_run_lock_key(&k), Some((g, r)));
+        assert!(keys.insert(k), "duplicate unicode lock key for ({g}, {r})");
+    }
+
+    // End-to-end persistence round-trip with Unicode + delimiter run_id.
+    let state = tempfile::tempdir().unwrap();
+    let policy = Arc::new(PolicyStore::load(state.path(), true));
+    let grant = issue_fight_grant(&policy, 1);
+    let unicode_run = "作战:1-7|🚀";
+    policy.record_sanity_checkpoint(
+        "cp-uni",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    let (surface, ctl) =
+        make_fight_surface_for(&policy, &state.path().join("art"), unicode_run, "cp-uni", 1);
+    let r = run_fight(
+        &surface,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r.status, InputDispatchStatus::Accepted);
+    assert_eq!(ctl.clicks().len(), 1);
+    assert_eq!(
+        policy.fight_start_state(&grant.id, unicode_run),
+        Some("committed")
+    );
+
+    let reloaded = PolicyStore::load(state.path(), true);
+    assert_eq!(
+        reloaded.fight_start_state(&grant.id, unicode_run),
+        Some("committed")
+    );
+}
+
+#[test]
+fn lock_key_overlong_fields_are_rejected_and_fail_closed() {
+    use crate::policy::{decode_run_lock_key, encode_run_lock_key, MAX_LOCK_KEY_FIELD_BYTES};
+
+    let exact = "a".repeat(MAX_LOCK_KEY_FIELD_BYTES);
+    let too_long = "a".repeat(MAX_LOCK_KEY_FIELD_BYTES + 1);
+    let k_ok = encode_run_lock_key(&exact, &exact).unwrap();
+    assert_eq!(
+        decode_run_lock_key(&k_ok),
+        Some((exact.as_str(), exact.as_str()))
+    );
+    assert_eq!(
+        encode_run_lock_key(&too_long, "r1"),
+        Err("grant_id_too_long")
+    );
+    assert_eq!(encode_run_lock_key("g1", &too_long), Err("run_id_too_long"));
+
+    // Multi-byte UTF-8 exceeding byte limit even though char count < 256.
+    let utf8_too_long = "界".repeat(MAX_LOCK_KEY_FIELD_BYTES / 3 + 1);
+    assert!(utf8_too_long.len() > MAX_LOCK_KEY_FIELD_BYTES);
+    assert_eq!(
+        encode_run_lock_key("g1", &utf8_too_long),
+        Err("run_id_too_long")
+    );
+
+    // End-to-end: overlong run_id is denied with zero clicks on FightStart.
+    let state = tempfile::tempdir().unwrap();
+    let policy = Arc::new(PolicyStore::load(state.path(), true));
+    let _grant = issue_fight_grant(&policy, 1);
+    policy.record_sanity_checkpoint(
+        "cp-long",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    let (surface, ctl) =
+        make_fight_surface_for(&policy, &state.path().join("art"), &too_long, "cp-long", 1);
+    let r = run_fight(
+        &surface,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(ctl.clicks().len(), 0);
+}
+
+#[test]
+fn lock_key_prefix_relationships_never_collide() {
+    use crate::policy::encode_run_lock_key;
+
+    let pairs = [
+        (("g", "12"), ("g1", "2")),
+        (("grant", "run1"), ("grant_run", "1")),
+        (("ab", "cd"), ("abc", "d")),
+        (("10", "1"), ("1", "01")),
+    ];
+    for ((g1, r1), (g2, r2)) in pairs {
+        assert_ne!(
+            encode_run_lock_key(g1, r1).unwrap(),
+            encode_run_lock_key(g2, r2).unwrap()
+        );
+    }
+}
+
+#[test]
+fn lock_key_field_swap_never_collides() {
+    use crate::policy::encode_run_lock_key;
+
+    for (a, b) in [("alpha", "beta"), ("1234", "5678"), ("grant-x", "run-y")] {
+        let k1 = encode_run_lock_key(a, b).unwrap();
+        let k2 = encode_run_lock_key(b, a).unwrap();
+        assert_ne!(k1, k2);
+    }
+}
+
+#[test]
+fn lock_key_duplicate_requests_hit_same_lock_and_block_replay() {
+    let state = tempfile::tempdir().unwrap();
+    let policy = Arc::new(PolicyStore::load(state.path(), true));
+    let grant = issue_fight_grant(&policy, 2);
+    let special_run = "run:dup|v1:1:x";
+    policy.record_sanity_checkpoint(
+        "cp-dup-1",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    let (s1, ctl1) = make_fight_surface_for(
+        &policy,
+        &state.path().join("a1"),
+        special_run,
+        "cp-dup-1",
+        1,
+    );
+    let r1 = run_fight(
+        &s1,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r1.status, InputDispatchStatus::Accepted);
+    assert_eq!(ctl1.clicks().len(), 1);
+
+    // Same (grant_id, special_run) with a new checkpoint & new task_id must hit the exact same lock.
+    policy.record_sanity_checkpoint(
+        "cp-dup-2",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    let (s2, ctl2) = make_fight_surface_for(
+        &policy,
+        &state.path().join("a2"),
+        special_run,
+        "cp-dup-2",
+        2,
+    );
+    let r2 = run_fight(
+        &s2,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r2.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(
+        last_audit_reason(&policy, "fight:start"),
+        "fight_run_already_started"
+    );
+    assert_eq!(ctl2.clicks().len(), 0);
+    assert_eq!(fight_grant_used(&policy, &grant.id), 1);
+}
+
+#[test]
+fn lock_key_is_cross_process_deterministic_golden_vectors() {
+    use crate::policy::{decode_run_lock_key, encode_run_lock_key};
+
+    // Fixed golden vectors guarantee byte-identical keys across processes, platforms, and runs.
+    let vectors = [
+        ("g1", "r1", "v1:2:g1|2:r1"),
+        ("a:b", "c", "v1:3:a:b|1:c"),
+        ("a", "b:c", "v1:1:a|3:b:c"),
+        ("授权", "🚀", "v1:6:授权|4:🚀"),
+    ];
+    for (g, r, expected) in vectors {
+        let actual = encode_run_lock_key(g, r).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(decode_run_lock_key(&actual), Some((g, r)));
+    }
+}
+
+#[test]
+fn lock_key_persisted_recovery_and_fail_closed_legacy_migration() {
+    let now_ts = chrono::Utc::now().to_rfc3339();
+    let day = chrono::Utc::now().format("%Y-%-m-%-d").to_string();
+
+    // 1. Unambiguous single-colon legacy keys migrate cleanly to v1 and preserve locks.
+    let dir_ok = tempfile::tempdir().unwrap();
+    let legacy_ok = serde_json::json!({
+        "persist_revision": 1,
+        "grants": [],
+        "daily_ledger": {
+            "day": day,
+            "mall_credit_spent": 40,
+            "mall_credit_runs": { "g-mall:r-mall": 40 },
+            "mall_run_states": {
+                "g-mall:r-mall": { "state": "committed", "command_id": "cmd-1", "cost": 40 }
+            }
+        },
+        "fight_start_runs": {
+            "g-fight:r-fight": {
+                "state": "committed",
+                "command_ids": ["f-cmd-1"],
+                "grant_id": "g-fight",
+                "updated_at": now_ts
+            }
+        }
+    });
+    std::fs::write(dir_ok.path().join("policy.json"), legacy_ok.to_string()).unwrap();
+    let p_ok = PolicyStore::load(dir_ok.path(), true);
+    assert_eq!(
+        p_ok.fight_start_state("g-fight", "r-fight"),
+        Some("committed")
+    );
+    assert_eq!(p_ok.mall_run_state("g-mall", "r-mall"), Some("committed"));
+
+    // 2. Ambiguous multi-colon legacy key in fight_start_runs fails closed (never silently guessed/dropped).
+    let dir_ambig_fight = tempfile::tempdir().unwrap();
+    let ambig_fight = serde_json::json!({
+        "persist_revision": 1,
+        "grants": [],
+        "fight_start_runs": {
+            "a:b:c": { "state": "committed", "command_ids": ["c1"], "updated_at": now_ts }
+        }
+    });
+    std::fs::write(
+        dir_ambig_fight.path().join("policy.json"),
+        ambig_fight.to_string(),
+    )
+    .unwrap();
+    let p_af = Arc::new(PolicyStore::load(dir_ambig_fight.path(), true));
+    let _g = issue_fight_grant(&p_af, 1);
+    p_af.record_sanity_checkpoint(
+        "cp-af",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    let (s_af, ctl_af) = make_fight_surface_for(
+        &p_af,
+        &dir_ambig_fight.path().join("art"),
+        "r-new",
+        "cp-af",
+        1,
+    );
+    let r_af = run_fight(
+        &s_af,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r_af.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(
+        last_audit_reason(&p_af, "fight:start"),
+        "fight_state_untrusted"
+    );
+    assert_eq!(ctl_af.clicks().len(), 0);
+
+    // 3. Duplicate legacy + canonical v1 mapping to same logical key fails closed.
+    let dir_dup = tempfile::tempdir().unwrap();
+    let dup_json = serde_json::json!({
+        "persist_revision": 1,
+        "grants": [],
+        "fight_start_runs": {
+            "g1:r1": { "state": "committed", "command_ids": ["c1"], "updated_at": now_ts },
+            "v1:2:g1|2:r1": { "state": "committed", "command_ids": ["c2"], "updated_at": now_ts }
+        }
+    });
+    std::fs::write(dir_dup.path().join("policy.json"), dup_json.to_string()).unwrap();
+    let p_dup = PolicyStore::load(dir_dup.path(), true);
+    let err_dup = p_dup.prune_expired_fight_start_runs().unwrap_err();
+    assert!(
+        err_dup.message.contains("unreadable")
+            || format!("{err_dup:?}").contains("fight_state_untrusted"),
+        "unexpected error: {err_dup:?}"
+    );
+
+    // 4. Mismatched record.grant_id vs key grant_id fails closed.
+    let dir_mismatch = tempfile::tempdir().unwrap();
+    let mismatch_json = serde_json::json!({
+        "persist_revision": 1,
+        "grants": [],
+        "fight_start_runs": {
+            "v1:2:g1|2:r1": {
+                "state": "committed",
+                "command_ids": ["c1"],
+                "grant_id": "g-other",
+                "updated_at": now_ts
+            }
+        }
+    });
+    std::fs::write(
+        dir_mismatch.path().join("policy.json"),
+        mismatch_json.to_string(),
+    )
+    .unwrap();
+    let p_mm = PolicyStore::load(dir_mismatch.path(), true);
+    assert!(p_mm.prune_expired_fight_start_runs().is_err());
+
+    // 5. Ambiguous multi-colon legacy key in daily_ledger fails closed for Mall purchases.
+    let dir_ambig_mall = tempfile::tempdir().unwrap();
+    let ambig_mall = serde_json::json!({
+        "persist_revision": 1,
+        "grants": [],
+        "daily_ledger": {
+            "day": day,
+            "mall_credit_spent": 40,
+            "mall_run_states": {
+                "g:x:r": { "state": "committed", "command_id": "c1", "cost": 40 }
+            }
+        }
+    });
+    std::fs::write(
+        dir_ambig_mall.path().join("policy.json"),
+        ambig_mall.to_string(),
+    )
+    .unwrap();
+    let p_am = Arc::new(PolicyStore::load(dir_ambig_mall.path(), true));
+    let _mg = issue_mall_grant(&p_am, "human", "human", 2);
+    let (dec, token) = p_am
+        .reserve(&mall_request("human", "run-new", "cmd-new", 20.0), None)
+        .unwrap();
+    assert!(!dec.allowed);
+    assert!(token.is_none());
+    assert_eq!(dec.reason_code, "mall_state_untrusted");
+}
+
+#[test]
+fn lock_key_concurrent_requests_with_special_ids_are_isolated_and_safe() {
+    let state = tempfile::tempdir().unwrap();
+    let policy = Arc::new(PolicyStore::load(state.path(), true));
+    let grant = issue_fight_grant(&policy, 2);
+    policy.record_sanity_checkpoint(
+        "cp-k-1",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    policy.record_sanity_checkpoint(
+        "cp-k-2",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    policy.record_sanity_checkpoint(
+        "cp-k-3",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let spawn_fight =
+        |run_id: &'static str, cp_id: &'static str, task_id: i32, sub: &'static str| {
+            let p = policy.clone();
+            let b = barrier.clone();
+            let dir = state.path().join(sub);
+            let (surface, ctl) = make_fight_surface_for(&p, &dir, run_id, cp_id, task_id);
+            let handle = std::thread::spawn(move || {
+                b.wait();
+                run_fight(
+                    &surface,
+                    FightStartPhase::Start,
+                    Some(30),
+                    DispatchMode::Accepted,
+                )
+            });
+            (handle, ctl)
+        };
+
+    // Two threads race on the SAME special run_id ("run:1|a"), while a third uses a distinct
+    // special run_id ("run:1|b") that would be risky under naive delimiter parsing.
+    let (h1, c1) = spawn_fight("run:1|a", "cp-k-1", 1, "k1");
+    let (h2, c2) = spawn_fight("run:1|a", "cp-k-2", 2, "k2");
+    let (h3, c3) = spawn_fight("run:1|b", "cp-k-3", 3, "k3");
+
+    let r1 = h1.join().unwrap();
+    let r2 = h2.join().unwrap();
+    let r3 = h3.join().unwrap();
+
+    // Exactly one of (h1, h2) wins "run:1|a"; h3 wins "run:1|b".
+    let a_accepted = usize::from(r1.status == InputDispatchStatus::Accepted)
+        + usize::from(r2.status == InputDispatchStatus::Accepted);
+    assert_eq!(a_accepted, 1, "r1={:?} r2={:?}", r1.status, r2.status);
+    assert_eq!(r3.status, InputDispatchStatus::Accepted);
+    assert_eq!(c1.clicks().len() + c2.clicks().len(), 1);
+    assert_eq!(c3.clicks().len(), 1);
+    assert_eq!(fight_grant_used(&policy, &grant.id), 2);
+    assert_eq!(
+        policy.fight_start_state(&grant.id, "run:1|a"),
+        Some("committed")
+    );
+    assert_eq!(
+        policy.fight_start_state(&grant.id, "run:1|b"),
+        Some("committed")
+    );
+}

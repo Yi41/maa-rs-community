@@ -7,6 +7,7 @@
 //! Any unimplemented field or algorithm is surfaced as an explicit `unsupported_*` trace/error;
 //! it is never silently downgraded.
 
+pub mod generic_fight;
 mod resolve;
 
 use std::collections::{BTreeMap, HashMap};

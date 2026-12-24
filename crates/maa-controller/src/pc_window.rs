@@ -31,8 +31,8 @@ use crate::win32_backend::UipiElevationStatus;
 use crate::surface::{
     validate_surface_point, FrameSource, FrameSourceHealth, InputDispatchResult, InputSink,
     RuntimeProvider, Supervisor, SupervisorReport, SurfaceAvailability, SurfaceCapabilities,
-    SurfaceGeometry, SurfaceInfo, SurfaceLifecycle, SurfaceSession, SurfaceTarget, WindowFocus,
-    WindowState, WindowVisibility, FRAME_STALL_THRESHOLD,
+    SurfaceDiagnostics, SurfaceGeometry, SurfaceInfo, SurfaceLifecycle, SurfaceSession,
+    SurfaceTarget, WindowFocus, WindowState, WindowVisibility, FRAME_STALL_THRESHOLD,
 };
 
 /// Minimum usable client-area dimension on PC before clicks are dropped (matches vision guard).
@@ -891,6 +891,27 @@ impl SurfaceLifecycle for PcWindowSurface {
 }
 
 /// [`RuntimeProvider`] backed by a [`PcWindowBackend`] (`provider() == "pc_window"`).
+impl SurfaceDiagnostics for PcWindowSurface {
+    fn probe_json(&self) -> Option<Result<serde_json::Value, MaaError>> {
+        Some(self.probe().and_then(|report| {
+            serde_json::to_value(report).map_err(|e| {
+                MaaError::new(
+                    MaaCode::Internal,
+                    format!("failed to serialize pc_window probe report: {e}"),
+                )
+            })
+        }))
+    }
+
+    fn dump_blackbox(
+        &self,
+        out_dir: &std::path::Path,
+        reason: &str,
+    ) -> Option<Result<crate::blackbox::BlackBoxDumpSummary, MaaError>> {
+        Some(self.dump_blackbox(out_dir, reason))
+    }
+}
+
 pub struct PcWindowRuntimeProvider {
     window_id: String,
     backend: Arc<dyn PcWindowBackend>,
@@ -947,8 +968,9 @@ impl RuntimeProvider for PcWindowRuntimeProvider {
             surface.clone(),
             surface.clone(),
             surface.clone(),
-            surface,
-        ))
+            surface.clone(),
+        )
+        .with_diagnostics(surface))
     }
 }
 
@@ -1217,12 +1239,12 @@ mod stall_detector_tests {
 
     #[test]
     fn probe_detects_letterbox_bars_and_uipi_warnings() {
-        let backend = Arc::new(AutoFallbackMockBackend {
+        let backend: Arc<dyn PcWindowBackend> = Arc::new(AutoFallbackMockBackend {
             focus: Mutex::new(WindowFocus::Focused),
             fallback_notified: AtomicBool::new(false),
             uipi: UipiElevationStatus::TargetElevatedMismatch,
         });
-        let surface = PcWindowSurface::new("hwnd:0x42", backend);
+        let surface = PcWindowSurface::new("hwnd:0x42", Arc::clone(&backend));
         let report = surface.probe().unwrap();
         assert!(!report.black_frame);
         assert!(report.has_letterbox_bars);
@@ -1233,5 +1255,26 @@ mod stall_detector_tests {
         );
         assert!(!report.ready_for_input);
         assert!(report.warnings.iter().any(|w| w.contains("UIPI")));
+
+        // Verify polymorphic delegation via SurfaceSession (PcWindowRuntimeProvider::open).
+        let session = PcWindowRuntimeProvider::new("hwnd:0x42", backend)
+            .open()
+            .unwrap();
+        let probe_val = session
+            .probe_json()
+            .expect("pc_window supports probe")
+            .unwrap();
+        assert_eq!(probe_val["window_id"], "hwnd:0x42");
+        let _ = session.capture().unwrap();
+        let tmp =
+            std::env::temp_dir().join(format!("maa_pc_window_session_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dump = session
+            .dump_blackbox(&tmp, "session_test")
+            .expect("pc_window supports blackbox")
+            .unwrap();
+        assert!(dump.keyframes_written >= 1);
+        assert!(tmp.join(&dump.manifest_file).is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

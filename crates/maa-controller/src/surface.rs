@@ -452,6 +452,25 @@ pub trait SurfaceLifecycle: Send + Sync {
 
 /// Convenience supertrait used by the task engine (frame + input + supervisor). Blanket
 /// implemented for every type that provides those three facets.
+/// Optional diagnostic capability facet for surfaces that support live health probing
+/// (for example PC window UIPI/letterbox/capture-latency checks) and/or zero-disk-IO black-box
+/// keyframe ring-buffer dumps on failure or operator request.
+pub trait SurfaceDiagnostics: Send + Sync {
+    /// Run a read-only live health probe and return a structured JSON report.
+    fn probe_json(&self) -> Option<Result<serde_json::Value, MaaError>> {
+        None
+    }
+
+    /// Dump the in-memory black-box keyframe ring buffer to `out_dir`.
+    fn dump_blackbox(
+        &self,
+        _out_dir: &std::path::Path,
+        _reason: &str,
+    ) -> Option<Result<crate::blackbox::BlackBoxDumpSummary, MaaError>> {
+        None
+    }
+}
+
 pub trait SurfaceIo: FrameSource + InputSink + Supervisor + Send + Sync {}
 
 impl<T> SurfaceIo for T where T: FrameSource + InputSink + Supervisor + Send + Sync + ?Sized {}
@@ -467,6 +486,7 @@ pub struct SurfaceSession {
     input: Option<Arc<dyn InputSink>>,
     supervisor: Arc<dyn Supervisor>,
     lifecycle: Arc<dyn SurfaceLifecycle>,
+    diagnostics: Option<Arc<dyn SurfaceDiagnostics>>,
 }
 
 struct UnsupportedInputSink;
@@ -518,6 +538,7 @@ impl SurfaceSession {
             input: Some(input),
             supervisor,
             lifecycle,
+            diagnostics: None,
         }
     }
 
@@ -539,6 +560,7 @@ impl SurfaceSession {
             input: None,
             supervisor,
             lifecycle,
+            diagnostics: None,
         }
     }
 
@@ -569,6 +591,28 @@ impl SurfaceSession {
             adapter.clone(),
             adapter,
         )
+    }
+
+    /// Attach optional live probe and black-box diagnostic hooks to this session.
+    pub fn with_diagnostics(mut self, diagnostics: Arc<dyn SurfaceDiagnostics>) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
+    }
+
+    /// Run a read-only surface health probe when supported by the active backend.
+    pub fn probe_json(&self) -> Option<Result<serde_json::Value, MaaError>> {
+        self.diagnostics.as_ref().and_then(|d| d.probe_json())
+    }
+
+    /// Dump the in-memory black-box keyframe ring buffer when supported by the active backend.
+    pub fn dump_blackbox(
+        &self,
+        out_dir: &std::path::Path,
+        reason: &str,
+    ) -> Option<Result<crate::blackbox::BlackBoxDumpSummary, MaaError>> {
+        self.diagnostics
+            .as_ref()
+            .and_then(|d| d.dump_blackbox(out_dir, reason))
     }
 
     pub fn info(&self) -> &SurfaceInfo {

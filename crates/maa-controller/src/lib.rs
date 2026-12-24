@@ -25,9 +25,9 @@ pub use pc_window::{
 pub use surface::{
     validate_surface_point, FightStartPhase, FrameSource, FrameSourceHealth, InputDispatchResult,
     InputDispatchStatus, InputSink, RuntimeProvider, Supervisor, SupervisorReport,
-    SurfaceAvailability, SurfaceCapabilities, SurfaceGeometry, SurfaceInfo, SurfaceIo,
-    SurfaceLifecycle, SurfaceOpenRequest, SurfaceRef, SurfaceSession, SurfaceTarget, WindowFocus,
-    WindowState, WindowVisibility, WriteAuthorization, FRAME_STALL_THRESHOLD,
+    SurfaceAvailability, SurfaceCapabilities, SurfaceDiagnostics, SurfaceGeometry, SurfaceInfo,
+    SurfaceIo, SurfaceLifecycle, SurfaceOpenRequest, SurfaceRef, SurfaceSession, SurfaceTarget,
+    WindowFocus, WindowState, WindowVisibility, WriteAuthorization, FRAME_STALL_THRESHOLD,
     SURFACE_BASELINE_HEIGHT, SURFACE_BASELINE_WIDTH,
 };
 pub use win32_backend::{

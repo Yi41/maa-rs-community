@@ -1671,6 +1671,97 @@ impl CoreService {
         Ok(json!({"ok": true, "state": "idle"}))
     }
 
+    /// Read-only live surface health probe (for PC windows: UIPI, capture latency, black-frame,
+    /// letterbox bars, and actionable warnings; for other providers: supervisor snapshot).
+    pub fn probe_surface(&self) -> Result<Value, MaaError> {
+        let surface = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.active_surface.clone()
+        }
+        .ok_or_else(|| {
+            MaaError::new(
+                MaaCode::NotConnected,
+                "cannot probe surface: no device or window is connected",
+            )
+        })?;
+
+        if let Some(res) = surface.probe_json() {
+            let mut val = res?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("supported".to_string(), json!(true));
+                obj.insert("provider".to_string(), json!(surface.info().provider));
+                obj.insert("surface_id".to_string(), json!(surface.info().surface_id));
+            }
+            return Ok(val);
+        }
+
+        Ok(json!({
+            "supported": false,
+            "provider": surface.info().provider,
+            "surface_id": surface.info().surface_id,
+            "supervisor": surface.supervise(),
+            "warnings": [],
+        }))
+    }
+
+    /// Dump the active surface's in-memory black-box keyframe ring buffer into
+    /// `<state_dir>/blackbox/<dir>/` for post-mortem diagnosis without affecting device state.
+    pub fn dump_blackbox(&self, reason: Option<&str>) -> Result<Value, MaaError> {
+        let surface = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.active_surface.clone()
+        }
+        .ok_or_else(|| {
+            MaaError::new(
+                MaaCode::NotConnected,
+                "cannot dump blackbox: no device or window is connected",
+            )
+        })?;
+
+        let reason_str = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("manual");
+        let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+        let out_dir = self
+            .state_dir()
+            .join("blackbox")
+            .join(format!("manual-{ts}"));
+        let summary = match surface.dump_blackbox(&out_dir, reason_str) {
+            Some(res) => res?,
+            None => {
+                return Err(MaaError::new(
+                    MaaCode::InvalidParams,
+                    format!(
+                        "surface provider `{}` does not support black-box keyframe ring dumps",
+                        surface.info().provider
+                    ),
+                ));
+            }
+        };
+        self.push_log(
+            "info",
+            "maa-core",
+            format!(
+                "blackbox dumped {} keyframes to {}",
+                summary.keyframes_written,
+                out_dir.display()
+            ),
+            json!({
+                "bundle_dir": out_dir.display().to_string(),
+                "manifest_path": summary.manifest_file,
+                "frame_count": summary.keyframes_written,
+                "reason": reason_str,
+            }),
+        );
+        serde_json::to_value(summary).map_err(|e| {
+            MaaError::new(
+                MaaCode::Internal,
+                format!("failed to serialize blackbox dump summary: {e}"),
+            )
+        })
+    }
+
     pub fn screenshot(&self) -> Result<FrameInfo, MaaError> {
         let _operation = self
             .operation
@@ -3073,7 +3164,7 @@ impl CoreService {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.run_finish_pending = true;
         }
-        let (summary, prev_state, next_state, device_fail, conn_update) = {
+        let (summary, prev_state, next_state, device_fail, conn_update, active_surface) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let prev_state = inner.state;
             let last_trace = inner
@@ -3168,10 +3259,18 @@ impl CoreService {
             } else {
                 None
             };
+            let active_surface = inner.active_surface.clone();
             inner.current_run = None;
             inner.run_control = None;
             inner.runs.insert(run_id.to_string(), summary.clone());
-            (summary, prev_state, next_state, device_fail, conn_update)
+            (
+                summary,
+                prev_state,
+                next_state,
+                device_fail,
+                conn_update,
+                active_surface,
+            )
         };
         if let Some(conn) = conn_update {
             self.set_connection(conn);
@@ -3222,6 +3321,46 @@ impl CoreService {
                 format!("run summary write failed: {}", e.message),
                 json!({"run_id": run_id}),
             );
+        }
+        if outcome.status == RunStatus::Failed {
+            if let Some(surface) = active_surface.as_ref() {
+                let out_dir = self.state_dir().join("blackbox").join(run_id);
+                let reason = summary
+                    .failed_reason_code
+                    .as_deref()
+                    .or(summary.reason.as_deref())
+                    .unwrap_or("run_failed");
+                if let Some(res) = surface.dump_blackbox(&out_dir, reason) {
+                    match res {
+                        Ok(dump) => {
+                            self.push_log(
+                                "warn",
+                                "maa-core",
+                                format!(
+                                    "blackbox auto-dumped {} keyframes on failure to {}",
+                                    dump.keyframes_written,
+                                    out_dir.display()
+                                ),
+                                json!({
+                                    "run_id": run_id,
+                                    "bundle_dir": out_dir.display().to_string(),
+                                    "manifest_path": dump.manifest_file,
+                                    "frame_count": dump.keyframes_written,
+                                    "reason": reason,
+                                }),
+                            );
+                        }
+                        Err(e) => {
+                            self.push_log(
+                                "warn",
+                                "maa-core",
+                                format!("blackbox auto-dump failed: {}", e.message),
+                                json!({"run_id": run_id}),
+                            );
+                        }
+                    }
+                }
+            }
         }
         self.push_log(
             "info",

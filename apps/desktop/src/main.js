@@ -419,6 +419,7 @@ function updateButtons() {
 
   $("btn-connect").disabled = !daemonOk || busy || ["connected", "connecting", "running", "paused"].includes(st);
   $("btn-disconnect").disabled = !daemonOk || busy || st === "idle" || st === "unknown";
+  if ($("btn-probe")) $("btn-probe").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown";
   $("btn-add-selected").disabled = !daemonOk || busy || !editable;
   $("btn-refresh-queue").disabled = !daemonOk || state.busy;
   $("btn-remove-pending").disabled = !daemonOk || busy || !editable || !hasPending;
@@ -1495,6 +1496,39 @@ function bindEvents() {
     });
   });
   $("btn-disconnect").addEventListener("click", () => action("core.disconnect", {}));
+  if ($("btn-probe")) {
+    $("btn-probe").addEventListener("click", async () => {
+      try {
+        const r = await rpc("core.probe_surface", {});
+        const hint = $("device-hint");
+        const warnings = Array.isArray(r?.warnings) ? r.warnings : [];
+        if (r?.supported === false) {
+          toast(`当前为 ${r.provider || "adb"} 模式，基础连通正常`, "ok");
+          if (hint) {
+            hint.hidden = true;
+            hint.textContent = "";
+          }
+          return;
+        }
+        const ms = r?.capture_latency_ms != null ? `${r.capture_latency_ms}ms` : "—";
+        if (warnings.length > 0) {
+          toast(`自检发现 ${warnings.length} 项告警（截屏 ${ms}）`, "warn");
+          if (hint) {
+            hint.textContent = warnings.join("；");
+            hint.hidden = false;
+          }
+        } else {
+          toast(`PC 窗口自检通过（截屏 ${ms}，无黑屏/UIPI 告警）`, "ok");
+          if (hint) {
+            hint.hidden = true;
+            hint.textContent = "";
+          }
+        }
+      } catch (e) {
+        toast(`自检失败：${errText(e)}`, "err");
+      }
+    });
+  }
   $("btn-add-selected").addEventListener("click", () => addSelectedTasks());
   $("btn-remove-pending").addEventListener("click", () => removeAllPending());
   $("btn-hide-finished").addEventListener("click", () => {

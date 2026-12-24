@@ -83,6 +83,14 @@ enum Cmd {
     Disconnect,
     /// Capture one frame and persist it (core.screenshot)
     Screenshot,
+    /// Read-only live health probe for the connected surface (core.probe_surface)
+    Probe,
+    /// Dump the in-memory black-box keyframe ring buffer to disk (core.dump_blackbox)
+    Blackbox {
+        /// Optional diagnostic reason tag stored in manifest.json
+        #[arg(long)]
+        reason: Option<String>,
+    },
     /// Resource queries
     Resource {
         #[command(subcommand)]
@@ -394,6 +402,14 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
         }
         Cmd::Disconnect => call("core.disconnect", json!({})),
         Cmd::Screenshot => call("core.screenshot", json!({})),
+        Cmd::Probe => call("core.probe_surface", json!({})),
+        Cmd::Blackbox { reason } => {
+            let mut p = json!({});
+            if let Some(r) = reason {
+                p["reason"] = json!(r);
+            }
+            call("core.dump_blackbox", p)
+        }
         Cmd::Resource { cmd } => match cmd {
             ResourceCmd::Info => call("resource.info", json!({})),
             ResourceCmd::Validate { root } => {
@@ -860,5 +876,16 @@ mod tests {
         assert_eq!(p["since_seq"], 1);
         let (_, p) = call_parts(&["maa", "events", "--logs"]);
         assert_eq!(p["logs"], true);
+    }
+
+    #[test]
+    fn cli_covers_probe_and_blackbox_subcommands() {
+        let (m, p) = call_parts(&["maa", "probe"]);
+        assert_eq!(m, "core.probe_surface");
+        assert_eq!(p, json!({}));
+
+        let (m, p) = call_parts(&["maa", "blackbox", "--reason", "stall"]);
+        assert_eq!(m, "core.dump_blackbox");
+        assert_eq!(p["reason"], "stall");
     }
 }

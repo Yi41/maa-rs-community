@@ -237,6 +237,24 @@ impl TemplateLibrary {
     }
 }
 
+/// Upper bounds for routing tight-ROI template probes through the zero-OpenCV pure-Rust ZNCC
+/// fast path (skipping OpenCV `Mat` allocation and FFI setup overhead while leaving large search
+/// areas on OpenCV's SIMD/FFT backend).
+const FAST_MATCH_MAX_SEARCH_POSITIONS: i64 = 256;
+const FAST_MATCH_MAX_TEMPLATE_PIXELS: i64 = 4096;
+
+#[inline]
+fn should_use_fast_zncc_path(region: Rect, templ_w: i32, templ_h: i32) -> bool {
+    let search_w = i64::from(region.w - templ_w + 1);
+    let search_h = i64::from(region.h - templ_h + 1);
+    let tmpl_px = i64::from(templ_w) * i64::from(templ_h);
+    search_w > 0
+        && search_h > 0
+        && search_w.saturating_mul(search_h) <= FAST_MATCH_MAX_SEARCH_POSITIONS
+        && tmpl_px > 0
+        && tmpl_px <= FAST_MATCH_MAX_TEMPLATE_PIXELS
+}
+
 /// Runs `match_template` on `frame` restricted to `roi` (frame pixel coordinates).
 pub fn match_template(
     frame: &Frame,
@@ -296,6 +314,34 @@ pub fn match_template(
             )),
             ..base
         });
+    }
+
+    if should_use_fast_zncc_path(region, templ.width, templ.height) {
+        if let Some(prepared) = crate::fast_match::PreparedRgbTemplate::from_bgr(
+            templ.width as u32,
+            templ.height as u32,
+            &templ.bgr,
+        ) {
+            if prepared.energy() > 1e-12 {
+                let fast = crate::fast_match::match_template_zncc_exact(
+                    frame,
+                    &prepared,
+                    Some(region),
+                    threshold,
+                );
+                if fast.rect.is_some() {
+                    return Ok(TemplateMatch {
+                        template: templ.name.clone(),
+                        method: "MatchTemplate".to_string(),
+                        score: fast.score,
+                        threshold,
+                        matched: fast.matched,
+                        rect: fast.rect,
+                        note: None,
+                    });
+                }
+            }
+        }
     }
 
     let view_mat = roi_rgba_to_bgr_mat(frame, region)?;
@@ -894,6 +940,59 @@ mod cache_tests {
             "OpenCV ({}) vs pure-Rust ({}) ZNCC diverged",
             cv_hit.score,
             fast_hit.score
+        );
+    }
+
+    #[test]
+    fn tight_roi_routes_through_fast_zncc_path_while_large_roi_stays_on_opencv() {
+        // Tight ROI: (32-24+1) * (28-20+1) = 9 * 9 = 81 <= 256, template 24*20 = 480 <= 4096
+        assert!(should_use_fast_zncc_path(Rect::new(10, 10, 32, 28), 24, 20));
+        // Large search ROI: (120-36+1) * (80-24+1) = 85 * 57 = 4845 > 256 -> stays on OpenCV
+        assert!(!should_use_fast_zncc_path(
+            Rect::new(150, 70, 120, 80),
+            36,
+            24
+        ));
+        // Large template: 80*80 = 6400 > 4096 -> stays on OpenCV
+        assert!(!should_use_fast_zncc_path(Rect::new(0, 0, 84, 84), 80, 80));
+
+        let (fw, fh) = (128u32, 96u32);
+        let mut rgba = vec![15u8; (fw * fh * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let (tw, th) = (24u32, 20u32);
+        let (tx, ty) = (44u32, 33u32);
+        let mut bgr = Vec::with_capacity((tw * th * 3) as usize);
+        for y in 0..th {
+            for x in 0..tw {
+                let r = ((x * 11 + y * 5) % 190 + 35) as u8;
+                let g = ((x * 7 + y * 13) % 180 + 40) as u8;
+                let b = ((x * 3 + y * 17) % 170 + 45) as u8;
+                bgr.push(b);
+                bgr.push(g);
+                bgr.push(r);
+                let dst = (((ty + y) * fw + (tx + x)) * 4) as usize;
+                rgba[dst] = r;
+                rgba[dst + 1] = g;
+                rgba[dst + 2] = b;
+                rgba[dst + 3] = 255;
+            }
+        }
+        let frame = Frame::new("tight-fast", fw, fh, rgba);
+        let tpl = TemplateData {
+            name: "tight-btn".to_string(),
+            width: tw as i32,
+            height: th as i32,
+            bgr,
+        };
+        let tight_roi = Rect::new(40, 30, 32, 28);
+        let hit = match_template(&frame, Some(tight_roi), &tpl, 0.99).unwrap();
+        assert!(hit.matched, "tight-ROI fast path missed: {hit:?}");
+        assert!(hit.score > 0.9999);
+        assert_eq!(
+            hit.rect,
+            Some(Rect::new(tx as i32, ty as i32, tw as i32, th as i32))
         );
     }
 }

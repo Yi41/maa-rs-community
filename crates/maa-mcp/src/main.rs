@@ -1,4 +1,4 @@
-//! `maa-mcp` — MCP stdio gateway for `maad`. Read-only unless started with write flags.
+//! `maa-mcp` — MCP stdio / loopback HTTP+SSE gateway for `maad`. Read-only unless started with write flags.
 //!
 //! Secrets: the bearer token is read from the daemon discovery file; the AI write key from
 //! `MAA_RS_AI_WRITE_KEY` or `--ai-key-file` (never from a command-line value, which would be
@@ -16,7 +16,7 @@ use serde_json::json;
 #[command(
     name = "maa-mcp",
     version,
-    about = "MCP gateway for maad (stdio). Read-only by default."
+    about = "MCP gateway for maad (stdio or loopback HTTP/SSE). Read-only by default."
 )]
 struct Args {
     /// Enable controlled write tools (task.* / core.screenshot / control.release) under an `ai` lease.
@@ -46,6 +46,14 @@ struct Args {
     /// Let maa_agent_diagnose read .json/.jsonl traces below this directory (default: off).
     #[arg(long)]
     trace_dir: Option<PathBuf>,
+    /// Serve MCP over loopback HTTP/SSE on this address (e.g. 127.0.0.1:8765) instead of stdio.
+    /// Non-loopback addresses are refused.
+    #[arg(long)]
+    http: Option<std::net::SocketAddr>,
+    /// File containing the bearer token for --http mode (alternative to MAA_RS_MCP_HTTP_TOKEN;
+    /// if omitted, a random 32-byte token is generated into <runtime>/maa-mcp-http.token).
+    #[arg(long)]
+    http_token_file: Option<PathBuf>,
 }
 
 fn main() {
@@ -102,7 +110,64 @@ fn main() {
         Ok(g) => g,
         Err(e) => fatal(&e),
     };
-    let server = McpServer::new(gw);
+    let server = Arc::new(McpServer::new(gw));
+    if let Some(addr) = args.http {
+        if let Err(e) = maa_ipc::validate_loopback_addr(addr) {
+            fatal(&e.to_string());
+        }
+        let (http_token, token_path_hint) = match &args.http_token_file {
+            Some(p) => match std::fs::read_to_string(p) {
+                Ok(t) if !t.trim().is_empty() => (t.trim().to_string(), Some(p.clone())),
+                Ok(_) => fatal("--http-token-file is empty"),
+                Err(e) => fatal(&format!("cannot read --http-token-file: {e}")),
+            },
+            None => match std::env::var("MAA_RS_MCP_HTTP_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+            {
+                Some(t) => (t.trim().to_string(), None),
+                None => {
+                    let tok = hex::encode(rand::random::<[u8; 32]>());
+                    let tok_path = runtime.join("maa-mcp-http.token");
+                    if let Some(parent) = tok_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = std::fs::write(&tok_path, format!("{tok}\n")) {
+                        fatal(&format!("cannot write generated http token file: {e}"));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &tok_path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                    (tok, Some(tok_path))
+                }
+            },
+        };
+        if let Err(e) = maa_mcp::http::run_mcp_http_blocking(
+            server,
+            addr,
+            http_token,
+            maa_ipc::HttpServerConfig::default(),
+            |bound| {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "info": "maa-mcp-http",
+                        "url": format!("http://{bound}/mcp"),
+                        "sse_url": format!("http://{bound}/sse"),
+                        "token_file": token_path_hint.as_ref().map(|p| p.display().to_string()),
+                    })
+                );
+            },
+        ) {
+            fatal(&format!("http transport failed: {e}"));
+        }
+        return;
+    }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     if let Err(e) = server.serve(stdin.lock(), stdout.lock()) {

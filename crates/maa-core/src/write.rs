@@ -474,7 +474,10 @@ impl DeviceWriteExecutor {
             Some(tid) => {
                 if status == InputDispatchStatus::Accepted || status == InputDispatchStatus::Unknown
                 {
-                    match self.policy.commit_detailed(tid) {
+                    match self
+                        .policy
+                        .commit_detailed_outcome(tid, status == InputDispatchStatus::Unknown)
+                    {
                         Some((used, remaining)) => (Some(used), Some(remaining)),
                         None => (decision.used_count, Some(decision.remaining.clone())),
                     }

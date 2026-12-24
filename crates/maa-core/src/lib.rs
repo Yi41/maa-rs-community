@@ -12,6 +12,8 @@ mod diagnosis;
 mod export;
 mod failure;
 pub mod policy;
+#[cfg(test)]
+mod policy_hardening_tests;
 mod write;
 
 pub use control::{

@@ -28,6 +28,25 @@ const SANITY_CHECKPOINT_TTL_SECS: i64 = 120;
 const FIGHT_APPROVED_STAGE: &str = "1-7";
 const FIGHT_FIXED_SANITY_COST: u32 = 6;
 
+/// Durable per-run consuming action state for Mall purchase runs. `Reserved` means a daemon
+/// reservation is in flight or was interrupted by a crash; only an explicit proven zero-write
+/// rollback may move it to `RolledBack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PurchaseRunState {
+    Reserved,
+    Committed,
+    UnknownCommitted,
+    RolledBack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MallRunRecord {
+    state: PurchaseRunState,
+    command_id: String,
+    cost: u64,
+}
+
 #[derive(Debug, Clone)]
 struct SanityCheckpoint {
     plan_id: String,
@@ -84,8 +103,12 @@ struct Reservation {
     /// For mall:buy_credit reservations: durable pending-ledger key (command id) and cost.
     mall_pending_key: Option<String>,
     mall_cost: u64,
+    /// Trusted `grant_id:run_id` identity for a Mall purchase run.
+    mall_run_key: Option<String>,
     /// For fight:start reservations: the checkpoint claimed by this run start.
     checkpoint_run_id: Option<String>,
+    /// Daemon-generated command id bound to this reservation (for run-state verification).
+    command_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -106,6 +129,13 @@ struct DailyLedger {
     /// Durable committed mall command ids for daily idempotency across restart.
     #[serde(default)]
     mall_credit_commands: BTreeMap<String, u64>,
+    /// Durable per-Mall-purchase-run state keyed by trusted `grant_id:run_id`.
+    #[serde(default)]
+    mall_run_states: BTreeMap<String, MallRunRecord>,
+    /// Command ids whose Mall reservation was explicitly rolled back after proven zero write.
+    /// Retained so the same command id can never be re-executed.
+    #[serde(default)]
+    mall_rolled_back_commands: BTreeMap<String, u64>,
 }
 
 impl DailyLedger {
@@ -117,6 +147,8 @@ impl DailyLedger {
             self.mall_credit_spent = 0;
             self.mall_pending.clear();
             self.mall_credit_commands.clear();
+            self.mall_run_states.clear();
+            self.mall_rolled_back_commands.clear();
         }
     }
 }
@@ -306,6 +338,17 @@ impl PolicyStore {
             inner.daily_ledger.mall_credit_spent,
             inner.daily_ledger.mall_pending.values().sum(),
         )
+    }
+
+    /// Diagnostic view of a Mall purchase run state (`reserved`/`committed`/
+    /// `unknown_committed`/`rolled_back`), keyed by trusted grant id and run id.
+    pub fn mall_run_state(&self, grant_id: &str, run_id: &str) -> Option<&'static str> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .daily_ledger
+            .mall_run_states
+            .get(&run_lock_key(grant_id, run_id))
+            .map(|r| r.state.as_str())
     }
 
     pub fn defaults() -> BTreeMap<String, PolicyMode> {
@@ -831,6 +874,7 @@ impl PolicyStore {
         let redline_markers = is_hard_redline_request(request);
         let mut ticket: Option<u64> = None;
         let mut persist_extra = false;
+        let mut mall_undo: Option<(String, Option<MallRunRecord>)> = None;
 
         // Hard redlines are unconditional and are evaluated before grant lookup, budget,
         // cooldown or conditions so a configured/custom grant can never mask the redline code.
@@ -950,6 +994,11 @@ impl PolicyStore {
                     } else {
                         Ok(None)
                     };
+                    let mall_run_check = if grant.capability == "mall:buy_credit" {
+                        mall_run_denial(&inner, &grant.id, request)
+                    } else {
+                        None
+                    };
                     let claim_key = run_key
                         .as_ref()
                         .map(|k| format!("{}:{}", k.grant_id, k.run_id));
@@ -969,6 +1018,8 @@ impl PolicyStore {
                             "policy_condition_failed",
                             "AI consuming grant requires run_id".into(),
                         )
+                    } else if let Some((code, reason)) = mall_run_check {
+                        denied(&code, reason)
                     } else if checkpoint_claim_denied {
                         denied(
                             "fight_checkpoint_reused",
@@ -1034,13 +1085,39 @@ impl PolicyStore {
                         match eval {
                             Err((code, reason)) => denied(code, reason),
                             Ok(()) => {
+                                let mut mall_run_key: Option<String> = None;
                                 let mall_pending = if grant.capability == "mall:buy_credit" {
                                     let cost = request.cost_units.round() as u64;
                                     let cmd = request.command_id.clone().unwrap_or_default();
+                                    let run_key = request
+                                        .run_id
+                                        .as_deref()
+                                        .map(|rid| run_lock_key(&grant.id, rid))
+                                        .unwrap_or_default();
+                                    if run_key.is_empty() {
+                                        // Defensive fail-closed: mall proof requires run_id, so
+                                        // this branch is unreachable for validated requests.
+                                        return Err(policy_error(
+                                            "mall_run_untrusted",
+                                            "mall purchase requires a trusted run identity",
+                                        ));
+                                    }
                                     inner.daily_ledger.normalize(&day);
+                                    let previous =
+                                        inner.daily_ledger.mall_run_states.get(&run_key).cloned();
                                     inner.daily_ledger.mall_pending.insert(cmd.clone(), cost);
+                                    inner.daily_ledger.mall_run_states.insert(
+                                        run_key.clone(),
+                                        MallRunRecord {
+                                            state: PurchaseRunState::Reserved,
+                                            command_id: cmd.clone(),
+                                            cost,
+                                        },
+                                    );
                                     inner.persist_revision =
                                         inner.persist_revision.saturating_add(1);
+                                    mall_undo = Some((run_key.clone(), previous));
+                                    mall_run_key = Some(run_key);
                                     persist_extra = true;
                                     Some((cmd, cost))
                                 } else {
@@ -1072,6 +1149,8 @@ impl PolicyStore {
                                     &request.capability,
                                     request.run_id.as_deref(),
                                     mall_pending,
+                                    mall_run_key,
+                                    request.command_id.clone(),
                                     fight_checkpoint,
                                 );
                                 let remaining = remaining_for_with_reserved(
@@ -1137,6 +1216,8 @@ impl PolicyStore {
                                 None,
                                 &request.capability,
                                 request.run_id.as_deref(),
+                                None,
+                                None,
                                 None,
                                 None,
                             );
@@ -1244,6 +1325,16 @@ impl PolicyStore {
                         if let Some(cmd) = request.command_id.as_deref() {
                             inner.daily_ledger.mall_pending.remove(cmd);
                         }
+                        if let Some((run_key, previous)) = mall_undo {
+                            match previous {
+                                Some(prev) => {
+                                    inner.daily_ledger.mall_run_states.insert(run_key, prev);
+                                }
+                                None => {
+                                    inner.daily_ledger.mall_run_states.remove(&run_key);
+                                }
+                            }
+                        }
                     }
                     return Err(e);
                 }
@@ -1261,6 +1352,16 @@ impl PolicyStore {
     /// Commit and return `(real committed used_count, remaining)` after releasing the
     /// reservation. Persistent grant usage is flushed to disk before returning.
     pub fn commit_detailed(&self, ticket: u64) -> Option<(u64, PolicyRemaining)> {
+        self.commit_detailed_outcome(ticket, false)
+    }
+
+    /// Commit a reservation with an explicit dispatch outcome. `unknown=true` records a
+    /// conservative UnknownCommitted terminal state (charged, locked, never auto-retried).
+    pub fn commit_detailed_outcome(
+        &self,
+        ticket: u64,
+        unknown: bool,
+    ) -> Option<(u64, PolicyRemaining)> {
         let (result, persist_needed) = {
             let mut inner = self.inner.lock().unwrap();
             let res = inner.reservations.remove(&ticket)?;
@@ -1285,28 +1386,49 @@ impl PolicyStore {
                 } else {
                     res.cost_units.round().max(0.0) as u64
                 };
-                if let Some(cmd) = res.mall_pending_key.as_deref() {
-                    inner.daily_ledger.mall_pending.remove(cmd);
-                    inner
-                        .daily_ledger
-                        .mall_credit_commands
-                        .insert(cmd.to_string(), cost);
-                    daily_persist = true;
-                }
-                let charged = res
-                    .run_id
-                    .as_deref()
-                    .is_some_and(|rid| inner.daily_ledger.mall_credit_runs.contains_key(rid));
-                if !charged && cost > 0 {
-                    inner.daily_ledger.mall_credit_spent =
-                        inner.daily_ledger.mall_credit_spent.saturating_add(cost);
-                    if let Some(rid) = res.run_id.as_deref() {
+                if let (Some(run_key), Some(cmd)) =
+                    (res.mall_run_key.as_deref(), res.mall_pending_key.as_deref())
+                {
+                    let state_matches = res.command_id.as_deref() == Some(cmd)
+                        && inner
+                            .daily_ledger
+                            .mall_run_states
+                            .get(run_key)
+                            .is_some_and(|r| {
+                                r.state == PurchaseRunState::Reserved
+                                    && r.command_id == cmd
+                                    && r.cost == cost
+                            });
+                    let pending_matches = inner.daily_ledger.mall_pending.remove(cmd).is_some();
+                    if state_matches && pending_matches && cost > 0 {
+                        let terminal = if unknown {
+                            PurchaseRunState::UnknownCommitted
+                        } else {
+                            PurchaseRunState::Committed
+                        };
+                        if let Some(record) = inner.daily_ledger.mall_run_states.get_mut(run_key) {
+                            record.state = terminal;
+                        }
+                        inner
+                            .daily_ledger
+                            .mall_credit_commands
+                            .insert(cmd.to_string(), cost);
+                        inner.daily_ledger.mall_credit_spent =
+                            inner.daily_ledger.mall_credit_spent.saturating_add(cost);
                         inner
                             .daily_ledger
                             .mall_credit_runs
-                            .insert(rid.to_string(), cost);
+                            .insert(run_key.to_string(), cost);
+                        daily_persist = true;
+                    } else if pending_matches {
+                        // Inconsistent reservation/state: conservatively restore the pending
+                        // charge instead of silently releasing budget.
+                        inner
+                            .daily_ledger
+                            .mall_pending
+                            .insert(cmd.to_string(), cost);
+                        daily_persist = true;
                     }
-                    daily_persist = true;
                 }
             }
             if daily_persist {
@@ -1384,7 +1506,37 @@ impl PolicyStore {
         if res.capability == "mall:buy_credit" {
             if let Some(cmd) = res.mall_pending_key.as_deref() {
                 inner.daily_ledger.normalize(&res.day);
-                if inner.daily_ledger.mall_pending.remove(cmd).is_some() {
+                let cost = if res.mall_cost > 0 {
+                    res.mall_cost
+                } else {
+                    res.cost_units.round().max(0.0) as u64
+                };
+                let run_state = res
+                    .mall_run_key
+                    .as_deref()
+                    .and_then(|key| inner.daily_ledger.mall_run_states.get(key).cloned());
+                let rollback_allowed = match &run_state {
+                    Some(record) => {
+                        record.state == PurchaseRunState::Reserved
+                            && record.command_id == cmd
+                            && record.cost == cost
+                    }
+                    None => true,
+                };
+                if rollback_allowed && inner.daily_ledger.mall_pending.remove(cmd).is_some() {
+                    if let (Some(run_key), Some(record)) =
+                        (res.mall_run_key.as_deref(), run_state.as_ref())
+                    {
+                        if let Some(current) = inner.daily_ledger.mall_run_states.get_mut(run_key) {
+                            if current == record {
+                                current.state = PurchaseRunState::RolledBack;
+                            }
+                        }
+                    }
+                    inner
+                        .daily_ledger
+                        .mall_rolled_back_commands
+                        .insert(cmd.to_string(), cost);
                     inner.persist_revision = inner.persist_revision.saturating_add(1);
                     ledger_changed = true;
                 }
@@ -1526,6 +1678,21 @@ struct ReservationTotals {
     daily: u64,
     cost: f64,
     last: Option<DateTime<Utc>>,
+}
+
+impl PurchaseRunState {
+    fn as_str(self) -> &'static str {
+        match self {
+            PurchaseRunState::Reserved => "reserved",
+            PurchaseRunState::Committed => "committed",
+            PurchaseRunState::UnknownCommitted => "unknown_committed",
+            PurchaseRunState::RolledBack => "rolled_back",
+        }
+    }
+}
+
+fn run_lock_key(grant_id: &str, run_id: &str) -> String {
+    format!("{grant_id}:{run_id}")
 }
 
 fn day_key(now: DateTime<Utc>) -> String {
@@ -1694,6 +1861,8 @@ fn allocate_reservation(
     capability: &str,
     run_id: Option<&str>,
     mall_pending: Option<(String, u64)>,
+    mall_run_key: Option<String>,
+    command_id: Option<String>,
     checkpoint_run_id: Option<String>,
 ) -> u64 {
     inner.next_reservation = inner.next_reservation.saturating_add(1);
@@ -1719,6 +1888,8 @@ fn allocate_reservation(
             run_id: run_id.map(str::to_string),
             mall_pending_key,
             mall_cost,
+            mall_run_key,
+            command_id,
             checkpoint_run_id,
         },
     );
@@ -1792,6 +1963,16 @@ fn mall_proof_denial(
             "mall:buy_credit requires a daemon command_id for durable reservation".into(),
         ));
     };
+    if request
+        .run_id
+        .as_deref()
+        .is_none_or(|r| r.trim().is_empty())
+    {
+        return Some((
+            "mall_run_untrusted".into(),
+            "mall:buy_credit requires a daemon run_id for one-purchase-per-run enforcement".into(),
+        ));
+    }
     let cost = request.cost_units;
     if !cost.is_finite()
         || cost <= 0.0
@@ -1809,6 +1990,10 @@ fn mall_proof_denial(
             || inner
                 .daily_ledger
                 .mall_credit_commands
+                .contains_key(command_id)
+            || inner
+                .daily_ledger
+                .mall_rolled_back_commands
                 .contains_key(command_id))
     {
         return Some((
@@ -1818,6 +2003,51 @@ fn mall_proof_denial(
     }
     let _ = cost;
     None
+}
+
+/// One trusted grant may authorize at most one Mall purchase run, and each run at most one
+/// effective purchase. Different command_id/task_id values on the same trusted
+/// `grant_id:run_id` are rejected before any reservation, checkpoint or device dispatch.
+fn mall_run_denial(
+    inner: &PolicyInner,
+    grant_id: &str,
+    request: &PolicyRequest,
+) -> Option<(String, String)> {
+    if request.capability != "mall:buy_credit" {
+        return None;
+    }
+    let Some(run_id) = request.run_id.as_deref().filter(|r| !r.trim().is_empty()) else {
+        return Some((
+            "mall_run_untrusted".into(),
+            "mall:buy_credit requires a daemon run_id".into(),
+        ));
+    };
+    let key = run_lock_key(grant_id, run_id);
+    let record = inner.daily_ledger.mall_run_states.get(&key)?;
+    let command_id = request.command_id.as_deref().unwrap_or_default();
+    if record.command_id == command_id {
+        return Some((
+            "mall_command_id_duplicate".into(),
+            "mall purchase command_id already reserved/committed; refusing duplicate charge".into(),
+        ));
+    }
+    match record.state {
+        PurchaseRunState::Reserved => Some((
+            "mall_run_purchase_pending".into(),
+            "this Mall purchase run already has an in-flight reservation; refusing a second \
+             purchase with a different command_id"
+                .into(),
+        )),
+        PurchaseRunState::Committed | PurchaseRunState::UnknownCommitted => Some((
+            "mall_run_already_purchased".into(),
+            "this Mall purchase run already has a committed/unknown purchase; one effective \
+             purchase per run is enforced by the daemon"
+                .into(),
+        )),
+        // A proven zero-write rollback released the run reservation for a NEW command_id only.
+        // Reusing the rolled-back command_id is already denied by mall_proof_denial.
+        PurchaseRunState::RolledBack => None,
+    }
 }
 
 /// Strict daemon-side validation for an AI-lease-bound `fight:start` write. The request's

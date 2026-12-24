@@ -419,7 +419,8 @@ function updateButtons() {
 
   $("btn-connect").disabled = !daemonOk || busy || ["connected", "connecting", "running", "paused"].includes(st);
   $("btn-disconnect").disabled = !daemonOk || busy || st === "idle" || st === "unknown";
-  if ($("btn-probe")) $("btn-probe").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown";
+  if ($("btn-probe")) $("btn-probe").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown" || st === "running" || st === "paused";
+  if ($("btn-blackbox")) $("btn-blackbox").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown";
   if ($("btn-refresh-windows")) $("btn-refresh-windows").disabled = !daemonOk || state.busy;
   $("btn-add-selected").disabled = !daemonOk || busy || !editable;
   $("btn-refresh-queue").disabled = !daemonOk || state.busy;
@@ -1468,6 +1469,9 @@ function bindEvents() {
   }
   if ($("btn-refresh-windows")) {
     $("btn-refresh-windows").addEventListener("click", async () => {
+      const btn = $("btn-refresh-windows");
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
         const r = await rpc("core.discover_surfaces", { provider: "pc_window" });
         const targets = Array.isArray(r?.targets) ? r.targets : [];
@@ -1499,6 +1503,9 @@ function bindEvents() {
         toast(`已发现 ${targets.length} 个可见窗口`, "ok");
       } catch (e) {
         toast(`枚举窗口失败：${errText(e)}`, "err");
+      } finally {
+        btn.disabled = false;
+        updateButtons();
       }
     });
   }
@@ -1544,6 +1551,9 @@ function bindEvents() {
   $("btn-disconnect").addEventListener("click", () => action("core.disconnect", {}));
   if ($("btn-probe")) {
     $("btn-probe").addEventListener("click", async () => {
+      const btn = $("btn-probe");
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
         const r = await rpc("core.probe_surface", {});
         const hint = $("device-hint");
@@ -1572,6 +1582,26 @@ function bindEvents() {
         }
       } catch (e) {
         toast(`自检失败：${errText(e)}`, "err");
+      } finally {
+        btn.disabled = false;
+        updateButtons();
+      }
+    });
+  }
+  if ($("btn-blackbox")) {
+    $("btn-blackbox").addEventListener("click", async () => {
+      const btn = $("btn-blackbox");
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const r = await rpc("core.dump_blackbox", { reason: "desktop_manual" });
+        const count = r?.keyframes_written ?? 0;
+        toast(`已导出黑盒关键帧（${count} 帧）：${r?.manifest_file || "blackbox"}`, "ok");
+      } catch (e) {
+        toast(`黑盒导出失败：${errText(e)}`, "err");
+      } finally {
+        btn.disabled = false;
+        updateButtons();
       }
     });
   }

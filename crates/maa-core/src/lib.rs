@@ -1761,25 +1761,6 @@ impl CoreService {
     }
 
     pub fn probe_surface(&self) -> Result<Value, MaaError> {
-        {
-            let mut gate = self.probe_gate.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(last) = *gate {
-                let elapsed = last.elapsed();
-                if elapsed < PROBE_MIN_INTERVAL {
-                    let retry_after_ms = (PROBE_MIN_INTERVAL - elapsed).as_millis() as u64;
-                    return Err(MaaError::new(
-                        MaaCode::Busy,
-                        "probe_rate_limited: surface health probe is rate limited",
-                    )
-                    .context(json!({
-                        "reason_code": "probe_rate_limited",
-                        "retry_after_ms": retry_after_ms,
-                        "min_interval_ms": PROBE_MIN_INTERVAL.as_millis() as u64,
-                    })));
-                }
-            }
-            *gate = Some(Instant::now());
-        }
         let _operation = self
             .operation
             .try_lock()
@@ -1801,6 +1782,25 @@ impl CoreService {
                 "cannot probe surface: no device or window is connected",
             )
         })?;
+        {
+            let mut gate = self.probe_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = *gate {
+                let elapsed = last.elapsed();
+                if elapsed < PROBE_MIN_INTERVAL {
+                    let retry_after_ms = (PROBE_MIN_INTERVAL - elapsed).as_millis() as u64;
+                    return Err(MaaError::new(
+                        MaaCode::Busy,
+                        "probe_rate_limited: surface health probe is rate limited",
+                    )
+                    .context(json!({
+                        "reason_code": "probe_rate_limited",
+                        "retry_after_ms": retry_after_ms,
+                        "min_interval_ms": PROBE_MIN_INTERVAL.as_millis() as u64,
+                    })));
+                }
+            }
+            *gate = Some(Instant::now());
+        }
 
         if let Some(res) = surface.probe_json() {
             let mut val = res?;
@@ -1824,6 +1824,16 @@ impl CoreService {
     /// Dump the active surface's in-memory black-box keyframe ring buffer into
     /// `<state_dir>/blackbox/<dir>/` for post-mortem diagnosis without affecting device state.
     pub fn dump_blackbox(&self, reason: Option<&str>) -> Result<Value, MaaError> {
+        let surface = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.active_surface.clone()
+        }
+        .ok_or_else(|| {
+            MaaError::new(
+                MaaCode::NotConnected,
+                "cannot dump blackbox: no device or window is connected",
+            )
+        })?;
         {
             let mut gate = self.blackbox_gate.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(last) = *gate {
@@ -1843,16 +1853,6 @@ impl CoreService {
             }
             *gate = Some(Instant::now());
         }
-        let surface = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.active_surface.clone()
-        }
-        .ok_or_else(|| {
-            MaaError::new(
-                MaaCode::NotConnected,
-                "cannot dump blackbox: no device or window is connected",
-            )
-        })?;
 
         let reason_owned = sanitize_blackbox_reason(reason);
         let reason_str = reason_owned.as_str();

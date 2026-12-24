@@ -5,9 +5,14 @@
 
 pub mod ocr;
 pub mod ocr_eval;
+pub mod resolution;
 pub mod template;
 
 pub use ocr::{normalize_ocr_text, OcrEngine, OcrFullResult, OcrLine};
+pub use resolution::{
+    normalize_frame_to_baseline, resize_frame, scale_template, scale_template_for_frame,
+    FrameScale, BASELINE_HEIGHT, BASELINE_WIDTH,
+};
 pub use template::{
     match_template, match_template_ex, ColorRange, MatchMethod, TemplateData, TemplateLibrary,
     TemplateMatch, TemplateMatchOptions,

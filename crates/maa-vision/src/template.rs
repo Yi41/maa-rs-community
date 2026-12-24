@@ -112,6 +112,7 @@ pub struct TemplateMatch {
 #[derive(Default)]
 pub struct TemplateLibrary {
     templates: RwLock<HashMap<String, Arc<TemplateData>>>,
+    scaled: RwLock<HashMap<(String, i32, i32), Arc<TemplateData>>>,
 }
 
 impl TemplateLibrary {
@@ -126,6 +127,34 @@ impl TemplateLibrary {
         let loaded = Arc::new(TemplateData::from_png(path)?);
         let mut w = self.templates.write().unwrap();
         let entry = w.entry(key.to_string()).or_insert_with(|| loaded.clone());
+        Ok(entry.clone())
+    }
+
+    /// Loads a 1280x720-baseline template and returns a cached version scaled for `frame_w x frame_h`.
+    /// At 1280x720 (identity scale) this delegates directly to `get_or_load` with zero resampling.
+    pub fn get_or_load_scaled(
+        &self,
+        key: &str,
+        path: &Path,
+        frame_w: u32,
+        frame_h: u32,
+    ) -> Result<Arc<TemplateData>, MaaError> {
+        let base = self.get_or_load(key, path)?;
+        let scale = crate::resolution::FrameScale::for_baseline(frame_w, frame_h)?;
+        if scale.is_identity() {
+            return Ok(base);
+        }
+        let (tw, th) = scale.scaled_template_size(base.width, base.height);
+        if tw == base.width && th == base.height {
+            return Ok(base);
+        }
+        let cache_key = (key.to_string(), tw, th);
+        if let Some(t) = self.scaled.read().unwrap().get(&cache_key) {
+            return Ok(t.clone());
+        }
+        let resized = Arc::new(crate::resolution::scale_template(&base, tw, th)?);
+        let mut w = self.scaled.write().unwrap();
+        let entry = w.entry(cache_key).or_insert_with(|| resized.clone());
         Ok(entry.clone())
     }
 

@@ -38,8 +38,38 @@ impl Rect {
 
     /// Scale a rect authored against the 1280x720 baseline to a real frame.
     pub fn scale_from_baseline(&self, frame_w: i32, frame_h: i32) -> Self {
+        if frame_w == Self::BASELINE_W && frame_h == Self::BASELINE_H {
+            return *self;
+        }
         let sx = frame_w as f64 / Self::BASELINE_W as f64;
         let sy = frame_h as f64 / Self::BASELINE_H as f64;
+        Self {
+            x: (self.x as f64 * sx).round() as i32,
+            y: (self.y as f64 * sy).round() as i32,
+            w: (self.w as f64 * sx).round() as i32,
+            h: (self.h as f64 * sy).round() as i32,
+        }
+    }
+
+    /// Scale a baseline 1280x720 rect to a real frame and clamp to frame bounds.
+    pub fn scale_from_baseline_clamped(&self, frame_w: i32, frame_h: i32) -> Option<Self> {
+        if frame_w <= 0 || frame_h <= 0 {
+            return None;
+        }
+        self.scale_from_baseline(frame_w, frame_h)
+            .clamp_to(frame_w, frame_h)
+    }
+
+    /// Map a rect in frame pixel coordinates back to the 1280x720 baseline.
+    pub fn scale_to_baseline(&self, frame_w: i32, frame_h: i32) -> Self {
+        if frame_w <= 0
+            || frame_h <= 0
+            || (frame_w == Self::BASELINE_W && frame_h == Self::BASELINE_H)
+        {
+            return *self;
+        }
+        let sx = Self::BASELINE_W as f64 / frame_w as f64;
+        let sy = Self::BASELINE_H as f64 / frame_h as f64;
         Self {
             x: (self.x as f64 * sx).round() as i32,
             y: (self.y as f64 * sy).round() as i32,
@@ -70,5 +100,26 @@ impl Rect {
 
     pub fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseline_roundtrip_across_common_16_9_resolutions() {
+        let base = Rect::new(560, 260, 200, 120);
+        for (w, h) in [
+            (1280, 720),
+            (1600, 900),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ] {
+            let scaled = base.scale_from_baseline_clamped(w, h).unwrap();
+            let back = scaled.scale_to_baseline(w, h);
+            assert_eq!(back, base, "roundtrip failed for {w}x{h}");
+        }
     }
 }

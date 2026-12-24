@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 const MAX_GRANTS: usize = 64;
 const MAX_AUDIT: usize = 256;
-const MAX_POLICY_FILE: u64 = 64 * 1024;
+const MAX_POLICY_FILE: u64 = 256 * 1024;
 const MAX_TTL_SECONDS: u64 = 7 * 24 * 3600;
 const MAX_BUDGET: u64 = 100_000;
 /// Maximum freshness of a daemon-recorded SanityInspect checkpoint used to authorize a
@@ -30,6 +30,10 @@ const FIGHT_FIXED_SANITY_COST: u32 = 6;
 /// Hard cap on durable fight start run records kept in `policy.json`; overflow fails closed
 /// rather than evicting a safety lock.
 const MAX_FIGHT_START_RUNS: usize = 512;
+/// Minimum retention window (7 days, aligned with `MAX_TTL_SECONDS`) before an inactive
+/// fight start run record may be pruned. Active grants, pending reservations, and records
+/// without a valid timestamp are never pruned.
+pub const FIGHT_START_RETENTION_SECS: i64 = 7 * 24 * 3600;
 
 /// Durable per-run consuming action state for Mall purchase runs. `Reserved` means a daemon
 /// reservation is in flight or was interrupted by a crash; only an explicit proven zero-write
@@ -57,6 +61,13 @@ struct FightStartRunRecord {
     /// rollback so an old command id can never be replayed into a second reservation.
     #[serde(default)]
     command_ids: Vec<String>,
+    /// Trusted grant_id owning this record. Used for active-grant protection during pruning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant_id: Option<String>,
+    /// RFC3339 UTC timestamp of the last state transition. Legacy records without a valid
+    /// `updated_at` are never auto-pruned by retention TTL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
 }
 
 struct CheckpointClaimUndo {
@@ -68,6 +79,7 @@ struct FightReserveUndo {
     lock_key: String,
     previous_state: Option<FightStartRunRecord>,
     checkpoint_claim: Option<CheckpointClaimUndo>,
+    pruned_records: Vec<(String, FightStartRunRecord)>,
 }
 
 #[derive(Debug, Clone)]
@@ -253,7 +265,18 @@ impl PolicyStore {
                 if let Some(v) = value.get("fight_start_runs") {
                     match serde_json::from_value::<BTreeMap<String, FightStartRunRecord>>(v.clone())
                     {
-                        Ok(r) => fight_start_runs = r,
+                        Ok(r) => {
+                            let timestamps_valid = r.values().all(|rec| {
+                                rec.updated_at
+                                    .as_deref()
+                                    .is_none_or(|ts| DateTime::parse_from_rfc3339(ts).is_ok())
+                            });
+                            if timestamps_valid {
+                                fight_start_runs = r;
+                            } else {
+                                fight_start_state_untrusted = true;
+                            }
+                        }
                         Err(_) => fight_start_state_untrusted = true,
                     }
                 }
@@ -415,6 +438,68 @@ impl PolicyStore {
             .get(&run_lock_key(grant_id, run_id))
             .and_then(|r| r.state)
             .map(|s| s.as_str())
+    }
+
+    /// Number of durable fight start run records currently retained.
+    pub fn fight_start_run_count(&self) -> usize {
+        self.inner.lock().unwrap().fight_start_runs.len()
+    }
+
+    /// Atomically prune expired, provably inactive `fight_start_runs` records.
+    ///
+    /// Never prunes active grants, pending reservations, within-retention records, records
+    /// without a valid timestamp, or corrupt/untrusted persisted state. Pruning never releases
+    /// consumed grant budget.
+    pub fn prune_expired_fight_start_runs(&self) -> Result<usize, MaaError> {
+        self.prune_expired_fight_start_runs_at(Utc::now())
+    }
+
+    pub fn prune_expired_fight_start_runs_at(&self, now: DateTime<Utc>) -> Result<usize, MaaError> {
+        let (backup, pruned_count) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.fight_start_state_untrusted {
+                return Err(policy_error(
+                    "fight_state_untrusted",
+                    "persisted fight start run state is unreadable; refusing pruning",
+                ));
+            }
+            let prunable_keys = collect_prunable_fight_start_runs(&inner, now);
+            if prunable_keys.is_empty() {
+                return Ok(0);
+            }
+            let mut backup = Vec::with_capacity(prunable_keys.len());
+            for key in prunable_keys {
+                if let Some(record) = inner.fight_start_runs.remove(&key) {
+                    backup.push((key, record));
+                }
+            }
+            let pruned_count = backup.len();
+            if pruned_count == 0 {
+                return Ok(0);
+            }
+            inner.persist_revision = inner.persist_revision.saturating_add(1);
+            (backup, pruned_count)
+        };
+        if let Err(e) = self.persist() {
+            let mut inner = self.inner.lock().unwrap();
+            for (key, record) in backup {
+                inner.fight_start_runs.entry(key).or_insert(record);
+            }
+            return Err(e);
+        }
+        self.record_event(
+            "fight:start",
+            "daemon",
+            "pruned",
+            "fight_start_runs_pruned",
+            &format!("pruned {pruned_count} expired inactive fight start run record(s)"),
+            None,
+            Some("daemon"),
+            None,
+            None,
+            PolicyRemaining::default(),
+        );
+        Ok(pruned_count)
     }
 
     pub fn defaults() -> BTreeMap<String, PolicyMode> {
@@ -919,6 +1004,15 @@ impl PolicyStore {
         request: &PolicyRequest,
         expected_policy_version: Option<u64>,
     ) -> Result<(PolicyDecision, Option<u64>), MaaError> {
+        self.reserve_at(request, expected_policy_version, Utc::now())
+    }
+
+    pub fn reserve_at(
+        &self,
+        request: &PolicyRequest,
+        expected_policy_version: Option<u64>,
+        now: DateTime<Utc>,
+    ) -> Result<(PolicyDecision, Option<u64>), MaaError> {
         let mut inner = self.inner.lock().unwrap();
         if let Some(expected) = expected_policy_version {
             if expected != inner.policy_version {
@@ -928,7 +1022,6 @@ impl PolicyStore {
                 ));
             }
         }
-        let now = Utc::now();
         let day = day_key(now);
         inner.daily_ledger.normalize(&day);
         let audit_id = inner.next_audit;
@@ -1035,6 +1128,23 @@ impl PolicyStore {
                     } else {
                         None
                     };
+                    let fight_ai = grant.capability == "fight:start"
+                        && (grant.subject == "ai"
+                            || run_scoped
+                            || request.lease_holder.as_deref() == Some("ai"));
+                    let mut auto_pruned_fight_records: Vec<(String, FightStartRunRecord)> =
+                        Vec::new();
+                    if fight_ai
+                        && request.fight_phase.as_deref() == Some("start")
+                        && !inner.fight_start_state_untrusted
+                        && inner.fight_start_runs.len() >= MAX_FIGHT_START_RUNS
+                    {
+                        for key in collect_prunable_fight_start_runs(&inner, now) {
+                            if let Some(rec) = inner.fight_start_runs.remove(&key) {
+                                auto_pruned_fight_records.push((key, rec));
+                            }
+                        }
+                    }
                     let denied = |code: &str, reason: String| PolicyDecision {
                         mode: PolicyMode::Ask,
                         allowed: false,
@@ -1052,10 +1162,6 @@ impl PolicyStore {
                         used_count: None,
                         audit_id,
                     };
-                    let fight_ai = grant.capability == "fight:start"
-                        && (grant.subject == "ai"
-                            || run_scoped
-                            || request.lease_holder.as_deref() == Some("ai"));
                     let fight_check = if fight_ai {
                         validate_ai_fight_request(&inner, request, &grant, now)
                     } else {
@@ -1083,7 +1189,7 @@ impl PolicyStore {
                     } else {
                         false
                     };
-                    if let Err((code, reason)) = fight_check {
+                    let out = if let Err((code, reason)) = fight_check {
                         denied(&code, reason)
                     } else if run_scoped && run_key.is_none() {
                         denied(
@@ -1215,6 +1321,8 @@ impl PolicyStore {
                                         .entry(lock_key.to_string())
                                         .or_default();
                                     record.state = Some(PurchaseRunState::Reserved);
+                                    record.grant_id = Some(grant.id.clone());
+                                    record.updated_at = Some(now.to_rfc3339());
                                     if let Some(cmd) = request
                                         .command_id
                                         .as_deref()
@@ -1253,6 +1361,9 @@ impl PolicyStore {
                                         lock_key,
                                         previous_state: previous_fight_state,
                                         checkpoint_claim: previous_checkpoint_claim,
+                                        pruned_records: std::mem::take(
+                                            &mut auto_pruned_fight_records,
+                                        ),
                                     });
                                 }
                                 let tid = allocate_reservation(
@@ -1293,7 +1404,13 @@ impl PolicyStore {
                                 }
                             }
                         }
+                    };
+                    if !auto_pruned_fight_records.is_empty() {
+                        for (k, rec) in auto_pruned_fight_records {
+                            inner.fight_start_runs.entry(k).or_insert(rec);
+                        }
                     }
+                    out
                 }
             } else {
                 match mode {
@@ -1461,6 +1578,9 @@ impl PolicyStore {
                                 inner.fight_start_runs.remove(&undo.lock_key);
                             }
                         }
+                        for (k, rec) in undo.pruned_records {
+                            inner.fight_start_runs.entry(k).or_insert(rec);
+                        }
                         if let Some(claim) = undo.checkpoint_claim {
                             if let Some(cp) = inner.checkpoints.get_mut(&claim.checkpoint_id) {
                                 cp.claimed_by = claim.previous_claim;
@@ -1530,6 +1650,7 @@ impl PolicyStore {
                             } else {
                                 PurchaseRunState::Committed
                             });
+                            record.updated_at = Some(Utc::now().to_rfc3339());
                             inner.persist_revision = inner.persist_revision.saturating_add(1);
                             daily_persist = true;
                         }
@@ -1718,6 +1839,7 @@ impl PolicyStore {
                     if let Some(record) = inner.fight_start_runs.get_mut(&run_key) {
                         if record.state == Some(PurchaseRunState::Reserved) {
                             record.state = Some(PurchaseRunState::RolledBack);
+                            record.updated_at = Some(Utc::now().to_rfc3339());
                             inner.persist_revision = inner.persist_revision.saturating_add(1);
                             ledger_changed = true;
                         }
@@ -1783,7 +1905,7 @@ impl PolicyStore {
             let grants: Vec<_> = inner
                 .grants
                 .iter()
-                .filter(|g| g.scope == GrantScope::Persistent)
+                .filter(|g| g.scope == GrantScope::Persistent && !g.revoked)
                 .cloned()
                 .collect();
             (
@@ -1809,7 +1931,7 @@ impl PolicyStore {
         if text.len() as u64 > MAX_POLICY_FILE {
             return Err(policy_error(
                 "policy_file_too_large",
-                "persistent policy exceeds 64 KiB",
+                "persistent policy exceeds 256 KiB",
             ));
         }
         if let Some(parent) = self.path.parent() {
@@ -1844,7 +1966,7 @@ fn scope_matches(grant: &AutoGrant, request: &PolicyRequest, now: DateTime<Utc>)
             .expires_at
             .as_deref()
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|exp| exp.with_timezone(&Utc) > now),
+            .is_none_or(|exp| exp.with_timezone(&Utc) > now),
         _ => true,
     }
 }
@@ -1870,6 +1992,91 @@ impl PurchaseRunState {
 
 fn run_lock_key(grant_id: &str, run_id: &str) -> String {
     format!("{grant_id}:{run_id}")
+}
+
+fn fight_record_owner_grant_id<'a>(
+    lock_key: &'a str,
+    record: &'a FightStartRunRecord,
+) -> Option<&'a str> {
+    if let Some(gid) = record.grant_id.as_deref().filter(|g| !g.trim().is_empty()) {
+        return Some(gid);
+    }
+    // Unambiguous single-colon legacy fallback only; multi-colon keys return None so they are
+    // never speculatively pruned.
+    let (gid, rest) = lock_key.split_once(':')?;
+    if rest.contains(':') || gid.trim().is_empty() || rest.trim().is_empty() {
+        return None;
+    }
+    Some(gid)
+}
+
+fn is_fight_grant_active(inner: &PolicyInner, grant_id: &str, now: DateTime<Utc>) -> bool {
+    let Some(grant) = inner.grants.iter().find(|g| g.id == grant_id) else {
+        return false;
+    };
+    if grant.revoked || !inner.grant_bindings.contains_key(grant_id) {
+        return false;
+    }
+    match grant.scope {
+        GrantScope::TimeWindow => grant
+            .expires_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|exp| exp.with_timezone(&Utc) > now),
+        _ => true,
+    }
+}
+
+fn has_pending_fight_reservation(inner: &PolicyInner, lock_key: &str) -> bool {
+    inner.reservations.values().any(|res| {
+        res.capability == "fight:start"
+            && res
+                .run_binding
+                .as_ref()
+                .is_some_and(|k| run_lock_key(&k.grant_id, &k.run_id) == lock_key)
+    })
+}
+
+fn is_fight_start_record_prunable(
+    lock_key: &str,
+    record: &FightStartRunRecord,
+    inner: &PolicyInner,
+    now: DateTime<Utc>,
+) -> bool {
+    if inner.fight_start_state_untrusted {
+        return false;
+    }
+    if has_pending_fight_reservation(inner, lock_key) {
+        return false;
+    }
+    let Some(owner_grant_id) = fight_record_owner_grant_id(lock_key, record) else {
+        return false;
+    };
+    if is_fight_grant_active(inner, owner_grant_id, now) {
+        return false;
+    }
+    let Some(updated_at) = record
+        .updated_at
+        .as_deref()
+        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+    else {
+        // Legacy or un-timestamped records are never blindly evicted by TTL.
+        return false;
+    };
+    (now - updated_at).num_seconds() >= FIGHT_START_RETENTION_SECS
+}
+
+fn collect_prunable_fight_start_runs(inner: &PolicyInner, now: DateTime<Utc>) -> Vec<String> {
+    if inner.fight_start_state_untrusted {
+        return Vec::new();
+    }
+    inner
+        .fight_start_runs
+        .iter()
+        .filter(|(k, rec)| is_fight_start_record_prunable(k, rec, inner, now))
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 
 fn day_key(now: DateTime<Utc>) -> String {

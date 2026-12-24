@@ -1399,3 +1399,725 @@ fn fight_restart_preserves_reserved_committed_and_unknown_start_locks() {
         Some("unknown_committed")
     );
 }
+
+// =============================================================================
+// Policy P2: MAX_FIGHT_START_RUNS long-run state retention & safe pruning
+// =============================================================================
+
+fn issue_session_fight_grant(policy: &PolicyStore, count: u64) -> AutoGrant {
+    if count > 1 {
+        policy.set_allow_ai_multi_run(true);
+    }
+    let req = GrantRequest {
+        capability: "fight:start".into(),
+        subject: "ai".into(),
+        scope: GrantScope::Session,
+        budget: PolicyBudget {
+            count: Some(count),
+            ..PolicyBudget::default()
+        },
+        conditions: GrantConditions {
+            allowed_task_types: vec!["FightStart".into()],
+            ..GrantConditions::default()
+        },
+        plan_id: Some(FIGHT_PLAN_ID.into()),
+        plan_hash: Some(FIGHT_PLAN_HASH.into()),
+        max_runs: Some(count as u32),
+        sanity_cost: Some(6),
+        sanity_floor: Some(20),
+        stage: Some("1-7".into()),
+        ..GrantRequest::default()
+    };
+    policy
+        .grant_bound(
+            req,
+            "human",
+            None,
+            Some(GrantLeaseBinding {
+                lease_holder: "ai".into(),
+                epoch: FIGHT_EPOCH,
+            }),
+        )
+        .expect("session fight grant")
+}
+
+fn write_persisted_fight_records(
+    state_dir: &std::path::Path,
+    records: &serde_json::Map<String, serde_json::Value>,
+) {
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "persist_revision": 100,
+        "grants": [],
+        "daily_ledger": {},
+        "fight_start_runs": serde_json::Value::Object(records.clone()),
+    });
+    std::fs::write(
+        state_dir.join("policy.json"),
+        serde_json::to_string_pretty(&payload).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn fight_retention_prunes_expired_inactive_records_and_unblocks_capacity() {
+    let state = tempfile::tempdir().unwrap();
+    let old_ts = (chrono::Utc::now()
+        - chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS + 60))
+    .to_rfc3339();
+    let mut records = serde_json::Map::new();
+    for i in 0..512 {
+        records.insert(
+            format!("grant-old-{i}:run-{i}"),
+            serde_json::json!({
+                "state": "committed",
+                "command_ids": [format!("cmd-old-{i}")],
+                "grant_id": format!("grant-old-{i}"),
+                "updated_at": old_ts,
+            }),
+        );
+    }
+    write_persisted_fight_records(state.path(), &records);
+
+    let policy = Arc::new(PolicyStore::load(state.path(), true));
+    assert_eq!(policy.fight_start_run_count(), 512);
+
+    // Issue a fresh active grant and verify auto-pruning at capacity unblocks the new run.
+    let grant = issue_fight_grant(&policy, 1);
+    policy.record_sanity_checkpoint(
+        "cp-unblock",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    let exec = Arc::new(DeviceWriteExecutor::new(policy.clone()));
+    let ctl = Arc::new(MockController::new(Vec::new()));
+    let session = Arc::new(SurfaceSession::from_controller("mock", None, ctl.clone()));
+    let artifacts = Arc::new(ArtifactStore::new(&state.path().join("artifacts")));
+    let surface = Arc::new(RecordingSurface {
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        inner: session,
+        artifacts,
+        policy: policy.clone(),
+        executor: exec,
+        run_id: "fight-fresh-after-cap".into(),
+        task_id: 1,
+        task_type: "FightStart".into(),
+        actor: "ai".into(),
+        actor_kind: "ai".into(),
+        lease_holder: "ai".into(),
+        lease_epoch: FIGHT_EPOCH,
+        run_barrier: 1,
+        action_seq: std::sync::atomic::AtomicU64::new(0),
+        task_params: serde_json::json!({
+            "plan_id": FIGHT_PLAN_ID,
+            "plan_hash": FIGHT_PLAN_HASH,
+            "stage": "1-7",
+            "sanity_cost": 6,
+            "sanity_floor": 20,
+            "checkpoint_run_id": "cp-unblock",
+        }),
+    });
+    let r = run_fight(
+        &surface,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r.status, InputDispatchStatus::Accepted);
+    assert_eq!(ctl.clicks().len(), 1);
+    assert_eq!(policy.fight_start_run_count(), 1);
+    assert_eq!(
+        policy.fight_start_state(&grant.id, "fight-fresh-after-cap"),
+        Some("committed")
+    );
+}
+
+#[test]
+fn fight_retention_protects_active_grant_records_even_past_ttl() {
+    let env = FightEnv::new(2);
+    env.policy.revoke(&env.grant.id, "human").unwrap();
+    let session_grant = issue_session_fight_grant(&env.policy, 2);
+    env.record_checkpoint("cp-active-1", 30);
+    let s = env.surface("fight-active-1", 1, 0, "cp-active-1");
+    let r = run_fight(&s, FightStartPhase::Start, Some(30), DispatchMode::Accepted);
+    assert_eq!(r.status, InputDispatchStatus::Accepted);
+
+    let far_future = chrono::Utc::now()
+        + chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS * 10);
+    let pruned = env
+        .policy
+        .prune_expired_fight_start_runs_at(far_future)
+        .unwrap();
+    assert_eq!(pruned, 0);
+    assert_eq!(
+        env.policy
+            .fight_start_state(&session_grant.id, "fight-active-1"),
+        Some("committed")
+    );
+}
+
+#[test]
+fn fight_retention_protects_pending_in_flight_reservation() {
+    let env = FightEnv::new(1);
+    env.record_checkpoint("cp-pending-prune", 30);
+    let run = "fight-pending-prune";
+    let surface = env.surface(run, 1, 0, "cp-pending-prune");
+    let auth = WriteAuthorization::FightStart {
+        phase: FightStartPhase::Start,
+        sanity_current: Some(30),
+    };
+    let session = surface.inner.clone();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let join = std::thread::spawn(move || {
+        surface.execute_input(
+            "fight:start",
+            DeviceWriteAction::Tap { x: 110.0, y: 110.0 },
+            Some(&auth),
+            move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                session.dispatch_tap(110.0, 110.0)
+            },
+        )
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Even if the grant is revoked mid-flight AND we prune at far_future, the in-flight
+    // reservation must remain protected until commit/rollback finishes.
+    env.policy.revoke(&env.grant.id, "human").unwrap();
+    let far_future = chrono::Utc::now()
+        + chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS * 5);
+    let pruned = env
+        .policy
+        .prune_expired_fight_start_runs_at(far_future)
+        .unwrap();
+    assert_eq!(pruned, 0);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, run),
+        Some("reserved")
+    );
+
+    release_tx.send(()).unwrap();
+    let outcome = join.join().unwrap();
+    assert_eq!(outcome.status, InputDispatchStatus::Accepted);
+    assert_eq!(
+        env.policy.fight_start_state(&env.grant.id, run),
+        Some("committed")
+    );
+}
+
+#[test]
+fn fight_retention_accepted_never_reconsumes_before_or_after_prune() {
+    let env = FightEnv::new(2);
+    env.policy.revoke(&env.grant.id, "human").unwrap();
+    let session_grant = issue_session_fight_grant(&env.policy, 2);
+    env.record_checkpoint("cp-acc-1", 30);
+    let s1 = env.surface("fight-acc", 1, 0, "cp-acc-1");
+    assert_eq!(
+        run_fight(
+            &s1,
+            FightStartPhase::Start,
+            Some(30),
+            DispatchMode::Accepted
+        )
+        .status,
+        InputDispatchStatus::Accepted
+    );
+    assert_eq!(fight_grant_used(&env.policy, &session_grant.id), 1);
+
+    let far_future = chrono::Utc::now()
+        + chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS * 2);
+    assert_eq!(
+        env.policy
+            .prune_expired_fight_start_runs_at(far_future)
+            .unwrap(),
+        0
+    );
+    env.record_checkpoint("cp-acc-2", 30);
+    let s2 = env.surface("fight-acc", 2, 0, "cp-acc-2");
+    let denied = run_fight(
+        &s2,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(denied.status, InputDispatchStatus::PermissionDenied);
+    assert!(denied
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("fight_run_already_started")));
+    assert_eq!(env.controller.clicks().len(), 1);
+    assert_eq!(fight_grant_used(&env.policy, &session_grant.id), 1);
+
+    env.policy.revoke(&session_grant.id, "human").unwrap();
+    assert_eq!(
+        env.policy
+            .prune_expired_fight_start_runs_at(far_future)
+            .unwrap(),
+        1
+    );
+    env.record_checkpoint("cp-acc-3", 30);
+    let s3 = env.surface("fight-acc", 3, 0, "cp-acc-3");
+    let denied2 = run_fight(
+        &s3,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(denied2.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(env.controller.clicks().len(), 1);
+}
+
+#[test]
+fn fight_retention_unknown_never_retries_and_stays_locked_while_active_or_within_ttl() {
+    let env = FightEnv::new(2);
+    env.policy.revoke(&env.grant.id, "human").unwrap();
+    let session_grant = issue_session_fight_grant(&env.policy, 2);
+    env.record_checkpoint("cp-unk-1", 30);
+    let s1 = env.surface("fight-unk", 1, 0, "cp-unk-1");
+    assert_eq!(
+        run_fight(&s1, FightStartPhase::Start, Some(30), DispatchMode::Unknown).status,
+        InputDispatchStatus::Unknown
+    );
+    assert_eq!(
+        env.policy.fight_start_state(&session_grant.id, "fight-unk"),
+        Some("unknown_committed")
+    );
+    assert_eq!(fight_grant_used(&env.policy, &session_grant.id), 1);
+
+    let far_future = chrono::Utc::now()
+        + chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS * 2);
+    assert_eq!(
+        env.policy
+            .prune_expired_fight_start_runs_at(far_future)
+            .unwrap(),
+        0
+    );
+    env.record_checkpoint("cp-unk-2", 30);
+    let s2 = env.surface("fight-unk", 2, 0, "cp-unk-2");
+    let denied = run_fight(
+        &s2,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(denied.status, InputDispatchStatus::PermissionDenied);
+    assert!(denied
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("fight_run_already_started")));
+    assert_eq!(env.controller.clicks().len(), 0);
+
+    env.policy.revoke(&session_grant.id, "human").unwrap();
+    let within_ttl = chrono::Utc::now()
+        + chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS - 10);
+    assert_eq!(
+        env.policy
+            .prune_expired_fight_start_runs_at(within_ttl)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        env.policy.fight_start_state(&session_grant.id, "fight-unk"),
+        Some("unknown_committed")
+    );
+}
+
+#[test]
+fn fight_retention_pruning_never_restores_consumed_grant_budget() {
+    let env = FightEnv::new(1);
+    env.record_checkpoint("cp-bud-1", 30);
+    let s1 = env.surface("fight-bud-1", 1, 0, "cp-bud-1");
+    assert_eq!(
+        run_fight(
+            &s1,
+            FightStartPhase::Start,
+            Some(30),
+            DispatchMode::Accepted
+        )
+        .status,
+        InputDispatchStatus::Accepted
+    );
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+
+    // Revoke and prune past TTL; grant.used_count must remain 1 and never reset to 0.
+    env.policy.revoke(&env.grant.id, "human").unwrap();
+    let far_future = chrono::Utc::now()
+        + chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS + 100);
+    assert_eq!(
+        env.policy
+            .prune_expired_fight_start_runs_at(far_future)
+            .unwrap(),
+        1
+    );
+    assert_eq!(fight_grant_used(&env.policy, &env.grant.id), 1);
+    assert_eq!(env.policy.fight_start_run_count(), 0);
+}
+
+#[test]
+fn fight_retention_survives_restart_and_preserves_recent_locks() {
+    let env = FightEnv::new(1);
+    env.record_checkpoint("cp-rst-1", 30);
+    let s1 = env.surface("fight-rst-1", 1, 0, "cp-rst-1");
+    assert_eq!(
+        run_fight(
+            &s1,
+            FightStartPhase::Start,
+            Some(30),
+            DispatchMode::Accepted
+        )
+        .status,
+        InputDispatchStatus::Accepted
+    );
+
+    // After restart, grant is inactive (bindings are in-memory only), but within 7d retention
+    // the lock is preserved; once past 7d retention, it can be pruned cleanly and persisted.
+    let reloaded = PolicyStore::load(&env.state_dir, true);
+    assert_eq!(
+        reloaded.fight_start_state(&env.grant.id, "fight-rst-1"),
+        Some("committed")
+    );
+    assert_eq!(reloaded.prune_expired_fight_start_runs().unwrap(), 0);
+    assert_eq!(reloaded.fight_start_run_count(), 1);
+
+    let after_ttl = chrono::Utc::now()
+        + chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS + 5);
+    assert_eq!(
+        reloaded
+            .prune_expired_fight_start_runs_at(after_ttl)
+            .unwrap(),
+        1
+    );
+    assert_eq!(reloaded.fight_start_run_count(), 0);
+
+    // Reload again to confirm pruning persisted cleanly.
+    let reloaded2 = PolicyStore::load(&env.state_dir, true);
+    assert_eq!(reloaded2.fight_start_run_count(), 0);
+    assert_eq!(
+        reloaded2.fight_start_state(&env.grant.id, "fight-rst-1"),
+        None
+    );
+}
+
+#[test]
+fn fight_retention_interrupted_persist_rolls_back_in_memory_prune() {
+    let state = tempfile::tempdir().unwrap();
+    let old_ts = (chrono::Utc::now()
+        - chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS + 60))
+    .to_rfc3339();
+    let mut records = serde_json::Map::new();
+    records.insert(
+        "grant-int-1:run-int-1".into(),
+        serde_json::json!({
+            "state": "committed",
+            "command_ids": ["cmd-int-1"],
+            "grant_id": "grant-int-1",
+            "updated_at": old_ts,
+        }),
+    );
+    write_persisted_fight_records(state.path(), &records);
+
+    let policy = PolicyStore::load(state.path(), true);
+    assert_eq!(policy.fight_start_run_count(), 1);
+
+    // Simulate an I/O interruption by replacing policy.json with a directory so atomic rename fails.
+    std::fs::remove_file(state.path().join("policy.json")).unwrap();
+    std::fs::create_dir(state.path().join("policy.json")).unwrap();
+
+    let err = policy.prune_expired_fight_start_runs().unwrap_err();
+    assert!(!err.message.is_empty());
+    // In-memory state must have rolled back cleanly so memory never loses the record on I/O error.
+    assert_eq!(policy.fight_start_run_count(), 1);
+    assert_eq!(
+        policy.fight_start_state("grant-int-1", "run-int-1"),
+        Some("committed")
+    );
+}
+
+#[test]
+fn fight_retention_repeated_prune_is_idempotent() {
+    let state = tempfile::tempdir().unwrap();
+    let old_ts = (chrono::Utc::now()
+        - chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS + 120))
+    .to_rfc3339();
+    let mut records = serde_json::Map::new();
+    records.insert(
+        "grant-idem-1:run-1".into(),
+        serde_json::json!({
+            "state": "committed",
+            "command_ids": ["cmd-1"],
+            "grant_id": "grant-idem-1",
+            "updated_at": old_ts,
+        }),
+    );
+    write_persisted_fight_records(state.path(), &records);
+
+    let policy = PolicyStore::load(state.path(), true);
+    let now = chrono::Utc::now();
+    assert_eq!(policy.prune_expired_fight_start_runs_at(now).unwrap(), 1);
+    let disk_after_first = std::fs::read_to_string(state.path().join("policy.json")).unwrap();
+
+    // Second and third prunes are no-ops and do not mutate disk.
+    assert_eq!(policy.prune_expired_fight_start_runs_at(now).unwrap(), 0);
+    assert_eq!(policy.prune_expired_fight_start_runs_at(now).unwrap(), 0);
+    let disk_after_second = std::fs::read_to_string(state.path().join("policy.json")).unwrap();
+    assert_eq!(disk_after_first, disk_after_second);
+}
+
+#[test]
+fn fight_retention_time_boundaries_exact_ttl_and_future_timestamp() {
+    let state = tempfile::tempdir().unwrap();
+    let base = chrono::Utc::now();
+    let mut records = serde_json::Map::new();
+    records.insert(
+        "grant-tb-1:run-1".into(),
+        serde_json::json!({
+            "state": "committed",
+            "command_ids": ["cmd-1"],
+            "grant_id": "grant-tb-1",
+            "updated_at": base.to_rfc3339(),
+        }),
+    );
+    // Legacy record without updated_at must NEVER be auto-pruned.
+    records.insert(
+        "grant-legacy-1:run-legacy".into(),
+        serde_json::json!({
+            "state": "committed",
+            "command_ids": ["cmd-legacy"],
+        }),
+    );
+    // Future-timestamped record (clock skew) must NEVER be pruned at base.
+    records.insert(
+        "grant-future-1:run-future".into(),
+        serde_json::json!({
+            "state": "committed",
+            "command_ids": ["cmd-future"],
+            "grant_id": "grant-future-1",
+            "updated_at": (base + chrono::Duration::seconds(3600)).to_rfc3339(),
+        }),
+    );
+    write_persisted_fight_records(state.path(), &records);
+
+    let policy = PolicyStore::load(state.path(), true);
+    assert_eq!(policy.fight_start_run_count(), 3);
+
+    // 1 second before retention expires -> 0 pruned.
+    let just_before =
+        base + chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS - 1);
+    assert_eq!(
+        policy
+            .prune_expired_fight_start_runs_at(just_before)
+            .unwrap(),
+        0
+    );
+    assert_eq!(policy.fight_start_run_count(), 3);
+
+    // Exact retention boundary -> only grant-tb-1 is pruned; legacy and future stay protected.
+    let exact_boundary =
+        base + chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS);
+    assert_eq!(
+        policy
+            .prune_expired_fight_start_runs_at(exact_boundary)
+            .unwrap(),
+        1
+    );
+    assert_eq!(policy.fight_start_state("grant-tb-1", "run-1"), None);
+    assert_eq!(
+        policy.fight_start_state("grant-legacy-1", "run-legacy"),
+        Some("committed")
+    );
+    assert_eq!(
+        policy.fight_start_state("grant-future-1", "run-future"),
+        Some("committed")
+    );
+}
+
+#[test]
+fn fight_retention_corrupt_persisted_state_or_bad_timestamp_fails_closed() {
+    // 1. Corrupt JSON file -> prune refuses fail-closed.
+    let state1 = tempfile::tempdir().unwrap();
+    std::fs::write(state1.path().join("policy.json"), b"{ corrupt").unwrap();
+    let p1 = PolicyStore::load(state1.path(), true);
+    let err1 = p1.prune_expired_fight_start_runs().unwrap_err();
+    assert_eq!(
+        err1.context
+            .get("reason_code")
+            .and_then(serde_json::Value::as_str),
+        Some("fight_state_untrusted")
+    );
+
+    // 2. Valid JSON but invalid RFC3339 updated_at -> load marks fight_start_state_untrusted.
+    let state2 = tempfile::tempdir().unwrap();
+    let mut records = serde_json::Map::new();
+    records.insert(
+        "grant-badts:run-1".into(),
+        serde_json::json!({
+            "state": "committed",
+            "command_ids": ["cmd-1"],
+            "grant_id": "grant-badts",
+            "updated_at": "not-a-timestamp",
+        }),
+    );
+    write_persisted_fight_records(state2.path(), &records);
+    let p2 = PolicyStore::load(state2.path(), true);
+    let err2 = p2.prune_expired_fight_start_runs().unwrap_err();
+    assert_eq!(
+        err2.context
+            .get("reason_code")
+            .and_then(serde_json::Value::as_str),
+        Some("fight_state_untrusted")
+    );
+}
+
+#[test]
+fn fight_retention_concurrent_prune_and_execution_is_safe() {
+    let state = tempfile::tempdir().unwrap();
+    let old_ts = (chrono::Utc::now()
+        - chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS + 60))
+    .to_rfc3339();
+    let mut records = serde_json::Map::new();
+    for i in 0..32 {
+        records.insert(
+            format!("grant-conc-old-{i}:run-{i}"),
+            serde_json::json!({
+                "state": "committed",
+                "command_ids": [format!("cmd-old-{i}")],
+                "grant_id": format!("grant-conc-old-{i}"),
+                "updated_at": old_ts,
+            }),
+        );
+    }
+    write_persisted_fight_records(state.path(), &records);
+
+    let policy = Arc::new(PolicyStore::load(state.path(), true));
+    let grant = issue_fight_grant(&policy, 2);
+    policy.record_sanity_checkpoint(
+        "cp-conc-1",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    policy.record_sanity_checkpoint(
+        "cp-conc-2",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let p_prune = policy.clone();
+    let b_prune = barrier.clone();
+    let t_prune = std::thread::spawn(move || {
+        b_prune.wait();
+        p_prune.prune_expired_fight_start_runs().unwrap()
+    });
+
+    let p_a = policy.clone();
+    let b_a = barrier.clone();
+    let ctl_a = Arc::new(MockController::new(Vec::new()));
+    let ctl_a_ref = ctl_a.clone();
+    let dir_a = state.path().join("art-a");
+    let t_a = std::thread::spawn(move || {
+        let exec = Arc::new(DeviceWriteExecutor::new(p_a.clone()));
+        let session = Arc::new(SurfaceSession::from_controller("mock", None, ctl_a_ref));
+        let surface = Arc::new(RecordingSurface {
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            inner: session,
+            artifacts: Arc::new(ArtifactStore::new(&dir_a)),
+            policy: p_a,
+            executor: exec,
+            run_id: "fight-conc-a".into(),
+            task_id: 1,
+            task_type: "FightStart".into(),
+            actor: "ai".into(),
+            actor_kind: "ai".into(),
+            lease_holder: "ai".into(),
+            lease_epoch: FIGHT_EPOCH,
+            run_barrier: 1,
+            action_seq: std::sync::atomic::AtomicU64::new(0),
+            task_params: serde_json::json!({
+                "plan_id": FIGHT_PLAN_ID,
+                "plan_hash": FIGHT_PLAN_HASH,
+                "stage": "1-7",
+                "sanity_cost": 6,
+                "sanity_floor": 20,
+                "checkpoint_run_id": "cp-conc-1",
+            }),
+        });
+        b_a.wait();
+        run_fight(
+            &surface,
+            FightStartPhase::Start,
+            Some(30),
+            DispatchMode::Accepted,
+        )
+    });
+
+    let p_b = policy.clone();
+    let b_b = barrier.clone();
+    let ctl_b = Arc::new(MockController::new(Vec::new()));
+    let ctl_b_ref = ctl_b.clone();
+    let dir_b = state.path().join("art-b");
+    let t_b = std::thread::spawn(move || {
+        let exec = Arc::new(DeviceWriteExecutor::new(p_b.clone()));
+        let session = Arc::new(SurfaceSession::from_controller("mock", None, ctl_b_ref));
+        let surface = Arc::new(RecordingSurface {
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            inner: session,
+            artifacts: Arc::new(ArtifactStore::new(&dir_b)),
+            policy: p_b,
+            executor: exec,
+            run_id: "fight-conc-b".into(),
+            task_id: 2,
+            task_type: "FightStart".into(),
+            actor: "ai".into(),
+            actor_kind: "ai".into(),
+            lease_holder: "ai".into(),
+            lease_epoch: FIGHT_EPOCH,
+            run_barrier: 1,
+            action_seq: std::sync::atomic::AtomicU64::new(0),
+            task_params: serde_json::json!({
+                "plan_id": FIGHT_PLAN_ID,
+                "plan_hash": FIGHT_PLAN_HASH,
+                "stage": "1-7",
+                "sanity_cost": 6,
+                "sanity_floor": 20,
+                "checkpoint_run_id": "cp-conc-2",
+            }),
+        });
+        b_b.wait();
+        run_fight(
+            &surface,
+            FightStartPhase::Start,
+            Some(30),
+            DispatchMode::Accepted,
+        )
+    });
+
+    let pruned = t_prune.join().unwrap();
+    let ra = t_a.join().unwrap();
+    let rb = t_b.join().unwrap();
+    assert_eq!(pruned, 32);
+    assert_eq!(ra.status, InputDispatchStatus::Accepted);
+    assert_eq!(rb.status, InputDispatchStatus::Accepted);
+    assert_eq!(ctl_a.clicks().len(), 1);
+    assert_eq!(ctl_b.clicks().len(), 1);
+    assert_eq!(fight_grant_used(&policy, &grant.id), 2);
+    assert_eq!(policy.fight_start_run_count(), 2);
+    assert_eq!(
+        policy.fight_start_state(&grant.id, "fight-conc-a"),
+        Some("committed")
+    );
+    assert_eq!(
+        policy.fight_start_state(&grant.id, "fight-conc-b"),
+        Some("committed")
+    );
+}

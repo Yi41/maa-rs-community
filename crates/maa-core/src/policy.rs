@@ -10,7 +10,8 @@ use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use maa_types::policy::{
     is_hard_redline_request, AutoGrant, GrantEffect, GrantRequest, GrantScope, PolicyAudit,
     PolicyDecision, PolicyMode, PolicyRemaining, PolicyRequest, PolicyStatus, CAPABILITIES,
-    HARD_REDLINE_CAPABILITIES,
+    HARD_REDLINE_CAPABILITIES, MALL_CREDIT_WHITELIST_PRODUCTS, MALL_CURRENCY_CREDIT_POINT,
+    MALL_DAILY_CREDIT_CAP, MALL_MAX_UNIT_PRICE,
 };
 use maa_types::{MaaCode, MaaError};
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,9 @@ struct Reservation {
     run_binding: Option<RunBindingKey>,
     capability: String,
     run_id: Option<String>,
+    /// For mall:buy_credit reservations: durable pending-ledger key (command id) and cost.
+    mall_pending_key: Option<String>,
+    mall_cost: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -74,6 +78,14 @@ struct DailyLedger {
     mall_credit_runs: BTreeMap<String, u64>,
     #[serde(default)]
     mall_credit_spent: u64,
+    /// Durable, conservative budget reservations for mall purchases. Entries survive a
+    /// crash/restart and keep consuming the daily cap until the day rolls over (an in-flight
+    /// write may have reached the device).
+    #[serde(default)]
+    mall_pending: BTreeMap<String, u64>,
+    /// Durable committed mall command ids for daily idempotency across restart.
+    #[serde(default)]
+    mall_credit_commands: BTreeMap<String, u64>,
 }
 
 impl DailyLedger {
@@ -83,6 +95,8 @@ impl DailyLedger {
             self.recruit_permit_runs.clear();
             self.mall_credit_runs.clear();
             self.mall_credit_spent = 0;
+            self.mall_pending.clear();
+            self.mall_credit_commands.clear();
         }
     }
 }
@@ -190,6 +204,16 @@ impl PolicyStore {
 
     pub fn allow_ai_multi_run(&self) -> bool {
         self.allow_ai_multi_run.load(Ordering::SeqCst)
+    }
+
+    /// Durable daily mall ledger snapshot `(day, spent, pending_total)` for diagnostics/tests.
+    pub fn mall_daily_ledger_snapshot(&self) -> (String, u64, u64) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner.daily_ledger.day.clone(),
+            inner.daily_ledger.mall_credit_spent,
+            inner.daily_ledger.mall_pending.values().sum(),
+        )
     }
 
     pub fn defaults() -> BTreeMap<String, PolicyMode> {
@@ -677,12 +701,15 @@ impl PolicyStore {
             || HARD_REDLINE_CAPABILITIES.contains(&request.capability.as_str());
         let redline_markers = is_hard_redline_request(request);
         let mut ticket: Option<u64> = None;
+        let mut persist_extra = false;
 
         // Hard redlines are unconditional and are evaluated before grant lookup, budget,
         // cooldown or conditions so a configured/custom grant can never mask the redline code.
         let mut decision = if redline_always || redline_markers {
             hard_redline_decision(request, audit_id)
-        } else if let Some((code, reason)) = daily_budget_denial(&inner, request, &day) {
+        } else if let Some((code, reason)) = mall_proof_denial(request, &inner, &day)
+            .or_else(|| daily_budget_denial(&inner, request, &day))
+        {
             PolicyDecision {
                 mode: PolicyMode::Ask,
                 allowed: false,
@@ -826,6 +853,18 @@ impl PolicyStore {
                         match eval {
                             Err((code, reason)) => denied(code, reason),
                             Ok(()) => {
+                                let mall_pending = if grant.capability == "mall:buy_credit" {
+                                    let cost = request.cost_units.round() as u64;
+                                    let cmd = request.command_id.clone().unwrap_or_default();
+                                    inner.daily_ledger.normalize(&day);
+                                    inner.daily_ledger.mall_pending.insert(cmd.clone(), cost);
+                                    inner.persist_revision =
+                                        inner.persist_revision.saturating_add(1);
+                                    persist_extra = true;
+                                    Some((cmd, cost))
+                                } else {
+                                    None
+                                };
                                 let tid = allocate_reservation(
                                     &mut inner,
                                     Some(idx),
@@ -837,6 +876,7 @@ impl PolicyStore {
                                     run_key,
                                     &request.capability,
                                     request.run_id.as_deref(),
+                                    mall_pending,
                                 );
                                 let remaining = remaining_for_with_reserved(
                                     &inner.grants[idx],
@@ -901,6 +941,7 @@ impl PolicyStore {
                                 None,
                                 &request.capability,
                                 request.run_id.as_deref(),
+                                None,
                             );
                             ticket = Some(tid);
                             PolicyDecision {
@@ -991,10 +1032,25 @@ impl PolicyStore {
         };
         inner.audits.push_back(audit);
         trim_audit(&mut inner);
-        let persist_needed = decision.grant_id.is_some();
+        let persist_needed = decision.grant_id.is_some() || persist_extra;
         drop(inner);
         if persist_needed {
-            let _ = self.persist();
+            if let Err(e) = self.persist() {
+                if persist_extra {
+                    // Durable mall reservation could not be persisted: fail closed and undo
+                    // the in-memory reservation so no device write happens without a ledger.
+                    let mut inner = self.inner.lock().unwrap();
+                    if let Some(tid) = ticket {
+                        inner.reservations.remove(&tid);
+                    }
+                    if request.capability == "mall:buy_credit" {
+                        if let Some(cmd) = request.command_id.as_deref() {
+                            inner.daily_ledger.mall_pending.remove(cmd);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
         }
         decision.remaining.count = decision.remaining.count.map(|v| v.min(MAX_BUDGET));
         Ok((decision, ticket))
@@ -1025,14 +1081,26 @@ impl PolicyStore {
                         daily_persist = true;
                     }
                 }
-            } else if res.capability == "mall:buy_credit" && res.cost_units > 0.0 {
+            } else if res.capability == "mall:buy_credit" {
                 inner.daily_ledger.normalize(&res.day);
+                let cost = if res.mall_cost > 0 {
+                    res.mall_cost
+                } else {
+                    res.cost_units.round().max(0.0) as u64
+                };
+                if let Some(cmd) = res.mall_pending_key.as_deref() {
+                    inner.daily_ledger.mall_pending.remove(cmd);
+                    inner
+                        .daily_ledger
+                        .mall_credit_commands
+                        .insert(cmd.to_string(), cost);
+                    daily_persist = true;
+                }
                 let charged = res
                     .run_id
                     .as_deref()
                     .is_some_and(|rid| inner.daily_ledger.mall_credit_runs.contains_key(rid));
-                if !charged {
-                    let cost = res.cost_units.round().max(0.0) as u64;
+                if !charged && cost > 0 {
                     inner.daily_ledger.mall_credit_spent =
                         inner.daily_ledger.mall_credit_spent.saturating_add(cost);
                     if let Some(rid) = res.run_id.as_deref() {
@@ -1115,7 +1183,17 @@ impl PolicyStore {
     pub fn rollback_detailed(&self, ticket: u64) -> Option<(u64, PolicyRemaining)> {
         let mut inner = self.inner.lock().unwrap();
         let res = inner.reservations.remove(&ticket)?;
-        if let Some(idx) = res.grant_idx {
+        let mut ledger_changed = false;
+        if res.capability == "mall:buy_credit" {
+            if let Some(cmd) = res.mall_pending_key.as_deref() {
+                inner.daily_ledger.normalize(&res.day);
+                if inner.daily_ledger.mall_pending.remove(cmd).is_some() {
+                    inner.persist_revision = inner.persist_revision.saturating_add(1);
+                    ledger_changed = true;
+                }
+            }
+        }
+        let result = if let Some(idx) = res.grant_idx {
             let grant = &inner.grants[idx];
             let used = grant.used_count;
             let remaining = remaining_for_with_reserved(grant, &inner.reservations, idx, &res.day);
@@ -1140,7 +1218,12 @@ impl PolicyStore {
                     ..PolicyRemaining::default()
                 },
             ))
+        };
+        drop(inner);
+        if ledger_changed {
+            let _ = self.persist();
         }
+        result
     }
 
     pub fn enforce(&self, request: &PolicyRequest) -> Result<PolicyDecision, MaaError> {
@@ -1401,12 +1484,17 @@ fn allocate_reservation(
     run_binding: Option<RunBindingKey>,
     capability: &str,
     run_id: Option<&str>,
+    mall_pending: Option<(String, u64)>,
 ) -> u64 {
     inner.next_reservation = inner.next_reservation.saturating_add(1);
     let ticket = inner.next_reservation;
     if let Some(key) = &builtin_key {
         *inner.builtin_reserved.entry(key.clone()).or_insert(0) += 1;
     }
+    let (mall_pending_key, mall_cost) = match mall_pending {
+        Some((k, c)) => (Some(k), c),
+        None => (None, 0),
+    };
     inner.reservations.insert(
         ticket,
         Reservation {
@@ -1419,9 +1507,86 @@ fn allocate_reservation(
             run_binding,
             capability: capability.to_string(),
             run_id: run_id.map(str::to_string),
+            mall_pending_key,
+            mall_cost,
         },
     );
     ticket
+}
+
+fn mall_proof_denial(
+    request: &PolicyRequest,
+    inner: &PolicyInner,
+    day: &str,
+) -> Option<(String, String)> {
+    if request.capability != "mall:buy_credit" {
+        return None;
+    }
+    if request.source != "task_engine" || request.task_type.as_deref() != Some("MallBuyCredit") {
+        return Some((
+            "mall_proof_untrusted".into(),
+            "mall:buy_credit is only accepted from the validated built-in MallBuyCredit task"
+                .into(),
+        ));
+    }
+    if request.resource_kind.as_deref() != Some("credit_points") {
+        return Some((
+            "mall_currency_untrusted".into(),
+            "mall:buy_credit requires validated CreditPoint resource kind".into(),
+        ));
+    }
+    if request.mall_currency.as_deref() != Some(MALL_CURRENCY_CREDIT_POINT) {
+        return Some((
+            "mall_currency_untrusted".into(),
+            "mall:buy_credit requires validated CreditPoint payment currency".into(),
+        ));
+    }
+    let product_ok = request
+        .mall_product
+        .as_deref()
+        .is_some_and(|p| MALL_CREDIT_WHITELIST_PRODUCTS.contains(&p));
+    if !product_ok {
+        return Some((
+            "mall_product_untrusted".into(),
+            "mall:buy_credit requires a whitelisted ordinary-material product".into(),
+        ));
+    }
+    let Some(command_id) = request
+        .command_id
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+    else {
+        return Some((
+            "mall_proof_untrusted".into(),
+            "mall:buy_credit requires a daemon command_id for durable reservation".into(),
+        ));
+    };
+    let cost = request.cost_units;
+    if !cost.is_finite()
+        || cost <= 0.0
+        || cost > MALL_MAX_UNIT_PRICE as f64
+        || (cost - cost.round()).abs() > f64::EPSILON
+    {
+        return Some((
+            "mall_price_untrusted".into(),
+            "mall:buy_credit requires a validated positive integer credit price in 1..=50".into(),
+        ));
+    }
+    let cost = cost.round() as u64;
+    if inner.daily_ledger.day == day
+        && (inner.daily_ledger.mall_pending.contains_key(command_id)
+            || inner
+                .daily_ledger
+                .mall_credit_commands
+                .contains_key(command_id))
+    {
+        return Some((
+            "mall_command_id_duplicate".into(),
+            "mall purchase command_id already reserved/committed; refusing duplicate charge".into(),
+        ));
+    }
+    let _ = cost;
+    None
 }
 
 fn daily_budget_denial(
@@ -1471,31 +1636,29 @@ fn daily_budget_denial(
         }
         "mall:buy_credit" => {
             let cost = request.cost_units;
-            if cost < 0.0 || cost > 50.0 {
+            if !cost.is_finite()
+                || cost <= 0.0
+                || cost > MALL_MAX_UNIT_PRICE as f64
+                || (cost - cost.round()).abs() > f64::EPSILON
+            {
                 return Some((
-                    "policy_condition_failed".into(),
-                    "mall:buy_credit unit price must be within 0..=50 credit points".into(),
+                    "mall_price_untrusted".into(),
+                    "mall:buy_credit requires a validated positive integer credit price in 1..=50"
+                        .into(),
                 ));
             }
-            if cost == 0.0 {
-                return None;
-            }
+            let cost = cost.round() as u64;
             let committed = if inner.daily_ledger.day == day {
                 inner.daily_ledger.mall_credit_spent
             } else {
                 0
             };
-            let reserved: u64 = inner
-                .reservations
-                .values()
-                .filter(|r| r.capability == "mall:buy_credit" && r.day == day)
-                .map(|r| r.cost_units.round().max(0.0) as u64)
-                .sum();
-            if committed
-                .saturating_add(reserved)
-                .saturating_add(cost.round() as u64)
-                > 100
-            {
+            let pending: u64 = if inner.daily_ledger.day == day {
+                inner.daily_ledger.mall_pending.values().sum()
+            } else {
+                0
+            };
+            if committed.saturating_add(pending).saturating_add(cost) > MALL_DAILY_CREDIT_CAP {
                 Some((
                     "policy_budget_exhausted".into(),
                     "mall daily credit budget exhausted (max 100 credit/day, daemon-persisted)"
@@ -2703,11 +2866,20 @@ mod tests {
             run_id: Some(run.into()),
             task_id: Some(1),
             task_type: Some("MallBuyCredit".into()),
+            command_id: Some(format!("cmd-{run}")),
             cost_units: cost,
+            resource_kind: Some("credit_points".into()),
+            mall_product: Some("聚酸酯".into()),
+            mall_currency: Some("CreditPoint".into()),
             lease_holder: Some("human".into()),
             epoch: Some(1),
             ..PolicyRequest::default()
         };
+        // Explicit zero-write failure / rollback does not spend daily credit.
+        let rolled = p.reserve(&mk("mall-zero", 10.0), None).unwrap();
+        assert!(rolled.0.allowed);
+        assert!(p.rollback(rolled.1.unwrap()));
+        assert_eq!(p.mall_daily_ledger_snapshot().1, 0);
         for run in ["mall-a", "mall-b"] {
             let (d, t) = p.reserve(&mk(run, 50.0), None).unwrap();
             assert!(d.allowed);
@@ -2716,17 +2888,124 @@ mod tests {
         let over = p.reserve(&mk("mall-c", 10.0), None).unwrap();
         assert!(!over.0.allowed);
         assert_eq!(over.0.reason_code, "policy_budget_exhausted");
+        // Zero price cannot bypass the budget after the cap is reached, nor before it.
+        let zero = p.reserve(&mk("mall-zero-price", 0.0), None).unwrap();
+        assert!(!zero.0.allowed);
+        assert_eq!(zero.0.reason_code, "mall_price_untrusted");
         let persisted = serde_json::from_str::<Value>(
             &std::fs::read_to_string(dir.path().join("policy.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(persisted["daily_ledger"]["mall_credit_spent"], 100);
-        // Rollback of a zero-write failure does not spend daily credit.
-        let rolled = p.reserve(&mk("mall-zero", 0.0), None).unwrap();
-        assert!(rolled.0.allowed);
-        p.rollback(rolled.1.unwrap());
         let reloaded = PolicyStore::load(dir.path(), true);
+        assert_eq!(reloaded.mall_daily_ledger_snapshot().1, 100);
         assert_eq!(reloaded.status(5).grants.len(), 0);
+    }
+
+    #[test]
+    fn mall_policy_requires_validated_credit_proof_and_dedupes_command_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = PolicyStore::load(dir.path(), true);
+        let g = GrantRequest {
+            capability: "mall:buy_credit".into(),
+            subject: "human".into(),
+            scope: GrantScope::Session,
+            budget: PolicyBudget {
+                count: Some(20),
+                ..PolicyBudget::default()
+            },
+            conditions: GrantConditions {
+                allowed_task_types: vec!["MallBuyCredit".into()],
+                ..GrantConditions::default()
+            },
+            ..GrantRequest::default()
+        };
+        p.grant_bound(
+            g,
+            "human",
+            None,
+            Some(GrantLeaseBinding {
+                lease_holder: "human".into(),
+                epoch: 1,
+            }),
+        )
+        .unwrap();
+        let base = |cmd: &str, cost: f64| PolicyRequest {
+            capability: "mall:buy_credit".into(),
+            actor: "human".into(),
+            source: "task_engine".into(),
+            run_id: Some(format!("run-{cmd}")),
+            task_id: Some(1),
+            task_type: Some("MallBuyCredit".into()),
+            command_id: Some(cmd.into()),
+            cost_units: cost,
+            resource_kind: Some("credit_points".into()),
+            mall_product: Some("聚酸酯".into()),
+            mall_currency: Some("CreditPoint".into()),
+            lease_holder: Some("human".into()),
+            epoch: Some(1),
+            ..PolicyRequest::default()
+        };
+        let denied = |req: PolicyRequest, code: &str| {
+            let (d, t) = p.reserve(&req, None).unwrap();
+            assert!(!d.allowed, "expected denial {code}: {d:?}");
+            assert_eq!(d.reason_code, code, "{d:?}");
+            assert!(t.is_none());
+        };
+        // Missing cost / zero cost / non-integer / over-limit / untrusted currency/product.
+        denied(base("c-zero", 0.0), "mall_price_untrusted");
+        denied(base("c-negative", -1.0), "mall_price_untrusted");
+        denied(base("c-fraction", 10.5), "mall_price_untrusted");
+        denied(base("c-over", 51.0), "mall_price_untrusted");
+        let mut req = base("c-missing-price", 0.0);
+        req.cost_units = f64::NAN;
+        denied(req, "mall_price_untrusted");
+        let mut req = base("c-missing-product", 10.0);
+        req.mall_product = None;
+        denied(req, "mall_product_untrusted");
+        let mut req = base("c-paid-product", 10.0);
+        req.mall_product = Some("源石".into());
+        denied(req, "mall_product_untrusted");
+        let mut req = base("c-expedite", 10.0);
+        req.mall_product = Some("加急许可".into());
+        denied(req, "mall_product_untrusted");
+        let mut req = base("c-refresh", 10.0);
+        req.mall_product = Some("刷新".into());
+        denied(req, "mall_product_untrusted");
+        let mut req = base("c-unknown-currency", 10.0);
+        req.mall_currency = Some("Orundum".into());
+        denied(req, "mall_currency_untrusted");
+        let mut req = base("c-unknown-resource", 10.0);
+        req.resource_kind = Some("other_resource".into());
+        denied(req, "mall_currency_untrusted");
+        let mut req = base("c-not-task", 10.0);
+        req.source = "agent".into();
+        denied(req, "mall_proof_untrusted");
+        let mut req = base("c-wrong-task", 10.0);
+        req.task_type = Some("FightStart".into());
+        denied(req, "mall_proof_untrusted");
+        let mut req = base("c-no-cmd", 10.0);
+        req.command_id = None;
+        denied(req, "mall_proof_untrusted");
+        // Valid 30 commits; same command_id cannot charge twice.
+        let (d, t) = p.reserve(&base("c-30", 30.0), None).unwrap();
+        assert!(d.allowed, "{d:?}");
+        assert_eq!(
+            p.mall_daily_ledger_snapshot().2,
+            30,
+            "pending before commit"
+        );
+        p.commit(t.unwrap());
+        assert_eq!(p.mall_daily_ledger_snapshot().1, 30);
+        denied(base("c-30", 30.0), "mall_command_id_duplicate");
+        assert_eq!(p.mall_daily_ledger_snapshot().1, 30);
+        // Pending duplicate is rejected before dispatch can resolve.
+        let (d, t) = p.reserve(&base("c-pending", 30.0), None).unwrap();
+        assert!(d.allowed, "{d:?}");
+        denied(base("c-pending", 30.0), "mall_command_id_duplicate");
+        assert!(p.rollback(t.unwrap()));
+        assert_eq!(p.mall_daily_ledger_snapshot().1, 30);
+        assert_eq!(p.mall_daily_ledger_snapshot().2, 0);
     }
 
     #[test]

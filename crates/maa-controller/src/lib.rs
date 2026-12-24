@@ -14,8 +14,8 @@ pub use surface::{
     InputDispatchStatus, InputSink, RuntimeProvider, Supervisor, SupervisorReport,
     SurfaceAvailability, SurfaceCapabilities, SurfaceGeometry, SurfaceInfo, SurfaceIo,
     SurfaceLifecycle, SurfaceOpenRequest, SurfaceRef, SurfaceSession, SurfaceTarget, WindowFocus,
-    WindowState, WindowVisibility, FRAME_STALL_THRESHOLD, SURFACE_BASELINE_HEIGHT,
-    SURFACE_BASELINE_WIDTH,
+    WindowState, WindowVisibility, WriteAuthorization, FRAME_STALL_THRESHOLD,
+    SURFACE_BASELINE_HEIGHT, SURFACE_BASELINE_WIDTH,
 };
 
 use std::collections::VecDeque;

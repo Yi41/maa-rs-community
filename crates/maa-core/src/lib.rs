@@ -202,6 +202,7 @@ impl RecordingSurface {
         &self,
         capability: &str,
         action: DeviceWriteAction,
+        authorization: Option<&maa_controller::WriteAuthorization>,
         dispatch: impl FnOnce(&DeviceWriteAction) -> InputDispatchResult,
     ) -> InputDispatchResult {
         let eff_capability = if matches!(capability, "input:tap" | "input:swipe")
@@ -211,6 +212,36 @@ impl RecordingSurface {
         } else {
             capability
         };
+        let mut cost_units = 0.0f64;
+        let mut resource_kind: Option<String> = None;
+        let mut mall_product: Option<String> = None;
+        let mut mall_currency: Option<String> = None;
+        match eff_capability {
+            "mall:buy_credit" => {
+                let Some(maa_controller::WriteAuthorization::MallCreditPurchase { product, price }) =
+                    authorization
+                else {
+                    return InputDispatchResult::permission_denied(
+                        "mall_credit_authorization_missing: purchase requires validated detail price proof",
+                    );
+                };
+                if product.trim().is_empty()
+                    || !maa_types::policy::MALL_CREDIT_WHITELIST_PRODUCTS
+                        .contains(&product.as_str())
+                    || *price == 0
+                    || *price > maa_types::policy::MALL_MAX_UNIT_PRICE
+                {
+                    return InputDispatchResult::permission_denied(
+                        "mall_credit_authorization_invalid: product/price failed daemon validation",
+                    );
+                }
+                cost_units = *price as f64;
+                resource_kind = Some("credit_points".into());
+                mall_product = Some(product.clone());
+                mall_currency = Some(maa_types::policy::MALL_CURRENCY_CREDIT_POINT.into());
+            }
+            _ => {}
+        }
         let seq = self.action_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let command_id = format!("task:{}:{}:{}", self.run_id, self.task_id, seq);
         let policy_version = self.policy.version();
@@ -223,7 +254,10 @@ impl RecordingSurface {
             task_type: Some(self.task_type.clone()),
             command_id: Some(command_id.clone()),
             interface: None,
-            cost_units: 0.0,
+            cost_units,
+            resource_kind,
+            mall_product,
+            mall_currency,
             actor_kind: Some(self.actor_kind.clone()),
             lease_holder: Some(self.lease_holder.clone()),
             epoch: Some(self.lease_epoch),
@@ -336,7 +370,7 @@ impl InputSink for RecordingSurface {
 
     fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
         let action = DeviceWriteAction::Tap { x, y };
-        self.execute_input("input:tap", action, |_| self.inner.dispatch_tap(x, y))
+        self.execute_input("input:tap", action, None, |_| self.inner.dispatch_tap(x, y))
     }
 
     fn dispatch_swipe(
@@ -350,7 +384,7 @@ impl InputSink for RecordingSurface {
             to: [to.0, to.1],
             duration_ms,
         };
-        self.execute_input("input:swipe", action, |_| {
+        self.execute_input("input:swipe", action, None, |_| {
             self.inner.dispatch_swipe(from, to, duration_ms)
         })
     }
@@ -362,7 +396,20 @@ impl InputSink for RecordingSurface {
         y: f64,
     ) -> InputDispatchResult {
         let action = DeviceWriteAction::Tap { x, y };
-        self.execute_input(capability, action, |_| self.inner.dispatch_tap(x, y))
+        self.execute_input(capability, action, None, |_| self.inner.dispatch_tap(x, y))
+    }
+
+    fn dispatch_tap_authorized(
+        &self,
+        capability: &str,
+        authorization: &maa_controller::WriteAuthorization,
+        x: f64,
+        y: f64,
+    ) -> InputDispatchResult {
+        let action = DeviceWriteAction::Tap { x, y };
+        self.execute_input(capability, action, Some(authorization), |_| {
+            self.inner.dispatch_tap(x, y)
+        })
     }
 
     fn dispatch_swipe_with_capability(
@@ -377,7 +424,7 @@ impl InputSink for RecordingSurface {
             to: [to.0, to.1],
             duration_ms,
         };
-        self.execute_input(capability, action, |_| {
+        self.execute_input(capability, action, None, |_| {
             self.inner.dispatch_swipe(from, to, duration_ms)
         })
     }
@@ -1870,6 +1917,7 @@ impl CoreService {
             lease_holder: Some(ctx.lease_holder.clone()),
             epoch: Some(ctx.epoch),
             policy_version: Some(ctx.policy_version),
+            ..PolicyRequest::default()
         }
     }
 

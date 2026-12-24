@@ -312,6 +312,15 @@ pub trait FrameSource: Send + Sync {
 /// Input side of a surface. Coordinates are surface pixel coordinates; backends own the mapping
 /// to their native device coordinates (e.g. minitouch/maatouch scaled axes).
 ///
+/// Daemon-internal proof attached by a built-in task slice to a device write. It is created
+/// only after the task validates trusted on-screen evidence (product detail OCR / sanity OCR)
+/// and is consumed by `RecordingSurface` to fill the daemon PolicyRequest. It is never
+/// accepted from Agent JSON or external RPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteAuthorization {
+    MallCreditPurchase { product: String, price: u64 },
+}
+
 /// Coordinate layers (P0):
 /// 1. **Logical baseline** — 1280×720 resource/task/JSON-RPC space.
 /// 2. **Surface pixel space** — `Frame.width × Frame.height` (same 1280×720 in this phase; no
@@ -358,6 +367,18 @@ pub trait InputSink: Send + Sync {
         y: f64,
     ) -> InputDispatchResult {
         self.dispatch_tap(x, y)
+    }
+
+    /// Capability-scoped tap with daemon-internal evidence proof. Legacy surfaces ignore the
+    /// proof and delegate to the capability-scoped path.
+    fn dispatch_tap_authorized(
+        &self,
+        capability: &str,
+        _authorization: &WriteAuthorization,
+        x: f64,
+        y: f64,
+    ) -> InputDispatchResult {
+        self.dispatch_tap_with_capability(capability, x, y)
     }
 
     /// Capability-scoped swipe dispatch; default preserves legacy behavior.
@@ -867,6 +888,19 @@ impl<'a> SurfaceRef<'a> {
         match self {
             Self::Surface(s) => s.dispatch_swipe_with_capability(capability, from, to, duration_ms),
             Self::Controller(c) => InputDispatchResult::from_legacy(c.swipe(from, to, duration_ms)),
+        }
+    }
+
+    pub fn dispatch_tap_authorized(
+        &self,
+        capability: &str,
+        authorization: &WriteAuthorization,
+        x: f64,
+        y: f64,
+    ) -> InputDispatchResult {
+        match self {
+            Self::Surface(s) => s.dispatch_tap_authorized(capability, authorization, x, y),
+            Self::Controller(c) => InputDispatchResult::from_legacy(c.click(x, y)),
         }
     }
 

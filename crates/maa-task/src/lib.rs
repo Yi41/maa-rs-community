@@ -13,11 +13,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use maa_controller::SurfaceRef;
+use maa_controller::{SurfaceRef, WriteAuthorization};
 use maa_resource::ResourceSet;
 use maa_types::error::{MaaCode, MaaError, MaaErrorData};
 use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
+use maa_types::policy::MALL_CREDIT_WHITELIST_PRODUCTS as MALL_WHITELIST_PRODUCTS;
 use maa_types::trace::{
     ActionRecord, Alternative, Candidate, Decision, NodeTrace, Observation, ObserveResult,
     OcrObservation, OcrRegion,
@@ -519,6 +520,7 @@ fn execute_action_resolved(
     observation: &Observation,
     frame_size: (i32, i32),
     input_capability: Option<&str>,
+    input_authorization: Option<&WriteAuthorization>,
 ) -> ActionOutcome {
     let started = Instant::now();
     let kind = task.action.as_str();
@@ -553,9 +555,10 @@ fn execute_action_resolved(
                 rec.params["rectMove"] = json!(task.rect_move);
             }
             rec.point = Some([x, y]);
-            let result = match input_capability {
-                Some(cap) => ctx.surface.dispatch_tap_with_capability(cap, x, y),
-                None => ctx.surface.dispatch_tap(x, y),
+            let result = match (input_capability, input_authorization) {
+                (Some(cap), Some(auth)) => ctx.surface.dispatch_tap_authorized(cap, auth, x, y),
+                (Some(cap), None) => ctx.surface.dispatch_tap_with_capability(cap, x, y),
+                (None, _) => ctx.surface.dispatch_tap(x, y),
             };
             apply_dispatch(&mut rec, &mut failure, result);
         }
@@ -566,9 +569,10 @@ fn execute_action_resolved(
                 rec.params =
                     json!({"target": "specificRect", "rect": target.to_array(), "frame": [fw, fh]});
                 rec.point = Some([x, y]);
-                let result = match input_capability {
-                    Some(cap) => ctx.surface.dispatch_tap_with_capability(cap, x, y),
-                    None => ctx.surface.dispatch_tap(x, y),
+                let result = match (input_capability, input_authorization) {
+                    (Some(cap), Some(auth)) => ctx.surface.dispatch_tap_authorized(cap, auth, x, y),
+                    (Some(cap), None) => ctx.surface.dispatch_tap_with_capability(cap, x, y),
+                    (None, _) => ctx.surface.dispatch_tap(x, y),
                 };
                 apply_dispatch(&mut rec, &mut failure, result);
             } else {
@@ -1180,7 +1184,7 @@ fn decide_step_legacy(
 
     if observation.result.matched {
         let kind = task.action.clone();
-        let outcome = execute_action_resolved(ctx, task, observation, frame_size, None);
+        let outcome = execute_action_resolved(ctx, task, observation, frame_size, None, None);
         let record = outcome.record;
         if !record.ok {
             let err = record.error.clone();
@@ -2765,7 +2769,7 @@ fn fight_execute_action(
     candidates: Vec<Candidate>,
 ) -> Result<ActionRecord, Box<RunOutcome>> {
     let capability = fight_input_capability(FightMode::Start, node);
-    let action_out = execute_action_resolved(ctx, task, &obs, frame_size, capability);
+    let action_out = execute_action_resolved(ctx, task, &obs, frame_size, capability, None);
     let rec = action_out.record;
     let cancel = ctx.cancel.load(Ordering::SeqCst);
     if !rec.ok {
@@ -5616,7 +5620,8 @@ fn recruit_execute_action(
     next: Option<&str>,
     candidates: Vec<Candidate>,
 ) -> Result<ActionRecord, Box<RunOutcome>> {
-    let action_out = execute_action_resolved(ctx, task, &obs, frame_size, Some(input_capability));
+    let action_out =
+        execute_action_resolved(ctx, task, &obs, frame_size, Some(input_capability), None);
     let rec = action_out.record;
     let cancel = ctx.cancel.load(Ordering::SeqCst);
     if !rec.ok {
@@ -6511,24 +6516,9 @@ const MALL_INPUT_CAPABILITY: &str = "mall:buy_credit";
 const MALL_POLL_MS: u64 = 500;
 const MALL_PURCHASE_MAX_WAIT_MS: u64 = 12_000;
 
-/// Conservative ordinary-material whitelist for credit-store purchases. Sensitive items
-/// (expedite permits, recruit permits, operators, currencies, paid-only items) are never listed.
-const MALL_WHITELIST_PRODUCTS: &[&str] = &[
-    "聚酸酯",
-    "糖",
-    "固源岩",
-    "酮凝集",
-    "赤金",
-    "家具零件",
-    "异铁",
-    "装置",
-    "酯原料",
-    "代糖",
-    "异铁碎片",
-    "双酮",
-    "源岩",
-];
-const MALL_MAX_UNIT_PRICE: u64 = 50;
+/// Shared with `maa_types::policy::MALL_CREDIT_WHITELIST_PRODUCTS` so the built-in task and the
+/// daemon Policy enforce the exact same ordinary-material whitelist.
+const MALL_MAX_UNIT_PRICE: u64 = maa_types::policy::MALL_MAX_UNIT_PRICE;
 /// 1280x720 credit-store card grid measured from verified CN frames (5 columns x 2 rows).
 const MALL_CARD_COLS: [i32; 5] = [16, 270, 522, 777, 1030];
 const MALL_CARD_ROWS: [i32; 2] = [146, 394];
@@ -6868,11 +6858,19 @@ fn mall_execute_action(
     task: &ResolvedTask,
     frame_size: (i32, i32),
     input_capability: Option<&str>,
+    authorization: Option<&WriteAuthorization>,
     success_reason: String,
     next: Option<&str>,
     candidates: Vec<Candidate>,
 ) -> Result<ActionRecord, Box<RunOutcome>> {
-    let action_out = execute_action_resolved(ctx, task, &obs, frame_size, input_capability);
+    let action_out = execute_action_resolved(
+        ctx,
+        task,
+        &obs,
+        frame_size,
+        input_capability,
+        input_capability.and(authorization),
+    );
     let rec = action_out.record;
     let cancel = ctx.cancel.load(Ordering::SeqCst);
     if !rec.ok {
@@ -7752,6 +7750,7 @@ fn mall_navigate_to_credit_store(
                 &page_task,
                 frame_size,
                 Some(NAV_MALL_CAPABILITY),
+                None,
                 format!(
                     "navigation_clicked: mall store home -> credit store (attempt {})",
                     attempts + 1
@@ -7800,6 +7799,7 @@ fn mall_navigate_to_credit_store(
                     &entry_task,
                     frame_size,
                     Some(NAV_MALL_CAPABILITY),
+                    None,
                     format!(
                         "navigation_clicked: lobby -> credit store (attempt {})",
                         attempts + 1
@@ -7971,6 +7971,7 @@ fn run_mall_buy_body(
             &card_task,
             frame_size,
             Some(NAV_MALL_CAPABILITY),
+            None,
             format!(
                 "credit_product_detail_opened: product={} price={} credit; no purchase yet",
                 candidate.name, candidate.price
@@ -8051,6 +8052,10 @@ fn run_mall_buy_body(
         &state.buy_task,
         frame_size,
         Some(MALL_INPUT_CAPABILITY),
+        Some(&WriteAuthorization::MallCreditPurchase {
+            product: validated.name.clone(),
+            price: validated.price,
+        }),
         format!(
             "credit_purchase_clicked: product={} price={} credit {buy_summary}; awaiting CreditShop-Bought",
             validated.name, validated.price
@@ -8488,6 +8493,7 @@ pub fn run_infrast_inspect(
                     &entry_task,
                     frame_size,
                     Some(NAV_INFRAST_CAPABILITY),
+                    None,
                     format!(
                         "navigation_clicked: lobby -> infrast (attempt {})",
                         attempts + 1
@@ -8775,6 +8781,7 @@ fn infrast_collect_enter_overview(
                     &entry_task,
                     frame_size,
                     Some(INFRAST_COLLECT_CAPABILITY),
+                    None,
                     format!(
                         "navigation_clicked: lobby -> infrast for collect (attempt {})",
                         attempts + 1
@@ -8945,6 +8952,7 @@ pub fn run_infrast_collect(
         &notif_task,
         frame_size,
         Some(INFRAST_COLLECT_CAPABILITY),
+        None,
         "notification_panel_opened: confirmed notification icon clicked under infrast:collect"
             .to_string(),
         Some("InfrastReward"),
@@ -9068,6 +9076,7 @@ pub fn run_infrast_collect(
         &reward_task,
         frame_size,
         Some(INFRAST_COLLECT_CAPABILITY),
+        None,
         "one_click_reward_collect_dispatched: confirmed reward panel clicked once".to_string(),
         Some("InfrastRewardRecycleProduct"),
         candidates,
@@ -9130,6 +9139,7 @@ pub fn run_infrast_collect(
                 &popup_task,
                 frame_size,
                 Some(INFRAST_COLLECT_CAPABILITY),
+        None,
                 "obtained_popup_confirmed: ItemObtainedIcon observed and confirm point clicked once".to_string(),
                 Some("InfrastEnteredFlag"),
                 candidates,
@@ -9212,6 +9222,7 @@ pub fn run_infrast_collect(
                     &exit_task,
                     frame_size,
                     Some(INFRAST_COLLECT_CAPABILITY),
+                    None,
                     "reward_panel_exit_clicked: confirmed blank area specificRect; no shift/claim"
                         .to_string(),
                     Some("InfrastEnteredFlag"),
@@ -9510,6 +9521,7 @@ pub fn run_award_inspect(
                     &entry_task,
                     frame_size,
                     Some(NAV_AWARD_CAPABILITY),
+                    None,
                     format!(
                         "navigation_clicked: lobby -> mission page (attempt {})",
                         attempts + 1

@@ -173,7 +173,34 @@ pub struct PolicyRequest {
     pub epoch: Option<u64>,
     #[serde(default)]
     pub policy_version: Option<u64>,
+    /// Daemon-trusted mall purchase proof (from validated detail OCR, never from the Agent).
+    #[serde(default)]
+    pub mall_product: Option<String>,
+    #[serde(default)]
+    pub mall_currency: Option<String>,
 }
+
+/// Ordinary-material whitelist shared by the task validation and the daemon Policy gate.
+/// Sensitive items (expedite permits, recruit permits, operators, currencies, paid-only
+/// items) are never listed.
+pub const MALL_CREDIT_WHITELIST_PRODUCTS: &[&str] = &[
+    "聚酸酯",
+    "糖",
+    "固源岩",
+    "酮凝集",
+    "赤金",
+    "家具零件",
+    "异铁",
+    "装置",
+    "酯原料",
+    "代糖",
+    "异铁碎片",
+    "双酮",
+    "源岩",
+];
+pub const MALL_MAX_UNIT_PRICE: u64 = 50;
+pub const MALL_DAILY_CREDIT_CAP: u64 = 100;
+pub const MALL_CURRENCY_CREDIT_POINT: &str = "CreditPoint";
 
 /// Hard-redline capability classes that can never be auto-allowed, even when a grant was
 /// explicitly configured. Unclassified or consuming task capabilities fail closed here too.

@@ -36,6 +36,12 @@ fn testdata(rel: &str) -> PathBuf {
 }
 
 fn build_core(ctrl: Arc<dyn Controller>) -> Option<(Arc<CoreService>, tempfile::TempDir)> {
+    let state = tempfile::tempdir().unwrap();
+    let core = build_core_with_state(state.path(), ctrl)?;
+    Some((core, state))
+}
+
+fn build_core_with_state(state: &Path, ctrl: Arc<dyn Controller>) -> Option<Arc<CoreService>> {
     let root = vendor_resource()?;
     let lock_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resource.lock");
     let lock = if lock_path.is_file() {
@@ -51,12 +57,29 @@ fn build_core(ctrl: Arc<dyn Controller>) -> Option<(Arc<CoreService>, tempfile::
         report.errors
     );
     let set = ResourceSet::load(&root, variant, lock.as_ref()).expect("load resource");
-    let state = tempfile::tempdir().unwrap();
     let mut cfg = CoreConfig::default();
-    cfg.trace.trace_dir = Some(state.path().display().to_string());
+    cfg.trace.trace_dir = Some(state.display().to_string());
     cfg.ocr.preload = false;
-    let core = CoreService::new_with_controller(cfg, set, report, lock, Some(ctrl));
-    Some((core, state))
+    Some(CoreService::new_with_controller(
+        cfg,
+        set,
+        report,
+        lock,
+        Some(ctrl),
+    ))
+}
+
+fn connect_at(state: &Path, ctrl: Arc<dyn Controller>) -> (Arc<CoreService>, ConnSession) {
+    let core = build_core_with_state(state, ctrl).expect("core");
+    core.enable_control(TEST_KEY, None).unwrap();
+    core.acquire(
+        &json!({"owner":"gui","write_key":TEST_KEY}),
+        "test-lease".into(),
+    )
+    .unwrap();
+    let mut sess = ConnSession::default();
+    write_ok(&core, &mut sess, "core.connect", json!({}));
+    (core, sess)
 }
 
 fn connected(
@@ -367,6 +390,40 @@ fn credit_detail_variant_frame(
     Frame::new(id, w, 720, rgba)
 }
 
+fn credit_detail_without_price_frame(vendor: &Path, id: &str) -> Frame {
+    let w = 1280u32;
+    let mut rgba = base_rgba();
+    paste_rgb(
+        &mut rgba,
+        w,
+        &testdata("mall_credit_balance_roi.png"),
+        1140,
+        25,
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &testdata("mall_detail_name_roi.png"),
+        176,
+        172,
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &vendor.join("template/Credit/Store/CreditPoint.png"),
+        904,
+        200,
+    );
+    paste_rgb(
+        &mut rgba,
+        w,
+        &vendor.join("template/Credit/Store/BuyIt.png"),
+        899,
+        552,
+    );
+    Frame::new(id, w, 720, rgba)
+}
+
 fn credit_store_insufficient_frame(vendor: &Path, id: &str) -> Frame {
     let w = 1280u32;
     let mut rgba = credit_store_rgba(vendor);
@@ -599,6 +656,11 @@ fn mall_catalog_inspect_budget_and_non_credit_hard_redlines_with_grant() {
     assert_eq!(params["creditBalance"], 1234, "{rows:?}");
     assert_eq!(params["currency"], "credit");
     assert_eq!(params["commoditiesVisible"], true);
+    assert_eq!(
+        core.policy().mall_daily_ledger_snapshot().1,
+        0,
+        "read-only MallInspect must not spend credit"
+    );
     assert_eq!(params["buyButtonAvailable"], false);
     assert_eq!(params["soldOutVisible"], false);
     assert_eq!(params["insufficientCredit"], false);
@@ -804,6 +866,11 @@ fn mall_buy_credit_unauthorized_ask_then_single_authorized_purchase() {
             && clicks[0].1 <= 384.0,
         "card click must be confined to the whitelisted 聚酸酯 card: {clicks:?}"
     );
+    assert_eq!(
+        core.policy().mall_daily_ledger_snapshot().1,
+        0,
+        "navigation/detail observation before purchase must not spend credit"
+    );
 
     let ctrl2 = Arc::new(MockController::new(vec![
         credit_store_frame(&vendor, "b2"),
@@ -871,6 +938,22 @@ fn mall_buy_credit_unauthorized_ask_then_single_authorized_purchase() {
         .find(|g| g.id == grant_id)
         .expect("grant visible");
     assert_eq!(g.used_count, 1, "single purchase consumes exactly one unit");
+    let ledger = core2.policy().mall_daily_ledger_snapshot();
+    assert_eq!(
+        ledger.1, 50,
+        "validated detail price 50 is committed: {ledger:?}"
+    );
+    assert_eq!(ledger.2, 0, "no pending reservation left: {ledger:?}");
+    let allowed: Vec<_> = core2
+        .policy()
+        .status(500)
+        .recent_audit
+        .into_iter()
+        .filter(|a| a.capability == "mall:buy_credit" && a.decision == "allowed")
+        .collect();
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(allowed[0].cost_units, 50.0);
+    assert_eq!(allowed[0].resource_kind.as_deref(), Some("credit_points"));
     assert_redacted_bundle(&core2, &mut sess2, &run_id, &q);
 }
 
@@ -1011,6 +1094,15 @@ fn mall_buy_stop_produces_unknown_trace_and_matches_query() {
         blocking.wait_entered(Duration::from_secs(20)),
         "BuyIt click never reached blocking controller"
     );
+    let pending = core.policy().mall_daily_ledger_snapshot();
+    assert_eq!(
+        pending.1, 0,
+        "not committed before dispatch returns: {pending:?}"
+    );
+    assert_eq!(
+        pending.2, 50,
+        "reservation holds price 50 before dispatch: {pending:?}"
+    );
     let stopped = write_ok(&core, &mut sess, "task.stop", json!({}));
     assert_eq!(stopped["stopped"], true, "{stopped}");
     assert_eq!(stopped["action_result"], "unknown", "{stopped}");
@@ -1057,4 +1149,339 @@ fn mall_buy_stop_produces_unknown_trace_and_matches_query() {
         1,
         "one unknown committed reservation"
     );
+    let after = core.policy().mall_daily_ledger_snapshot();
+    assert_eq!(
+        after.1, 50,
+        "Unknown conservatively commits price 50: {after:?}"
+    );
+    assert_eq!(
+        after.2, 0,
+        "unknown pending is converted to committed: {after:?}"
+    );
+}
+
+fn mall_policy_request(command_id: &str, price: f64) -> PolicyRequest {
+    PolicyRequest {
+        capability: "mall:buy_credit".into(),
+        actor: "gui".into(),
+        actor_kind: Some("human".into()),
+        source: "task_engine".into(),
+        run_id: Some(format!("run-{command_id}")),
+        task_id: Some(1),
+        task_type: Some("MallBuyCredit".into()),
+        command_id: Some(command_id.into()),
+        cost_units: price,
+        resource_kind: Some("credit_points".into()),
+        mall_product: Some("聚酸酯".into()),
+        mall_currency: Some("CreditPoint".into()),
+        lease_holder: Some("gui".into()),
+        epoch: Some(1),
+        ..PolicyRequest::default()
+    }
+}
+
+#[test]
+fn mall_cross_layer_validated_price_enforces_daily_budget_and_persistence() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+
+    // Validated detail price 30 reaches Policy, commits to the daily ledger, and 51/0/missing
+    // detail prices fail before any device click.
+    let ctrl = Arc::new(MockController::new(vec![
+        credit_detail_variant_frame(
+            &vendor,
+            "p30",
+            None,
+            Some("mall_detail_price_30_roi.png"),
+            true,
+        ),
+        bought_frame(&vendor, "p30-bought"),
+        credit_detail_variant_frame(
+            &vendor,
+            "p51",
+            None,
+            Some("mall_detail_price_51_roi.png"),
+            true,
+        ),
+        credit_detail_variant_frame(
+            &vendor,
+            "p0",
+            None,
+            Some("mall_detail_price_0_roi.png"),
+            true,
+        ),
+        credit_detail_without_price_frame(&vendor, "pnone"),
+    ]));
+    let Some((core, _state, mut sess)) = connected(ctrl.clone()) else {
+        return;
+    };
+    grant_mall_buy(&core, &mut sess, 1);
+    let run_id = start_task(&core, &mut sess, "MallBuyCredit");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    let ledger = core.policy().mall_daily_ledger_snapshot();
+    assert_eq!(
+        ledger.1, 30,
+        "price 30 from validated detail must be spent: {ledger:?}"
+    );
+    assert_eq!(ledger.2, 0);
+    let allowed = core
+        .policy()
+        .status(500)
+        .recent_audit
+        .into_iter()
+        .filter(|a| a.capability == "mall:buy_credit" && a.decision == "allowed")
+        .collect::<Vec<_>>();
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(allowed[0].cost_units, 30.0);
+    assert_eq!(allowed[0].resource_kind.as_deref(), Some("credit_points"));
+    assert_eq!(
+        ctrl.clicks().len(),
+        1,
+        "exactly one validated purchase click"
+    );
+
+    for label in ["price-51", "price-0", "price-missing"] {
+        grant_mall_buy(&core, &mut sess, 1);
+        let run_id = start_task(&core, &mut sess, "MallBuyCredit");
+        assert!(
+            core.wait_for_run_finish(&run_id, Duration::from_secs(20)),
+            "{label}"
+        );
+        let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "failed", "{label}: {q}");
+        assert_eq!(
+            ctrl.clicks().len(),
+            1,
+            "{label}: rejected detail must not add device clicks"
+        );
+        assert_eq!(
+            core.policy().mall_daily_ledger_snapshot().1,
+            30,
+            "{label}: rejected detail must not alter ledger"
+        );
+    }
+
+    // Daily 70 (40 + 30) then +30 reaches exactly 100 and is allowed.
+    let ctrl2 = Arc::new(MockController::new(vec![
+        credit_detail_variant_frame(
+            &vendor,
+            "q40",
+            None,
+            Some("mall_detail_price_40_roi.png"),
+            true,
+        ),
+        bought_frame(&vendor, "q40-bought"),
+        credit_detail_variant_frame(
+            &vendor,
+            "q30",
+            None,
+            Some("mall_detail_price_30_roi.png"),
+            true,
+        ),
+        bought_frame(&vendor, "q30-bought"),
+        credit_detail_variant_frame(
+            &vendor,
+            "q30b",
+            None,
+            Some("mall_detail_price_30_roi.png"),
+            true,
+        ),
+        bought_frame(&vendor, "q30b-bought"),
+    ]));
+    let Some((core2, _state2, mut sess2)) = connected(ctrl2.clone()) else {
+        return;
+    };
+    for expected in [40u64, 70, 100] {
+        grant_mall_buy(&core2, &mut sess2, 1);
+        let run_id = start_task(&core2, &mut sess2, "MallBuyCredit");
+        assert!(core2.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+        let q = read(&core2, &mut sess2, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+        assert_eq!(core2.policy().mall_daily_ledger_snapshot().1, expected);
+    }
+    let mut history: Vec<f64> = core2
+        .policy()
+        .status(500)
+        .recent_audit
+        .into_iter()
+        .filter(|a| a.capability == "mall:buy_credit" && a.decision == "allowed")
+        .map(|a| a.cost_units)
+        .collect();
+    history.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(history, vec![30.0, 30.0, 40.0]);
+
+    // Daily 80 (50 + 30) committed, then a 30 request is denied at the daemon write
+    // boundary with zero buy click.
+    let ctrl3 = Arc::new(MockController::new(vec![
+        credit_detail_variant_frame(&vendor, "r50", None, None, true),
+        bought_frame(&vendor, "r50-bought"),
+        credit_detail_variant_frame(
+            &vendor,
+            "r30a",
+            None,
+            Some("mall_detail_price_30_roi.png"),
+            true,
+        ),
+        bought_frame(&vendor, "r30a-bought"),
+        credit_detail_variant_frame(
+            &vendor,
+            "r30",
+            None,
+            Some("mall_detail_price_30_roi.png"),
+            true,
+        ),
+    ]));
+    let Some((core3, _state3, mut sess3)) = connected(ctrl3.clone()) else {
+        return;
+    };
+    for expected in [50u64, 80] {
+        grant_mall_buy(&core3, &mut sess3, 1);
+        let run_id = start_task(&core3, &mut sess3, "MallBuyCredit");
+        assert!(core3.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+        let q = read(&core3, &mut sess3, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+        assert_eq!(core3.policy().mall_daily_ledger_snapshot().1, expected);
+    }
+    grant_mall_buy(&core3, &mut sess3, 1);
+    let run_id = start_task(&core3, &mut sess3, "MallBuyCredit");
+    assert!(core3.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core3, &mut sess3, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "failed", "{q}");
+    assert_eq!(q["failure"]["category"], "permission_or_policy", "{q}");
+    assert_eq!(core3.policy().mall_daily_ledger_snapshot().1, 80);
+    assert_eq!(
+        ctrl3.clicks().len(),
+        2,
+        "two accepted BuyIt purchases; denied third purchase has zero device click"
+    );
+    let denied = core3
+        .policy()
+        .status(500)
+        .recent_audit
+        .into_iter()
+        .find(|a| a.capability == "mall:buy_credit" && a.decision != "allowed")
+        .expect("budget denial audit");
+    assert_eq!(denied.cost_units, 30.0);
+    assert!(denied.reason_code.contains("budget"), "{denied:?}");
+
+    // Pending reservation from an in-flight real purchase counts toward the cap, so an
+    // overlapping reservation of 80 is rejected before the first dispatch resolves.
+    let inner = Arc::new(MockController::new(vec![credit_detail_variant_frame(
+        &vendor,
+        "c30",
+        None,
+        Some("mall_detail_price_30_roi.png"),
+        true,
+    )]));
+    let blocking = Arc::new(BlockingMallClickController::new(inner.clone()));
+    let Some((core4, _state4, mut sess4)) = connected(blocking.clone()) else {
+        return;
+    };
+    grant_mall_buy(&core4, &mut sess4, 4);
+    for pre in ["pre-30a", "pre-30b"] {
+        let (allowed, ticket) = core4
+            .policy()
+            .reserve(&mall_policy_request(pre, 30.0), None)
+            .unwrap();
+        assert!(allowed.allowed, "{pre}: {allowed:?}");
+        core4.policy().commit(ticket.expect("ticket"));
+    }
+    assert_eq!(core4.policy().mall_daily_ledger_snapshot().1, 60);
+    let run_id = start_task(&core4, &mut sess4, "MallBuyCredit");
+    assert!(blocking.wait_entered(Duration::from_secs(20)));
+    let pending = core4.policy().mall_daily_ledger_snapshot();
+    assert_eq!((pending.1, pending.2), (60, 30), "{pending:?}");
+    let (deny, ticket) = core4
+        .policy()
+        .reserve(&mall_policy_request("concurrent-30", 30.0), None)
+        .unwrap();
+    assert!(
+        !deny.allowed,
+        "committed 60 + pending 30 + concurrent 30 must exceed 100"
+    );
+    assert_eq!(deny.reason_code, "policy_budget_exhausted");
+    assert!(ticket.is_none());
+    let stopped = write_ok(&core4, &mut sess4, "task.stop", json!({}));
+    assert_eq!(stopped["action_result"], "unknown", "{stopped}");
+    assert!(core4.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let after = core4.policy().mall_daily_ledger_snapshot();
+    assert_eq!(
+        (after.1, after.2),
+        (90, 0),
+        "Unknown commits the reservation: {after:?}"
+    );
+    let (allow, ticket) = core4
+        .policy()
+        .reserve(&mall_policy_request("concurrent-10", 10.0), None)
+        .unwrap();
+    assert!(allow.allowed, "{allow:?}");
+    core4.policy().commit(ticket.expect("ticket"));
+    assert_eq!(core4.policy().mall_daily_ledger_snapshot().1, 100);
+
+    // Daemon / fresh Agent session restart reloads the persisted daily ledger instead of
+    // resetting it: 50 + 30 = 80 survives restart, and a third 30 purchase is denied.
+    let state = tempfile::tempdir().unwrap();
+    {
+        let ctrl = Arc::new(MockController::new(vec![
+            credit_detail_variant_frame(&vendor, "s50", None, None, true),
+            bought_frame(&vendor, "s50-bought"),
+        ]));
+        let (core, mut sess) = connect_at(state.path(), ctrl.clone());
+        grant_mall_buy(&core, &mut sess, 1);
+        let run_id = start_task(&core, &mut sess, "MallBuyCredit");
+        assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+        let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+        assert_eq!(core.policy().mall_daily_ledger_snapshot().1, 50);
+    }
+    {
+        let ctrl = Arc::new(MockController::new(vec![
+            credit_detail_variant_frame(
+                &vendor,
+                "s30",
+                None,
+                Some("mall_detail_price_30_roi.png"),
+                true,
+            ),
+            bought_frame(&vendor, "s30-bought"),
+        ]));
+        let (core, mut sess) = connect_at(state.path(), ctrl.clone());
+        assert_eq!(
+            core.policy().mall_daily_ledger_snapshot().1,
+            50,
+            "ledger must survive daemon restart"
+        );
+        grant_mall_buy(&core, &mut sess, 1);
+        let run_id = start_task(&core, &mut sess, "MallBuyCredit");
+        assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+        let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+        assert_eq!(core.policy().mall_daily_ledger_snapshot().1, 80);
+    }
+    {
+        let ctrl = Arc::new(MockController::new(vec![credit_detail_variant_frame(
+            &vendor,
+            "s30x",
+            None,
+            Some("mall_detail_price_30_roi.png"),
+            true,
+        )]));
+        let (core, mut sess) = connect_at(state.path(), ctrl.clone());
+        assert_eq!(core.policy().mall_daily_ledger_snapshot().1, 80);
+        grant_mall_buy(&core, &mut sess, 1);
+        let run_id = start_task(&core, &mut sess, "MallBuyCredit");
+        assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+        let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "failed", "{q}");
+        assert_eq!(q["failure"]["category"], "permission_or_policy", "{q}");
+        assert!(
+            ctrl.clicks().is_empty(),
+            "fresh Agent session/grant cannot reset the persisted daily cap"
+        );
+        assert_eq!(core.policy().mall_daily_ledger_snapshot().1, 80);
+    }
 }

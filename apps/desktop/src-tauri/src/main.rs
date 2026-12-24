@@ -103,7 +103,7 @@ async fn rpc_call_proxy(
 /// Also returns the worker's current subscription state so the UI can show reconnect status.
 #[tauri::command]
 fn stream_drain(state: tauri::State<'_, AppState>) -> Value {
-    let mut guard = state.stream.lock().expect("stream state poisoned");
+    let mut guard = state.stream.lock().unwrap_or_else(|e| e.into_inner());
     let items: Vec<Value> = guard.frames.drain(..).collect();
     json!({
         "connected": guard.connected,
@@ -113,7 +113,7 @@ fn stream_drain(state: tauri::State<'_, AppState>) -> Value {
 }
 
 fn set_stream_state(stream: &Arc<Mutex<StreamState>>, connected: bool, last_error: Option<String>) {
-    let mut guard = stream.lock().expect("stream state poisoned");
+    let mut guard = stream.lock().unwrap_or_else(|e| e.into_inner());
     guard.connected = connected;
     guard.last_error = last_error;
 }
@@ -164,7 +164,7 @@ async fn stream_worker(stream: Arc<Mutex<StreamState>>) {
                     }
                 }
             }
-            let mut guard = stream.lock().expect("stream state poisoned");
+            let mut guard = stream.lock().unwrap_or_else(|e| e.into_inner());
             if guard.frames.len() >= 4096 {
                 guard.frames.pop_front();
             }

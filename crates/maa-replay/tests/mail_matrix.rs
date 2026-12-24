@@ -1,7 +1,7 @@
 //! M2 Mail engine-level offline matrix: inspect observe-only, empty mailbox, fail-closed popup,
 //! and replay of a recorded Unknown action without synthesizing a click.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use maa_types::error::{MaaCode, MaaError};
 use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
 use maa_types::trace::NodeTrace;
-use maa_vision::TemplateLibrary;
+use maa_vision::{OcrEngine, TemplateLibrary};
 use serde_json::json;
 
 const W: u32 = 1280;
@@ -102,6 +102,41 @@ fn screen(id: &str, marks: &[Mark]) -> Frame {
     Frame::new(id, W, H, rgba)
 }
 
+fn maa_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn vendor_ocr() -> Option<OcrEngine> {
+    let ocr = maa_root().join("vendor/MaaAssistantArknights/resource/PaddleOCR");
+    if !ocr.is_dir() {
+        return None;
+    }
+    OcrEngine::load(
+        &ocr.join("det/inference.onnx"),
+        &ocr.join("rec/inference.onnx"),
+        &ocr.join("rec/keys.txt"),
+        2,
+    )
+    .ok()
+}
+
+/// Paint an OCR-readable committed reward strip onto a frame at a non-template location.
+fn with_reward_overlay(mut f: Frame, name: &str) -> Frame {
+    let overlay = image::open(maa_root().join("testdata").join(name))
+        .unwrap()
+        .to_rgba8();
+    let (iw, ih) = image::GenericImageView::dimensions(&overlay);
+    let (ox, oy) = (100usize, 300usize);
+    for y in 0..ih {
+        for x in 0..iw {
+            let src = ((y * iw + x) * 4) as usize;
+            let dst = (((oy + y as usize) * W as usize) + ox + x as usize) * 4;
+            f.rgba[dst..dst + 4].copy_from_slice(&overlay.as_raw()[src..src + 4]);
+        }
+    }
+    f
+}
+
 const TASKS: &str = r#"{
   "MailBegin": {"algorithm": "JustReturn", "action": "DoNothing", "next": ["Mail"]},
   "Mail": {"algorithm": "MatchTemplate", "template": "mail.png", "templThreshold": 0.9, "action": "ClickSelf",
@@ -154,6 +189,15 @@ fn frames() -> Vec<Frame> {
 }
 
 fn run_task(res: &ResourceSet, ctrl: &dyn Controller, ty: &str) -> (RunOutcome, Vec<NodeTrace>) {
+    run_task_with_ocr(res, ctrl, ty, None)
+}
+
+fn run_task_with_ocr(
+    res: &ResourceSet,
+    ctrl: &dyn Controller,
+    ty: &str,
+    ocr: Option<&OcrEngine>,
+) -> (RunOutcome, Vec<NodeTrace>) {
     let templates = TemplateLibrary::new();
     let cancel = AtomicBool::new(false);
     let ctx = EngineContext {
@@ -162,7 +206,7 @@ fn run_task(res: &ResourceSet, ctrl: &dyn Controller, ty: &str) -> (RunOutcome, 
         task_type: ty,
         resources: res,
         surface: SurfaceRef::from_controller(ctrl),
-        ocr: None,
+        ocr,
         templates: &templates,
         cancel: &cancel,
         max_steps: 40,
@@ -263,17 +307,24 @@ fn popup_is_blocked_before_any_click() {
 
 #[test]
 fn recorded_unknown_replays_without_synthesizing_a_click() {
+    let Some(ocr) = vendor_ocr() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
     let d = tempfile::tempdir().unwrap();
     let res = resource(d.path());
     let fs = vec![
         screen("m0", &[]),
         screen("m1", &[Mark::Mail]),
-        screen("m2", &[Mark::Claim]),
+        with_reward_overlay(
+            screen("m2", &[Mark::Claim]),
+            "mail_reward_safe_ordinary.png",
+        ),
     ];
     let ctrl = UnknownClaimController {
         inner: MockController::new(fs.clone()),
     };
-    let (out, recorded) = run_task(&res, &ctrl, "MailClaim");
+    let (out, recorded) = run_task_with_ocr(&res, &ctrl, "MailClaim", Some(&ocr));
     assert_eq!(out.status, RunStatus::Failed, "{:?}", out.reason);
     assert_eq!(out.reason.as_deref(), Some("action_outcome_unknown"));
     let last = recorded.last().unwrap();
@@ -292,7 +343,7 @@ fn recorded_unknown_replays_without_synthesizing_a_click() {
         &ReplaySpec {
             resources: &res,
             templates: &templates,
-            ocr: None,
+            ocr: Some(&ocr),
             task_type: "MailClaim",
             chain: "MailClaim",
             run_id: "run-mail-matrix",
@@ -330,13 +381,20 @@ fn recorded_unknown_replays_without_synthesizing_a_click() {
 
 #[test]
 fn mail_claim_executes_claim_click_once_on_engine_level() {
+    let Some(ocr) = vendor_ocr() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
     let d = tempfile::tempdir().unwrap();
     let res = resource(d.path());
     let mut fs = frames();
-    fs.push(screen("m2", &[Mark::Claim]));
+    fs.push(with_reward_overlay(
+        screen("m2", &[Mark::Claim]),
+        "mail_reward_safe_ordinary.png",
+    ));
     fs.push(screen("m3", &[Mark::Empty]));
     let ctrl = Arc::new(MockController::new(fs));
-    let (out, traces) = run_task(&res, ctrl.as_ref(), "MailClaim");
+    let (out, traces) = run_task_with_ocr(&res, ctrl.as_ref(), "MailClaim", Some(&ocr));
     assert_eq!(out.status, RunStatus::Completed, "{:?}", out.reason);
     assert_eq!(out.reason.as_deref(), Some("mailbox_empty"));
     assert_eq!(ctrl.clicks(), vec![center(Mark::Mail), center(Mark::Claim)]);
@@ -349,4 +407,28 @@ fn mail_claim_executes_claim_click_once_on_engine_level() {
         matched,
         vec!["MailBegin", "Mail", "ReceiveMail", "ReceivedAllMail"]
     );
+}
+
+#[test]
+fn mail_claim_without_ocr_fails_closed_on_engine_level() {
+    let d = tempfile::tempdir().unwrap();
+    let res = resource(d.path());
+    let mut fs = frames();
+    fs.push(with_reward_overlay(
+        screen("m2", &[Mark::Claim]),
+        "mail_reward_safe_ordinary.png",
+    ));
+    let ctrl = Arc::new(MockController::new(fs));
+    let (out, traces) = run_task(&res, ctrl.as_ref(), "MailClaim");
+    assert_eq!(out.status, RunStatus::Failed, "{:?}", out.reason);
+    assert_eq!(out.reason.as_deref(), Some("mail_reward_ocr_unavailable"));
+    assert_eq!(
+        ctrl.clicks(),
+        vec![center(Mark::Mail)],
+        "OCR unavailable must not click ReceiveMail"
+    );
+    let last = traces.last().unwrap();
+    assert_eq!(last.node, "ReceiveMail");
+    assert_eq!(last.decision.reason_code, "mail_reward_ocr_unavailable");
+    assert!(last.action.is_none());
 }

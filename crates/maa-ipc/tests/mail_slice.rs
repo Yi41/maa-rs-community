@@ -106,7 +106,19 @@ const MAIL_TASKS: &str = r#"{
   "Stop": {"algorithm": "JustReturn", "action": "Stop"}
 }"#;
 
-fn mail_resource(dir: &Path) -> ResourceSet {
+fn vendor_resource() -> Option<PathBuf> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vendor/MaaAssistantArknights/resource");
+    root.is_dir().then_some(root)
+}
+
+fn testdata(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata")
+        .join(name)
+}
+
+fn mail_resource_with_ocr(dir: &Path, vendor: Option<&Path>) -> ResourceSet {
     let root = dir.join("resource");
     std::fs::create_dir_all(root.join("tasks")).unwrap();
     std::fs::create_dir_all(root.join("template")).unwrap();
@@ -126,14 +138,26 @@ fn mail_resource(dir: &Path) -> ResourceSet {
     let ocr = root.join("PaddleOCR");
     std::fs::create_dir_all(ocr.join("det")).unwrap();
     std::fs::create_dir_all(ocr.join("rec")).unwrap();
-    for (p, c) in [
-        ("det/inference.onnx", "x"),
-        ("det/version.txt", "d\n"),
-        ("rec/inference.onnx", "x"),
-        ("rec/keys.txt", "a\n"),
-        ("rec/version.txt", "r\n"),
-    ] {
-        std::fs::write(ocr.join(p), c).unwrap();
+    if let Some(vendor) = vendor {
+        for rel in [
+            "PaddleOCR/det/inference.onnx",
+            "PaddleOCR/det/version.txt",
+            "PaddleOCR/rec/inference.onnx",
+            "PaddleOCR/rec/keys.txt",
+            "PaddleOCR/rec/version.txt",
+        ] {
+            std::fs::copy(vendor.join(rel), root.join(rel)).unwrap();
+        }
+    } else {
+        for (p, c) in [
+            ("det/inference.onnx", "x"),
+            ("det/version.txt", "d\n"),
+            ("rec/inference.onnx", "x"),
+            ("rec/keys.txt", "a\n"),
+            ("rec/version.txt", "r\n"),
+        ] {
+            std::fs::write(ocr.join(p), c).unwrap();
+        }
     }
     std::fs::write(root.join("ocr_config.json"), "{}\n").unwrap();
     let report = maa_resource::validate(&root, ClientVariant::Cn, None);
@@ -144,8 +168,15 @@ fn mail_resource(dir: &Path) -> ResourceSet {
 fn build_core(
     ctrl: Arc<dyn Controller>,
 ) -> (Arc<CoreService>, tempfile::TempDir, tempfile::TempDir) {
+    build_core_inner(ctrl, None)
+}
+
+fn build_core_inner(
+    ctrl: Arc<dyn Controller>,
+    vendor: Option<&Path>,
+) -> (Arc<CoreService>, tempfile::TempDir, tempfile::TempDir) {
     let resource_tmp = tempfile::tempdir().unwrap();
-    let set = mail_resource(resource_tmp.path());
+    let set = mail_resource_with_ocr(resource_tmp.path(), vendor);
     let state = tempfile::tempdir().unwrap();
     let mut cfg = CoreConfig::default();
     cfg.trace.trace_dir = Some(state.path().display().to_string());
@@ -232,6 +263,44 @@ fn return_frame(id: &str) -> Frame {
 }
 fn claim_frame(id: &str) -> Frame {
     frame(id, &[(claim_rect(), CLAIM_SEED)])
+}
+
+/// Claim frame carrying a committed, OCR-readable reward line overlay.
+fn claim_frame_with_reward(id: &str, reward_png: &str) -> Frame {
+    let mut f = claim_frame(id);
+    let overlay = image::open(testdata(reward_png)).unwrap().to_rgba8();
+    let (iw, ih) = image::GenericImageView::dimensions(&overlay);
+    let ox = 100usize;
+    let oy = 300usize;
+    for y in 0..ih {
+        for x in 0..iw {
+            let src = ((y * iw + x) * 4) as usize;
+            let dst = (((oy + y as usize) * 1280) + ox + x as usize) * 4;
+            f.rgba[dst..dst + 4].copy_from_slice(&overlay.as_raw()[src..src + 4]);
+        }
+    }
+    f
+}
+
+fn connected_with_vendor(
+    ctrl: Arc<dyn Controller>,
+    vendor: &Path,
+) -> (
+    Arc<CoreService>,
+    tempfile::TempDir,
+    tempfile::TempDir,
+    ConnSession,
+) {
+    let (core, resource_tmp, state) = build_core_inner(ctrl, Some(vendor));
+    core.enable_control(TEST_KEY, None).unwrap();
+    core.acquire(
+        &json!({"owner":"gui","write_key":TEST_KEY}),
+        "test-lease".into(),
+    )
+    .unwrap();
+    let mut sess = ConnSession::default();
+    write_ok(&core, &mut sess, "core.connect", json!({}));
+    (core, resource_tmp, state, sess)
 }
 fn empty_frame(id: &str) -> Frame {
     frame(id, &[(empty_rect(), EMPTY_SEED)])
@@ -607,12 +676,16 @@ fn mail_empty_mailbox_completes_with_zero_claim_requests_and_clicks() {
 
 #[test]
 fn mail_claim_default_ask_denies_then_human_grant_allows_claim() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
     let ctrl = Arc::new(MockController::new(vec![
         header_frame("f0"),
         mail_frame("f1"),
-        claim_frame("f2"),
+        claim_frame_with_reward("f2", "mail_reward_safe_ordinary.png"),
     ]));
-    let (core, _res, _state, mut sess) = connected(ctrl.clone());
+    let (core, _res, _state, mut sess) = connected_with_vendor(ctrl.clone(), &vendor);
 
     // Default Ask: navigation is allowed under mail:inspect, the claim tap is denied.
     let run_id = start_task(&core, &mut sess, "MailClaim");
@@ -647,7 +720,7 @@ fn mail_claim_default_ask_denies_then_human_grant_allows_claim() {
     for f in [
         header_frame("g0"),
         mail_frame("g1"),
-        claim_frame("g2"),
+        claim_frame_with_reward("g2", "mail_reward_safe_ordinary.png"),
         empty_frame("g3"),
     ] {
         ctrl.push_frame(f);
@@ -718,14 +791,164 @@ fn unexpected_popup_blocks_fail_closed_and_bundle_is_redacted() {
 }
 
 #[test]
+fn mail_claim_safe_activity_reward_allowed_after_human_grant() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let ctrl = Arc::new(MockController::new(vec![
+        header_frame("a0"),
+        mail_frame("a1"),
+        claim_frame_with_reward("a2", "mail_reward_safe_activity.png"),
+        empty_frame("a3"),
+    ]));
+    let (core, _res, _state, mut sess) = connected_with_vendor(ctrl.clone(), &vendor);
+    write_ok(
+        &core,
+        &mut sess,
+        "policy.grant",
+        json!({"capability": "mail:claim", "subject": "gui", "scope": "once"}),
+    );
+    let run_id = start_task(&core, &mut sess, "MailClaim");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "completed", "{q}");
+    assert_eq!(q["run_summary"]["reason"], "mailbox_empty", "{q}");
+    assert_trace_rows_equal(&q);
+    assert_eq!(
+        ctrl.clicks(),
+        vec![center(mail_rect()), center(claim_rect())],
+        "verified ordinary activity reward claims exactly once with human grant"
+    );
+    let allowed = core
+        .policy()
+        .status(500)
+        .recent_audit
+        .into_iter()
+        .filter(|a| a.capability == "mail:claim" && a.decision == "allowed")
+        .count();
+    assert_eq!(allowed, 1);
+}
+
+#[test]
+fn mail_claim_without_ocr_fails_closed_before_policy_and_device_write() {
+    let ctrl = Arc::new(MockController::new(vec![
+        header_frame("n0"),
+        mail_frame("n1"),
+        claim_frame_with_reward("n2", "mail_reward_safe_ordinary.png"),
+    ]));
+    let (core, _res, _state, mut sess) = connected(ctrl.clone());
+    write_ok(
+        &core,
+        &mut sess,
+        "policy.grant",
+        json!({"capability": "mail:claim", "subject": "gui", "scope": "once"}),
+    );
+    let run_id = start_task(&core, &mut sess, "MailClaim");
+    assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(10)));
+    let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+    assert_eq!(q["run_summary"]["status"], "failed", "{q}");
+    let rows = assert_trace_rows_equal(&q);
+    let last = rows.last().unwrap();
+    assert_eq!(last["node"], "ReceiveMail");
+    assert_eq!(
+        last["decision"]["reason_code"],
+        "mail_reward_ocr_unavailable"
+    );
+    assert!(
+        last.get("action").is_none() || last["action"].is_null(),
+        "blocked claim must have no action"
+    );
+    assert_eq!(ctrl.clicks(), vec![center(mail_rect())]);
+    assert!(
+        core.policy()
+            .status(500)
+            .recent_audit
+            .iter()
+            .all(|a| a.capability != "mail:claim"),
+        "OCR unavailable must fail before any mail:claim policy request"
+    );
+}
+
+#[test]
+fn mail_claim_ocr_guard_rejects_empty_partial_unknown_ambiguous_redline_and_unsafe() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
+    let mut cases: Vec<(&str, &str)> = vec![
+        ("EMPTY", "mail_reward_unknown"),
+        ("mail_reward_partial.png", "mail_reward_unknown"),
+        ("mail_reward_unknown.png", "mail_reward_unknown"),
+        ("mail_reward_ambiguous.png", "mail_reward_ambiguous"),
+        ("mail_reward_redline_originium.png", "mail_reward_redline"),
+        ("mail_reward_redline_jade.png", "mail_reward_redline"),
+        ("mail_reward_redline_expedite.png", "mail_reward_redline"),
+        ("mail_reward_unsafe_delete.png", "mail_reward_unsafe_action"),
+        ("mail_reward_unsafe_ignore.png", "mail_reward_unsafe_action"),
+    ];
+    for (reward_png, expected_reason) in cases.drain(..) {
+        let claim = if reward_png == "EMPTY" {
+            claim_frame("empty-claim")
+        } else {
+            claim_frame_with_reward("guard-claim", reward_png)
+        };
+        let ctrl = Arc::new(MockController::new(vec![
+            header_frame("guard-0"),
+            mail_frame("guard-1"),
+            claim,
+        ]));
+        let (core, _res, _state, mut sess) = connected_with_vendor(ctrl.clone(), &vendor);
+        write_ok(
+            &core,
+            &mut sess,
+            "policy.grant",
+            json!({"capability": "mail:claim", "subject": "gui", "scope": "once"}),
+        );
+        let run_id = start_task(&core, &mut sess, "MailClaim");
+        assert!(core.wait_for_run_finish(&run_id, Duration::from_secs(20)));
+        let q = read(&core, &mut sess, "trace.query", json!({"run_id": run_id})).unwrap();
+        assert_eq!(q["run_summary"]["status"], "failed", "{reward_png}: {q}");
+        let rows = assert_trace_rows_equal(&q);
+        let last = rows.last().unwrap();
+        assert_eq!(last["node"], "ReceiveMail", "{reward_png}");
+        assert_eq!(
+            last["decision"]["reason_code"], expected_reason,
+            "{reward_png}: {last}"
+        );
+        assert!(
+            last.get("action").is_none() || last["action"].is_null(),
+            "{reward_png}: blocked claim must have no action"
+        );
+        assert_eq!(
+            ctrl.clicks(),
+            vec![center(mail_rect())],
+            "{reward_png}: only Mail navigation click is allowed"
+        );
+        assert!(
+            core.policy()
+                .status(500)
+                .recent_audit
+                .iter()
+                .all(|a| a.capability != "mail:claim"),
+            "{reward_png}: guard rejection must precede mail:claim policy request"
+        );
+    }
+}
+
+#[test]
 fn stop_during_claim_dispatch_emits_unknown_trace_and_action_unknown_failure() {
+    let Some(vendor) = vendor_resource() else {
+        eprintln!("skip: vendored resource snapshot not present");
+        return;
+    };
     let inner = Arc::new(MockController::new(vec![
         header_frame("f0"),
         mail_frame("f1"),
-        claim_frame("f2"),
+        claim_frame_with_reward("f2", "mail_reward_safe_ordinary.png"),
     ]));
     let blocking = Arc::new(BlockingClaimController::new(inner.clone(), 1));
-    let (core, _res, _state, mut sess) = connected(blocking.clone());
+    let (core, _res, _state, mut sess) = connected_with_vendor(blocking.clone(), &vendor);
     core.push_log(
         "info",
         "test",

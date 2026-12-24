@@ -483,6 +483,127 @@ pub fn match_template_zncc_if_dirty(
     (res, false)
 }
 
+/// Reusable full-frame 2D integral cache for running multiple ZNCC template / ROI queries
+/// against the same [`Frame`] with a single `RGBA -> RGB` pass and a single summed-area build.
+///
+/// For frames up to 4K resolution, 3-channel `u8` pixel sums and squared sums stay strictly
+/// within `f64`'s 53-bit exact integer mantissa, so `match_exact` produces bit-for-bit identical
+/// scores and coordinates to [`match_template_zncc_exact`] while amortizing integral construction
+/// across all button/state probes on that frame.
+pub struct FastMatchFrameCache {
+    integral: RgbIntegral,
+}
+
+impl FastMatchFrameCache {
+    /// Build a reusable full-frame integral cache from an RGBA [`Frame`].
+    pub fn from_frame(frame: &Frame) -> Option<Self> {
+        let full = Rect::new(0, 0, frame.width as i32, frame.height as i32);
+        let integral = RgbIntegral::from_frame_roi(frame, full)?;
+        Some(Self { integral })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.integral.width as u32
+    }
+
+    pub fn height(&self) -> u32 {
+        self.integral.height as u32
+    }
+
+    /// Exact exhaustive 3-channel ZNCC match within an optional `roi` using the cached integral.
+    pub fn match_exact(
+        &self,
+        tmpl: &PreparedRgbTemplate,
+        roi: Option<Rect>,
+        threshold: f64,
+    ) -> FastMatchResult {
+        let fw = self.integral.width as i32;
+        let fh = self.integral.height as i32;
+        let region = match roi {
+            Some(r) => match r.clamp_to(fw, fh) {
+                Some(c) => c,
+                None => {
+                    return FastMatchResult {
+                        score: 0.0,
+                        threshold,
+                        matched: false,
+                        rect: None,
+                        used_pyramid: false,
+                    }
+                }
+            },
+            None => Rect::new(0, 0, fw, fh),
+        };
+
+        let rx = region.x as usize;
+        let ry = region.y as usize;
+        let rw = region.w as usize;
+        let rh = region.h as usize;
+        if tmpl.width > rw || tmpl.height > rh || tmpl.energy <= 1e-12 {
+            return FastMatchResult {
+                score: 0.0,
+                threshold,
+                matched: false,
+                rect: None,
+                used_pyramid: false,
+            };
+        }
+
+        let max_ox = rx + rw - tmpl.width;
+        let max_oy = ry + rh - tmpl.height;
+        let mut best_score = f64::NEG_INFINITY;
+        let mut best_pos = (rx, ry);
+
+        for oy in ry..=max_oy {
+            for ox in rx..=max_ox {
+                let s = self.integral.zncc_at(tmpl, ox, oy);
+                if s > best_score {
+                    best_score = s;
+                    best_pos = (ox, oy);
+                }
+            }
+        }
+
+        if !best_score.is_finite() {
+            best_score = 0.0;
+        }
+        let matched = best_score >= threshold;
+        let rect = Some(Rect::new(
+            best_pos.0 as i32,
+            best_pos.1 as i32,
+            tmpl.width as i32,
+            tmpl.height as i32,
+        ));
+        FastMatchResult {
+            score: best_score,
+            threshold,
+            matched,
+            rect,
+            used_pyramid: false,
+        }
+    }
+
+    /// Dirty-tile-aware ZNCC match backed by the cached full-frame integral.
+    ///
+    /// Returns `(result, reused_cache)`.
+    pub fn match_if_dirty(
+        &self,
+        tmpl: &PreparedRgbTemplate,
+        roi: Rect,
+        dirty_mask: &DirtyTileMask,
+        cached: Option<&FastMatchResult>,
+        threshold: f64,
+    ) -> (FastMatchResult, bool) {
+        if let Some(prev) = cached {
+            if !dirty_mask.intersects_rect(roi, self.width(), self.height()) {
+                return (prev.clone(), true);
+            }
+        }
+        let res = self.match_exact(tmpl, Some(roi), threshold);
+        (res, false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +771,64 @@ mod tests {
             match_template_zncc_if_dirty(&frame3, &tmpl, roi, &mask_dirty_roi, Some(&hit1), 0.95);
         assert!(!reused3, "dirty ROI must invalidate cache and re-scan");
         assert!(!hit3.matched);
+    }
+
+    #[test]
+    fn frame_cache_matches_standalone_exact_bit_for_bit_across_multiple_rois_and_templates() {
+        let pat_a = make_textured_pattern(18, 14);
+        let pat_b: Vec<u8> = make_textured_pattern(14, 18)
+            .into_iter()
+            .map(|v| v.wrapping_add(53))
+            .collect();
+        let mut frame = embed_pattern_in_frame(160, 120, 18, 14, &pat_a, 27, 19);
+        // Embed second pattern in bottom-right quadrant
+        for py in 0..18usize {
+            for px in 0..14usize {
+                let s = (py * 14 + px) * 3;
+                let d = ((71 + py) * 160 + (113 + px)) * 4;
+                frame.rgba[d] = pat_b[s];
+                frame.rgba[d + 1] = pat_b[s + 1];
+                frame.rgba[d + 2] = pat_b[s + 2];
+                frame.rgba[d + 3] = 255;
+            }
+        }
+
+        let tmpl_a = PreparedRgbTemplate::from_rgb(18, 14, &pat_a).unwrap();
+        let tmpl_b = PreparedRgbTemplate::from_rgb(14, 18, &pat_b).unwrap();
+        let cache = FastMatchFrameCache::from_frame(&frame).unwrap();
+        assert_eq!(cache.width(), 160);
+        assert_eq!(cache.height(), 120);
+
+        let roi_a = Rect::new(15, 10, 48, 40);
+        let roi_b = Rect::new(100, 60, 50, 50);
+
+        let cached_a = cache.match_exact(&tmpl_a, Some(roi_a), 0.95);
+        let direct_a = match_template_zncc_exact(&frame, &tmpl_a, Some(roi_a), 0.95);
+        assert_eq!(cached_a, direct_a);
+        assert!(cached_a.matched);
+        assert_eq!(cached_a.rect, Some(Rect::new(27, 19, 18, 14)));
+
+        let cached_b = cache.match_exact(&tmpl_b, Some(roi_b), 0.95);
+        let direct_b = match_template_zncc_exact(&frame, &tmpl_b, Some(roi_b), 0.95);
+        assert_eq!(cached_b, direct_b);
+        assert!(cached_b.matched);
+        assert_eq!(cached_b.rect, Some(Rect::new(113, 71, 14, 18)));
+
+        // Full-frame query (roi = None)
+        let cached_full = cache.match_exact(&tmpl_a, None, 0.95);
+        let direct_full = match_template_zncc_exact(&frame, &tmpl_a, None, 0.95);
+        assert_eq!(cached_full, direct_full);
+
+        // Out-of-bounds ROI returns clean non-match
+        let oob = cache.match_exact(&tmpl_a, Some(Rect::new(500, 500, 20, 20)), 0.9);
+        assert!(!oob.matched);
+        assert_eq!(oob.rect, None);
+
+        // Dirty-tile skip via FastMatchFrameCache::match_if_dirty
+        let clean_mask = DirtyTileMask::EMPTY;
+        let (reused_res, reused) =
+            cache.match_if_dirty(&tmpl_a, roi_a, &clean_mask, Some(&cached_a), 0.95);
+        assert!(reused);
+        assert_eq!(reused_res, cached_a);
     }
 }

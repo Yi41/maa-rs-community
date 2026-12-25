@@ -722,14 +722,27 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
-            let report = build_doctor_report(&status, windows.as_ref(), probe.as_ref());
+            let resource_info = call_once(&url, &token, "resource.info", json!({}))
+                .await
+                .ok();
+            let report = build_doctor_report(
+                &status,
+                windows.as_ref(),
+                probe.as_ref(),
+                resource_info.as_ref(),
+            );
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
     }
     Ok(())
 }
 
-fn build_doctor_report(status: &Value, windows: Option<&Value>, probe: Option<&Value>) -> Value {
+fn build_doctor_report(
+    status: &Value,
+    windows: Option<&Value>,
+    probe: Option<&Value>,
+    resource_info: Option<&Value>,
+) -> Value {
     let daemon_state = status
         .get("state")
         .and_then(Value::as_str)
@@ -776,12 +789,27 @@ fn build_doctor_report(status: &Value, windows: Option<&Value>, probe: Option<&V
         }
     }
 
+    let ocr_info = resource_info.and_then(|r| r.get("ocr"));
+    let ocr_ready = ocr_info
+        .and_then(|o| o.get("rec_version"))
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if resource_info.is_some() && !ocr_ready {
+        warnings.push(
+            "OCR model metadata missing in resource.info; GenericFight/InfrastShift OCR checks will fail closed until PP-OCR models are installed"
+                .to_string(),
+        );
+    }
+
     let ok = daemon_state == "connected" && warnings.is_empty();
     json!({
         "ok": ok,
         "read_only": true,
         "daemon_state": daemon_state,
         "provider": provider,
+        "ocr_ready": ocr_ready,
+        "resource": resource_info.cloned().unwrap_or(Value::Null),
         "discovered_windows_count": discovered_windows.len(),
         "discovered_windows": discovered_windows,
         "probe": probe.cloned().unwrap_or(Value::Null),
@@ -831,6 +859,7 @@ mod tests {
                 "warnings": [],
                 "benchmark": { "black_frames": 0, "latency_ms_p95": 18, "effective_fps": 55.0 }
             })),
+            Some(&json!({ "client_variant": "CN", "ocr": { "rec_version": "PP-OCRv5" } })),
         );
         assert_eq!(report["ok"], true);
         assert_eq!(report["read_only"], true);
@@ -844,9 +873,11 @@ mod tests {
                 "warnings": ["UIPI elevated target"],
                 "benchmark": { "black_frames": 2, "latency_ms_p95": 140 }
             })),
+            Some(&json!({ "client_variant": "CN", "ocr": {} })),
         );
         assert_eq!(degraded["ok"], false);
-        assert_eq!(degraded["warnings"].as_array().unwrap().len(), 3);
+        assert_eq!(degraded["ocr_ready"], false);
+        assert_eq!(degraded["warnings"].as_array().unwrap().len(), 4);
     }
 
     #[test]

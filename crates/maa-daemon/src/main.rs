@@ -212,6 +212,74 @@ fn fail(code: i32, error: &str, message: &str, detail: Option<Value>) -> ! {
     std::process::exit(code);
 }
 
+/// Candidate directories searched when `--resource` / `MAA_RS_RESOURCE` is not explicitly set.
+/// Allows `maad` to locate its resource tree even when launched by `maa-desktop` from an arbitrary
+/// working directory (such as a Windows Explorer double-click).
+fn resource_dir_candidates(current_exe: Option<&Path>, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = cwd {
+        out.push(
+            dir.join("vendor")
+                .join("MaaAssistantArknights")
+                .join("resource"),
+        );
+        out.push(dir.join("resource"));
+    }
+    if let Some(exe) = current_exe {
+        if let Some(exe_dir) = exe.parent() {
+            out.push(exe_dir.join("resource"));
+            out.push(
+                exe_dir
+                    .join("vendor")
+                    .join("MaaAssistantArknights")
+                    .join("resource"),
+            );
+        }
+        for anc in exe.ancestors().take(6) {
+            out.push(
+                anc.join("vendor")
+                    .join("MaaAssistantArknights")
+                    .join("resource"),
+            );
+            out.push(anc.join("resource"));
+        }
+    }
+    let mut deduped = Vec::with_capacity(out.len());
+    for p in out {
+        if !deduped.contains(&p) {
+            deduped.push(p);
+        }
+    }
+    deduped
+}
+
+fn discover_resource_dir(
+    cli_arg: Option<&Path>,
+    env_var: Option<&Path>,
+    config_root: Option<&Path>,
+    current_exe: Option<&Path>,
+    cwd: Option<&Path>,
+) -> (PathBuf, Vec<PathBuf>) {
+    if let Some(p) = cli_arg.filter(|p| !p.as_os_str().is_empty()) {
+        return (p.to_path_buf(), vec![p.to_path_buf()]);
+    }
+    if let Some(p) = env_var.filter(|p| !p.as_os_str().is_empty()) {
+        return (p.to_path_buf(), vec![p.to_path_buf()]);
+    }
+    if let Some(p) = config_root.filter(|p| !p.as_os_str().is_empty()) {
+        return (p.to_path_buf(), vec![p.to_path_buf()]);
+    }
+    let candidates = resource_dir_candidates(current_exe, cwd);
+    if let Some(found) = candidates.iter().find(|p| p.is_dir()) {
+        return (found.clone(), candidates);
+    }
+    let fallback = candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("vendor/MaaAssistantArknights/resource"));
+    (fallback, candidates)
+}
+
 fn find_lock(resource_root: &Path) -> Option<PathBuf> {
     let mut candidates = vec![resource_root.join("resource.lock")];
     // workspace layout: <ws>/vendor/MaaAssistantArknights/resource → <ws>/resource.lock
@@ -268,20 +336,37 @@ async fn main() {
     };
     config.client_variant = variant.as_str().to_string();
 
-    let resource_root = args
-        .resource
-        .clone()
-        .or_else(|| std::env::var("MAA_RS_RESOURCE").ok().map(PathBuf::from))
-        .or_else(|| config.resource_root.clone().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("vendor/MaaAssistantArknights/resource"));
+    let env_resource = std::env::var_os("MAA_RS_RESOURCE").map(PathBuf::from);
+    let cfg_resource = config.resource_root.clone().map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let (resource_root, searched_candidates) = discover_resource_dir(
+        args.resource.as_deref(),
+        env_resource.as_deref(),
+        cfg_resource.as_deref(),
+        current_exe.as_deref(),
+        cwd.as_deref(),
+    );
     config.resource_root = Some(resource_root.display().to_string());
 
     if !resource_root.is_dir() {
+        let searched: Vec<String> = searched_candidates
+            .iter()
+            .take(8)
+            .map(|p| p.display().to_string())
+            .collect();
         fail(
             EXIT_VALIDATION,
             "ValidationFailed",
-            &format!("resource root not found: {}", resource_root.display()),
-            Some(json!({"root": resource_root.display().to_string()})),
+            &format!(
+                "resource root not found: {} (pass --resource <dir> or set MAA_RS_RESOURCE)",
+                resource_root.display()
+            ),
+            Some(json!({
+                "root": resource_root.display().to_string(),
+                "searched": searched,
+                "hint": "Place MaaAssistantArknights/resource next to maad or set MAA_RS_RESOURCE=<path>",
+            })),
         );
     }
 
@@ -559,5 +644,27 @@ async fn main() {
             DiscoveryFile::remove(&disc_path.with_extension("write.json"));
             DiscoveryFile::remove(&disc_path);
         }
+    }
+}
+
+#[cfg(test)]
+mod resource_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn discover_resource_dir_prefers_explicit_cli_then_env_then_exe_sibling() {
+        let dir = std::env::temp_dir().join(format!("maad-res-disc-{}", std::process::id()));
+        let res = dir.join("resource");
+        std::fs::create_dir_all(&res).unwrap();
+        let fake_exe = dir.join("maad");
+
+        let (found, _) = discover_resource_dir(None, None, None, Some(&fake_exe), None);
+        assert_eq!(found, res);
+
+        let cli = PathBuf::from("/explicit/cli/res");
+        let (from_cli, _) = discover_resource_dir(Some(&cli), None, None, Some(&fake_exe), None);
+        assert_eq!(from_cli, cli);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

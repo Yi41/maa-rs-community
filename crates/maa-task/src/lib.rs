@@ -32,9 +32,9 @@ use maa_types::trace::{
     OcrObservation, OcrRegion,
 };
 use maa_vision::{
-    match_template_ex, normalize_ocr_text, prepare_template_frame, ColorRange, MatchMethod,
-    OcrEngine, OcrFullResult, PreparedTemplateFrame, TemplateLibrary, TemplateMatchOptions,
-    ViewportTransform, MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH,
+    match_template_ex, match_templates_batch, normalize_ocr_text, prepare_template_frame,
+    ColorRange, MatchMethod, OcrEngine, OcrFullResult, PreparedTemplateFrame, TemplateLibrary,
+    TemplateMatchOptions, ViewportTransform, MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH,
 };
 use serde_json::{json, Value};
 
@@ -288,89 +288,227 @@ fn observe_resolved_with_prepared(
                         let norm_roi = task.roi.and_then(|a| {
                             transform.baseline_roi_to_normalized_clamped(Rect::from_array(a))
                         });
-                        for (i, tname) in task.templates.iter().enumerate() {
-                            let thr = thresholds.get(i).copied().unwrap_or(0.8);
-                            let method =
-                                task.methods.get(i).copied().unwrap_or(MatchMethod::Ccoeff);
-                            let paths = ctx.resources.resolve_template_paths(tname);
-                            if paths.is_empty() {
-                                result.alternatives.push(Alternative {
-                                    name: tname.clone(),
-                                    score: 0.0,
-                                    matched: false,
-                                });
-                                params.insert(
-                                    format!("template_{i}_error"),
-                                    json!("template file not found"),
-                                );
-                                continue;
+                        let plain_ccoeff_batch = task.templates.len() >= 2
+                            && task.mask_range.is_none()
+                            && task.color_scales.is_empty()
+                            && !task.pure_color
+                            && (0..task.templates.len()).all(|i| {
+                                task.methods.get(i).copied().unwrap_or(MatchMethod::Ccoeff)
+                                    == MatchMethod::Ccoeff
+                            });
+                        if plain_ccoeff_batch {
+                            enum LoadedSlot {
+                                Missing,
+                                LoadErr(String),
+                                Ready(std::sync::Arc<maa_vision::TemplateData>, f64),
                             }
-                            let key = paths[0].to_string_lossy().to_string();
-                            match ctx.templates.get_or_load(&key, &paths[0]) {
-                                Ok(tpl) => {
-                                    let opts = TemplateMatchOptions {
-                                        method,
-                                        mask_range: task.mask_range,
-                                        color_scales: task.color_scales.clone(),
-                                        color_with_close: task.color_with_close,
-                                        pure_color: task.pure_color,
-                                    };
-                                    match match_template_ex(match_frame, norm_roi, &tpl, thr, &opts)
+                            let mut slots = Vec::with_capacity(task.templates.len());
+                            for (i, tname) in task.templates.iter().enumerate() {
+                                let thr = thresholds.get(i).copied().unwrap_or(0.8);
+                                let paths = ctx.resources.resolve_template_paths(tname);
+                                if paths.is_empty() {
+                                    slots.push(LoadedSlot::Missing);
+                                    continue;
+                                }
+                                let key = paths[0].to_string_lossy().to_string();
+                                match ctx.templates.get_or_load(&key, &paths[0]) {
+                                    Ok(tpl) => slots.push(LoadedSlot::Ready(tpl, thr)),
+                                    Err(e) => slots.push(LoadedSlot::LoadErr(e.message)),
+                                }
+                            }
+                            let queries: Vec<(&maa_vision::TemplateData, Option<Rect>, f64)> =
+                                slots
+                                    .iter()
+                                    .filter_map(|s| match s {
+                                        LoadedSlot::Ready(tpl, thr) => {
+                                            Some((tpl.as_ref(), norm_roi, *thr))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                            let batch_res = if queries.is_empty() {
+                                Ok(Vec::new())
+                            } else {
+                                match_templates_batch(match_frame, &queries)
+                            };
+                            match batch_res {
+                                Ok(matches) => {
+                                    let mut match_iter = matches.into_iter();
+                                    for (i, (tname, slot)) in
+                                        task.templates.iter().zip(slots).enumerate()
                                     {
-                                        Ok(m) => {
-                                            result.alternatives.push(Alternative {
-                                                name: tname.clone(),
-                                                score: m.score,
-                                                matched: m.matched,
-                                            });
-                                            let rect = m
-                                                .rect
-                                                .map(|r| transform.rect_to_source(r))
-                                                .unwrap_or(Rect::new(0, 0, 0, 0));
-                                            if best_any
-                                                .as_ref()
-                                                .map(|b| m.score > b.0)
-                                                .unwrap_or(true)
-                                            {
-                                                best_any =
-                                                    Some((m.score, thr, rect, tname.clone()));
+                                        match slot {
+                                            LoadedSlot::Missing => {
+                                                result.alternatives.push(Alternative {
+                                                    name: tname.clone(),
+                                                    score: 0.0,
+                                                    matched: false,
+                                                });
+                                                params.insert(
+                                                    format!("template_{i}_error"),
+                                                    json!("template file not found"),
+                                                );
                                             }
-                                            if m.matched {
-                                                result.matched = true;
-                                                if best_matched
-                                                    .as_ref()
-                                                    .map(|b| m.score > b.0)
-                                                    .unwrap_or(true)
-                                                {
-                                                    best_matched =
-                                                        Some((m.score, thr, rect, tname.clone()));
+                                            LoadedSlot::LoadErr(msg) => {
+                                                result.alternatives.push(Alternative {
+                                                    name: tname.clone(),
+                                                    score: 0.0,
+                                                    matched: false,
+                                                });
+                                                result.error =
+                                                    Some(format!("template load error: {msg}"));
+                                                fatal = Some(FatalObservation {
+                                                    code: MaaCode::VisionError,
+                                                    reason_code: "recognition_error".to_string(),
+                                                    message: format!("template load error: {msg}"),
+                                                });
+                                            }
+                                            LoadedSlot::Ready(_, thr) => {
+                                                if let Some(m) = match_iter.next() {
+                                                    result.alternatives.push(Alternative {
+                                                        name: tname.clone(),
+                                                        score: m.score,
+                                                        matched: m.matched,
+                                                    });
+                                                    let rect = m
+                                                        .rect
+                                                        .map(|r| transform.rect_to_source(r))
+                                                        .unwrap_or(Rect::new(0, 0, 0, 0));
+                                                    if best_any
+                                                        .as_ref()
+                                                        .map(|b| m.score > b.0)
+                                                        .unwrap_or(true)
+                                                    {
+                                                        best_any = Some((
+                                                            m.score,
+                                                            thr,
+                                                            rect,
+                                                            tname.clone(),
+                                                        ));
+                                                    }
+                                                    if m.matched {
+                                                        result.matched = true;
+                                                        if best_matched
+                                                            .as_ref()
+                                                            .map(|b| m.score > b.0)
+                                                            .unwrap_or(true)
+                                                        {
+                                                            best_matched = Some((
+                                                                m.score,
+                                                                thr,
+                                                                rect,
+                                                                tname.clone(),
+                                                            ));
+                                                        }
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Err(e) => {
-                                            result.error =
-                                                Some(format!("vision error: {}", e.message));
-                                            fatal = Some(FatalObservation {
-                                                code: MaaCode::VisionError,
-                                                reason_code: "recognition_error".to_string(),
-                                                message: format!("vision error: {}", e.message),
-                                            });
                                         }
                                     }
                                 }
                                 Err(e) => {
+                                    result.error = Some(format!("vision error: {}", e.message));
+                                    fatal = Some(FatalObservation {
+                                        code: MaaCode::VisionError,
+                                        reason_code: "recognition_error".to_string(),
+                                        message: format!("vision error: {}", e.message),
+                                    });
+                                }
+                            }
+                        } else {
+                            for (i, tname) in task.templates.iter().enumerate() {
+                                let thr = thresholds.get(i).copied().unwrap_or(0.8);
+                                let method =
+                                    task.methods.get(i).copied().unwrap_or(MatchMethod::Ccoeff);
+                                let paths = ctx.resources.resolve_template_paths(tname);
+                                if paths.is_empty() {
                                     result.alternatives.push(Alternative {
                                         name: tname.clone(),
                                         score: 0.0,
                                         matched: false,
                                     });
-                                    result.error =
-                                        Some(format!("template load error: {}", e.message));
-                                    fatal = Some(FatalObservation {
-                                        code: MaaCode::VisionError,
-                                        reason_code: "recognition_error".to_string(),
-                                        message: format!("template load error: {}", e.message),
-                                    });
+                                    params.insert(
+                                        format!("template_{i}_error"),
+                                        json!("template file not found"),
+                                    );
+                                    continue;
+                                }
+                                let key = paths[0].to_string_lossy().to_string();
+                                match ctx.templates.get_or_load(&key, &paths[0]) {
+                                    Ok(tpl) => {
+                                        let opts = TemplateMatchOptions {
+                                            method,
+                                            mask_range: task.mask_range,
+                                            color_scales: task.color_scales.clone(),
+                                            color_with_close: task.color_with_close,
+                                            pure_color: task.pure_color,
+                                        };
+                                        match match_template_ex(
+                                            match_frame,
+                                            norm_roi,
+                                            &tpl,
+                                            thr,
+                                            &opts,
+                                        ) {
+                                            Ok(m) => {
+                                                result.alternatives.push(Alternative {
+                                                    name: tname.clone(),
+                                                    score: m.score,
+                                                    matched: m.matched,
+                                                });
+                                                let rect = m
+                                                    .rect
+                                                    .map(|r| transform.rect_to_source(r))
+                                                    .unwrap_or(Rect::new(0, 0, 0, 0));
+                                                if best_any
+                                                    .as_ref()
+                                                    .map(|b| m.score > b.0)
+                                                    .unwrap_or(true)
+                                                {
+                                                    best_any =
+                                                        Some((m.score, thr, rect, tname.clone()));
+                                                }
+                                                if m.matched {
+                                                    result.matched = true;
+                                                    if best_matched
+                                                        .as_ref()
+                                                        .map(|b| m.score > b.0)
+                                                        .unwrap_or(true)
+                                                    {
+                                                        best_matched = Some((
+                                                            m.score,
+                                                            thr,
+                                                            rect,
+                                                            tname.clone(),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                result.error =
+                                                    Some(format!("vision error: {}", e.message));
+                                                fatal = Some(FatalObservation {
+                                                    code: MaaCode::VisionError,
+                                                    reason_code: "recognition_error".to_string(),
+                                                    message: format!("vision error: {}", e.message),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        result.alternatives.push(Alternative {
+                                            name: tname.clone(),
+                                            score: 0.0,
+                                            matched: false,
+                                        });
+                                        result.error =
+                                            Some(format!("template load error: {}", e.message));
+                                        fatal = Some(FatalObservation {
+                                            code: MaaCode::VisionError,
+                                            reason_code: "recognition_error".to_string(),
+                                            message: format!("template load error: {}", e.message),
+                                        });
+                                    }
                                 }
                             }
                         }

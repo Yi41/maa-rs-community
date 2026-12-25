@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use maa_desktop_core::{
-    daemon_status as core_daemon_status, discovery_path, follow_events_at, read_discovery_at,
-    rpc_call, rpc_call_proxy_at, DaemonStatus,
+    daemon_status as core_daemon_status, discovery_path, ensure_daemon_running, follow_events_at,
+    read_discovery_at, rpc_call, rpc_call_proxy_at, DaemonStatus,
 };
 use serde_json::{json, Value};
 
@@ -37,6 +37,17 @@ struct AppState {
 #[tauri::command]
 async fn daemon_status() -> DaemonStatus {
     core_daemon_status().await
+}
+
+/// Auto-launch `maad` in the background if no live daemon is reachable, waiting up to 5 s.
+#[tauri::command]
+async fn start_daemon(resource_dir: Option<String>) -> Result<DaemonStatus, String> {
+    let res_path = resource_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    ensure_daemon_running(res_path.as_deref(), Duration::from_secs(5)).await
 }
 
 /// Only the Rust side can read the privileged sidecar and see lease credentials.
@@ -75,9 +86,9 @@ async fn rpc_call_proxy(
         return Err("invalid params".into());
     }
     match method.as_str() {
-        "core.status" | "control.status" | "task.list" | "task.catalog" | "trace.last"
-        | "trace.query" | "trace.runs" | "observe.screenshot" | "config.get" | "log.query"
-        | "policy.status" | "diagnosis.export" | "automation.status"
+        "core.status" | "core.probe_surface" | "control.status" | "task.list" | "task.catalog"
+        | "trace.last" | "trace.query" | "trace.runs" | "observe.screenshot" | "config.get"
+        | "log.query" | "policy.status" | "diagnosis.export" | "automation.status"
         | "control.coop_status"
         // Kill switch / privilege removal only: no lease required (one-click from the GUI).
         | "control.kill_switch" | "control.coop_revoke" => {}
@@ -191,6 +202,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             daemon_status,
+            start_daemon,
             take_control,
             rpc_call_proxy,
             stream_drain

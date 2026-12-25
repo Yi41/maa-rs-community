@@ -481,3 +481,160 @@ where
     }
     ack.ok_or_else(|| "connection closed before events.subscribe acknowledgement".to_string())
 }
+
+/// Name of the daemon executable for the current target platform.
+pub fn maad_exe_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "maad.exe"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "maad"
+    }
+}
+
+/// Candidate filesystem paths for locating the `maad` executable without touching `PATH`.
+pub fn maad_binary_candidates(
+    current_exe: Option<&Path>,
+    env_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    let exe_name = maad_exe_name();
+    let mut out = Vec::new();
+    if let Some(p) = env_override {
+        if !p.as_os_str().is_empty() {
+            out.push(p.to_path_buf());
+        }
+    }
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join(exe_name));
+            out.push(dir.join("binaries").join(exe_name));
+        }
+        // Dev layout: apps/desktop/src-tauri/target/{debug,release}/maa-desktop
+        for anc in exe.ancestors().take(6) {
+            out.push(anc.join("target").join("release").join(exe_name));
+            out.push(anc.join("target").join("debug").join(exe_name));
+        }
+    }
+    out
+}
+
+/// Locate the `maad` executable by checking `MAA_RS_MAAD_BIN`, sibling/dev paths, then `PATH`.
+pub fn find_maad_binary(
+    current_exe: Option<&Path>,
+    env_override: Option<&Path>,
+) -> Option<PathBuf> {
+    for candidate in maad_binary_candidates(current_exe, env_override) {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let exe_name = maad_exe_name();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Spawn `maad` in the background (detached, no console window on Windows) and wait up to
+/// `wait_timeout` for its discovery file and RPC endpoint to come online.
+///
+/// Idempotent: if a live daemon is already reachable, returns its current [`DaemonStatus`]
+/// without spawning a second process.
+pub async fn ensure_daemon_running(
+    resource_dir: Option<&Path>,
+    wait_timeout: Duration,
+) -> Result<DaemonStatus, String> {
+    let current = daemon_status().await;
+    if current.connected {
+        return Ok(current);
+    }
+
+    let env_bin = std::env::var_os("MAA_RS_MAAD_BIN").map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let bin = find_maad_binary(current_exe.as_deref(), env_bin.as_deref()).ok_or_else(|| {
+        format!(
+            "未找到 `{}` 可执行文件：请先编译或将其放在与桌面端同目录、PATH 中，或设置 MAA_RS_MAAD_BIN",
+            maad_exe_name()
+        )
+    })?;
+
+    let mut cmd = std::process::Command::new(&bin);
+    if let Some(res) = resource_dir {
+        if !res.as_os_str().is_empty() {
+            cmd.arg("--resource").arg(res);
+        }
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW (0x08000000) prevents flashing an empty console window on Windows.
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("启动 {} 失败: {e}", bin.display()))?;
+
+    let deadline = tokio::time::Instant::now() + wait_timeout;
+    let mut last_status = current;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        last_status = daemon_status().await;
+        if last_status.connected {
+            return Ok(last_status);
+        }
+    }
+
+    let detail = last_status
+        .last_error
+        .unwrap_or_else(|| format!("phase={}", last_status.phase));
+    Err(format!(
+        "已启动 {}，但等待 {:.1}s 后仍未就绪（{}）；请检查资源目录与 last_error.json",
+        bin.display(),
+        wait_timeout.as_secs_f64(),
+        detail
+    ))
+}
+
+#[cfg(test)]
+mod auto_launch_tests {
+    use super::*;
+
+    #[test]
+    fn maad_binary_candidates_prioritize_env_override_then_sibling() {
+        let exe = Path::new("/opt/maa-rs/maa-desktop");
+        let override_bin = Path::new("/custom/bin/maad");
+        let cands = maad_binary_candidates(Some(exe), Some(override_bin));
+        assert_eq!(cands[0], override_bin);
+        assert_eq!(cands[1], Path::new("/opt/maa-rs").join(maad_exe_name()));
+        assert_eq!(
+            cands[2],
+            Path::new("/opt/maa-rs")
+                .join("binaries")
+                .join(maad_exe_name())
+        );
+    }
+
+    #[test]
+    fn find_maad_binary_returns_existing_env_override() {
+        let dir =
+            std::env::temp_dir().join(format!("maa-desktop-core-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_bin = dir.join(maad_exe_name());
+        std::fs::write(&fake_bin, b"").unwrap();
+        let found = find_maad_binary(None, Some(&fake_bin));
+        let _ = std::fs::remove_file(&fake_bin);
+        let _ = std::fs::remove_dir(&dir);
+        assert_eq!(found, Some(fake_bin));
+    }
+}

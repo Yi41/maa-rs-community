@@ -295,6 +295,17 @@ pub(crate) fn mall_observe(
     observe_resolved(ctx, name, task, frame, &mut no_cache)
 }
 
+pub(crate) fn mall_observe_prepared(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    task: &ResolvedTask,
+    frame: &Frame,
+    prepared: Option<&maa_vision::PreparedTemplateFrame<'_>>,
+) -> (Observation, Option<FatalObservation>) {
+    let mut no_cache: Option<&mut OcrCacheMap> = None;
+    observe_resolved_with_prepared(ctx, name, task, frame, &mut no_cache, prepared)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mall_resolve_or_error(
     ctx: &EngineContext<'_>,
@@ -326,6 +337,12 @@ pub(crate) fn mall_resolve_or_error(
 }
 
 fn mall_watch_popups(ctx: &EngineContext<'_>, resolver: &TaskResolver, frame: &Frame) -> MallWatch {
+    let prepared =
+        if frame.width >= MIN_USABLE_FRAME_WIDTH && frame.height >= MIN_USABLE_FRAME_HEIGHT {
+            prepare_template_frame(frame).ok()
+        } else {
+            None
+        };
     for name in MALL_DANGER_TEMPLATE_NODES {
         let task = match resolver.resolve(name) {
             Ok(t) => t,
@@ -334,7 +351,7 @@ fn mall_watch_popups(ctx: &EngineContext<'_>, resolver: &TaskResolver, frame: &F
                 return MallWatch::Fatal((*name).to_string(), mall_unknown_obs(msg.clone()), msg);
             }
         };
-        let (obs, fatal) = mall_observe(ctx, name, &task, frame);
+        let (obs, fatal) = mall_observe_prepared(ctx, name, &task, frame, prepared.as_ref());
         if let Some(f) = fatal {
             return MallWatch::Fatal((*name).to_string(), obs, f.message);
         }
@@ -545,14 +562,27 @@ fn mall_card_obs_params(obs: &mut Observation, product: &str, price: u64, entry:
 /// Detects the green discount tag at the top-left of a shop card, which shifts the
 /// current (discounted) price to the right of the struck-through original price.
 fn mall_card_has_discount_tag(frame: &Frame, x: i32, y: i32) -> bool {
-    let (x, y) = (x.max(0) as u32, y.max(0) as u32);
-    let mut green = 0u32;
-    for py in (y + 30)..(y + 75).min(frame.height) {
-        for px in (x + 4)..(x + 110).min(frame.width) {
+    let base_rect = Rect::new(x + 4, y + 30, 106, 45);
+    let rect = super::fight::map_baseline_roi_to_frame(base_rect, frame);
+    if rect.w <= 0 || rect.h <= 0 {
+        return false;
+    }
+    let x0 = rect.x.max(0) as u32;
+    let y0 = rect.y.max(0) as u32;
+    let x1 = ((rect.x + rect.w).max(0) as u32).min(frame.width);
+    let y1 = ((rect.y + rect.h).max(0) as u32).min(frame.height);
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let mut green = 0u64;
+    let mut total = 0u64;
+    for py in y0..y1 {
+        for px in x0..x1 {
             let idx = ((py * frame.width + px) * 4) as usize;
             if idx + 3 >= frame.rgba.len() {
                 continue;
             }
+            total += 1;
             let (r, g, b) = (
                 i32::from(frame.rgba[idx]),
                 i32::from(frame.rgba[idx + 1]),
@@ -563,7 +593,8 @@ fn mall_card_has_discount_tag(frame: &Frame, x: i32, y: i32) -> bool {
             }
         }
     }
-    green > 200
+    // Equivalent to `green > 200` on 1280x720 (106 * 45 = 4,770 px) and resolution-invariant.
+    total > 0 && green * 4_770 > 200 * total
 }
 
 #[allow(clippy::result_large_err)]
@@ -578,6 +609,12 @@ fn mall_scan_overview_candidate(
     let sold_out_base = resolver
         .resolve("CreditShop-SoldOut")
         .map_err(|e| mall_unknown_obs(format!("node `CreditShop-SoldOut` unavailable: {e}")))?;
+    let prepared =
+        if frame.width >= MIN_USABLE_FRAME_WIDTH && frame.height >= MIN_USABLE_FRAME_HEIGHT {
+            prepare_template_frame(frame).ok()
+        } else {
+            None
+        };
     for &y in &MALL_CARD_ROWS {
         for &x in &MALL_CARD_COLS {
             let name_roi = [x + 8, y + 8, 220, 30];
@@ -624,8 +661,18 @@ fn mall_scan_overview_candidate(
                 continue;
             }
             let card = [x, y, MALL_CARD_SIZE[0], MALL_CARD_SIZE[1]];
-            let sold_out_obs =
-                mall_template_roi_obs(ctx, &sold_out_base, "CreditShop-SoldOut", card, frame)?;
+            let mut sold_task = sold_out_base.clone();
+            sold_task.roi = Some(card);
+            let (sold_out_obs, sold_fatal) = mall_observe_prepared(
+                ctx,
+                "CreditShop-SoldOut",
+                &sold_task,
+                frame,
+                prepared.as_ref(),
+            );
+            if sold_fatal.is_some() {
+                return Err(sold_out_obs);
+            }
             if sold_out_obs.result.matched {
                 continue;
             }
@@ -1735,6 +1782,66 @@ fn run_mall_buy_body(
         // Polling throttle: unmatched polls emit no trace, avoiding trace spam while waiting.
         if sleep_interruptible(ctx, MALL_POLL_MS).is_err() {
             return mall_cancel_outcome(sink, "stopped");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pc_discount_tag_tests {
+    use super::*;
+
+    fn paint_green_tag(size: (u32, u32), vp: (u32, u32, u32, u32), card: (i32, i32)) -> Frame {
+        let (w, h) = size;
+        let (ox, oy, vw, vh) = vp;
+        let (card_x, card_y) = card;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        // Paint non-black viewport background
+        for py in oy..(oy + vh) {
+            for px in ox..(ox + vw) {
+                let idx = ((py * w + px) * 4) as usize;
+                rgba[idx] = 40;
+                rgba[idx + 1] = 40;
+                rgba[idx + 2] = 40;
+            }
+        }
+        let sx = vw as f64 / 1280.0;
+        let sy = vh as f64 / 720.0;
+        let gx0 = ox + ((card_x + 12) as f64 * sx).round() as u32;
+        let gy0 = oy + ((card_y + 38) as f64 * sy).round() as u32;
+        let gx1 = ox + ((card_x + 70) as f64 * sx).round() as u32;
+        let gy1 = oy + ((card_y + 62) as f64 * sy).round() as u32;
+        for py in gy0..gy1 {
+            for px in gx0..gx1 {
+                let idx = ((py * w + px) * 4) as usize;
+                rgba[idx] = 40;
+                rgba[idx + 1] = 190;
+                rgba[idx + 2] = 60;
+            }
+        }
+        Frame::new(format!("mall-{w}x{h}"), w, h, rgba)
+    }
+
+    #[test]
+    fn discount_tag_detection_works_across_720p_1080p_1440p_and_16_10_letterbox() {
+        let (cx, cy) = (MALL_CARD_COLS[2], MALL_CARD_ROWS[1]);
+        for (w, h, ox, oy, vw, vh) in [
+            (1280, 720, 0, 0, 1280, 720),
+            (1920, 1080, 0, 0, 1920, 1080),
+            (2560, 1440, 0, 0, 2560, 1440),
+            (1920, 1200, 0, 60, 1920, 1080),
+        ] {
+            let f = paint_green_tag((w, h), (ox, oy, vw, vh), (cx, cy));
+            assert!(
+                mall_card_has_discount_tag(&f, cx, cy),
+                "expected discount tag detected on {w}x{h}"
+            );
+            assert!(
+                !mall_card_has_discount_tag(&f, MALL_CARD_COLS[0], MALL_CARD_ROWS[0]),
+                "unexpected discount tag on un-discounted card at {w}x{h}"
+            );
         }
     }
 }

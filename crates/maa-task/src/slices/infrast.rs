@@ -155,6 +155,12 @@ pub(crate) fn infrast_watch_popups(
     resolver: &TaskResolver,
     frame: &Frame,
 ) -> MallWatch {
+    let prepared =
+        if frame.width >= MIN_USABLE_FRAME_WIDTH && frame.height >= MIN_USABLE_FRAME_HEIGHT {
+            prepare_template_frame(frame).ok()
+        } else {
+            None
+        };
     for name in INFRASTRUCT_DANGER_NODES {
         let task = match resolver.resolve(name) {
             Ok(t) => t,
@@ -163,7 +169,7 @@ pub(crate) fn infrast_watch_popups(
                 return MallWatch::Fatal((*name).to_string(), mall_unknown_obs(msg.clone()), msg);
             }
         };
-        let (obs, fatal) = mall_observe(ctx, name, &task, frame);
+        let (obs, fatal) = mall_observe_prepared(ctx, name, &task, frame, prepared.as_ref());
         if let Some(f) = fatal {
             return MallWatch::Fatal((*name).to_string(), obs, f.message);
         }

@@ -1,4 +1,4 @@
-use super::mall::mall_observe;
+use super::mall::{mall_observe, mall_observe_prepared};
 use super::nav::*;
 use crate::*;
 
@@ -454,6 +454,12 @@ fn recruit_watch_popups(
     resolver: &TaskResolver,
     frame: &Frame,
 ) -> RecruitWatch {
+    let prepared =
+        if frame.width >= MIN_USABLE_FRAME_WIDTH && frame.height >= MIN_USABLE_FRAME_HEIGHT {
+            prepare_template_frame(frame).ok()
+        } else {
+            None
+        };
     for name in RECRUIT_WATCH_TEMPLATE_NODES {
         let task = match resolver.resolve(name) {
             Ok(t) => t,
@@ -466,7 +472,7 @@ fn recruit_watch_popups(
                 );
             }
         };
-        let (obs, fatal) = recruit_observe(ctx, name, &task, frame);
+        let (obs, fatal) = mall_observe_prepared(ctx, name, &task, frame, prepared.as_ref());
         if let Some(f) = fatal {
             return RecruitWatch::Fatal((*name).to_string(), obs, f.message);
         }

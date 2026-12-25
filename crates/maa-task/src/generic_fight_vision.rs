@@ -27,6 +27,9 @@ pub struct GenericFightTargets {
     pub level_up: Option<Rect>,
     pub settle_corner: Option<Rect>,
     pub medicine_confirm: Option<Rect>,
+    pub terminal: Option<Rect>,
+    pub last_battle: Option<Rect>,
+    pub auto_deploy_toggle: Option<Rect>,
 }
 
 /// Complete vision observation passed into [`crate::generic_fight::GenericFightMachine::step`].
@@ -274,6 +277,12 @@ pub fn observe_generic_fight_frame(
             0
         };
 
+        let auto_deploy_toggle = if !auto_deploy_enabled {
+            try_observe_node(ctx, resolver, "UsePrts", frame, prep, &mut cache_opt)
+        } else {
+            None
+        };
+
         return GenericFightObservation {
             screen: FightScreen::StageDetail {
                 stage_code,
@@ -285,9 +294,43 @@ pub fn observe_generic_fight_frame(
             },
             targets: GenericFightTargets {
                 start1: Some(start1_rect),
+                auto_deploy_toggle,
                 ..Default::default()
             },
             matched_node: Some("StartButton1".to_string()),
+        };
+    }
+
+    // 8. Combat Terminal (`GoLastBattle`) -> quick jump to last played stage
+    if let Some(last_battle_rect) =
+        try_observe_node(ctx, resolver, "GoLastBattle", frame, prep, &mut cache_opt)
+    {
+        return GenericFightObservation {
+            screen: FightScreen::Terminal,
+            targets: GenericFightTargets {
+                last_battle: Some(last_battle_rect),
+                ..Default::default()
+            },
+            matched_node: Some("GoLastBattle".to_string()),
+        };
+    }
+
+    // 9. Main Lobby (`TerminalDefault`) -> open Combat Terminal
+    if let Some(terminal_rect) = try_observe_node(
+        ctx,
+        resolver,
+        "TerminalDefault",
+        frame,
+        prep,
+        &mut cache_opt,
+    ) {
+        return GenericFightObservation {
+            screen: FightScreen::Lobby,
+            targets: GenericFightTargets {
+                terminal: Some(terminal_rect),
+                ..Default::default()
+            },
+            matched_node: Some("TerminalDefault".to_string()),
         };
     }
 

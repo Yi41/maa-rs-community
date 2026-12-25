@@ -135,6 +135,16 @@ fn parse_fight_plan(obj: &Map<String, Value>) -> Result<GenericFightPlan, MaaErr
             invalid_params("require_auto_deploy must be a boolean", "invalid_params")
         })?;
     }
+    if let Some(v) = obj.get("auto_enable_proxy") {
+        plan.auto_enable_proxy = v.as_bool().ok_or_else(|| {
+            invalid_params("auto_enable_proxy must be a boolean", "invalid_params")
+        })?;
+    }
+    if let Some(v) = obj.get("allow_lobby_navigation") {
+        plan.allow_lobby_navigation = v.as_bool().ok_or_else(|| {
+            invalid_params("allow_lobby_navigation must be a boolean", "invalid_params")
+        })?;
+    }
 
     plan.validate().map_err(|e| {
         invalid_params(

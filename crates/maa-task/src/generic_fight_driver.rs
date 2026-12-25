@@ -89,6 +89,9 @@ fn target_rect_for_action(action: FightAction, targets: &GenericFightTargets) ->
         FightAction::DismissLevelUp => targets.level_up,
         FightAction::ClickSettleCorner => targets.settle_corner,
         FightAction::ConfirmMedicine => targets.medicine_confirm,
+        FightAction::ClickTerminal => targets.terminal,
+        FightAction::ClickLastBattle => targets.last_battle,
+        FightAction::ClickAutoDeploy => targets.auto_deploy_toggle,
     }
 }
 

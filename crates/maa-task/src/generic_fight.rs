@@ -32,6 +32,14 @@ pub const GENERIC_FIGHT_DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(
 pub const GENERIC_FIGHT_DEFAULT_SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default max consecutive transient tiny/minimized PC frames before failing closed.
 pub const GENERIC_FIGHT_DEFAULT_MAX_TINY_FRAMES: u32 = 10;
+/// Maximum bounded Lobby/Terminal navigation clicks before failing closed.
+pub const GENERIC_FIGHT_MAX_NAV_CLICKS: u32 = 6;
+/// Maximum bounded PRTS auto-deploy toggle attempts on a stage before failing closed.
+pub const GENERIC_FIGHT_MAX_PROXY_TOGGLE_ATTEMPTS: u32 = 2;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Target stage specification for [`GenericFightPlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +166,14 @@ pub struct GenericFightPlan {
     pub max_medicine_uses: u32,
     /// Require PRTS auto-deploy checkbox to be active before starting (default `true`).
     pub require_auto_deploy: bool,
+    /// When `require_auto_deploy` is true and PRTS is currently unchecked, click `UsePrts` up to
+    /// `GENERIC_FIGHT_MAX_PROXY_TOGGLE_ATTEMPTS` times before failing closed (default `false`).
+    #[serde(default)]
+    pub auto_enable_proxy: bool,
+    /// Allow bounded navigation from Lobby (`TerminalDefault`) and Terminal (`GoLastBattle`)
+    /// into the stage detail screen (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_lobby_navigation: bool,
     /// Maximum consecutive minimized/tiny PC frames before failing closed.
     pub max_tiny_frames: u32,
     pub confirm_timeout: Duration,
@@ -178,6 +194,8 @@ impl GenericFightPlan {
             allow_medicine: false,
             max_medicine_uses: 0,
             require_auto_deploy: true,
+            auto_enable_proxy: false,
+            allow_lobby_navigation: true,
             max_tiny_frames: GENERIC_FIGHT_DEFAULT_MAX_TINY_FRAMES,
             confirm_timeout: GENERIC_FIGHT_DEFAULT_CONFIRM_TIMEOUT,
             battle_timeout: GENERIC_FIGHT_DEFAULT_BATTLE_TIMEOUT,
@@ -252,6 +270,10 @@ pub enum FightPopup {
 /// High-level screen observation extracted from a frame for the generic fight state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FightScreen {
+    /// Main lobby screen showing the Terminal entry button (`TerminalDefault`).
+    Lobby,
+    /// Combat terminal screen showing the quick jump to last played stage (`GoLastBattle`).
+    Terminal,
     /// Stage detail page showing stage code, current/max sanity, stage cost, and PRTS proxy flag.
     StageDetail {
         stage_code: String,
@@ -321,6 +343,12 @@ pub enum FightAction {
     ClickSettleCorner,
     /// Confirm sanity potion consumption (`MedicineConfirm`) — only when opted in and under cap.
     ConfirmMedicine,
+    /// Click `TerminalDefault` from Lobby to open the combat terminal.
+    ClickTerminal,
+    /// Click `GoLastBattle` from Terminal to return to the last-played stage detail page.
+    ClickLastBattle,
+    /// Click `UsePrts` checkbox on StageDetail to enable PRTS auto-deploy.
+    ClickAutoDeploy,
 }
 
 /// Clean stop reasons when the fight loop finishes normally.
@@ -408,6 +436,8 @@ pub struct GenericFightMachine {
     pending_stage_cost: u64,
     medicine_used: u32,
     consecutive_tiny_frames: u32,
+    nav_clicks: u32,
+    proxy_toggle_attempts: u32,
     phase_elapsed: Duration,
     steps: Vec<GenericFightStep>,
 }
@@ -424,6 +454,8 @@ impl GenericFightMachine {
             pending_stage_cost: 0,
             medicine_used: 0,
             consecutive_tiny_frames: 0,
+            nav_clicks: 0,
+            proxy_toggle_attempts: 0,
             phase_elapsed: Duration::ZERO,
             steps: Vec::new(),
         })
@@ -572,6 +604,61 @@ impl GenericFightMachine {
             );
         }
 
+        if self.plan.allow_lobby_navigation {
+            match screen {
+                FightScreen::Lobby => {
+                    if self.nav_clicks >= GENERIC_FIGHT_MAX_NAV_CLICKS {
+                        return self.block(
+                            state_before,
+                            FightBlockReason::UnexpectedScreen {
+                                state: state_before,
+                                detail: format!(
+                                    "lobby navigation exceeded {} attempts",
+                                    GENERIC_FIGHT_MAX_NAV_CLICKS
+                                ),
+                            },
+                            "lobby_nav_limit_exceeded".to_string(),
+                        );
+                    }
+                    self.nav_clicks += 1;
+                    self.record_step(
+                        state_before,
+                        self.state,
+                        FightAction::ClickTerminal,
+                        format!("navigate_lobby_to_terminal: attempt {}", self.nav_clicks),
+                    );
+                    return StepResult::Continue(FightAction::ClickTerminal);
+                }
+                FightScreen::Terminal => {
+                    if self.nav_clicks >= GENERIC_FIGHT_MAX_NAV_CLICKS {
+                        return self.block(
+                            state_before,
+                            FightBlockReason::UnexpectedScreen {
+                                state: state_before,
+                                detail: format!(
+                                    "terminal navigation exceeded {} attempts",
+                                    GENERIC_FIGHT_MAX_NAV_CLICKS
+                                ),
+                            },
+                            "terminal_nav_limit_exceeded".to_string(),
+                        );
+                    }
+                    self.nav_clicks += 1;
+                    self.record_step(
+                        state_before,
+                        self.state,
+                        FightAction::ClickLastBattle,
+                        format!(
+                            "navigate_terminal_to_last_battle: attempt {}",
+                            self.nav_clicks
+                        ),
+                    );
+                    return StepResult::Continue(FightAction::ClickLastBattle);
+                }
+                _ => {}
+            }
+        }
+
         let FightScreen::StageDetail {
             stage_code,
             current_sanity,
@@ -630,12 +717,28 @@ impl GenericFightMachine {
         }
 
         if self.plan.require_auto_deploy && !auto_deploy_enabled {
+            if self.plan.auto_enable_proxy
+                && self.proxy_toggle_attempts < GENERIC_FIGHT_MAX_PROXY_TOGGLE_ATTEMPTS
+            {
+                self.proxy_toggle_attempts += 1;
+                self.record_step(
+                    state_before,
+                    self.state,
+                    FightAction::ClickAutoDeploy,
+                    format!(
+                        "enable_prts_auto_deploy: attempt {}/{}",
+                        self.proxy_toggle_attempts, GENERIC_FIGHT_MAX_PROXY_TOGGLE_ATTEMPTS
+                    ),
+                );
+                return StepResult::Continue(FightAction::ClickAutoDeploy);
+            }
             return self.block(
                 state_before,
                 FightBlockReason::AutoDeployDisabled,
                 "prts_auto_deploy_disabled".to_string(),
             );
         }
+        self.proxy_toggle_attempts = 0;
 
         if let Some(budget) = self.plan.max_sanity_spend {
             if self.sanity_spent.saturating_add(stage_cost) > budget {

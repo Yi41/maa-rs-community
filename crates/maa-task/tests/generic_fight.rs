@@ -424,3 +424,82 @@ fn pc_minimized_tiny_frames_pause_safely_and_recover_on_ultrawide_2560x1080_rest
     );
     assert_eq!(m.state(), GenericFightState::AwaitSquadConfirm);
 }
+
+#[test]
+fn lobby_and_terminal_navigate_to_stage_and_auto_enable_proxy() {
+    let mut plan = GenericFightPlan::last_battle(1);
+    plan.auto_enable_proxy = true;
+    let mut m = GenericFightMachine::new(plan).unwrap();
+    let dt = Duration::from_secs(1);
+
+    assert_eq!(
+        m.step(FightScreen::Lobby, dt),
+        StepResult::Continue(FightAction::ClickTerminal)
+    );
+    assert_eq!(
+        m.step(FightScreen::Terminal, dt),
+        StepResult::Continue(FightAction::ClickLastBattle)
+    );
+    assert_eq!(
+        m.step(
+            FightScreen::StageDetail {
+                stage_code: "1-7".to_string(),
+                current_sanity: 60,
+                max_sanity: 135,
+                stage_cost: 6,
+                auto_deploy_enabled: false,
+                start_button_visible: true,
+            },
+            dt,
+        ),
+        StepResult::Continue(FightAction::ClickAutoDeploy)
+    );
+    assert_eq!(
+        m.step(
+            FightScreen::StageDetail {
+                stage_code: "1-7".to_string(),
+                current_sanity: 60,
+                max_sanity: 135,
+                stage_cost: 6,
+                auto_deploy_enabled: true,
+                start_button_visible: true,
+            },
+            dt,
+        ),
+        StepResult::Continue(FightAction::ClickStart1)
+    );
+}
+
+#[test]
+fn auto_enable_proxy_fails_closed_after_bounded_retries() {
+    let mut plan = GenericFightPlan::for_stage("1-7", 1);
+    plan.auto_enable_proxy = true;
+    let mut m = GenericFightMachine::new(plan).unwrap();
+    let dt = Duration::from_secs(1);
+    let stage_unchecked = FightScreen::StageDetail {
+        stage_code: "1-7".to_string(),
+        current_sanity: 60,
+        max_sanity: 135,
+        stage_cost: 6,
+        auto_deploy_enabled: false,
+        start_button_visible: true,
+    };
+
+    assert_eq!(
+        m.step(stage_unchecked.clone(), dt),
+        StepResult::Continue(FightAction::ClickAutoDeploy)
+    );
+    assert_eq!(
+        m.step(stage_unchecked.clone(), dt),
+        StepResult::Continue(FightAction::ClickAutoDeploy)
+    );
+    assert_eq!(
+        m.step(stage_unchecked, dt),
+        StepResult::Done(GenericFightOutcome::Blocked {
+            reason: FightBlockReason::AutoDeployDisabled,
+            runs_completed: 0,
+            sanity_spent: 0,
+            medicine_used: 0,
+        })
+    );
+}

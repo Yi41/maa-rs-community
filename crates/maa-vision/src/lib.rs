@@ -7,6 +7,7 @@ pub mod color_match;
 pub mod fast_match;
 pub mod ocr;
 pub mod ocr_eval;
+pub mod pure_resize;
 pub mod resolution;
 pub mod template;
 
@@ -20,6 +21,10 @@ pub use fast_match::{
     FastMatchFrameCache, FastMatchResult, PreparedRgbTemplate,
 };
 pub use ocr::{normalize_ocr_text, OcrEngine, OcrFullResult, OcrLine};
+pub use pure_resize::{
+    choose_resize_interp, resize_bgr, resize_frame_pure, resize_rgba, resize_template_pure,
+    ResizeInterp,
+};
 pub use resolution::{
     crop_frame, detect_letterbox_viewport, normalize_frame_to_baseline, prepare_template_frame,
     resize_frame, scale_template, scale_template_for_frame, FrameScale, PreparedTemplateFrame,

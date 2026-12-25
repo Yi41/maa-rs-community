@@ -1325,8 +1325,48 @@ mod win32_impl {
                     let black = is_frame_all_black(&f);
                     Ok((true, black, Some(f)))
                 };
+            // Third fallback for DirectX/Vulkan/Unity windows where both PrintWindow and
+            // window-DC BitBlt return black: read the visible client rect from the DWM desktop DC.
+            let run_desktop_bitblt =
+                |dib: &CachedDibBuffer| -> Result<(bool, bool, Option<Frame>), MaaError> {
+                    if unsafe { IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 } {
+                        return Ok((false, true, None));
+                    }
+                    let mut origin = POINT { x: 0, y: 0 };
+                    if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 {
+                        return Ok((false, true, None));
+                    }
+                    let screen_dc = unsafe { GetDC(null_mut()) };
+                    if screen_dc.is_null() {
+                        return Ok((false, true, None));
+                    }
+                    let _screen_dc_guard = WindowDcGuard {
+                        hwnd: null_mut(),
+                        hdc: screen_dc,
+                    };
+                    let ok = unsafe {
+                        BitBlt(
+                            dib.mem_dc,
+                            0,
+                            0,
+                            width as i32,
+                            height as i32,
+                            screen_dc,
+                            origin.x,
+                            origin.y,
+                            SRCCOPY,
+                        )
+                    } != 0;
+                    if !ok {
+                        return Ok((false, true, None));
+                    }
+                    let rgba = bgra_top_down_to_rgba(dib.as_slice(), width, height)?;
+                    let f = Frame::new(frame_id.clone(), width, height, rgba);
+                    let black = is_frame_all_black(&f);
+                    Ok((true, black, Some(f)))
+                };
 
-            let (pw_ok, pw_black, blt_ok, blt_black, frame) = match strategy {
+            let (pw_ok, pw_black, blt_ok, blt_black, mut frame) = match strategy {
                 Win32CaptureStrategy::PrintWindowFirst => {
                     let (pw_ok, pw_black, mut f) = run_print(dib)?;
                     if !pw_ok || pw_black {
@@ -1368,6 +1408,15 @@ mod win32_impl {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .record_outcome(pw_ok, pw_black, blt_ok, blt_black);
+
+            let still_black = frame.as_ref().map(is_frame_all_black).unwrap_or(true);
+            if still_black {
+                if let Ok((desk_ok, desk_black, Some(df))) = run_desktop_bitblt(dib) {
+                    if desk_ok && !desk_black {
+                        frame = Some(df);
+                    }
+                }
+            }
 
             frame.ok_or_else(|| {
                 MaaError::new(MaaCode::DeviceError, "Win32 capture produced no frame")

@@ -19,7 +19,7 @@ use maa_task::infrast_shift_driver::{
     run_infrast_shift_live, InfrastDriverConfig, InfrastDriverStop,
 };
 use maa_task::infrast_shift_live::{
-    execute_live_shift_op, read_live_riic_snapshot, InfrastLiveConfig,
+    execute_live_shift_op, read_live_riic_snapshot, InfrastLiveConfig, InfrastRoiProfile,
 };
 use maa_task::{EngineContext, RunOutcome, RunStatus};
 use maa_types::error::{MaaCode, MaaError, MaaErrorData};
@@ -229,6 +229,51 @@ fn parse_infrast_driver_config(obj: &Map<String, Value>) -> Result<InfrastDriver
     Ok(cfg)
 }
 
+fn parse_infrast_live_config(
+    obj: &Map<String, Value>,
+    driver_cfg: &InfrastDriverConfig,
+) -> Result<InfrastLiveConfig, MaaError> {
+    let mut live_cfg = InfrastLiveConfig {
+        poll_interval: driver_cfg.poll_interval,
+        ..InfrastLiveConfig::default()
+    };
+    if let Some(layout_val) = obj.get("layout") {
+        let layout = layout_val.as_str().ok_or_else(|| {
+            invalid_params("layout must be a string ('243' or '153')", "invalid_params")
+        })?;
+        match layout.trim() {
+            "243" => live_cfg = live_cfg.with_standard_243_anchors(),
+            "153" => live_cfg = live_cfg.with_standard_153_anchors(),
+            other => {
+                return Err(invalid_params(
+                    format!("unsupported RIIC layout `{other}` (expected '243' or '153')"),
+                    "invalid_params",
+                ));
+            }
+        }
+    }
+    if let Some(rois_val) = obj.get("rois") {
+        live_cfg.rois =
+            serde_json::from_value::<InfrastRoiProfile>(rois_val.clone()).map_err(|e| {
+                invalid_params(
+                    format!("invalid InfrastShift `rois`: {e}"),
+                    "invalid_params",
+                )
+            })?;
+    }
+    if let Some(anchors_val) = obj.get("room_anchors") {
+        let extra: std::collections::HashMap<String, maa_types::geometry::Rect> =
+            serde_json::from_value(anchors_val.clone()).map_err(|e| {
+                invalid_params(
+                    format!("invalid InfrastShift `room_anchors`: {e}"),
+                    "invalid_params",
+                )
+            })?;
+        live_cfg.room_anchors.extend(extra);
+    }
+    Ok(live_cfg)
+}
+
 fn parse_daily_plan(obj: &Map<String, Value>) -> Result<(DailyPlan, Option<String>), MaaError> {
     let plan_val = obj.get("plan").ok_or_else(|| {
         invalid_params(
@@ -270,7 +315,8 @@ pub fn validate_pc_task_params(task_type: &str, obj: &Map<String, Value>) -> Res
         }
         "InfrastShift" => {
             let _ = parse_infrast_config(obj)?;
-            let _ = parse_infrast_driver_config(obj)?;
+            let driver_cfg = parse_infrast_driver_config(obj)?;
+            let _ = parse_infrast_live_config(obj, &driver_cfg)?;
             Ok(())
         }
         "DailyRun" => {
@@ -481,12 +527,9 @@ fn run_infrast_shift_task(
     ctx: &EngineContext<'_>,
     cfg: InfrastShiftConfig,
     driver_cfg: InfrastDriverConfig,
+    live_cfg: InfrastLiveConfig,
     on_trace: &mut dyn FnMut(NodeTrace),
 ) -> RunOutcome {
-    let live_cfg = InfrastLiveConfig {
-        poll_interval: driver_cfg.poll_interval,
-        ..InfrastLiveConfig::default()
-    };
     let report = match run_infrast_shift_live(
         ctx,
         cfg,
@@ -756,12 +799,19 @@ fn run_daily_task(
                         reason: Some("missing fight_plan".to_string()),
                     },
                 },
-                DailyStepKind::InfrastShift => run_infrast_shift_task(
-                    ctx,
-                    infrast_cfg.clone().unwrap_or_default(),
-                    infrast_driver_cfg.clone(),
-                    on_trace,
-                ),
+                DailyStepKind::InfrastShift => {
+                    let live_cfg = InfrastLiveConfig {
+                        poll_interval: infrast_driver_cfg.poll_interval,
+                        ..InfrastLiveConfig::default()
+                    };
+                    run_infrast_shift_task(
+                        ctx,
+                        infrast_cfg.clone().unwrap_or_default(),
+                        infrast_driver_cfg.clone(),
+                        live_cfg,
+                        on_trace,
+                    )
+                }
             };
             map_run_outcome_to_daily_step(step, outcome)
         },
@@ -900,7 +950,17 @@ pub fn run_pc_task(
             },
         },
         "InfrastShift" => match (parse_infrast_config(obj), parse_infrast_driver_config(obj)) {
-            (Ok(cfg), Ok(driver_cfg)) => run_infrast_shift_task(ctx, cfg, driver_cfg, on_trace),
+            (Ok(cfg), Ok(driver_cfg)) => match parse_infrast_live_config(obj, &driver_cfg) {
+                Ok(live_cfg) => run_infrast_shift_task(ctx, cfg, driver_cfg, live_cfg, on_trace),
+                Err(e) => RunOutcome {
+                    status: RunStatus::Failed,
+                    last_node: Some("InfrastShift".to_string()),
+                    steps: 0,
+                    traces: 0,
+                    error: Some(e.data()),
+                    reason: Some(e.message),
+                },
+            },
             (Err(e), _) | (_, Err(e)) => RunOutcome {
                 status: RunStatus::Failed,
                 last_node: Some("InfrastShift".to_string()),

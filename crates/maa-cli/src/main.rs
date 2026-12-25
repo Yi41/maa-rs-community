@@ -97,6 +97,15 @@ enum Cmd {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Read-only one-shot PC & daemon health report (status + discover_surfaces + probe_surface)
+    Doctor {
+        /// Read-only capture benchmark frame count (1..=60, default 10)
+        #[arg(long, default_value_t = 10)]
+        bench: u32,
+        /// Skip multi-frame capture benchmark and run single-frame probe only
+        #[arg(long)]
+        no_bench: bool,
+    },
     /// Resource queries
     Resource {
         #[command(subcommand)]
@@ -352,6 +361,9 @@ enum RequestSpec {
         max_events: Option<usize>,
         timeout: Option<Duration>,
     },
+    Doctor {
+        bench_frames: Option<u32>,
+    },
 }
 
 fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
@@ -422,6 +434,17 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
                 p["reason"] = json!(r);
             }
             call("core.dump_blackbox", p)
+        }
+        Cmd::Doctor { bench, no_bench } => {
+            let bench_frames = if *no_bench {
+                None
+            } else {
+                if !(1..=60).contains(bench) {
+                    bail!("--bench must be in 1..=60, got {bench}");
+                }
+                Some(*bench)
+            };
+            RequestSpec::Doctor { bench_frames }
         }
         Cmd::Resource { cmd } => match cmd {
             ResourceCmd::Info => call("resource.info", json!({})),
@@ -673,8 +696,97 @@ async fn main() -> Result<()> {
                 print_rpc_error(&e);
             }
         }
+        RequestSpec::Doctor { bench_frames } => {
+            let status = match call_once(&url, &token, "core.status", json!({})).await {
+                Ok(v) => v,
+                Err(e) => print_rpc_error(&e),
+            };
+            let windows = call_once(
+                &url,
+                &token,
+                "core.discover_surfaces",
+                json!({"provider": "pc_window"}),
+            )
+            .await
+            .ok();
+            let state = status.get("state").and_then(Value::as_str).unwrap_or("");
+            let probe = if state == "connected" {
+                let p = match bench_frames {
+                    Some(n) => json!({ "bench_frames": n }),
+                    None => json!({}),
+                };
+                match call_once(&url, &token, "core.probe_surface", p).await {
+                    Ok(v) => Some(v),
+                    Err(e) => Some(json!({ "error": e.to_string() })),
+                }
+            } else {
+                None
+            };
+            let report = build_doctor_report(&status, windows.as_ref(), probe.as_ref());
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
     }
     Ok(())
+}
+
+fn build_doctor_report(status: &Value, windows: Option<&Value>, probe: Option<&Value>) -> Value {
+    let daemon_state = status
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let provider = status
+        .get("connection")
+        .and_then(|c| c.get("provider"))
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    let discovered_windows = windows
+        .and_then(|w| w.get("surfaces"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut warnings: Vec<String> = Vec::new();
+    if daemon_state != "connected" {
+        warnings.push(format!(
+            "surface not connected (state={daemon_state}); connect a PC window or ADB device to run live capture probe"
+        ));
+    }
+    if let Some(p) = probe {
+        if let Some(err) = p.get("error").and_then(Value::as_str) {
+            warnings.push(format!("probe_surface failed: {err}"));
+        }
+        if let Some(arr) = p.get("warnings").and_then(Value::as_array) {
+            for w in arr.iter().filter_map(Value::as_str) {
+                warnings.push(w.to_string());
+            }
+        }
+        if let Some(b) = p.get("benchmark") {
+            let black = b.get("black_frames").and_then(Value::as_u64).unwrap_or(0);
+            if black > 0 {
+                warnings.push(format!(
+                    "benchmark observed {black} black frame(s); check window occlusion or PrintWindow/BitBlt compatibility"
+                ));
+            }
+            let p95 = b.get("latency_ms_p95").and_then(Value::as_u64).unwrap_or(0);
+            if p95 > 100 {
+                warnings.push(format!(
+                    "high capture latency p95={p95}ms (>100ms); consider keeping window visible or reducing capture resolution"
+                ));
+            }
+        }
+    }
+
+    let ok = daemon_state == "connected" && warnings.is_empty();
+    json!({
+        "ok": ok,
+        "read_only": true,
+        "daemon_state": daemon_state,
+        "provider": provider,
+        "discovered_windows_count": discovered_windows.len(),
+        "discovered_windows": discovered_windows,
+        "probe": probe.cloned().unwrap_or(Value::Null),
+        "warnings": warnings,
+    })
 }
 
 #[cfg(test)]
@@ -689,8 +801,52 @@ mod tests {
     fn call_parts(args: &[&str]) -> (String, Value) {
         match spec(args) {
             RequestSpec::Call { method, params } => (method, params),
-            RequestSpec::Follow { .. } => panic!("expected Call spec"),
+            RequestSpec::Follow { .. } | RequestSpec::Doctor { .. } => panic!("expected Call spec"),
         }
+    }
+
+    #[test]
+    fn cli_doctor_parses_bench_flags_and_builds_report() {
+        match spec(&["maa", "doctor"]) {
+            RequestSpec::Doctor { bench_frames } => assert_eq!(bench_frames, Some(10)),
+            _ => panic!("expected Doctor spec"),
+        }
+        match spec(&["maa", "doctor", "--bench", "25"]) {
+            RequestSpec::Doctor { bench_frames } => assert_eq!(bench_frames, Some(25)),
+            _ => panic!("expected Doctor spec"),
+        }
+        match spec(&["maa", "doctor", "--no-bench"]) {
+            RequestSpec::Doctor { bench_frames } => assert_eq!(bench_frames, None),
+            _ => panic!("expected Doctor spec"),
+        }
+        let bad = Cli::try_parse_from(["maa", "doctor", "--bench", "0"]).unwrap();
+        assert!(request_spec(&bad.cmd).is_err());
+        let bad_hi = Cli::try_parse_from(["maa", "doctor", "--bench", "61"]).unwrap();
+        assert!(request_spec(&bad_hi.cmd).is_err());
+
+        let report = build_doctor_report(
+            &json!({ "state": "connected", "connection": { "provider": "pc_window" } }),
+            Some(&json!({ "surfaces": [{ "title": "Arknights" }] })),
+            Some(&json!({
+                "warnings": [],
+                "benchmark": { "black_frames": 0, "latency_ms_p95": 18, "effective_fps": 55.0 }
+            })),
+        );
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["read_only"], true);
+        assert_eq!(report["discovered_windows_count"], 1);
+        assert_eq!(report["warnings"].as_array().unwrap().len(), 0);
+
+        let degraded = build_doctor_report(
+            &json!({ "state": "connected", "connection": { "provider": "pc_window" } }),
+            None,
+            Some(&json!({
+                "warnings": ["UIPI elevated target"],
+                "benchmark": { "black_frames": 2, "latency_ms_p95": 140 }
+            })),
+        );
+        assert_eq!(degraded["ok"], false);
+        assert_eq!(degraded["warnings"].as_array().unwrap().len(), 3);
     }
 
     #[test]

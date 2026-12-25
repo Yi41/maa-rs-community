@@ -344,9 +344,11 @@ fn tap_rect_checked(ctx: &EngineContext<'_>, rect: Rect, label: &str) -> Result<
     Ok(())
 }
 
-fn sleep_poll(interval: Duration) {
-    if !interval.is_zero() {
-        std::thread::sleep(interval);
+fn sleep_poll(ctx: &EngineContext<'_>, interval: Duration) -> Result<(), String> {
+    if crate::generic_fight_driver::sleep_cancellable(ctx.cancel, interval) {
+        Ok(())
+    } else {
+        Err("cancelled".to_string())
     }
 }
 
@@ -409,7 +411,7 @@ fn return_to_overview(
         ) {
             tap_rect_checked(ctx, back_rect, "riic_return_overview")?;
         }
-        sleep_poll(live_cfg.poll_interval);
+        sleep_poll(ctx, live_cfg.poll_interval)?;
     }
     Err("timed out returning to RIIC overview".to_string())
 }
@@ -484,7 +486,7 @@ pub fn read_live_riic_snapshot(
         };
 
         tap_rect_checked(ctx, anchor, room_id)?;
-        sleep_poll(live_cfg.poll_interval);
+        sleep_poll(ctx, live_cfg.poll_interval)?;
 
         let room_frame = ctx
             .surface
@@ -580,7 +582,7 @@ pub fn execute_live_shift_op(
 
             // 1. Enter facility room
             tap_rect_checked(ctx, anchor, room_id)?;
-            sleep_poll(live_cfg.poll_interval);
+            sleep_poll(ctx, live_cfg.poll_interval)?;
 
             // 2. Open operator selection list (prefer `InfrastEnterOperList`, fallback `InfrastStationedInfo`)
             let max_polls = live_cfg.max_step_polls.max(1);
@@ -597,7 +599,7 @@ pub fn execute_live_shift_op(
                     try_node_rect(ctx, &resolver, "InfrastEnterOperList", &frame, p.as_ref())
                 {
                     tap_rect_checked(ctx, enter_rect, "InfrastEnterOperList")?;
-                    sleep_poll(live_cfg.poll_interval);
+                    sleep_poll(ctx, live_cfg.poll_interval)?;
                     opened_list = true;
                     break;
                 }
@@ -605,9 +607,9 @@ pub fn execute_live_shift_op(
                     try_node_rect(ctx, &resolver, "InfrastStationedInfo", &frame, p.as_ref())
                 {
                     tap_rect_checked(ctx, info_rect, "InfrastStationedInfo")?;
-                    sleep_poll(live_cfg.poll_interval);
+                    sleep_poll(ctx, live_cfg.poll_interval)?;
                 } else {
-                    sleep_poll(live_cfg.poll_interval);
+                    sleep_poll(ctx, live_cfg.poll_interval)?;
                 }
             }
             if !opened_list {
@@ -641,7 +643,7 @@ pub fn execute_live_shift_op(
             })
             .ok_or_else(|| format!("could not resolve InfrastClearButton for `{room_id}`"))?;
             tap_rect_checked(ctx, clear_rect, "InfrastClearButton")?;
-            sleep_poll(live_cfg.poll_interval);
+            sleep_poll(ctx, live_cfg.poll_interval)?;
 
             // 4. Select each planned operator via OCR (with bounded horizontal swipes)
             for target_op in operators {
@@ -670,7 +672,7 @@ pub fn execute_live_shift_op(
                         find_operator_ocr_rect(&ocr_res.lines, target_op, live_cfg.min_ocr_score)
                     {
                         tap_rect_checked(ctx, op_rect, target_op)?;
-                        sleep_poll(live_cfg.poll_interval);
+                        sleep_poll(ctx, live_cfg.poll_interval)?;
                         found = true;
                         break;
                     }
@@ -690,7 +692,7 @@ pub fn execute_live_shift_op(
                                 swipe_res.detail.unwrap_or_default()
                             ));
                         }
-                        sleep_poll(live_cfg.poll_interval);
+                        sleep_poll(ctx, live_cfg.poll_interval)?;
                     }
                 }
                 if !found {
@@ -717,7 +719,7 @@ pub fn execute_live_shift_op(
                 )
                 .ok_or_else(|| "failed to map RIIC confirm button rect".to_string())?;
             tap_rect_checked(ctx, confirm_rect, "InfrastConfirmButton")?;
-            sleep_poll(live_cfg.poll_interval);
+            sleep_poll(ctx, live_cfg.poll_interval)?;
 
             if *kind == FacilityKind::Dormitory {
                 let post_frame = ctx
@@ -734,7 +736,7 @@ pub fn execute_live_shift_op(
                     post_prep.as_ref(),
                 ) {
                     tap_rect_checked(ctx, double_confirm, "InfrastDormDoubleConfirmButton")?;
-                    sleep_poll(live_cfg.poll_interval);
+                    sleep_poll(ctx, live_cfg.poll_interval)?;
                 }
             }
 
@@ -774,7 +776,7 @@ pub fn execute_live_shift_op(
             .ok_or_else(|| format!("facility anchor for drone target `{room_id}` not visible"))?;
 
             tap_rect_checked(ctx, anchor, room_id)?;
-            sleep_poll(live_cfg.poll_interval);
+            sleep_poll(ctx, live_cfg.poll_interval)?;
 
             let assist_node = match kind {
                 FacilityKind::Trading => "DroneAssistTrade",
@@ -793,7 +795,7 @@ pub fn execute_live_shift_op(
                 try_node_rect(ctx, &resolver, assist_node, &room_frame, room_prep.as_ref())
                     .ok_or_else(|| format!("drone assist button `{assist_node}` not visible"))?;
             tap_rect_checked(ctx, assist_rect, assist_node)?;
-            sleep_poll(live_cfg.poll_interval);
+            sleep_poll(ctx, live_cfg.poll_interval)?;
 
             let confirm_frame = ctx
                 .surface
@@ -810,7 +812,7 @@ pub fn execute_live_shift_op(
             )
             .ok_or_else(|| "DroneConfirm button not visible; aborting drone spend".to_string())?;
             tap_rect_checked(ctx, confirm_rect, "DroneConfirm")?;
-            sleep_poll(live_cfg.poll_interval);
+            sleep_poll(ctx, live_cfg.poll_interval)?;
 
             return_to_overview(ctx, &resolver, live_cfg)
         }

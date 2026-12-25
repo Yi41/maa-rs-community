@@ -197,8 +197,13 @@ where
                     action: Some(InfrastShiftAction::Wait),
                 });
                 let delay = adaptive_poll_delay(driver_cfg.poll_interval, unchanged_wait_streak);
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
+                if !crate::generic_fight_driver::sleep_cancellable(ctx.cancel, delay) {
+                    return Ok(InfrastDriverReport {
+                        stop: InfrastDriverStop::Cancelled,
+                        ticks: tick,
+                        ops_dispatched,
+                        audit,
+                    });
                 }
             }
             InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(op)) => {
@@ -232,8 +237,16 @@ where
                 }
 
                 ops_dispatched += 1;
-                if !driver_cfg.poll_interval.is_zero() {
-                    std::thread::sleep(driver_cfg.poll_interval);
+                if !crate::generic_fight_driver::sleep_cancellable(
+                    ctx.cancel,
+                    driver_cfg.poll_interval,
+                ) {
+                    return Ok(InfrastDriverReport {
+                        stop: InfrastDriverStop::Cancelled,
+                        ticks: tick,
+                        ops_dispatched,
+                        audit,
+                    });
                 }
             }
         }

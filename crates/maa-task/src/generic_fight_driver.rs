@@ -175,6 +175,29 @@ impl<T: Clone> TileWaitCache<T> {
 /// Bounded adaptive wait-poll delay: keeps `Duration::ZERO` instantaneous (for tests), preserves
 /// `base` for the first two unchanged wait frames, and relaxes to `2x base` (capped at 2s, never
 /// shorter than `base`) during sustained static wait streaks.
+/// Sleeps up to `duration` in <=50ms chunks so `task.stop` / `disconnect` cancels
+/// immediately instead of blocking until a multi-second adaptive poll delay expires.
+pub(crate) fn sleep_cancellable(
+    cancel: &std::sync::atomic::AtomicBool,
+    duration: Duration,
+) -> bool {
+    if duration.is_zero() {
+        return !cancel.load(Ordering::SeqCst);
+    }
+    let deadline = std::time::Instant::now() + duration;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let step = (deadline - now).min(Duration::from_millis(50));
+        std::thread::sleep(step);
+    }
+}
+
 pub(crate) fn adaptive_poll_delay(base: Duration, unchanged_streak: u32) -> Duration {
     if base.is_zero() || unchanged_streak < 3 {
         return base;
@@ -300,8 +323,13 @@ where
                     dispatch_status: None,
                 });
                 let delay = adaptive_poll_delay(driver_cfg.poll_interval, unchanged_wait_streak);
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
+                if !sleep_cancellable(ctx.cancel, delay) {
+                    return Ok(FightDriverReport {
+                        stop: FightDriverStop::Cancelled,
+                        ticks: tick,
+                        clicks_dispatched,
+                        audit,
+                    });
                 }
             }
             StepResult::Continue(action) => {
@@ -361,8 +389,13 @@ where
                 }
 
                 clicks_dispatched += 1;
-                if !driver_cfg.poll_interval.is_zero() {
-                    std::thread::sleep(driver_cfg.poll_interval);
+                if !sleep_cancellable(ctx.cancel, driver_cfg.poll_interval) {
+                    return Ok(FightDriverReport {
+                        stop: FightDriverStop::Cancelled,
+                        ticks: tick,
+                        clicks_dispatched,
+                        audit,
+                    });
                 }
             }
         }
@@ -445,5 +478,27 @@ mod tile_cache_tests {
         cache.store(&f0, s0.clone(), "in_battle", true);
         let f_banner = solid_frame("f_banner", 320, 160, [200, 200, 200]);
         assert_eq!(cache.try_reuse(&f_banner, &f_banner.tile_signature()), None);
+    }
+
+    #[test]
+    fn sleep_cancellable_aborts_immediately_when_cancelled() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            c2.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let completed = sleep_cancellable(&cancel, Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        let _ = handle.join();
+        assert!(!completed, "expected early cancellation");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "sleep_cancellable took too long to abort: {:?}",
+            elapsed
+        );
     }
 }

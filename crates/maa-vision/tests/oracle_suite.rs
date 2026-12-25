@@ -138,3 +138,96 @@ fn oracle_suite_matches_cv2() {
     assert!(matched_true >= 40 && matched_false >= 6);
     let _ = Path::new("");
 }
+
+#[test]
+fn oracle_suite_pure_rust_matches_cv2_on_tight_rois() {
+    let root = maa_root();
+    let resource = root.join("vendor/MaaAssistantArknights/resource");
+    let dir = root.join("testdata/template_fixtures");
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("manifest.json")).expect("manifest.json"),
+    )
+    .unwrap();
+    if !resource.is_dir() {
+        eprintln!("skip: vendored resource snapshot not present (needed for real templates)");
+        return;
+    }
+    let tolerance = manifest["tolerance"].as_f64().unwrap();
+    let fixtures = manifest["fixtures"].as_array().unwrap();
+    let opts = maa_vision::TemplateMatchOptions::default();
+
+    let mut checked = 0usize;
+    let mut max_score_diff = 0.0f64;
+    let mut failures: Vec<String> = Vec::new();
+
+    for fx in fixtures {
+        let expected = &fx["expected"];
+        if !expected["matched"].as_bool().unwrap() {
+            continue;
+        }
+        let id = fx["id"].as_str().unwrap();
+        let frame_rel = fx["frame"].as_str().unwrap();
+        let tpl_rel = fx["template"].as_str().unwrap();
+        let threshold = fx["threshold"].as_f64().unwrap();
+
+        let img = image::open(dir.join(frame_rel))
+            .unwrap_or_else(|e| panic!("{id}: frame {frame_rel}: {e}"))
+            .to_rgba8();
+        let (w, h) = image::GenericImageView::dimensions(&img);
+        let frame = Frame::new(id, w, h, img.into_raw());
+        let tpl = TemplateData::from_png(&resource.join("template").join(tpl_rel))
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+
+        let exp_rect = expected["rect"].as_array().unwrap();
+        let exp = [
+            exp_rect[0].as_i64().unwrap() as i32,
+            exp_rect[1].as_i64().unwrap() as i32,
+            exp_rect[2].as_i64().unwrap() as i32,
+            exp_rect[3].as_i64().unwrap() as i32,
+        ];
+        // Tight ±8px ROI around expected rect keeps debug-mode runtime < 200ms across all ~48 real templates.
+        let tight_roi = Rect::new(exp[0] - 8, exp[1] - 8, exp[2] + 16, exp[3] + 16);
+
+        let m = maa_vision::match_template_ex_pure(&frame, Some(tight_roi), &tpl, threshold, &opts)
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        checked += 1;
+
+        let cv2_score = expected["score"].as_f64().unwrap();
+        let diff = (m.score - cv2_score).abs();
+        if diff > max_score_diff {
+            max_score_diff = diff;
+        }
+        if !m.matched || diff > tolerance {
+            failures.push(format!(
+                "{id}: pure matched={} score={} vs cv2 {} (diff={})",
+                m.matched, m.score, cv2_score, diff
+            ));
+        }
+        match m.rect {
+            Some(r) if r.to_array() == exp => {}
+            other => failures.push(format!(
+                "{id}: pure rect {:?} != expected {:?}",
+                other.map(|r| r.to_array()),
+                exp
+            )),
+        }
+    }
+
+    eprintln!(
+        "PURE_ORACLE checked={} max_score_diff={:.6} tolerance={} -> {}",
+        checked,
+        max_score_diff,
+        tolerance,
+        if failures.is_empty() { "PASS" } else { "FAIL" }
+    );
+    assert!(
+        checked >= 40,
+        "expected >=40 positive fixtures, got {checked}"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} pure-Rust oracle fixture(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

@@ -682,6 +682,9 @@ pub fn match_template_ex(
     {
         return match_template(frame, roi, templ, threshold);
     }
+    if opts.method != MatchMethod::Ccoeff && opts.pure_color && opts.mask_range.is_none() {
+        return crate::color_match::match_pure_color_count(frame, roi, templ, threshold, opts);
+    }
     if !frame.is_valid() {
         return Err(MaaError::new(
             MaaCode::VisionError,

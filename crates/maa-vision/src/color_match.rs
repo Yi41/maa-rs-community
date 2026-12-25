@@ -327,39 +327,26 @@ pub fn match_pure_color_count(
             ),
         ));
     }
-    if templ.width <= 0 || templ.height <= 0 {
+    if templ.width <= 0
+        || templ.height <= 0
+        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
+    {
         return Err(MaaError::new(
             MaaCode::VisionError,
-            format!(
-                "invalid template {} dimensions {}x{}",
-                templ.name, templ.width, templ.height
-            ),
+            format!("invalid template data: {}", templ.name),
         ));
     }
 
     let fw = frame.width as i32;
     let fh = frame.height as i32;
     let region = match roi {
-        None => Rect::new(0, 0, fw, fh),
-        Some(r) => {
-            if r.w <= 0 || r.h <= 0 {
-                return Err(MaaError::new(
-                    MaaCode::VisionError,
-                    format!("empty ROI {}x{}", r.w, r.h),
-                ));
-            }
-            let x = r.x.clamp(0, fw);
-            let y = r.y.clamp(0, fh);
-            let x2 = (r.x + r.w).clamp(0, fw);
-            let y2 = (r.y + r.h).clamp(0, fh);
-            if x2 <= x || y2 <= y {
-                return Err(MaaError::new(
-                    MaaCode::VisionError,
-                    format!("ROI {:?} outside frame {}x{}", r, fw, fh),
-                ));
-            }
-            Rect::new(x, y, x2 - x, y2 - y)
-        }
+        Some(r) => r.clamp_to(fw, fh).ok_or_else(|| {
+            MaaError::new(
+                MaaCode::InvalidParams,
+                format!("roi {:?} does not intersect frame {}x{}", r, fw, fh),
+            )
+        })?,
+        None => Rect::full(fw, fh),
     };
 
     let base = TemplateMatch {
@@ -590,39 +577,26 @@ pub fn match_template_ex_pure(
             ),
         ));
     }
-    if templ.width <= 0 || templ.height <= 0 {
+    if templ.width <= 0
+        || templ.height <= 0
+        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
+    {
         return Err(MaaError::new(
             MaaCode::VisionError,
-            format!(
-                "invalid template {} dimensions {}x{}",
-                templ.name, templ.width, templ.height
-            ),
+            format!("invalid template data: {}", templ.name),
         ));
     }
 
     let fw = frame.width as i32;
     let fh = frame.height as i32;
     let region = match roi {
-        None => Rect::new(0, 0, fw, fh),
-        Some(r) => {
-            if r.w <= 0 || r.h <= 0 {
-                return Err(MaaError::new(
-                    MaaCode::VisionError,
-                    format!("empty ROI {}x{}", r.w, r.h),
-                ));
-            }
-            let x = r.x.clamp(0, fw);
-            let y = r.y.clamp(0, fh);
-            let x2 = (r.x + r.w).clamp(0, fw);
-            let y2 = (r.y + r.h).clamp(0, fh);
-            if x2 <= x || y2 <= y {
-                return Err(MaaError::new(
-                    MaaCode::VisionError,
-                    format!("ROI {:?} outside frame {}x{}", r, fw, fh),
-                ));
-            }
-            Rect::new(x, y, x2 - x, y2 - y)
-        }
+        Some(r) => r.clamp_to(fw, fh).ok_or_else(|| {
+            MaaError::new(
+                MaaCode::InvalidParams,
+                format!("roi {:?} does not intersect frame {}x{}", r, fw, fh),
+            )
+        })?,
+        None => Rect::full(fw, fh),
     };
 
     let base = TemplateMatch {

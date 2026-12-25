@@ -313,3 +313,111 @@ fn rgb_count_f1_drops_when_image_active_area_exceeds_template() {
     assert!(full.score > 0.98, "full score={}", full.score);
     assert!(full.matched);
 }
+
+#[test]
+fn pure_rust_match_template_ex_parity_across_all_modes() {
+    let (w, h) = (16u32, 16u32);
+    let pat = bright_pattern(8, 16, 17);
+    let mut tpl_rgb = vec![0u8; (w * h * 3) as usize];
+    for y in 0..16 {
+        for x in 0..16 {
+            let dst = ((y * 16 + x) * 3) as usize;
+            if x < 8 {
+                let src = ((y * 8 + x) * 3) as usize;
+                tpl_rgb[dst..dst + 3].copy_from_slice(&pat[src..src + 3]);
+            } else {
+                tpl_rgb[dst..dst + 3].copy_from_slice(&[0, 0, 255]);
+            }
+        }
+    }
+    let tpl = TemplateData::from_rgb("parity.png", w, h, &tpl_rgb);
+
+    let mut buf = frame_rgba(120, 90, [25, 25, 25, 255]);
+    let loc = Rect::new(42, 31, 16, 16);
+    paint_rgb(&mut buf, 120, loc, &tpl_rgb);
+    let frame = Frame::new("parity-frame", 120, 90, buf);
+    let roi = Some(Rect::new(28, 20, 48, 40));
+
+    let blue_hsv = ColorRange::Color {
+        lower: [100, 200, 200],
+        upper: [140, 255, 255],
+    };
+    let blue_rgb = ColorRange::Color {
+        lower: [0, 0, 220],
+        upper: [20, 20, 255],
+    };
+
+    let cases = [
+        ("ccoeff_default", TemplateMatchOptions::default()),
+        (
+            "ccoeff_masked",
+            TemplateMatchOptions {
+                mask_range: Some((90, 255)),
+                ..Default::default()
+            },
+        ),
+        (
+            "hsv_combined_close",
+            TemplateMatchOptions {
+                method: MatchMethod::HsvCount,
+                color_scales: vec![blue_hsv],
+                color_with_close: true,
+                pure_color: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "hsv_combined_no_close",
+            TemplateMatchOptions {
+                method: MatchMethod::HsvCount,
+                color_scales: vec![blue_hsv],
+                color_with_close: false,
+                pure_color: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "hsv_pure_color",
+            TemplateMatchOptions {
+                method: MatchMethod::HsvCount,
+                color_scales: vec![blue_hsv],
+                color_with_close: true,
+                pure_color: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "rgb_combined",
+            TemplateMatchOptions {
+                method: MatchMethod::RgbCount,
+                color_scales: vec![blue_rgb],
+                color_with_close: false,
+                pure_color: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "rgb_pure_color",
+            TemplateMatchOptions {
+                method: MatchMethod::RgbCount,
+                color_scales: vec![blue_rgb],
+                color_with_close: false,
+                pure_color: true,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (label, opts) in cases {
+        let cv = match_template_ex(&frame, roi, &tpl, 0.85, &opts).unwrap();
+        let pure = maa_vision::match_template_ex_pure(&frame, roi, &tpl, 0.85, &opts).unwrap();
+        assert_eq!(cv.matched, pure.matched, "{label}: matched mismatch");
+        assert!(
+            (cv.score - pure.score).abs() < 1e-4,
+            "{label}: cv={} pure={}",
+            cv.score,
+            pure.score
+        );
+        assert_eq!(cv.rect, pure.rect, "{label}: rect mismatch");
+    }
+}

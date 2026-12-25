@@ -285,3 +285,53 @@ fn pc_letterbox_16_10_and_pillarbox_21_9_viewport_detection_and_matching() {
     let m4k = match_template(prep_4k.frame(), Some(base_roi), &base_tpl, 0.90).unwrap();
     assert!(m4k.matched, "4K match failed: {}", m4k.score);
 }
+
+#[test]
+fn pure_rust_resizer_matches_opencv_across_pc_resolutions() {
+    let base_rect = Rect::new(560, 280, 96, 48);
+    let base_roi = Rect::new(500, 240, 240, 140);
+    let btn_rgb = synthetic_button_rgb(96, 48);
+    let base_tpl = TemplateData::from_rgb("btn.png", 96, 48, &btn_rgb);
+    let base_scene = make_1280x720_scene(base_rect, &btn_rgb);
+
+    for (w, h) in [(1600, 900), (1920, 1080), (2560, 1440)] {
+        let frame_cv = resize_frame(&base_scene, w, h).unwrap();
+        let frame_pure = maa_vision::resize_frame_pure(&base_scene, w, h).unwrap();
+        assert_eq!((frame_pure.width, frame_pure.height), (w, h));
+
+        let scaled_tpl_cv = scale_template_for_frame(&base_tpl, w, h).unwrap();
+        let scaled_tpl_pure =
+            maa_vision::resize_template_pure(&base_tpl, scaled_tpl_cv.width, scaled_tpl_cv.height)
+                .unwrap();
+        assert_eq!(
+            (scaled_tpl_pure.width, scaled_tpl_pure.height),
+            (scaled_tpl_cv.width, scaled_tpl_cv.height)
+        );
+
+        let scaled_roi = base_roi
+            .scale_from_baseline_clamped(w as i32, h as i32)
+            .unwrap();
+        let expected_rect = base_rect.scale_from_baseline(w as i32, h as i32);
+
+        let m_cv = match_template(&frame_cv, Some(scaled_roi), &scaled_tpl_cv, 0.90).unwrap();
+        let m_pure = match_template(&frame_pure, Some(scaled_roi), &scaled_tpl_pure, 0.90).unwrap();
+        assert!(
+            m_pure.matched,
+            "pure resize match failed at {w}x{h}: {}",
+            m_pure.score
+        );
+        assert!(
+            (m_cv.score - m_pure.score).abs() < 0.02,
+            "score divergence at {w}x{h}: cv={} pure={}",
+            m_cv.score,
+            m_pure.score
+        );
+        let r = m_pure.rect.unwrap();
+        assert!(
+            (r.x - expected_rect.x).abs() <= 2 && (r.y - expected_rect.y).abs() <= 2,
+            "pure resize rect mismatch at {w}x{h}: got {:?} expected {:?}",
+            r,
+            expected_rect
+        );
+    }
+}

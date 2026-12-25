@@ -1,0 +1,920 @@
+use super::*;
+use crate::slices::award::*;
+use crate::slices::fight::*;
+use crate::slices::mall::*;
+use crate::slices::recruit::*;
+use crate::slices::startup_mail::*;
+
+#[test]
+fn full_match_requires_whole_normalized_line() {
+    assert!(ocr_text_matches("开始行动", "开始行动", true));
+    assert!(!ocr_text_matches("开始行动 代理指挥", "开始行动", true));
+    assert!(ocr_text_matches("开始行动 代理指挥", "开始行动", false));
+    // NFKC + whitespace normalization applies to both sides.
+    assert!(ocr_text_matches("开始 行动", "开始行动", true));
+    assert!(ocr_text_matches("ＡＢＣ１２３", "ABC123", true));
+    assert!(!ocr_text_matches("abc", "ABC", true));
+    assert!(!ocr_text_matches("anything", "", true));
+    assert!(!ocr_text_matches("anything", "", false));
+}
+
+#[test]
+fn mail_allowlist_is_strict_and_fail_closed() {
+    for mode in [MailMode::Inspect, MailMode::Claim] {
+        for denied in [
+            "TodaysSupplies",
+            "StartToWakeUpCheck",
+            "StartLoginBServer",
+            "GameStartUpdateOCR",
+            "OfflineConfirm",
+            "OfflineConfirmImpl",
+            "Mail@OfflineConfirm",
+            "SwitchTheme@ToggleSettingsMenu",
+            "CloseAnnos",
+            "CloseAnnoTexas",
+            "Mail@CloseAnno#next",
+            "WeeklyTask",
+            "AwardFinished",
+            "DailyTask",
+            "ReceiveAward",
+            "NotDownloadVoice",
+        ] {
+            assert_eq!(
+                mail_classify_name(mode, denied),
+                MailNameClass::BlockedDangerous,
+                "{denied} must be denied"
+            );
+        }
+        for allowed in [
+            "MailBegin",
+            "MailReturnToHome",
+            "Mail",
+            "MailWithoutAward",
+            "ReceivedAllMail",
+            "LoadingText",
+            "Mail@LoadingText",
+            "LoadingTextPostDelay",
+            "LoadingIcon",
+            "ReturnButton",
+            "ReturnButton@LoadingText",
+            "ReturnConfirm",
+            "QuickSwitch@ToHome",
+            "QuickSwitch@ToHome@Entry",
+            "QuickSwitch@ToHome@Open",
+            "QuickSwitch@Confirm",
+            "ReceiveMail",
+        ] {
+            assert_eq!(
+                mail_classify_name(mode, allowed),
+                MailNameClass::Allowed,
+                "{allowed} should be allowed"
+            );
+        }
+        assert_eq!(mail_classify_name(mode, "Stop"), MailNameClass::Stop);
+        assert_eq!(mail_classify_name(mode, "Mail@Stop"), MailNameClass::Stop);
+        assert_eq!(
+            mail_classify_name(mode, "FromStageSN"),
+            MailNameClass::BlockedUnknown
+        );
+    }
+    assert_eq!(
+        mail_classify_name(MailMode::Claim, "CloseTaskMail"),
+        MailNameClass::Allowed
+    );
+    assert_eq!(
+        mail_classify_name(MailMode::Claim, "CloseTaskMailDouble"),
+        MailNameClass::Allowed
+    );
+    assert_eq!(
+        mail_classify_name(MailMode::Inspect, "CloseTaskMail"),
+        MailNameClass::BlockedUnknown
+    );
+
+    let names = vec![
+        "Mail".to_string(),
+        "ReceiveMail".to_string(),
+        "OfflineConfirm".to_string(),
+        "Stop".to_string(),
+    ];
+    match filter_mail_frontier(MailMode::Inspect, &names) {
+        MailFrontier::Evaluate { allowed, watch } => {
+            assert_eq!(allowed, vec!["Mail", "ReceiveMail"]);
+            assert_eq!(watch, vec!["OfflineConfirm"]);
+        }
+        _ => panic!("expected evaluate frontier"),
+    }
+    match filter_mail_frontier(MailMode::Claim, &["Stop".to_string()]) {
+        MailFrontier::CompleteEmpty => {}
+        _ => panic!("Stop-only frontier must complete safely"),
+    }
+    match filter_mail_frontier(
+        MailMode::Claim,
+        &["OfflineConfirm".to_string(), "Stop".to_string()],
+    ) {
+        MailFrontier::Blocked(blocked) => assert_eq!(blocked, vec!["OfflineConfirm"]),
+        _ => panic!("dangerous blocked frontier must fail closed"),
+    }
+    match filter_mail_frontier(MailMode::Inspect, &["CloseTaskMail".to_string()]) {
+        MailFrontier::Blocked(blocked) => assert_eq!(blocked, vec!["CloseTaskMail"]),
+        _ => panic!("claim-only node must be blocked in MailInspect"),
+    }
+
+    assert_eq!(
+        mail_input_capability(MailMode::Claim, "ReceiveMail"),
+        "mail:claim"
+    );
+    assert_eq!(
+        mail_input_capability(MailMode::Claim, "CloseTaskMailDouble"),
+        "mail:claim"
+    );
+    assert_eq!(
+        mail_input_capability(MailMode::Claim, "Mail"),
+        "mail:inspect"
+    );
+    assert_eq!(
+        mail_input_capability(MailMode::Inspect, "ReceiveMail"),
+        "mail:inspect"
+    );
+}
+
+#[test]
+fn fight_allowlist_is_strict_and_dangerous_nodes_fail_closed() {
+    let dangerous = [
+        "UseMedicine",
+        "UseMedicine@Stop",
+        "MedicineConfirm",
+        "MedicineNotConfirmed",
+        "MedicineConfirmed",
+        "UseStone",
+        "NoStone",
+        "StoneConfirm",
+        "StoneConfirmWait",
+        "CloseStonePage",
+        "CloseStonePageExceeded",
+        "AbandonAction",
+        "PrtsErrorConfirm",
+        "FightMissionFailed",
+        "FightMissionFailedAndStop",
+        "OfflineConfirm",
+        "OfflineConfirmAfterBattle",
+        "AnnihilationConfirm",
+        "StartButton1TryAgain",
+        "StartButton2TryAgain",
+    ];
+    for mode in [FightMode::Inspect, FightMode::Start] {
+        for name in dangerous {
+            assert_eq!(
+                fight_classify_name(mode, name),
+                FightNameClass::BlockedDangerous,
+                "{name} must be blocked dangerous in {mode:?}"
+            );
+            assert!(!fight_allowed_base(mode, name));
+        }
+        for stop in ["Stop", "PRTS1@Stop", "StartButton1@Stop"] {
+            assert_ne!(
+                fight_classify_name(mode, stop),
+                FightNameClass::Allowed,
+                "{stop} must never route to generic Stop"
+            );
+        }
+        assert_eq!(
+            fight_classify_name(mode, "UseMedicine@LoadingText"),
+            FightNameClass::BlockedDangerous
+        );
+        assert_eq!(
+            fight_classify_name(mode, "DailyTask"),
+            FightNameClass::BlockedUnknown
+        );
+    }
+    for allowed in ["StartButton1", "UsePrtsSuccessCheck", "UnableToAgent2"] {
+        assert_eq!(
+            fight_classify_name(FightMode::Inspect, allowed),
+            FightNameClass::Allowed,
+            "{allowed} should be observable in Inspect"
+        );
+    }
+    assert_eq!(
+        fight_classify_name(FightMode::Inspect, "StartButton1@x"),
+        FightNameClass::BlockedUnknown,
+        "unexpected node variants stay fail-closed"
+    );
+    for allowed in [
+        "StartButton2",
+        "PRTS1",
+        "EndOfAction",
+        "PrtsStillLoading",
+        "CheckLevelUp",
+        "ClickCorner",
+        "ClickCornerAfterPRTS",
+        "CloseAnno",
+        "TerminalDefault",
+        "GoLastBattle",
+    ] {
+        assert_eq!(
+            fight_classify_name(FightMode::Start, allowed),
+            FightNameClass::Allowed,
+            "{allowed} should be allowed in Start"
+        );
+        assert_eq!(
+            fight_classify_name(FightMode::Inspect, allowed),
+            FightNameClass::BlockedUnknown,
+            "{allowed} must not be traversed by Inspect"
+        );
+    }
+    for action in ["Stop", "Input", "Swipe"] {
+        assert!(
+            !fight_action_safe(action),
+            "{action} must not be a Fight action"
+        );
+    }
+    for action in ["ClickSelf", "ClickRect", "DoNothing"] {
+        assert!(fight_action_safe(action), "{action} should be safe");
+    }
+    assert_eq!(
+        fight_input_capability(FightMode::Start, "StartButton1"),
+        Some("fight:start")
+    );
+    assert_eq!(
+        fight_input_capability(FightMode::Start, "CheckLevelUp"),
+        Some("fight:start")
+    );
+    assert_eq!(
+        fight_input_capability(FightMode::Start, "ClickCornerAfterPRTS"),
+        Some("fight:start")
+    );
+    assert_eq!(
+        fight_input_capability(FightMode::Inspect, "StartButton1"),
+        None
+    );
+    assert_eq!(
+        fight_input_capability(FightMode::Start, "UseMedicine"),
+        None
+    );
+}
+
+#[test]
+fn fight_b6_fixed_stage_and_sanity_guard_are_strict() {
+    for ok in [
+        "1-7",
+        "ATION1-7",
+        "OPERATION 1-7",
+        "OPERATION1-7",
+        "RATION1-7",
+    ] {
+        assert!(
+            fight_text_is_fixed_stage(ok),
+            "{ok:?} should be fixed stage"
+        );
+    }
+    for bad in [
+        "S1-7", "H1-7", "EX1-7", "A1-7", "l1-7", "I1-7", "1-1-7", "11-7", "1-8", "1-17", "",
+        "N1-7", "TION1-7",
+    ] {
+        assert!(!fight_text_is_fixed_stage(bad), "{bad:?} must be rejected");
+    }
+    let line = |text: &str, score: f64| OcrRegion {
+        text: text.to_string(),
+        score,
+        rect: Rect::new(0, 0, 10, 10),
+    };
+    // Cost parsing: whole-string grammar only; never scrape digits from a misread.
+    for (ok, want) in [("-6", 6), ("−6", 6), (" - 6 ", 6), ("-30", 30)] {
+        assert_eq!(fight_parse_cost(&[line(ok, 0.99)]), Some(want), "{ok:?}");
+    }
+    for bad in [
+        "1-6", "-0", "--6", "-6abc", "", "-06", "- 0", "+6", "6", "-", "−",
+    ] {
+        assert_eq!(fight_parse_cost(&[line(bad, 0.99)]), None, "{bad:?}");
+    }
+    assert_eq!(
+        fight_parse_cost(&[line("-6", 0.79)]),
+        None,
+        "low score is unreadable"
+    );
+    assert_eq!(
+        fight_parse_cost(&[line("-6", 0.99), line("-7", 0.99)]),
+        None,
+        "conflicting cost lines fail closed"
+    );
+    // Sanity pair: exactly one slash, both sides pure ASCII digits, max > 0, cur > max allowed.
+    assert_eq!(
+        fight_parse_sanity_pair(&[line("60/201", 0.99)]),
+        Some((60, 201))
+    );
+    assert_eq!(
+        fight_parse_sanity_pair(&[line("60 / 201", 0.99)]),
+        Some((60, 201))
+    );
+    assert_eq!(
+        fight_parse_sanity_pair(&[line("60/9", 0.99)]),
+        Some((60, 9)),
+        "cur > max (medicine overflow) is allowed"
+    );
+    for bad in [
+        "60/0", "60/201/9", "6a0/201", "60/201a", "/201", "60/", "60//201", "60 201", "",
+    ] {
+        assert_eq!(fight_parse_sanity_pair(&[line(bad, 0.99)]), None, "{bad:?}");
+    }
+    assert_eq!(
+        fight_parse_sanity_pair(&[line("60/201", 0.79)]),
+        None,
+        "low score is unreadable"
+    );
+    // Fixed 1-7 cost must be exactly 6, inside the general 1..=30 cap.
+    assert_eq!(fight_evaluate_sanity_guard(55, 6), Ok(()));
+    assert_eq!(
+        fight_evaluate_sanity_guard(0, 6),
+        Err("insufficient_sanity")
+    );
+    assert_eq!(
+        fight_evaluate_sanity_guard(5, 6),
+        Err("insufficient_sanity")
+    );
+    for bad_cost in [0u64, 12, 30] {
+        assert_eq!(
+            fight_evaluate_sanity_guard(100, bad_cost),
+            Err(if bad_cost == 0 {
+                "sanity_cost_out_of_range"
+            } else {
+                "fixed_stage_cost_mismatch"
+            }),
+            "fixed 1-7 cost {bad_cost} must be rejected"
+        );
+    }
+    assert_eq!(
+        fight_evaluate_sanity_guard(100, 31),
+        Err("sanity_cost_out_of_range")
+    );
+    assert_eq!(FIGHT_MAX_SANITY_COST, 30);
+    assert_eq!(FIGHT_FIXED_SANITY_COST, 6);
+    assert_eq!(FIGHT_MAX_RUNS, 1);
+    assert_eq!(FIGHT_CLOSE_ANNO_MAX_ATTEMPTS, 1);
+    assert_eq!(FIGHT_RETURN_MAX_WAIT_MS, 10_000);
+    assert_eq!(FIGHT_OCR_MIN_SCORE, 0.80);
+    assert_eq!(FIGHT_NAV_MAX_ATTEMPTS, 3);
+}
+
+#[test]
+fn template_presence_has_an_undecided_band() {
+    let read = |score: Option<f64>, matched: bool| {
+        let mut obs = mall_unknown_obs(String::new());
+        obs.result.error = None;
+        obs.result.score = score;
+        obs.result.threshold = Some(0.8);
+        obs.result.matched = matched;
+        template_presence(&obs)
+    };
+    assert_eq!(read(Some(0.8), true), Presence::Visible);
+    assert_eq!(read(Some(0.64), false), Presence::Absent);
+    for unclear in [Some(0.79), Some(0.66), Some(f64::NAN), None] {
+        assert_eq!(read(unclear, false), Presence::Uncertain, "{unclear:?}");
+    }
+    // Contradictory or broken observations are never read as an answer.
+    assert_eq!(read(Some(0.5), true), Presence::Uncertain);
+    let mut broken = mall_unknown_obs("template file not found".into());
+    broken.result.score = Some(0.1);
+    broken.result.threshold = Some(0.8);
+    assert_eq!(template_presence(&broken), Presence::Uncertain);
+}
+
+#[test]
+fn sanity_inspect_parser_accepts_only_one_trustworthy_pair() {
+    let line = |text: &str, score: f64| OcrRegion {
+        text: text.to_string(),
+        score,
+        rect: Rect::new(0, 0, 10, 10),
+    };
+    let read = |lines: &[OcrRegion]| sanity_parse_strict(lines).map(|(c, m, _)| (c, m));
+    for (text, want) in [
+        ("60/201", (60, 201)),
+        (" 60 / 201 ", (60, 201)),
+        ("0/135", (0, 135)),
+        // Overflow after a refill is legitimate.
+        ("250/135", (250, 135)),
+    ] {
+        assert_eq!(read(&[line(text, 0.99)]), Ok(want), "{text:?}");
+    }
+    assert_eq!(read(&[line("60/0", 0.99)]), Err("zero_max"));
+    for bad in [
+        "60/201/9",
+        "6a0/201",
+        "60/2o1",
+        "/201",
+        "60/",
+        "60//201",
+        "6 0/201",
+        "060/201",
+        "-60/201",
+        "６０/201",
+    ] {
+        assert_eq!(read(&[line(bad, 0.99)]), Err("malformed_pair"), "{bad:?}");
+    }
+    assert_eq!(
+        read(&[line("60/99999999999999999999999", 0.99)]),
+        Err("malformed_pair"),
+        "overflow is not a number"
+    );
+    for none in ["60 201", "60", ""] {
+        assert_eq!(read(&[line(none, 0.99)]), Err("no_pair"), "{none:?}");
+    }
+    assert_eq!(read(&[]), Err("no_pair"));
+    assert_eq!(read(&[line("60/201", 0.79)]), Err("low_confidence"));
+    assert_eq!(read(&[line("60/201", f64::NAN)]), Err("low_confidence"));
+    assert_eq!(
+        read(&[line("60/201", 0.99), line("80/201", 0.99)]),
+        Err("conflicting_pairs")
+    );
+    assert_eq!(
+        read(&[line("60/201", 0.99), line("6a/201", 0.99)]),
+        Err("malformed_pair"),
+        "one bad line spoils the reading"
+    );
+    assert_eq!(
+        read(&[line("理智", 0.99), line("60/201", 0.99)]),
+        Ok((60, 201)),
+        "lines without a slash are irrelevant"
+    );
+
+    let rect_line = |text: &str, score: f64, x: i32, y: i32, w: i32, h: i32| OcrRegion {
+        text: text.to_string(),
+        score,
+        rect: Rect::new(x, y, w, h),
+    };
+    let lobby = vec![
+        rect_line("172", 0.999, 42, 3, 155, 97),
+        rect_line("十", 0.844, 19, 38, 42, 46),
+        rect_line("理智/201", 0.999, 76, 103, 111, 39),
+    ];
+    assert_eq!(read(&lobby), Ok((172, 201)));
+    assert_eq!(
+        read(&[
+            rect_line("250", 0.99, 42, 3, 100, 80),
+            rect_line("理智/135", 0.99, 76, 90, 100, 30),
+        ]),
+        Ok((250, 135)),
+        "lobby overflow above max is valid"
+    );
+    assert_eq!(
+        read(&[
+            rect_line("172", 0.79, 42, 3, 155, 97),
+            rect_line("理智/201", 0.99, 76, 103, 111, 39),
+        ]),
+        Err("low_confidence"),
+        "low-confidence current makes the lobby reading unknown"
+    );
+    assert_eq!(
+        read(&[
+            rect_line("172", 0.99, 42, 3, 155, 97),
+            rect_line("理智/201", 0.79, 76, 103, 111, 39),
+        ]),
+        Err("low_confidence"),
+        "low-confidence slash line makes the lobby reading unknown"
+    );
+    assert_eq!(
+        read(&[rect_line("理智/201", 0.99, 76, 103, 111, 39)]),
+        Err("missing_current")
+    );
+    assert_eq!(
+        read(&[
+            rect_line("172", 0.99, 42, 3, 100, 80),
+            rect_line("173", 0.99, 42, 3, 100, 80),
+            rect_line("理智/201", 0.99, 76, 103, 111, 39),
+        ]),
+        Err("ambiguous_current")
+    );
+    assert_eq!(
+        read(&[
+            rect_line("172", 0.99, 300, 3, 100, 80),
+            rect_line("理智/201", 0.99, 76, 103, 111, 39),
+        ]),
+        Err("missing_current"),
+        "a number elsewhere in the ROI is not accepted as current sanity"
+    );
+    assert_eq!(
+        read(&[
+            rect_line("172", 0.99, 42, 3, 155, 97),
+            rect_line("理智/201", 0.99, 76, 103, 111, 39),
+            rect_line("理智/202", 0.99, 76, 150, 111, 39),
+        ]),
+        Err("conflicting_pairs")
+    );
+    assert_eq!(
+        read(&[
+            rect_line("172", 0.99, 42, 3, 155, 97),
+            rect_line("理智/201/9", 0.99, 76, 103, 111, 39),
+        ]),
+        Err("malformed_pair")
+    );
+}
+
+#[test]
+fn fight_single_battle_timeout_boundary_is_fail_closed() {
+    assert!(!fight_battle_timed_out(Duration::from_millis(0)));
+    assert!(!fight_battle_timed_out(Duration::from_millis(
+        FIGHT_BATTLE_MAX_WAIT_MS - 1
+    )));
+    assert!(fight_battle_timed_out(Duration::from_millis(
+        FIGHT_BATTLE_MAX_WAIT_MS
+    )));
+    assert!(fight_battle_timed_out(Duration::from_millis(
+        FIGHT_BATTLE_MAX_WAIT_MS + 1
+    )));
+    assert_eq!(FIGHT_BATTLE_MAX_WAIT_MS, 300_000);
+    assert!(!fight_return_timed_out(Duration::from_millis(
+        FIGHT_RETURN_MAX_WAIT_MS - 1
+    )));
+    assert!(fight_return_timed_out(Duration::from_millis(
+        FIGHT_RETURN_MAX_WAIT_MS
+    )));
+}
+
+#[test]
+fn recruit_tag_parser_accepts_ordinary_and_blocks_redline_or_rare() {
+    let ordinary = vec![
+        "近战位".to_string(),
+        "先锋干员".to_string(),
+        "治疗".to_string(),
+        "输出".to_string(),
+        "防护".to_string(),
+    ];
+    let a = recruit_parse_tags(&ordinary).expect("ordinary tags");
+    assert_eq!(a.tags.len(), 5);
+    assert!(a.hard_redline.is_empty());
+    assert!(a.rare.is_empty());
+    assert!(!a.manual_review_required);
+    assert!(!a.recommended.is_empty());
+
+    let redline = vec![
+        "高级资深干员".to_string(),
+        "资深干员".to_string(),
+        "近战位".to_string(),
+        "输出".to_string(),
+        "治疗".to_string(),
+    ];
+    let r = recruit_parse_tags(&redline).expect("redline tags parse");
+    assert_eq!(r.hard_redline, vec!["高级资深干员", "资深干员"]);
+    assert!(r.manual_review_required);
+    assert!(r.recommended.is_empty());
+
+    let rare = vec![
+        "支援".to_string(),
+        "削弱".to_string(),
+        "快速复活".to_string(),
+        "控场".to_string(),
+        "爆发".to_string(),
+    ];
+    let x = recruit_parse_tags(&rare).expect("rare tags parse");
+    assert!(x.hard_redline.is_empty());
+    assert_eq!(x.rare.len(), 5);
+    assert!(x.manual_review_required);
+    assert!(x.recommended.is_empty());
+
+    // Upstream ocrReplace narrow normalization also catches abbreviated OCR lines.
+    let abbrev = vec![
+        "高级资".to_string(),
+        "资深".to_string(),
+        "近战位".to_string(),
+        "输出".to_string(),
+        "治疗".to_string(),
+    ];
+    let b = recruit_parse_tags(&abbrev).expect("abbrev redline parse");
+    assert_eq!(b.hard_redline.len(), 2);
+
+    // Unknown tag, wrong count, and duplicates all fail closed.
+    assert!(recruit_parse_tags(&[
+        "近战位".to_string(),
+        "输出".to_string(),
+        "治疗".to_string(),
+        "防护".to_string(),
+        "未知标签".to_string(),
+    ])
+    .is_err());
+    assert!(recruit_parse_tags(&["近战位".to_string()]).is_err());
+    assert!(recruit_parse_tags(&[
+        "近战位".to_string(),
+        "近战位".to_string(),
+        "治疗".to_string(),
+        "输出".to_string(),
+        "防护".to_string(),
+    ])
+    .is_err());
+}
+
+#[test]
+fn recruit_required_nodes_do_not_include_normal_refresh_button() {
+    assert!(!RECRUIT_WATCH_TEMPLATE_NODES.contains(&"RecruitRefresh"));
+    assert!(RECRUIT_WATCH_TEMPLATE_NODES.contains(&"RecruitNowConfirm"));
+    assert!(RECRUIT_WATCH_TEMPLATE_NODES.contains(&"RecruitNoRefresh"));
+    assert!(RECRUIT_WATCH_OCR_NODES.contains(&"RecruitNow"));
+    assert!(RECRUIT_REQUIRED_NODES.contains(&"RecruitConfirm"));
+    assert_eq!(RECRUIT_INPUT_CAPABILITY, "recruit:start");
+    assert!(!RECRUIT_KNOWN_TAGS.contains(&"公开招募"));
+}
+
+#[test]
+fn recruit_timer_guard_without_ocr_fails_closed_with_zero_write() {
+    use maa_controller::MockController;
+    use maa_resource::ClientVariant;
+
+    let vendor = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vendor/MaaAssistantArknights/resource");
+    if !vendor.join("tasks.json").exists() {
+        return;
+    }
+    let resources = ResourceSet::load(&vendor, ClientVariant::Cn, None).expect("vendor resource");
+    let templates = TemplateLibrary::new();
+    let ctrl = MockController::new(vec![]);
+    let cancel = AtomicBool::new(false);
+    let frame = Frame::new("timer-ocr-none", 1280, 720, vec![0u8; 1280 * 720 * 4]);
+    let ctx = EngineContext {
+        run_id: "run-timer-no-ocr",
+        task_id: 1,
+        task_type: "RecruitStart",
+        resources: &resources,
+        surface: SurfaceRef::from_controller(&ctrl),
+        ocr: None,
+        templates: &templates,
+        cancel: &cancel,
+        max_steps: 10,
+        max_wall_ms: 0,
+        boundary: None,
+    };
+    let resolver = TaskResolver::new(&resources);
+    let mut traces: Vec<NodeTrace> = Vec::new();
+    let mut on_trace = |t: NodeTrace| traces.push(t);
+    let mut sink = TraceSink::new(&mut on_trace);
+    let err = recruit_verify_nine_hour_timer(
+        &ctx,
+        &resolver,
+        "RecruitStart",
+        &mut sink,
+        &frame,
+        "timer-ocr-none",
+    )
+    .expect_err("missing OCR must reject the timer proof");
+    assert_eq!(err.status, RunStatus::Failed);
+    assert_eq!(err.reason.as_deref(), Some("recruit_time_ocr_failed"));
+    assert_eq!(
+        err.error
+            .as_ref()
+            .and_then(|e| e.context.get("reason_code"))
+            .and_then(|v| v.as_str()),
+        Some("recruit_time_ocr_failed")
+    );
+    let last = traces.last().expect("guard emits a failed trace");
+    assert_eq!(last.node, "RecruitTimerH");
+    assert_eq!(last.decision.reason_code, "recruit_time_ocr_failed");
+    assert!(
+        last.action.is_none(),
+        "timer guard must not dispatch a write"
+    );
+    assert!(ctrl.clicks().is_empty(), "zero device click");
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn region(text: impl Into<String>, score: f64) -> OcrRegion {
+        OcrRegion {
+            text: text.into(),
+            score,
+            rect: Rect::new(0, 0, 100, 40),
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn fight_text_is_fixed_stage_only_accepts_fixed_stage_and_known_prefixes(
+            text in any::<String>(),
+        ) {
+            if fight_text_is_fixed_stage(&text) {
+                let norm: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                prop_assert!(norm.ends_with(FIGHT_FIXED_STAGE));
+                let prefix = &norm[..norm.len() - FIGHT_FIXED_STAGE.len()];
+                prop_assert!(prefix.is_empty() || FIGHT_STAGE_OCR_PREFIXES.contains(&prefix));
+            }
+        }
+
+        #[test]
+        fn fight_text_is_fixed_stage_accepts_known_prefixes_with_whitespace(
+            prefix in prop::sample::select(
+                std::iter::once("")
+                    .chain(FIGHT_STAGE_OCR_PREFIXES.iter().copied())
+                    .collect::<Vec<_>>()
+            ),
+            ws in "[ \\t\\n]{0,3}",
+        ) {
+            let text = format!("{prefix}{ws}1{ws}-{ws}7");
+            prop_assert!(fight_text_is_fixed_stage(&text), "{:?}", text);
+        }
+
+        #[test]
+        fn fight_text_is_fixed_stage_rejects_unknown_prefix(prefix in "[A-Za-z0-9]{1,6}") {
+            prop_assume!(!FIGHT_STAGE_OCR_PREFIXES.contains(&prefix.as_str()));
+            let candidate = format!("{}1-7", prefix);
+            prop_assert!(!fight_text_is_fixed_stage(&candidate));
+        }
+
+        #[test]
+        fn fight_parse_cost_accepts_positive_cost_with_whitespace(
+            n in 1u64..=1_000_000u64,
+            sign in prop::sample::select(vec!['-', '−']),
+            ws in "[ \\t]{0,2}",
+        ) {
+            let text = format!("{ws}{sign}{ws}{n}{ws}");
+            prop_assert_eq!(fight_parse_cost(&[region(text, 0.80)]), Some(n));
+        }
+
+        #[test]
+        fn fight_parse_cost_ignores_low_score_or_non_cost_lines(
+            n in 1u64..=1_000_000u64,
+            low in 0.0f64..0.7999,
+            noise in "[^\\-−\\n]{0,8}",
+        ) {
+            let lines = vec![
+                region(format!("-{n}"), low),
+                region(noise, 0.99),
+            ];
+            prop_assert_eq!(fight_parse_cost(&lines), None);
+        }
+
+        #[test]
+        fn fight_parse_cost_fails_closed_on_conflicts_and_malformed_lines(
+            n1 in 1u64..=1_000_000u64,
+            n2 in 1u64..=1_000_000u64,
+            tail in "[A-Za-z_/]{1,4}",
+        ) {
+            prop_assume!(n1 != n2);
+            let conflict = vec![region(format!("-{n1}"), 0.99), region(format!("−{n2}"), 0.99)];
+            prop_assert_eq!(fight_parse_cost(&conflict), None);
+            prop_assert_eq!(fight_parse_cost(&[region(format!("-0{n1}"), 0.99)]), None);
+            prop_assert_eq!(fight_parse_cost(&[region(format!("--{n1}"), 0.99)]), None);
+            prop_assert_eq!(
+                fight_parse_cost(&[region(format!("-{n1}{tail}"), 0.99)]),
+                None
+            );
+        }
+
+        #[test]
+        fn sanity_parse_strict_roundtrips_valid_pairs_including_overflow(
+            current in 0u64..=9999u64,
+            max in 1u64..=9999u64,
+            ws in "[ \\t]{0,2}",
+            noise in prop::collection::vec("[^/]{0,10}", 0..4),
+        ) {
+            let mut lines: Vec<OcrRegion> = noise
+                .into_iter()
+                .map(|text| region(text, 0.95))
+                .collect();
+            lines.push(region(format!("{ws}{current}{ws}/{ws}{max}{ws}"), 0.80));
+            let (got_current, got_max, matched) = sanity_parse_strict(&lines).unwrap();
+            prop_assert_eq!((got_current, got_max), (current, max));
+            prop_assert!(matched.text.contains('/'));
+        }
+
+        #[test]
+        fn sanity_parse_strict_fails_closed_on_bad_pairs(
+            current in 0u64..=9999u64,
+            max in 1u64..=9999u64,
+            other_max in 1u64..=9999u64,
+        ) {
+            prop_assume!(max != other_max);
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("{current}/{max}"), 0.79)]).map(|(c, m, _)| (c, m)),
+                Err("low_confidence")
+            );
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("0{current}/{max}"), 0.99)]).map(|(c, m, _)| (c, m)),
+                Err("malformed_pair")
+            );
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("{current}/{max}/{max}"), 0.99)]).map(|(c, m, _)| (c, m)),
+                Err("malformed_pair")
+            );
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("{current}/0{max}"), 0.99)]).map(|(c, m, _)| (c, m)),
+                Err("malformed_pair")
+            );
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("{current}/0"), 0.99)]).map(|(c, m, _)| (c, m)),
+                Err("zero_max")
+            );
+            prop_assert_eq!(
+                sanity_parse_strict(&[region(format!("{current}/{max}"), 0.99), region(format!("{current}/{other_max}"), 0.99)]).map(|(c, m, _)| (c, m)),
+                Err("conflicting_pairs")
+            );
+            prop_assert_eq!(sanity_parse_strict(&[region("no pair", 0.99)]).map(|(c, m, _)| (c, m)), Err("no_pair"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod mail_reward_tests {
+    use std::time::Duration;
+
+    use super::{mail_classify_reward_lines, mail_reward_ocr_guard};
+
+    fn lines(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn ordinary_mail_reward_is_allowed() {
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["龙门币", "2000"])),
+            (true, "mail_reward_safe")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["作战记录", "100"])),
+            (true, "mail_reward_safe")
+        );
+    }
+
+    #[test]
+    fn ordinary_activity_reward_is_not_rejected_for_being_activity() {
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["活动奖励", "信用点", "500"])),
+            (true, "mail_reward_safe")
+        );
+    }
+
+    #[test]
+    fn redline_reward_mail_is_skipped() {
+        for marker in ["源石", "合成玉", "加急许可", "加急"] {
+            assert_eq!(
+                mail_classify_reward_lines(&lines(&[marker, "100"])),
+                (false, "mail_reward_redline"),
+                "marker={marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_ignore_and_unknown_mail_are_skipped() {
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["删除", "龙门币"])),
+            (false, "mail_reward_unsafe_action")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["忽略", "龙门币"])),
+            (false, "mail_reward_unsafe_action")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&[]),
+            (false, "mail_reward_unknown")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["活动奖励", "神秘礼物"])),
+            (false, "mail_reward_ambiguous")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["龙门"])),
+            (false, "mail_reward_unknown")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&[""])),
+            (false, "mail_reward_unknown")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["拒收", "龙门币"])),
+            (false, "mail_reward_unsafe_action")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["自选奖励", "信用点"])),
+            (false, "mail_reward_ambiguous")
+        );
+    }
+
+    #[test]
+    fn ocr_guard_denies_error_timeout_and_partial_evidence() {
+        assert_eq!(
+            mail_reward_ocr_guard(Err("ocr timeout".into()), Duration::from_millis(5)),
+            Err("mail_reward_ocr_failed")
+        );
+        assert_eq!(
+            mail_reward_ocr_guard(Ok(lines(&["龙门币"])), Duration::from_secs(9)),
+            Err("mail_reward_ocr_timeout")
+        );
+        assert_eq!(
+            mail_reward_ocr_guard(Ok(lines(&["龙门"])), Duration::from_millis(5)),
+            Err("mail_reward_unknown")
+        );
+        assert_eq!(
+            mail_reward_ocr_guard(Ok(lines(&[])), Duration::from_millis(5)),
+            Err("mail_reward_unknown")
+        );
+        assert_eq!(
+            mail_reward_ocr_guard(Ok(lines(&["源石", "龙门币"])), Duration::from_millis(5)),
+            Err("mail_reward_redline")
+        );
+        assert_eq!(
+            mail_reward_ocr_guard(
+                Ok(lines(&["活动奖励", "信用点", "500"])),
+                Duration::from_millis(5)
+            ),
+            Ok(())
+        );
+    }
+}

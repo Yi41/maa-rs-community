@@ -171,8 +171,9 @@ pub fn tools() -> Vec<ToolDef> {
         schema: json!({"type":"object","properties":{
             "provider":{"type":"string","enum":["pc_window","adb"]}},"additionalProperties":false}) },
     ToolDef { name: "maa_probe_surface", method: "core.probe_surface", class: ToolClass::Read,
-        description: "Read-only live health probe for the connected surface: on PC windows checks UIPI elevation mismatch, capture latency, black frames, letterbox bars, and actionable warnings. No lease required.",
-        schema: empty() },
+        description: "Read-only live health probe for the connected surface: on PC windows checks UIPI elevation mismatch, capture latency, black frames, letterbox bars, and actionable warnings. Optional bench_frames (1..=60) adds capture latency percentiles and FPS. No lease required.",
+        schema: json!({"type":"object","properties":{
+            "bench_frames":{"type":"integer","minimum":1,"maximum":60}},"additionalProperties":false}) },
     ToolDef { name: "maa_dump_blackbox", method: "core.dump_blackbox", class: ToolClass::Read,
         description: "Read-only diagnostic dump of the active surface's in-memory black-box keyframe ring buffer (up to 8 deduplicated thumbnails + manifest.json) into state_dir/blackbox/. No lease required.",
         schema: json!({"type":"object","properties":{

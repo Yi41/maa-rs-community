@@ -66,6 +66,74 @@ pub const OBSERVE_MIN_INTERVAL: Duration = Duration::from_millis(2000);
 pub const PROBE_MIN_INTERVAL: Duration = Duration::from_millis(1000);
 pub const BLACKBOX_DUMP_MIN_INTERVAL: Duration = Duration::from_millis(2000);
 pub const MAX_BLACKBOX_BUNDLES: usize = 20;
+pub const MAX_PROBE_BENCH_FRAMES: u32 = 60;
+
+fn is_frame_effectively_black(frame: &maa_types::frame::Frame) -> bool {
+    if !frame.is_valid() || frame.rgba.is_empty() {
+        return true;
+    }
+    let total_px = (frame.width as usize) * (frame.height as usize);
+    let step = (total_px / 1024).max(1);
+    for px_idx in (0..total_px).step_by(step) {
+        let base = px_idx * 4;
+        if frame.rgba[base] > 8 || frame.rgba[base + 1] > 8 || frame.rgba[base + 2] > 8 {
+            return false;
+        }
+    }
+    true
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn compute_probe_bench_stats(
+    latencies_ms: &[f64],
+    black_frames: u32,
+    failed_frames: u32,
+    dirty_tile_samples: &[u32],
+    frame_size: Option<(u32, u32)>,
+) -> Value {
+    let mut sorted = latencies_ms.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    let sum: f64 = sorted.iter().sum();
+    let mean = if n > 0 { sum / n as f64 } else { 0.0 };
+    let effective_fps = if sum > 0.0 {
+        (n as f64) * 1000.0 / sum
+    } else {
+        0.0
+    };
+    let avg_dirty_tiles = if dirty_tile_samples.is_empty() {
+        0.0
+    } else {
+        let s: u64 = dirty_tile_samples.iter().map(|&v| u64::from(v)).sum();
+        s as f64 / dirty_tile_samples.len() as f64
+    };
+    json!({
+        "frames_captured": n,
+        "frames_failed": failed_frames,
+        "black_frames": black_frames,
+        "frame_size": frame_size.map(|(w, h)| json!([w, h])).unwrap_or(Value::Null),
+        "latency_ms": {
+            "min": round2(sorted.first().copied().unwrap_or(0.0)),
+            "p50": round2(percentile_sorted(&sorted, 0.50)),
+            "p95": round2(percentile_sorted(&sorted, 0.95)),
+            "max": round2(sorted.last().copied().unwrap_or(0.0)),
+            "mean": round2(mean),
+        },
+        "effective_fps": round2(effective_fps),
+        "avg_dirty_tiles": round2(avg_dirty_tiles),
+    })
+}
 const MAX_BLACKBOX_REASON_CHARS: usize = 128;
 
 fn sanitize_blackbox_reason(raw: Option<&str>) -> String {
@@ -1761,6 +1829,20 @@ impl CoreService {
     }
 
     pub fn probe_surface(&self) -> Result<Value, MaaError> {
+        self.probe_surface_with_bench(None)
+    }
+
+    /// Read-only live surface health probe with optional `bench_frames` (`1..=60`) capture
+    /// benchmark measuring latency percentiles, black frames, and inter-frame dirty tiles.
+    pub fn probe_surface_with_bench(&self, bench_frames: Option<u32>) -> Result<Value, MaaError> {
+        if let Some(n) = bench_frames {
+            if n == 0 || n > MAX_PROBE_BENCH_FRAMES {
+                return Err(MaaError::new(
+                    MaaCode::InvalidParams,
+                    format!("bench_frames must be between 1 and {MAX_PROBE_BENCH_FRAMES}"),
+                ));
+            }
+        }
         let _operation = self
             .operation
             .try_lock()
@@ -1802,23 +1884,64 @@ impl CoreService {
             *gate = Some(Instant::now());
         }
 
-        if let Some(res) = surface.probe_json() {
-            let mut val = res?;
-            if let Some(obj) = val.as_object_mut() {
+        let mut val = if let Some(res) = surface.probe_json() {
+            let mut v = res?;
+            if let Some(obj) = v.as_object_mut() {
                 obj.insert("supported".to_string(), json!(true));
                 obj.insert("provider".to_string(), json!(surface.info().provider));
                 obj.insert("surface_id".to_string(), json!(surface.info().surface_id));
             }
-            return Ok(val);
+            v
+        } else {
+            json!({
+                "supported": false,
+                "provider": surface.info().provider,
+                "surface_id": surface.info().surface_id,
+                "supervisor": surface.supervise(),
+                "warnings": [],
+            })
+        };
+
+        if let Some(n) = bench_frames {
+            let mut latencies_ms = Vec::with_capacity(n as usize);
+            let mut black_frames = 0u32;
+            let mut failed_frames = 0u32;
+            let mut dirty_tile_samples = Vec::with_capacity(n.saturating_sub(1) as usize);
+            let mut prev_sig: Option<maa_types::frame::FrameTileSignature> = None;
+            let mut frame_size: Option<(u32, u32)> = None;
+            for _ in 0..n {
+                let t0 = Instant::now();
+                match surface.capture() {
+                    Ok(frame) => {
+                        latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        frame_size = Some((frame.width, frame.height));
+                        if is_frame_effectively_black(&frame) {
+                            black_frames += 1;
+                        }
+                        let sig = frame.tile_signature();
+                        if let Some(ref prev) = prev_sig {
+                            dirty_tile_samples.push(prev.diff(&sig).dirty_tile_count());
+                        }
+                        prev_sig = Some(sig);
+                    }
+                    Err(_) => {
+                        failed_frames += 1;
+                    }
+                }
+            }
+            let bench = compute_probe_bench_stats(
+                &latencies_ms,
+                black_frames,
+                failed_frames,
+                &dirty_tile_samples,
+                frame_size,
+            );
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("benchmark".to_string(), bench);
+            }
         }
 
-        Ok(json!({
-            "supported": false,
-            "provider": surface.info().provider,
-            "surface_id": surface.info().surface_id,
-            "supervisor": surface.supervise(),
-            "warnings": [],
-        }))
+        Ok(val)
     }
 
     /// Dump the active surface's in-memory black-box keyframe ring buffer into
@@ -3583,5 +3706,26 @@ mod blackbox_hardening_tests {
             .collect();
         assert_eq!(remaining.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_probe_bench_stats_reports_percentiles_fps_and_dirty_tiles() {
+        let stats = compute_probe_bench_stats(
+            &[4.0, 6.0, 5.0, 20.0, 5.0],
+            1,
+            0,
+            &[0, 2, 0, 6],
+            Some((1280, 720)),
+        );
+        assert_eq!(stats["frames_captured"], 5);
+        assert_eq!(stats["frames_failed"], 0);
+        assert_eq!(stats["black_frames"], 1);
+        assert_eq!(stats["frame_size"], json!([1280, 720]));
+        assert_eq!(stats["latency_ms"]["min"], 4.0);
+        assert_eq!(stats["latency_ms"]["p50"], 5.0);
+        assert_eq!(stats["latency_ms"]["max"], 20.0);
+        assert_eq!(stats["latency_ms"]["mean"], 8.0);
+        assert_eq!(stats["effective_fps"], 125.0);
+        assert_eq!(stats["avg_dirty_tiles"], 2.0);
     }
 }

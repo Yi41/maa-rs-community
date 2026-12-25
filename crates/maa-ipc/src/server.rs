@@ -441,7 +441,7 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name": "core.disconnect", "introduced": "M1-A2", "description": "断开设备（运行中先 stop 再断开），回到 idle"},
         {"name": "core.screenshot", "introduced": "M1-A2", "description": "抓取一帧并落盘，返回 FrameInfo（frame_id/width/height/path/metadata_path）"},
         {"name": "core.discover_surfaces", "introduced": "M3-PC", "read_only": true, "description": "只读枚举：列出可连接的桌面窗口（provider=pc_window）或 ADB 目标（provider=adb）"},
-        {"name": "core.probe_surface", "introduced": "M3-PC", "read_only": true, "description": "只读诊断：检查当前已连接表面（PC 窗口返回 UIPI 提权、截屏耗时、黑屏、黑边裁剪与告警）"},
+        {"name": "core.probe_surface", "introduced": "M3-PC", "read_only": true, "description": "只读诊断：检查当前已连接表面（PC 窗口返回 UIPI 提权、截屏耗时、黑屏、黑边裁剪与告警），可选参数 {bench_frames?: 1..=60} 附加连拍基准统计"},
         {"name": "core.dump_blackbox", "introduced": "M3-PC", "read_only": true, "description": "只读诊断：将当前内存黑匣子关键帧环形缓冲导出到 state_dir/blackbox/，参数 {reason?}"},
         {"name": "task.append", "introduced": "M1-A2", "description": "追加任务到队列 {type, params}（已实现：StartUp / Award / AwardInspect / SanityInspect / MailInspect / MailClaim / FightInspect / FightStart / GenericFight / RecruitInspect / RecruitStart / MallInspect / MallBuyCredit / InfrastInspect / InfrastCollect / InfrastShift / DailyRun；拒绝 start_game_enabled=true、账号切换、Mission→请用 Award；通用 Fight / 通用 Recruit / 通用 Mall / 通用 Infrast 仍 unsupported）"},
         {"name": "task.update", "introduced": "M1-A2", "description": "更新 pending 任务参数 {task_id, params}"},
@@ -636,7 +636,18 @@ fn execute(
             core.discover_surfaces(provider)
                 .map_err(|e| maa_error_to_rpc(&e))
         }
-        "core.probe_surface" => core.probe_surface().map_err(|e| maa_error_to_rpc(&e)),
+        "core.probe_surface" => {
+            let m = parse_params_obj(&params)?;
+            let bench_frames =
+                match opt_u64(&m, "bench_frames")? {
+                    Some(v) => Some(u32::try_from(v).map_err(|_| {
+                        RpcError::new(INVALID_PARAMS, "bench_frames out of u32 range")
+                    })?),
+                    None => None,
+                };
+            core.probe_surface_with_bench(bench_frames)
+                .map_err(|e| maa_error_to_rpc(&e))
+        }
         "core.dump_blackbox" => {
             let m = parse_params_obj(&params)?;
             let reason = opt_str(&m, "reason")?;

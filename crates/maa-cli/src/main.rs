@@ -86,7 +86,11 @@ enum Cmd {
     /// List discoverable Windows desktop windows (core.discover_surfaces)
     Windows,
     /// Read-only live health probe for the connected surface (core.probe_surface)
-    Probe,
+    Probe {
+        /// Optional read-only capture benchmark frame count (1..=60) for latency p50/p95 and FPS
+        #[arg(long)]
+        bench: Option<u32>,
+    },
     /// Dump the in-memory black-box keyframe ring buffer to disk (core.dump_blackbox)
     Blackbox {
         /// Optional diagnostic reason tag stored in manifest.json
@@ -405,7 +409,13 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
         Cmd::Disconnect => call("core.disconnect", json!({})),
         Cmd::Screenshot => call("core.screenshot", json!({})),
         Cmd::Windows => call("core.discover_surfaces", json!({"provider": "pc_window"})),
-        Cmd::Probe => call("core.probe_surface", json!({})),
+        Cmd::Probe { bench } => {
+            let mut p = json!({});
+            if let Some(n) = bench {
+                p["bench_frames"] = json!(n);
+            }
+            call("core.probe_surface", p)
+        }
         Cmd::Blackbox { reason } => {
             let mut p = json!({});
             if let Some(r) = reason {
@@ -890,6 +900,10 @@ mod tests {
         let (m, p) = call_parts(&["maa", "probe"]);
         assert_eq!(m, "core.probe_surface");
         assert_eq!(p, json!({}));
+
+        let (m, p) = call_parts(&["maa", "probe", "--bench", "30"]);
+        assert_eq!(m, "core.probe_surface");
+        assert_eq!(p, json!({"bench_frames": 30}));
 
         let (m, p) = call_parts(&["maa", "blackbox", "--reason", "stall"]);
         assert_eq!(m, "core.dump_blackbox");

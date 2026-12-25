@@ -255,39 +255,16 @@ impl RgbIntegral {
             return (best_score, best_pos.0, best_pos.1);
         }
 
-        // Exact 3-channel 2D FFT cross-correlation over sub-rectangle `(sx, sy, sw, sh)` with 1 IFFT.
+        // Exact 3-channel overlap-save 2D FFT cross-correlation directly from interleaved RGB.
         let mut dot_map = vec![0.0f64; out_w * out_h];
-        let mut img_planes = [
-            vec![0.0f64; sw * sh],
-            vec![0.0f64; sw * sh],
-            vec![0.0f64; sw * sh],
-        ];
-        let mut tpl_planes = [
-            vec![0.0f64; tw * th],
-            vec![0.0f64; tw * th],
-            vec![0.0f64; tw * th],
-        ];
-        for y in 0..sh {
-            let src_row = (sy + y) * self.width * 3 + sx * 3;
-            let dst_row = y * sw;
-            for x in 0..sw {
-                let base = src_row + x * 3;
-                img_planes[0][dst_row + x] = f64::from(self.rgb[base]);
-                img_planes[1][dst_row + x] = f64::from(self.rgb[base + 1]);
-                img_planes[2][dst_row + x] = f64::from(self.rgb[base + 2]);
-            }
-        }
-        for i in 0..(tw * th) {
-            let base = i * 3;
-            tpl_planes[0][i] = f64::from(tmpl.zero_mean_rgb[base]);
-            tpl_planes[1][i] = f64::from(tmpl.zero_mean_rgb[base + 1]);
-            tpl_planes[2][i] = f64::from(tmpl.zero_mean_rgb[base + 2]);
-        }
-        crate::fft2d::accumulate_ccorr_2d_fft_rgb(
-            [&img_planes[0], &img_planes[1], &img_planes[2]],
+        crate::fft2d::accumulate_ccorr_2d_fft_rgb_u8_zero_mean(
+            &self.rgb,
+            self.width,
+            sx,
+            sy,
             sw,
             sh,
-            [&tpl_planes[0], &tpl_planes[1], &tpl_planes[2]],
+            &tmpl.zero_mean_rgb,
             tw,
             th,
             &mut dot_map,

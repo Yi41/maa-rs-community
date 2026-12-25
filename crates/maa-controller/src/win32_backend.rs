@@ -522,10 +522,13 @@ pub enum Win32CaptureStrategy {
     #[default]
     PrintWindowFirst,
     BitBltFirst,
+    /// DWM desktop-DC `BitBlt` fallback for DirectX/Vulkan/Unity hardware-accelerated windows
+    /// where both `PrintWindow` and window-DC `BitBlt` return black frames.
+    DesktopBitBltFirst,
 }
 
 impl Win32CaptureStrategy {
-    /// Update sticky capture preference based on the outcome of a capture attempt.
+    /// Update sticky capture preference based on a two-tier (`PrintWindow` / `BitBlt`) outcome.
     pub fn record_outcome(
         &mut self,
         print_window_ok: bool,
@@ -533,15 +536,56 @@ impl Win32CaptureStrategy {
         bitblt_ok: bool,
         bitblt_black: bool,
     ) {
+        self.record_outcome_with_desktop(
+            print_window_ok,
+            print_window_black,
+            bitblt_ok,
+            bitblt_black,
+            false,
+            true,
+        );
+    }
+
+    /// Update sticky capture preference across all three tiers (`PrintWindow`, window-DC `BitBlt`,
+    /// and DWM desktop-DC `BitBlt`).
+    pub fn record_outcome_with_desktop(
+        &mut self,
+        print_window_ok: bool,
+        print_window_black: bool,
+        bitblt_ok: bool,
+        bitblt_black: bool,
+        desktop_ok: bool,
+        desktop_black: bool,
+    ) {
+        let pw_clean = print_window_ok && !print_window_black;
+        let blt_clean = bitblt_ok && !bitblt_black;
+        let desk_clean = desktop_ok && !desktop_black;
         match *self {
             Self::PrintWindowFirst => {
-                if (!print_window_ok || print_window_black) && bitblt_ok && !bitblt_black {
-                    *self = Self::BitBltFirst;
+                if !pw_clean {
+                    if blt_clean {
+                        *self = Self::BitBltFirst;
+                    } else if desk_clean {
+                        *self = Self::DesktopBitBltFirst;
+                    }
                 }
             }
             Self::BitBltFirst => {
-                if (!bitblt_ok || bitblt_black) && print_window_ok && !print_window_black {
-                    *self = Self::PrintWindowFirst;
+                if !blt_clean {
+                    if pw_clean {
+                        *self = Self::PrintWindowFirst;
+                    } else if desk_clean {
+                        *self = Self::DesktopBitBltFirst;
+                    }
+                }
+            }
+            Self::DesktopBitBltFirst => {
+                if !desk_clean {
+                    if pw_clean {
+                        *self = Self::PrintWindowFirst;
+                    } else if blt_clean {
+                        *self = Self::BitBltFirst;
+                    }
                 }
             }
         }
@@ -583,6 +627,15 @@ mod tests {
 
         // BitBlt returns black (e.g. window occluded), PrintWindow succeeds clean -> recover to PrintWindowFirst
         s.record_outcome(true, false, true, true);
+        assert_eq!(s, Win32CaptureStrategy::PrintWindowFirst);
+        // Both PrintWindow and window BitBlt black, desktop DC clean -> stick to DesktopBitBltFirst
+        s.record_outcome_with_desktop(true, true, true, true, true, false);
+        assert_eq!(s, Win32CaptureStrategy::DesktopBitBltFirst);
+        // Desktop DC stays clean -> stay DesktopBitBltFirst
+        s.record_outcome_with_desktop(false, true, false, true, true, false);
+        assert_eq!(s, Win32CaptureStrategy::DesktopBitBltFirst);
+        // Desktop DC fails/black, PrintWindow recovers clean -> back to PrintWindowFirst
+        s.record_outcome_with_desktop(true, false, false, true, false, true);
         assert_eq!(s, Win32CaptureStrategy::PrintWindowFirst);
     }
 
@@ -1216,6 +1269,17 @@ mod win32_impl {
         select_embedded_render_child(parent_w, parent_h, &ctx.list).cloned()
     }
 
+    fn resolve_background_target_hwnd(top_hwnd: HWND) -> HWND {
+        let (pw, ph) = read_client_size(top_hwnd);
+        let mut origin = POINT { x: 0, y: 0 };
+        if unsafe { ClientToScreen(top_hwnd, &mut origin) } != 0 {
+            if let Some(child) = find_embedded_render_child(top_hwnd, origin, pw, ph) {
+                return child.hwnd as HWND;
+            }
+        }
+        top_hwnd
+    }
+
     fn resolve_hwnd(window_id: &str) -> Result<HWND, MaaError> {
         let selector = Win32WindowSelector::parse(window_id)?;
         match selector {
@@ -1583,57 +1647,71 @@ mod win32_impl {
                     Ok((true, black, Some(f)))
                 };
 
-            let (pw_ok, pw_black, blt_ok, blt_black, mut frame) = match strategy {
-                Win32CaptureStrategy::PrintWindowFirst => {
-                    let (pw_ok, pw_black, mut f) = run_print(dib)?;
-                    if !pw_ok || pw_black {
-                        let (blt_ok, blt_black, bf) = run_bitblt(dib)?;
-                        if !blt_ok && !pw_ok {
-                            return Err(MaaError::new(
-                                MaaCode::DeviceError,
-                                "both Win32 PrintWindow and BitBlt failed",
-                            ));
+            let (pw_ok, pw_black, blt_ok, blt_black, mut desk_ok, mut desk_black, mut frame) =
+                match strategy {
+                    Win32CaptureStrategy::PrintWindowFirst => {
+                        let (pw_ok, pw_black, mut f) = run_print(dib)?;
+                        if !pw_ok || pw_black {
+                            let (blt_ok, blt_black, bf) = run_bitblt(dib)?;
+                            if blt_ok && (!blt_black || f.is_none()) {
+                                f = bf;
+                            }
+                            (pw_ok, pw_black, blt_ok, blt_black, false, true, f)
+                        } else {
+                            (pw_ok, pw_black, false, true, false, true, f)
                         }
-                        if blt_ok {
-                            f = bf;
-                        }
-                        (pw_ok, pw_black, blt_ok, blt_black, f)
-                    } else {
-                        (pw_ok, pw_black, false, true, f)
                     }
-                }
-                Win32CaptureStrategy::BitBltFirst => {
-                    let (blt_ok, blt_black, mut f) = run_bitblt(dib)?;
-                    if !blt_ok || blt_black {
-                        let (pw_ok, pw_black, pf) = run_print(dib)?;
-                        if !pw_ok && !blt_ok {
-                            return Err(MaaError::new(
-                                MaaCode::DeviceError,
-                                "both Win32 BitBlt and PrintWindow failed",
-                            ));
+                    Win32CaptureStrategy::BitBltFirst => {
+                        let (blt_ok, blt_black, mut f) = run_bitblt(dib)?;
+                        if !blt_ok || blt_black {
+                            let (pw_ok, pw_black, pf) = run_print(dib)?;
+                            if pw_ok && (!pw_black || f.is_none()) {
+                                f = pf;
+                            }
+                            (pw_ok, pw_black, blt_ok, blt_black, false, true, f)
+                        } else {
+                            (false, true, blt_ok, blt_black, false, true, f)
                         }
-                        if pw_ok {
-                            f = pf;
-                        }
-                        (pw_ok, pw_black, blt_ok, blt_black, f)
-                    } else {
-                        (false, true, blt_ok, blt_black, f)
                     }
-                }
-            };
-            self.capture_strategy
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_outcome(pw_ok, pw_black, blt_ok, blt_black);
+                    Win32CaptureStrategy::DesktopBitBltFirst => {
+                        let (d_ok, d_black, mut f) = run_desktop_bitblt(dib)?;
+                        if !d_ok || d_black {
+                            let (pw_ok, pw_black, pf) = run_print(dib)?;
+                            if pw_ok && !pw_black {
+                                f = pf;
+                                (pw_ok, pw_black, false, true, d_ok, d_black, f)
+                            } else {
+                                let (blt_ok, blt_black, bf) = run_bitblt(dib)?;
+                                if blt_ok && !blt_black {
+                                    f = bf;
+                                } else if f.is_none() {
+                                    f = pf.or(bf);
+                                }
+                                (pw_ok, pw_black, blt_ok, blt_black, d_ok, d_black, f)
+                            }
+                        } else {
+                            (false, true, false, true, d_ok, d_black, f)
+                        }
+                    }
+                };
 
             let still_black = frame.as_ref().map(is_frame_all_black).unwrap_or(true);
-            if still_black {
-                if let Ok((desk_ok, desk_black, Some(df))) = run_desktop_bitblt(dib) {
-                    if desk_ok && !desk_black {
-                        frame = Some(df);
+            if still_black && strategy != Win32CaptureStrategy::DesktopBitBltFirst {
+                if let Ok((d_ok, d_black, df)) = run_desktop_bitblt(dib) {
+                    desk_ok = d_ok;
+                    desk_black = d_black;
+                    if d_ok && (!d_black || frame.is_none()) {
+                        frame = df;
                     }
                 }
             }
+
+            self.capture_strategy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_outcome_with_desktop(
+                    pw_ok, pw_black, blt_ok, blt_black, desk_ok, desk_black,
+                );
 
             let captured = frame.ok_or_else(|| {
                 MaaError::new(MaaCode::DeviceError, "Win32 capture produced no frame")
@@ -1662,14 +1740,7 @@ mod win32_impl {
                 return denied;
             }
             if self.effective_input_mode() == PcInputMode::BackgroundSupported {
-                let mut target_hwnd = hwnd;
-                let (pw, ph) = read_client_size(hwnd);
-                let mut origin = POINT { x: 0, y: 0 };
-                if unsafe { ClientToScreen(hwnd, &mut origin) } != 0 {
-                    if let Some(child) = find_embedded_render_child(hwnd, origin, pw, ph) {
-                        target_hwnd = child.hwnd as HWND;
-                    }
-                }
+                let target_hwnd = resolve_background_target_hwnd(hwnd);
                 let Some(lparam) = pack_win32_client_lparam(point.client_x, point.client_y) else {
                     return InputDispatchResult::dropped(format!(
                         "client point ({}, {}) out of Win32 LPARAM range",
@@ -1726,15 +1797,16 @@ mod win32_impl {
                 return denied;
             }
             if self.effective_input_mode() == PcInputMode::BackgroundSupported {
+                let target_hwnd = resolve_background_target_hwnd(hwnd);
                 let Some(from_lp) = pack_win32_client_lparam(from.client_x, from.client_y) else {
                     return InputDispatchResult::dropped("swipe start out of Win32 LPARAM range");
                 };
                 let Some(to_lp) = pack_win32_client_lparam(to.client_x, to.client_y) else {
                     return InputDispatchResult::dropped("swipe end out of Win32 LPARAM range");
                 };
-                if let Err(msg) = post_msg(hwnd, WM_MOUSEMOVE, 0, from_lp)
-                    .and_then(|()| post_msg(hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, from_lp))
-                {
+                if let Err(msg) = post_msg(target_hwnd, WM_MOUSEMOVE, 0, from_lp).and_then(|()| {
+                    post_msg(target_hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, from_lp)
+                }) {
                     return InputDispatchResult::permission_denied(msg);
                 }
                 for ((sx, sy), sleep_ms) in interpolate_drag_steps(
@@ -1746,10 +1818,10 @@ mod win32_impl {
                         std::thread::sleep(Duration::from_millis(sleep_ms));
                     }
                     if let Some(lp) = pack_win32_client_lparam(sx, sy) {
-                        let _ = post_msg(hwnd, WM_MOUSEMOVE, MK_LBUTTON_WPARAM, lp);
+                        let _ = post_msg(target_hwnd, WM_MOUSEMOVE, MK_LBUTTON_WPARAM, lp);
                     }
                 }
-                return match post_msg(hwnd, WM_LBUTTONUP, 0, to_lp) {
+                return match post_msg(target_hwnd, WM_LBUTTONUP, 0, to_lp) {
                     Ok(()) => InputDispatchResult::accepted(),
                     Err(msg) => InputDispatchResult::unknown(msg),
                 };
@@ -1808,11 +1880,12 @@ mod win32_impl {
                 return denied;
             }
             if self.effective_input_mode() == PcInputMode::BackgroundSupported {
-                if let Err(msg) = post_msg(hwnd, WM_KEYDOWN, WPARAM::from(vk), 1) {
+                let target_hwnd = resolve_background_target_hwnd(hwnd);
+                if let Err(msg) = post_msg(target_hwnd, WM_KEYDOWN, WPARAM::from(vk), 1) {
                     return InputDispatchResult::permission_denied(msg);
                 }
                 std::thread::sleep(Duration::from_millis(super::DEFAULT_KEY_DWELL_MS));
-                return match post_msg(hwnd, WM_KEYUP, WPARAM::from(vk), WM_KEYUP_LPARAM) {
+                return match post_msg(target_hwnd, WM_KEYUP, WPARAM::from(vk), WM_KEYUP_LPARAM) {
                     Ok(()) => InputDispatchResult::accepted(),
                     Err(msg) => InputDispatchResult::unknown(msg),
                 };

@@ -1,6 +1,4 @@
 /// Decoded screen frame (RGBA8, row-major, top-left origin).
-use std::collections::HashMap;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -140,85 +138,6 @@ impl DirtyTileMask {
             (x1.saturating_sub(x0)).max(1) as i32,
             (y1.saturating_sub(y0)).max(1) as i32,
         ))
-    }
-}
-
-/// Bounded per-ROI observation cache backed by [`FrameTileSignature`] and [`DirtyTileMask`].
-///
-/// Vision loops call [`Self::begin_frame`] once per captured frame, then skip expensive OpenCV/OCR
-/// work for any node whose ROI does not intersect the frame's dirty tiles (up to `max_reuse`
-/// consecutive ticks before forcing a fresh verification pass).
-#[derive(Debug, Clone)]
-pub struct RoiObservationCache<T> {
-    max_reuse: u32,
-    last_sig: Option<FrameTileSignature>,
-    entries: HashMap<String, (T, u32)>,
-}
-
-impl<T> RoiObservationCache<T> {
-    pub fn new(max_reuse: u32) -> Self {
-        Self {
-            max_reuse: max_reuse.max(1),
-            last_sig: None,
-            entries: HashMap::new(),
-        }
-    }
-
-    /// Advance the cache to `frame` and return the 256-tile [`DirtyTileMask`] relative to the
-    /// previous frame. Clears cached entries automatically when frame dimensions change.
-    pub fn begin_frame(&mut self, frame: &Frame) -> DirtyTileMask {
-        let sig = frame.tile_signature();
-        let mask = match self.last_sig.as_ref() {
-            Some(prev) => prev.diff(&sig),
-            None => DirtyTileMask::ALL,
-        };
-        if let Some(prev) = self.last_sig.as_ref() {
-            if prev.width != sig.width || prev.height != sig.height {
-                self.entries.clear();
-            }
-        }
-        self.last_sig = Some(sig);
-        mask
-    }
-
-    /// Return a cached observation for `key` if `roi` did not overlap any dirty tile and the
-    /// bounded reuse cap has not been reached.
-    pub fn get_if_clean(
-        &mut self,
-        key: &str,
-        roi: Rect,
-        frame_w: u32,
-        frame_h: u32,
-        dirty: &DirtyTileMask,
-    ) -> Option<&T> {
-        if dirty.intersects_rect(roi, frame_w, frame_h) {
-            return None;
-        }
-        let (val, count) = self.entries.get_mut(key)?;
-        if *count >= self.max_reuse {
-            return None;
-        }
-        *count += 1;
-        Some(val)
-    }
-
-    /// Store or refresh the observation for `key` (resets its reuse counter to 0).
-    pub fn store(&mut self, key: impl Into<String>, value: T) {
-        self.entries.insert(key.into(), (value, 0));
-    }
-
-    /// Clear all cached observations and previous tile signature (e.g. after dispatching a click).
-    pub fn clear(&mut self) {
-        self.last_sig = None;
-        self.entries.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 }
 
@@ -518,44 +437,5 @@ mod tests {
         let resize_mask = sig1.diff(&f3.tile_signature());
         assert!(resize_mask.is_all());
         assert_eq!(resize_mask.dirty_tile_count(), 256);
-    }
-
-    #[test]
-    fn roi_observation_cache_reuses_clean_roi_up_to_bound_and_invalidates_dirty_roi() {
-        let base = [30u8, 40, 50, 255].repeat(320 * 160);
-        let f1 = Frame::new("f1", 320, 160, base.clone());
-        let mut altered = base;
-        let idx = (5 * 320 + 10) * 4;
-        altered[idx] = 250;
-        let f2 = Frame::new("f2", 320, 160, altered);
-
-        let top_left = Rect::new(0, 0, 20, 10);
-        let bottom_right = Rect::new(260, 120, 50, 30);
-
-        let mut cache: RoiObservationCache<&'static str> = RoiObservationCache::new(2);
-        let m1 = cache.begin_frame(&f1);
-        assert!(m1.is_all());
-        assert!(cache
-            .get_if_clean("corner", bottom_right, 320, 160, &m1)
-            .is_none());
-        cache.store("corner", "no_popup");
-        cache.store("tl", "old_tl");
-
-        // Frame 2 mutates only top-left: bottom-right stays clean, top-left invalidates
-        let m2 = cache.begin_frame(&f2);
-        assert!(cache.get_if_clean("tl", top_left, 320, 160, &m2).is_none());
-        assert_eq!(
-            cache.get_if_clean("corner", bottom_right, 320, 160, &m2),
-            Some(&"no_popup")
-        );
-        // Second reuse hits cap (2)
-        assert_eq!(
-            cache.get_if_clean("corner", bottom_right, 320, 160, &m2),
-            Some(&"no_popup")
-        );
-        // Third reuse forces refresh
-        assert!(cache
-            .get_if_clean("corner", bottom_right, 320, 160, &m2)
-            .is_none());
     }
 }

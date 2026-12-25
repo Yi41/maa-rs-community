@@ -17,5 +17,5 @@ pub mod task;
 pub mod trace;
 
 pub use error::{MaaCode, MaaError, MaaErrorData};
-pub use frame::{DirtyTileMask, Frame, FrameTileSignature, RoiObservationCache};
+pub use frame::{DirtyTileMask, Frame, FrameTileSignature};
 pub use redact::{redact_text, redact_value};

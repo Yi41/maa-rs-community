@@ -379,3 +379,63 @@ fn custom_chrome_emulator_top_white_bar_1280x760_strips_to_exact_1280x720() {
     let vp = maa_vision::detect_letterbox_viewport(&frame);
     assert_eq!(vp, Rect::new(0, 40, 1280, 720));
 }
+
+#[test]
+fn custom_chrome_emulator_dark_theme_top_bar_1280x760_strips_to_exact_1280x720() {
+    let w = 1280u32;
+    let h = 760u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    // Top 40px: dark-theme emulator titlebar (#141414 = RGB 20, in the 9..=23 band)
+    for y in 0..40usize {
+        for x in 0..(w as usize) {
+            let idx = (y * w as usize + x) * 4;
+            rgba[idx] = 20;
+            rgba[idx + 1] = 20;
+            rgba[idx + 2] = 20;
+            rgba[idx + 3] = 255;
+        }
+    }
+    // Rows 40..760: brighter lobby content below the dark titlebar
+    for y in 40..(h as usize) {
+        for x in 0..(w as usize) {
+            let idx = (y * w as usize + x) * 4;
+            rgba[idx] = 110;
+            rgba[idx + 1] = 120;
+            rgba[idx + 2] = 135;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let frame = Frame::new("mumu-dark-1280x760", w, h, rgba);
+    let vp = maa_vision::detect_letterbox_viewport(&frame);
+    assert_eq!(vp, Rect::new(0, 40, 1280, 720));
+}
+
+#[test]
+fn custom_chrome_emulator_dark_theme_top_bar_over_dark_loading_screen_1280x760() {
+    let w = 1280u32;
+    let h = 760u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    // Top 40px: dark-theme emulator titlebar (#141414 = RGB 20)
+    for y in 0..40usize {
+        for x in 0..(w as usize) {
+            let idx = (y * w as usize + x) * 4;
+            rgba[idx] = 20;
+            rgba[idx + 1] = 20;
+            rgba[idx + 2] = 20;
+            rgba[idx + 3] = 255;
+        }
+    }
+    // Rows 40..760: dark Arknights loading screen (RGB 6,6,6) right below the titlebar
+    for y in 40..(h as usize) {
+        for x in 0..(w as usize) {
+            let idx = (y * w as usize + x) * 4;
+            rgba[idx] = 6;
+            rgba[idx + 1] = 6;
+            rgba[idx + 2] = 6;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let frame = Frame::new("mumu-dark-over-dark-1280x760", w, h, rgba);
+    let vp = maa_vision::detect_letterbox_viewport(&frame);
+    assert_eq!(vp, Rect::new(0, 40, 1280, 720));
+}

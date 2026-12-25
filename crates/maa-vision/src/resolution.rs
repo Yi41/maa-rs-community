@@ -313,14 +313,18 @@ fn detect_top_chrome_bar(rgba: &[u8], w: usize, h: usize, stride_x: usize) -> Op
     bs.sort_unstable();
     let mid = rs.len() / 2;
     let (mr, mg, mb) = (rs[mid], gs[mid], bs[mid]);
-    if mr.max(mg).max(mb) < 24 {
+    let bar_lum = mr.max(mg).max(mb);
+    if bar_lum <= 8 {
         return None;
     }
+    // Use a tighter L1 tolerance for dark-theme titlebars (e.g. #141414) so dark game
+    // loading screens (RGB 0..=8) below the bar are still cleanly distinguished from it.
+    let color_tol = if bar_lum < 40 { 15 } else { 42 };
     let close_to_bar = |idx: usize| -> bool {
         let dr = i32::from(rgba[idx]).abs_diff(i32::from(mr));
         let dg = i32::from(rgba[idx + 1]).abs_diff(i32::from(mg));
         let db = i32::from(rgba[idx + 2]).abs_diff(i32::from(mb));
-        dr + dg + db <= 42
+        dr + dg + db <= color_tol
     };
     let mut bar_total = 0usize;
     let mut bar_match = 0usize;

@@ -571,9 +571,20 @@ pub async fn ensure_daemon_running(
             cmd.arg("--resource").arg(res);
         }
     }
+    let uniq_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let stderr_log_path = std::env::temp_dir().join(format!(
+        "maa-rs-maad-autostart-{}-{uniq_ms}.log",
+        std::process::id()
+    ));
+    let stderr_stdio = std::fs::File::create(&stderr_log_path)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(stderr_stdio);
 
     #[cfg(target_os = "windows")]
     {
@@ -582,7 +593,8 @@ pub async fn ensure_daemon_running(
         cmd.creation_flags(0x0800_0000);
     }
 
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("启动 {} 失败: {e}", bin.display()))?;
 
     let deadline = tokio::time::Instant::now() + wait_timeout;
@@ -591,19 +603,62 @@ pub async fn ensure_daemon_running(
         tokio::time::sleep(Duration::from_millis(150)).await;
         last_status = daemon_status().await;
         if last_status.connected {
+            let log_to_clean = stderr_log_path.clone();
+            let _ = std::thread::Builder::new()
+                .name("maad-reaper".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&log_to_clean);
+                });
             return Ok(last_status);
         }
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            let suffix = read_stderr_tail(&stderr_log_path, 300)
+                .map(|s| format!("; stderr: {s}"))
+                .unwrap_or_default();
+            let _ = std::fs::remove_file(&stderr_log_path);
+            return Err(format!(
+                "{} 启动后立即退出（status={exit_status}）{suffix}",
+                bin.display()
+            ));
+        }
     }
+
+    let stderr_suffix = read_stderr_tail(&stderr_log_path, 300)
+        .map(|s| format!("; stderr: {s}"))
+        .unwrap_or_default();
+    let log_to_clean = stderr_log_path.clone();
+    let _ = std::thread::Builder::new()
+        .name("maad-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&log_to_clean);
+        });
 
     let detail = last_status
         .last_error
         .unwrap_or_else(|| format!("phase={}", last_status.phase));
     Err(format!(
-        "已启动 {}，但等待 {:.1}s 后仍未就绪（{}）；请检查资源目录与 last_error.json",
+        "已启动 {}，但等待 {:.1}s 后仍未就绪（{}）{}；请检查资源目录与 last_error.json",
         bin.display(),
         wait_timeout.as_secs_f64(),
-        detail
+        detail,
+        stderr_suffix
     ))
+}
+
+fn read_stderr_tail(path: &Path, max_chars: usize) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() > max_chars {
+        Some(chars[chars.len() - max_chars..].iter().collect())
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -636,5 +691,22 @@ mod auto_launch_tests {
         let _ = std::fs::remove_file(&fake_bin);
         let _ = std::fs::remove_dir(&dir);
         assert_eq!(found, Some(fake_bin));
+    }
+
+    #[test]
+    fn read_stderr_tail_handles_utf8_truncation_and_empty_files() {
+        let dir =
+            std::env::temp_dir().join(format!("maa-desktop-stderr-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.log");
+        std::fs::write(&empty, "   \n\t ").unwrap();
+        assert_eq!(read_stderr_tail(&empty, 10), None);
+
+        let utf8 = dir.join("utf8.log");
+        std::fs::write(&utf8, "前置日志：启动失败-端口被占用12345").unwrap();
+        assert_eq!(read_stderr_tail(&utf8, 8), Some("被占用12345".to_string()));
+        let _ = std::fs::remove_file(&empty);
+        let _ = std::fs::remove_file(&utf8);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

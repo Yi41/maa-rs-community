@@ -1,4 +1,5 @@
-//! OpenCV-backed template matching (normalized cross-correlation, `TM_CCOEFF_NORMED`).
+//! Pure-Rust template matching (`TM_CCOEFF_NORMED`, `RGBCount`, `HSVCount`, masked ZNCC),
+//! with an optional `opencv-oracle` feature for OpenCV parity verification.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -7,8 +8,11 @@ use std::sync::{Arc, OnceLock, RwLock};
 use maa_types::error::{MaaCode, MaaError};
 use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
+#[cfg(feature = "opencv-oracle")]
 use opencv::core::{self, Mat, Scalar, CV_8UC3};
+#[cfg(feature = "opencv-oracle")]
 use opencv::imgproc;
+#[cfg(feature = "opencv-oracle")]
 use opencv::prelude::*;
 
 #[derive(Debug)]
@@ -91,6 +95,7 @@ impl TemplateData {
     }
 }
 
+#[cfg(feature = "opencv-oracle")]
 fn vision_err(e: impl std::fmt::Display) -> MaaError {
     MaaError::new(MaaCode::VisionError, format!("opencv error: {e}"))
 }
@@ -108,6 +113,7 @@ fn rgb_to_bgr(rgb: &[u8]) -> Vec<u8> {
 
 /// Convert only the `region` sub-rectangle of an RGBA `Frame` directly into a continuous
 /// `CV_8UC3` BGR OpenCV `Mat`, avoiding full-frame RGBA->BGR allocation and `Mat::roi` copies.
+#[cfg(feature = "opencv-oracle")]
 fn roi_rgba_to_bgr_mat(frame: &Frame, region: Rect) -> Result<Mat, MaaError> {
     if region.x < 0
         || region.y < 0
@@ -157,6 +163,7 @@ fn roi_rgba_to_bgr_mat(frame: &Frame, region: Rect) -> Result<Mat, MaaError> {
     Ok(m)
 }
 
+#[cfg(feature = "opencv-oracle")]
 fn mat_from_bgr(width: i32, height: i32, bgr: &[u8]) -> Result<Mat, MaaError> {
     let mut m = Mat::new_rows_cols_with_default(height, width, CV_8UC3, Scalar::all(0.0))
         .map_err(vision_err)?;
@@ -276,12 +283,13 @@ impl TemplateLibrary {
     }
 }
 
-/// Upper bounds for routing tight-ROI template probes through the zero-OpenCV pure-Rust ZNCC
-/// fast path (skipping OpenCV `Mat` allocation and FFI setup overhead while leaving large search
-/// areas on OpenCV's SIMD/FFT backend).
+/// Legacy tight-ROI heuristic bounds retained for unit-test coverage.
+#[cfg(test)]
 const FAST_MATCH_MAX_SEARCH_POSITIONS: i64 = 256;
+#[cfg(test)]
 const FAST_MATCH_MAX_TEMPLATE_PIXELS: i64 = 4096;
 
+#[cfg(test)]
 #[inline]
 fn should_use_fast_zncc_path(region: Rect, templ_w: i32, templ_h: i32) -> bool {
     let search_w = i64::from(region.w - templ_w + 1);
@@ -355,28 +363,100 @@ pub fn match_template(
         });
     }
 
-    if should_use_fast_zncc_path(region, templ.width, templ.height) {
-        if let Some(prepared) = templ.prepared_rgb() {
-            if prepared.energy() > 1e-12 {
-                let fast = crate::fast_match::match_template_zncc_exact(
-                    frame,
-                    prepared,
-                    Some(region),
+    if let Some(prepared) = templ.prepared_rgb() {
+        if prepared.energy() > 1e-12 {
+            let fast = crate::fast_match::match_template_zncc_exact(
+                frame,
+                prepared,
+                Some(region),
+                threshold,
+            );
+            if fast.rect.is_some() {
+                return Ok(TemplateMatch {
+                    template: templ.name.clone(),
+                    method: "MatchTemplate".to_string(),
+                    score: fast.score,
                     threshold,
-                );
-                if fast.rect.is_some() {
-                    return Ok(TemplateMatch {
-                        template: templ.name.clone(),
-                        method: "MatchTemplate".to_string(),
-                        score: fast.score,
-                        threshold,
-                        matched: fast.matched,
-                        rect: fast.rect,
-                        note: None,
-                    });
-                }
+                    matched: fast.matched,
+                    rect: fast.rect,
+                    note: None,
+                });
             }
         }
+    }
+
+    let score = 0.0;
+    Ok(TemplateMatch {
+        template: templ.name.clone(),
+        method: "MatchTemplate".to_string(),
+        score,
+        threshold,
+        matched: score >= threshold,
+        rect: Some(Rect::new(region.x, region.y, templ.width, templ.height)),
+        note: None,
+    })
+}
+
+/// OpenCV oracle implementation of [`match_template`], available under `--features opencv-oracle`.
+#[cfg(feature = "opencv-oracle")]
+pub fn match_template_opencv(
+    frame: &Frame,
+    roi: Option<Rect>,
+    templ: &TemplateData,
+    threshold: f64,
+) -> Result<TemplateMatch, MaaError> {
+    if !frame.is_valid() {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!(
+                "invalid frame {}: {}x{} but {} bytes",
+                frame.id,
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            ),
+        ));
+    }
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let full = Rect::full(fw, fh);
+    let region = match roi {
+        Some(r) => r.clamp_to(fw, fh).ok_or_else(|| {
+            MaaError::new(
+                MaaCode::InvalidParams,
+                format!("roi {:?} does not intersect frame {}x{}", r, fw, fh),
+            )
+        })?,
+        None => full,
+    };
+
+    let base = TemplateMatch {
+        template: templ.name.clone(),
+        method: "MatchTemplate".to_string(),
+        score: 0.0,
+        threshold,
+        matched: false,
+        rect: None,
+        note: None,
+    };
+
+    if templ.width <= 0
+        || templ.height <= 0
+        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
+    {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!("invalid template data: {}", templ.name),
+        ));
+    }
+    if region.w < templ.width || region.h < templ.height {
+        return Ok(TemplateMatch {
+            note: Some(format!(
+                "roi {}x{} is smaller than template {}x{}",
+                region.w, region.h, templ.width, templ.height
+            )),
+            ..base
+        });
     }
 
     let view_mat = roi_rgba_to_bgr_mat(frame, region)?;
@@ -456,10 +536,10 @@ pub fn match_templates_batch(
     let fh = frame.height as i32;
     let full = Rect::full(fw, fh);
 
-    // Build the full-frame integral cache at most once when 2+ tight-ROI queries can share it.
+    // Build the full-frame integral cache at most once when 2+ valid queries can share it.
     let mut cache: Option<crate::fast_match::FastMatchFrameCache> = None;
     if queries.len() >= 2 {
-        let fast_candidates = queries
+        let valid_candidates = queries
             .iter()
             .filter(|(templ, roi, _)| {
                 let region = roi.and_then(|r| r.clamp_to(fw, fh)).unwrap_or(full);
@@ -467,10 +547,9 @@ pub fn match_templates_batch(
                     && templ.height > 0
                     && region.w >= templ.width
                     && region.h >= templ.height
-                    && should_use_fast_zncc_path(region, templ.width, templ.height)
             })
             .count();
-        if fast_candidates >= 2 {
+        if valid_candidates >= 2 {
             cache = crate::fast_match::FastMatchFrameCache::from_frame(frame);
         }
     }
@@ -492,7 +571,6 @@ pub fn match_templates_batch(
                 && templ.bgr.len() == (templ.width * templ.height * 3) as usize
                 && region.w >= templ.width
                 && region.h >= templ.height
-                && should_use_fast_zncc_path(region, templ.width, templ.height)
             {
                 if let Some(prepared) = templ.prepared_rgb() {
                     if prepared.energy() > 1e-12 {
@@ -574,6 +652,7 @@ impl Default for TemplateMatchOptions {
     }
 }
 
+#[cfg(feature = "opencv-oracle")]
 fn clamp_color_rect(frame: &Frame, roi: Option<Rect>) -> Result<Rect, MaaError> {
     let fw = frame.width as i32;
     let fh = frame.height as i32;
@@ -588,6 +667,7 @@ fn clamp_color_rect(frame: &Frame, roi: Option<Rect>) -> Result<Rect, MaaError> 
     }
 }
 
+#[cfg(feature = "opencv-oracle")]
 fn validate_template(templ: &TemplateData) -> Result<(), MaaError> {
     if templ.width <= 0
         || templ.height <= 0
@@ -601,6 +681,7 @@ fn validate_template(templ: &TemplateData) -> Result<(), MaaError> {
     Ok(())
 }
 
+#[cfg(feature = "opencv-oracle")]
 fn as_f32_vec(mat: &Mat) -> Result<Vec<f32>, MaaError> {
     let mut conv = Mat::default();
     mat.convert_to(&mut conv, core::CV_32F, 1.0, 0.0)
@@ -608,6 +689,7 @@ fn as_f32_vec(mat: &Mat) -> Result<Vec<f32>, MaaError> {
     Ok(conv.data_typed::<f32>().map_err(vision_err)?.to_vec())
 }
 
+#[cfg(feature = "opencv-oracle")]
 fn calc_mask(
     ranges: &[ColorRange],
     color_src: &Mat,
@@ -676,6 +758,7 @@ fn calc_mask(
     Ok(mask)
 }
 
+#[cfg(feature = "opencv-oracle")]
 fn valid_max_f32(vals: &[f32], cols: usize) -> (f64, i32, i32) {
     let mut max_val = f64::NEG_INFINITY;
     let mut best_x = 0i32;
@@ -699,7 +782,7 @@ fn valid_max_f32(vals: &[f32], cols: usize) -> (f64, i32, i32) {
 }
 
 /// Template matching with MAA task semantics (`maskRange`, `method=HSVCount/RGBCount`,
-/// `colorScales`, `colorWithClose`).
+/// `colorScales`, `colorWithClose`) using the pure-Rust vision backend.
 pub fn match_template_ex(
     frame: &Frame,
     roi: Option<Rect>,
@@ -715,6 +798,24 @@ pub fn match_template_ex(
     }
     if opts.method != MatchMethod::Ccoeff && opts.pure_color && opts.mask_range.is_none() {
         return crate::color_match::match_pure_color_count(frame, roi, templ, threshold, opts);
+    }
+    crate::color_match::match_template_ex_pure(frame, roi, templ, threshold, opts)
+}
+
+/// OpenCV oracle implementation of [`match_template_ex`], available under `--features opencv-oracle`.
+#[cfg(feature = "opencv-oracle")]
+pub fn match_template_ex_opencv(
+    frame: &Frame,
+    roi: Option<Rect>,
+    templ: &TemplateData,
+    threshold: f64,
+    opts: &TemplateMatchOptions,
+) -> Result<TemplateMatch, MaaError> {
+    if opts.method == MatchMethod::Ccoeff
+        && opts.mask_range.is_none()
+        && opts.color_scales.is_empty()
+    {
+        return match_template_opencv(frame, roi, templ, threshold);
     }
     if !frame.is_valid() {
         return Err(MaaError::new(
@@ -1019,6 +1120,7 @@ mod cache_tests {
         );
     }
 
+    #[cfg(feature = "opencv-oracle")]
     #[test]
     fn pure_rust_zncc_matches_opencv_ccoeff_normed_within_tolerance() {
         let (fw, fh) = (320u32, 180u32);
@@ -1059,7 +1161,7 @@ mod cache_tests {
             prepared_rgb: OnceLock::new(),
         };
         let roi = Rect::new(150, 70, 120, 80);
-        let cv_hit = match_template(&frame, Some(roi), &tpl, 0.90).unwrap();
+        let cv_hit = match_template_opencv(&frame, Some(roi), &tpl, 0.90).unwrap();
         let fast_tmpl = crate::fast_match::PreparedRgbTemplate::from_bgr(tw, th, &tpl_bgr).unwrap();
         let fast_hit =
             crate::fast_match::match_template_zncc_exact(&frame, &fast_tmpl, Some(roi), 0.90);

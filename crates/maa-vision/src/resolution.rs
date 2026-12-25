@@ -19,8 +19,11 @@ use std::borrow::Cow;
 use maa_types::error::{MaaCode, MaaError};
 use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
-use opencv::core::{self, Mat, Scalar, Size, CV_8UC3, CV_8UC4};
+#[cfg(feature = "opencv-oracle")]
+use opencv::core::{Mat, Scalar, Size, CV_8UC3, CV_8UC4};
+#[cfg(feature = "opencv-oracle")]
 use opencv::imgproc;
+#[cfg(feature = "opencv-oracle")]
 use opencv::prelude::*;
 
 use crate::template::TemplateData;
@@ -33,6 +36,7 @@ pub const BASELINE_HEIGHT: u32 = 720;
 pub const MIN_USABLE_FRAME_WIDTH: u32 = 64;
 pub const MIN_USABLE_FRAME_HEIGHT: u32 = 64;
 
+#[cfg(feature = "opencv-oracle")]
 fn vision_err(e: impl std::fmt::Display) -> MaaError {
     MaaError::new(MaaCode::VisionError, format!("opencv resize error: {e}"))
 }
@@ -415,6 +419,7 @@ pub fn crop_frame(frame: &Frame, region: Rect) -> Result<Frame, MaaError> {
     Ok(cropped)
 }
 
+#[cfg(feature = "opencv-oracle")]
 fn choose_interpolation(src_w: i32, src_h: i32, dst_w: i32, dst_h: i32) -> i32 {
     if dst_w < src_w || dst_h < src_h {
         imgproc::INTER_AREA
@@ -423,9 +428,60 @@ fn choose_interpolation(src_w: i32, src_h: i32, dst_w: i32, dst_h: i32) -> i32 {
     }
 }
 
-/// Resizes an RGBA `Frame` to `target_w x target_h` using OpenCV (`INTER_AREA` for downscaling,
-/// `INTER_LINEAR` for upscaling). Identity size returns a clone without resampling.
+/// Resizes an RGBA `Frame` to `target_w x target_h` using the pure-Rust separable resizer
+/// (`INTER_AREA` for downscaling, `INTER_LINEAR` for upscaling). Identity size returns a clone
+/// without resampling.
 pub fn resize_frame(frame: &Frame, target_w: u32, target_h: u32) -> Result<Frame, MaaError> {
+    if !frame.is_valid() {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!(
+                "invalid frame {}: {}x{} but {} bytes",
+                frame.id,
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            ),
+        ));
+    }
+    if target_w == 0 || target_h == 0 {
+        return Err(MaaError::new(
+            MaaCode::InvalidParams,
+            format!("target resize dimensions must be positive, got {target_w}x{target_h}"),
+        ));
+    }
+    if frame.width == target_w && frame.height == target_h {
+        return Ok(frame.clone());
+    }
+
+    let interp = crate::pure_resize::choose_resize_interp(
+        frame.width as usize,
+        frame.height as usize,
+        target_w as usize,
+        target_h as usize,
+    );
+    let out_bytes = crate::pure_resize::resize_rgba(
+        &frame.rgba,
+        frame.width as usize,
+        frame.height as usize,
+        target_w as usize,
+        target_h as usize,
+        interp,
+    );
+
+    let mut out = Frame::new(
+        format!("{}#norm_{}x{}", frame.id, target_w, target_h),
+        target_w,
+        target_h,
+        out_bytes,
+    );
+    out.captured_at = frame.captured_at.clone();
+    Ok(out)
+}
+
+/// OpenCV oracle implementation of [`resize_frame`], available under `--features opencv-oracle`.
+#[cfg(feature = "opencv-oracle")]
+pub fn resize_frame_opencv(frame: &Frame, target_w: u32, target_h: u32) -> Result<Frame, MaaError> {
     if !frame.is_valid() {
         return Err(MaaError::new(
             MaaCode::VisionError,
@@ -551,9 +607,59 @@ pub fn prepare_template_frame<'a>(frame: &'a Frame) -> Result<PreparedTemplateFr
     })
 }
 
-/// Resizes a BGR `TemplateData` to `target_w x target_h` using OpenCV (`INTER_AREA` when
-/// downscaling, `INTER_LINEAR` when upscaling). Identity size returns a clone with no resampling.
+/// Resizes a BGR `TemplateData` to `target_w x target_h` using the pure-Rust separable resizer
+/// (`INTER_AREA` when downscaling, `INTER_LINEAR` when upscaling). Identity size returns a clone
+/// with no resampling.
 pub fn scale_template(
+    templ: &TemplateData,
+    target_w: i32,
+    target_h: i32,
+) -> Result<TemplateData, MaaError> {
+    if templ.width <= 0
+        || templ.height <= 0
+        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
+    {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!("invalid template data: {}", templ.name),
+        ));
+    }
+    if target_w <= 0 || target_h <= 0 {
+        return Err(MaaError::new(
+            MaaCode::InvalidParams,
+            format!("scaled template dimensions must be positive, got {target_w}x{target_h}"),
+        ));
+    }
+    if templ.width == target_w && templ.height == target_h {
+        return Ok(templ.clone());
+    }
+
+    let interp = crate::pure_resize::choose_resize_interp(
+        templ.width as usize,
+        templ.height as usize,
+        target_w as usize,
+        target_h as usize,
+    );
+    let out_bgr = crate::pure_resize::resize_bgr(
+        &templ.bgr,
+        templ.width as usize,
+        templ.height as usize,
+        target_w as usize,
+        target_h as usize,
+        interp,
+    );
+
+    Ok(TemplateData::from_bgr(
+        templ.name.clone(),
+        target_w,
+        target_h,
+        out_bgr,
+    ))
+}
+
+/// OpenCV oracle implementation of [`scale_template`], available under `--features opencv-oracle`.
+#[cfg(feature = "opencv-oracle")]
+pub fn scale_template_opencv(
     templ: &TemplateData,
     target_w: i32,
     target_h: i32,
@@ -625,9 +731,4 @@ pub fn scale_template_for_frame(
     }
     let (tw, th) = scale.scaled_template_size(templ.width, templ.height);
     scale_template(templ, tw, th)
-}
-
-#[allow(dead_code)]
-fn _assert_core_imported() {
-    let _ = core::CV_8UC3;
 }

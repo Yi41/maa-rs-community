@@ -242,6 +242,53 @@ pub fn score_binary_color_f1_map(
     }
     let out_w = iw - tw + 1;
     let out_h = ih - th + 1;
+    let ops = out_w
+        .saturating_mul(out_h)
+        .saturating_mul(tw.saturating_mul(th));
+    if ops >= crate::fft2d::FFT_CROSSOVER_OPS {
+        let mut tpl_bin = vec![0.0f64; tw * th];
+        let mut tp_fn = 0.0f64;
+        for (i, &v) in templ_mask.iter().enumerate() {
+            if v != 0 {
+                tpl_bin[i] = 1.0;
+                tp_fn += 1.0;
+            }
+        }
+        let mut img_bin = vec![0.0f64; iw * ih];
+        let stride = iw + 1;
+        let mut integral = vec![0u32; (ih + 1) * stride];
+        for y in 0..ih {
+            let mut row_sum = 0u32;
+            for x in 0..iw {
+                let b = u32::from(image_mask[y * iw + x] != 0);
+                if b != 0 {
+                    img_bin[y * iw + x] = 1.0;
+                }
+                row_sum += b;
+                integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + row_sum;
+            }
+        }
+        let mut tp_map = vec![0.0f64; out_w * out_h];
+        if tp_fn > 0.0 {
+            crate::fft2d::accumulate_ccorr_2d_fft(&img_bin, iw, ih, &tpl_bin, tw, th, &mut tp_map);
+        }
+        let mut f1_map = vec![0.0f32; out_w * out_h];
+        for y in 0..out_h {
+            let y2 = y + th;
+            for x in 0..out_w {
+                let x2 = x + tw;
+                let sum_active = (integral[y2 * stride + x2] + integral[y * stride + x]
+                    - integral[y * stride + x2]
+                    - integral[y2 * stride + x]) as f64;
+                let denom = sum_active + tp_fn;
+                if denom > 0.0 {
+                    let tp = tp_map[y * out_w + x].max(0.0);
+                    f1_map[y * out_w + x] = (2.0 * tp / denom) as f32;
+                }
+            }
+        }
+        return (f1_map, out_w, out_h);
+    }
 
     // 1. Collect sparse active coordinates in template (> 1 matches THRESH_BINARY(1.0, 1.0)).
     let mut active_coords: Vec<(usize, usize)> = Vec::new();
@@ -471,6 +518,141 @@ pub fn zncc_score_map_masked_rgb(
     let out_w = iw - tw + 1;
     let out_h = ih - th + 1;
     let total = tw * th;
+    let ops = out_w.saturating_mul(out_h).saturating_mul(total);
+    if ops >= crate::fft2d::FFT_CROSSOVER_OPS {
+        let mut mask_f = vec![1.0f64; total];
+        let mut active_count = 0usize;
+        let mut sum_t = [0.0f64; 3];
+        for i in 0..total {
+            if mask.is_none_or(|m| m[i] != 0) {
+                active_count += 1;
+                sum_t[0] += f64::from(tpl_rgb[i * 3]);
+                sum_t[1] += f64::from(tpl_rgb[i * 3 + 1]);
+                sum_t[2] += f64::from(tpl_rgb[i * 3 + 2]);
+            } else {
+                mask_f[i] = 0.0;
+            }
+        }
+        if active_count == 0 {
+            return (vec![0.0f32; out_w * out_h], out_w, out_h);
+        }
+        let n = active_count as f64;
+        let mean_t = [sum_t[0] / n, sum_t[1] / n, sum_t[2] / n];
+        let mut t_energy = 0.0f64;
+        let mut t_zero_planes = [
+            vec![0.0f64; total],
+            vec![0.0f64; total],
+            vec![0.0f64; total],
+        ];
+        for i in 0..total {
+            if mask_f[i] != 0.0 {
+                for c in 0..3 {
+                    let d = f64::from(tpl_rgb[i * 3 + c]) - mean_t[c];
+                    t_zero_planes[c][i] = d;
+                    t_energy += d * d;
+                }
+            }
+        }
+        if t_energy <= 1e-12 {
+            return (vec![0.0f32; out_w * out_h], out_w, out_h);
+        }
+
+        let mut dot_map = vec![0.0f64; out_w * out_h];
+        let mut img_var_map = vec![0.0f64; out_w * out_h];
+        let mut img_planes = [
+            vec![0.0f64; iw * ih],
+            vec![0.0f64; iw * ih],
+            vec![0.0f64; iw * ih],
+        ];
+        for i in 0..(iw * ih) {
+            let base = i * 3;
+            img_planes[0][i] = f64::from(img_rgb[base]);
+            img_planes[1][i] = f64::from(img_rgb[base + 1]);
+            img_planes[2][i] = f64::from(img_rgb[base + 2]);
+        }
+        crate::fft2d::accumulate_ccorr_2d_fft_rgb(
+            [&img_planes[0], &img_planes[1], &img_planes[2]],
+            iw,
+            ih,
+            [&t_zero_planes[0], &t_zero_planes[1], &t_zero_planes[2]],
+            tw,
+            th,
+            &mut dot_map,
+        );
+
+        let is_masked = active_count < total;
+        let mask_kernel =
+            is_masked.then(|| crate::fft2d::Fft2dKernel::prepare(iw, ih, &mask_f, tw, th));
+        let mut img_sq_plane = if is_masked {
+            vec![0.0f64; iw * ih]
+        } else {
+            Vec::new()
+        };
+        let stride = iw + 1;
+        let mut sum_int = if !is_masked {
+            vec![0.0f64; (ih + 1) * stride]
+        } else {
+            Vec::new()
+        };
+        let mut sq_int = if !is_masked {
+            vec![0.0f64; (ih + 1) * stride]
+        } else {
+            Vec::new()
+        };
+
+        for img_plane in &img_planes {
+            if let Some(ref mk) = mask_kernel {
+                for (dst, &v) in img_sq_plane.iter_mut().zip(img_plane.iter()) {
+                    *dst = v * v;
+                }
+                let mut sum_im = vec![0.0f64; out_w * out_h];
+                let mut sum_i2m = vec![0.0f64; out_w * out_h];
+                mk.accumulate_ccorr(img_plane, iw, ih, &mut sum_im);
+                mk.accumulate_ccorr(&img_sq_plane, iw, ih, &mut sum_i2m);
+                for idx in 0..(out_w * out_h) {
+                    let s = sum_im[idx];
+                    img_var_map[idx] += (sum_i2m[idx] - (s * s) / n).max(0.0);
+                }
+            } else {
+                sum_int.fill(0.0);
+                sq_int.fill(0.0);
+                for y in 0..ih {
+                    let mut rs = 0.0f64;
+                    let mut rsq = 0.0f64;
+                    for x in 0..iw {
+                        let v = img_plane[y * iw + x];
+                        rs += v;
+                        rsq += v * v;
+                        sum_int[(y + 1) * stride + (x + 1)] = sum_int[y * stride + (x + 1)] + rs;
+                        sq_int[(y + 1) * stride + (x + 1)] = sq_int[y * stride + (x + 1)] + rsq;
+                    }
+                }
+                for y in 0..out_h {
+                    let y2 = y + th;
+                    let row_off = y * out_w;
+                    for x in 0..out_w {
+                        let x2 = x + tw;
+                        let s = sum_int[y2 * stride + x2] + sum_int[y * stride + x]
+                            - sum_int[y * stride + x2]
+                            - sum_int[y2 * stride + x];
+                        let sq = sq_int[y2 * stride + x2] + sq_int[y * stride + x]
+                            - sq_int[y * stride + x2]
+                            - sq_int[y2 * stride + x];
+                        img_var_map[row_off + x] += (sq - (s * s) / n).max(0.0);
+                    }
+                }
+            }
+        }
+
+        let mut scores = vec![0.0f32; out_w * out_h];
+        for idx in 0..(out_w * out_h) {
+            let denom = (t_energy * img_var_map[idx]).sqrt();
+            if denom > 1e-12 && denom.is_finite() {
+                scores[idx] = (dot_map[idx] / denom).clamp(-1.0, 1.0) as f32;
+            }
+        }
+        return (scores, out_w, out_h);
+    }
 
     // 1. Gather active template pixel coordinates and channel means.
     let mut active_idx: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
@@ -710,11 +892,15 @@ pub fn match_template_ex_pure(
                 "pure count method result size mismatch",
             ));
         }
-        zncc_vals
-            .iter()
-            .zip(f1_vals.iter())
-            .map(|(&z, &f1)| z * f1)
-            .collect()
+        if opts.pure_color {
+            f1_vals
+        } else {
+            zncc_vals
+                .iter()
+                .zip(f1_vals.iter())
+                .map(|(&z, &f1)| z * f1)
+                .collect()
+        }
     };
 
     let mut max_val = f64::NEG_INFINITY;
@@ -744,10 +930,10 @@ pub fn match_template_ex_pure(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "opencv-oracle"))]
 mod tests {
     use super::*;
-    use crate::template::match_template_ex;
+    use crate::template::match_template_ex_opencv as match_template_ex;
     use opencv::core::{self, Mat, Scalar, CV_8UC1, CV_8UC3};
     use opencv::imgproc;
     use opencv::prelude::*;

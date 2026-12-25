@@ -1,10 +1,12 @@
-//! Vision layer for maa-rs: template matching (OpenCV) and PP-OCRv6 detection/recognition (ONNX Runtime).
+//! Vision layer for maa-rs: pure-Rust template matching / frame scaling and PP-OCRv6
+//! detection/recognition (ONNX Runtime).
 //!
-//! Native dependencies are intentional (see plan §0.1-E): `opencv` is pinned to `=0.102.0`
-//! (system OpenCV 4.x), `ort` to `=2.0.0-rc.15` (bundled ONNX Runtime 1.31.0 binaries).
+//! Default builds are OpenCV-free. Enable `--features opencv-oracle` to compile OpenCV 4.x
+//! (`opencv = "=0.102.0"`) reference functions and parity tests.
 
 pub mod color_match;
 pub mod fast_match;
+pub mod fft2d;
 pub mod ocr;
 pub mod ocr_eval;
 pub mod pure_resize;
@@ -31,7 +33,11 @@ pub use resolution::{
     ViewportTransform, BASELINE_HEIGHT, BASELINE_WIDTH, MIN_USABLE_FRAME_HEIGHT,
     MIN_USABLE_FRAME_WIDTH,
 };
+#[cfg(feature = "opencv-oracle")]
+pub use resolution::{resize_frame_opencv, scale_template_opencv};
 pub use template::{
     match_template, match_template_ex, match_templates_batch, ColorRange, MatchMethod,
     TemplateData, TemplateLibrary, TemplateMatch, TemplateMatchOptions,
 };
+#[cfg(feature = "opencv-oracle")]
+pub use template::{match_template_ex_opencv, match_template_opencv};

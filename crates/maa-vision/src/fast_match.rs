@@ -214,6 +214,116 @@ impl RgbIntegral {
         }
         (dot / denom).clamp(-1.0, 1.0)
     }
+
+    /// Finds the maximum ZNCC score and `(ox, oy)` within sub-rectangle `(sx, sy, sw, sh)` of
+    /// this integral table. Uses exact 2D FFT cross-correlation when search cost exceeds
+    /// [`crate::fft2d::FFT_CROSSOVER_OPS`], falling back to tight spatial loops for small ROIs.
+    fn best_zncc_in_subrect(
+        &self,
+        tmpl: &PreparedRgbTemplate,
+        sx: usize,
+        sy: usize,
+        sw: usize,
+        sh: usize,
+    ) -> (f64, usize, usize) {
+        let tw = tmpl.width;
+        let th = tmpl.height;
+        if tmpl.energy <= 1e-12 || sw < tw || sh < th {
+            return (0.0, sx, sy);
+        }
+        let out_w = sw - tw + 1;
+        let out_h = sh - th + 1;
+        let ops = out_w
+            .saturating_mul(out_h)
+            .saturating_mul(tw.saturating_mul(th));
+
+        if ops < crate::fft2d::FFT_CROSSOVER_OPS {
+            let mut best_score = f64::NEG_INFINITY;
+            let mut best_pos = (sx, sy);
+            for oy in sy..=(sy + out_h - 1) {
+                for ox in sx..=(sx + out_w - 1) {
+                    let s = self.zncc_at(tmpl, ox, oy);
+                    if s > best_score {
+                        best_score = s;
+                        best_pos = (ox, oy);
+                    }
+                }
+            }
+            if !best_score.is_finite() {
+                best_score = 0.0;
+            }
+            return (best_score, best_pos.0, best_pos.1);
+        }
+
+        // Exact 3-channel 2D FFT cross-correlation over sub-rectangle `(sx, sy, sw, sh)` with 1 IFFT.
+        let mut dot_map = vec![0.0f64; out_w * out_h];
+        let mut img_planes = [
+            vec![0.0f64; sw * sh],
+            vec![0.0f64; sw * sh],
+            vec![0.0f64; sw * sh],
+        ];
+        let mut tpl_planes = [
+            vec![0.0f64; tw * th],
+            vec![0.0f64; tw * th],
+            vec![0.0f64; tw * th],
+        ];
+        for y in 0..sh {
+            let src_row = (sy + y) * self.width * 3 + sx * 3;
+            let dst_row = y * sw;
+            for x in 0..sw {
+                let base = src_row + x * 3;
+                img_planes[0][dst_row + x] = f64::from(self.rgb[base]);
+                img_planes[1][dst_row + x] = f64::from(self.rgb[base + 1]);
+                img_planes[2][dst_row + x] = f64::from(self.rgb[base + 2]);
+            }
+        }
+        for i in 0..(tw * th) {
+            let base = i * 3;
+            tpl_planes[0][i] = f64::from(tmpl.zero_mean_rgb[base]);
+            tpl_planes[1][i] = f64::from(tmpl.zero_mean_rgb[base + 1]);
+            tpl_planes[2][i] = f64::from(tmpl.zero_mean_rgb[base + 2]);
+        }
+        crate::fft2d::accumulate_ccorr_2d_fft_rgb(
+            [&img_planes[0], &img_planes[1], &img_planes[2]],
+            sw,
+            sh,
+            [&tpl_planes[0], &tpl_planes[1], &tpl_planes[2]],
+            tw,
+            th,
+            &mut dot_map,
+        );
+
+        let n = (tw * th) as f64;
+        let mut best_score = f64::NEG_INFINITY;
+        let mut best_pos = (sx, sy);
+        for dy in 0..out_h {
+            let oy = sy + dy;
+            let row_off = dy * out_w;
+            for dx in 0..out_w {
+                let ox = sx + dx;
+                let mut img_var = 0.0f64;
+                for c in 0..3 {
+                    let s = Self::rect_sum(&self.sum[c], self.stride, ox, oy, tw, th);
+                    let sq = Self::rect_sum(&self.sq_sum[c], self.stride, ox, oy, tw, th);
+                    img_var += (sq - (s * s) / n).max(0.0);
+                }
+                let denom = (tmpl.energy * img_var).sqrt();
+                let score = if denom <= 1e-12 || !denom.is_finite() {
+                    0.0
+                } else {
+                    (dot_map[row_off + dx] / denom).clamp(-1.0, 1.0)
+                };
+                if score > best_score {
+                    best_score = score;
+                    best_pos = (ox, oy);
+                }
+            }
+        }
+        if !best_score.is_finite() {
+            best_score = 0.0;
+        }
+        (best_score, best_pos.0, best_pos.1)
+    }
 }
 
 fn box_downsample_2x_rgb(width: usize, height: usize, rgb: &[u8]) -> (usize, usize, Vec<u8>) {
@@ -291,24 +401,9 @@ pub fn match_template_zncc_exact(
         };
     }
 
-    let max_ox = integral.width - tmpl.width;
-    let max_oy = integral.height - tmpl.height;
-    let mut best_score = f64::NEG_INFINITY;
-    let mut best_pos = (0usize, 0usize);
-
-    for oy in 0..=max_oy {
-        for ox in 0..=max_ox {
-            let s = integral.zncc_at(tmpl, ox, oy);
-            if s > best_score {
-                best_score = s;
-                best_pos = (ox, oy);
-            }
-        }
-    }
-
-    if !best_score.is_finite() {
-        best_score = 0.0;
-    }
+    let (best_score, best_ox, best_oy) =
+        integral.best_zncc_in_subrect(tmpl, 0, 0, integral.width, integral.height);
+    let best_pos = (best_ox, best_oy);
     let matched = best_score >= threshold;
     let rect = Some(Rect::new(
         region.x + best_pos.0 as i32,
@@ -549,24 +644,9 @@ impl FastMatchFrameCache {
             };
         }
 
-        let max_ox = rx + rw - tmpl.width;
-        let max_oy = ry + rh - tmpl.height;
-        let mut best_score = f64::NEG_INFINITY;
-        let mut best_pos = (rx, ry);
-
-        for oy in ry..=max_oy {
-            for ox in rx..=max_ox {
-                let s = self.integral.zncc_at(tmpl, ox, oy);
-                if s > best_score {
-                    best_score = s;
-                    best_pos = (ox, oy);
-                }
-            }
-        }
-
-        if !best_score.is_finite() {
-            best_score = 0.0;
-        }
+        let (best_score, best_ox, best_oy) =
+            self.integral.best_zncc_in_subrect(tmpl, rx, ry, rw, rh);
+        let best_pos = (best_ox, best_oy);
         let matched = best_score >= threshold;
         let rect = Some(Rect::new(
             best_pos.0 as i32,

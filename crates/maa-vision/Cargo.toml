@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+opencv-oracle = ["dep:opencv"]
+
 [dependencies]
 maa-types.workspace = true
 serde.workspace = true
@@ -14,7 +18,7 @@ sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 image.workspace = true
-opencv.workspace = true
+opencv = { workspace = true, optional = true }
 ort.workspace = true
 ndarray.workspace = true
 unicode-normalization.workspace = true

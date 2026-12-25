@@ -295,11 +295,23 @@ fn pure_rust_resizer_matches_opencv_across_pc_resolutions() {
     let base_scene = make_1280x720_scene(base_rect, &btn_rgb);
 
     for (w, h) in [(1600, 900), (1920, 1080), (2560, 1440)] {
+        #[cfg(feature = "opencv-oracle")]
+        let frame_cv = maa_vision::resize_frame_opencv(&base_scene, w, h).unwrap();
+        #[cfg(not(feature = "opencv-oracle"))]
         let frame_cv = resize_frame(&base_scene, w, h).unwrap();
         let frame_pure = maa_vision::resize_frame_pure(&base_scene, w, h).unwrap();
         assert_eq!((frame_pure.width, frame_pure.height), (w, h));
 
-        let scaled_tpl_cv = scale_template_for_frame(&base_tpl, w, h).unwrap();
+        let scaled_tpl_base = scale_template_for_frame(&base_tpl, w, h).unwrap();
+        #[cfg(feature = "opencv-oracle")]
+        let scaled_tpl_cv = maa_vision::scale_template_opencv(
+            &base_tpl,
+            scaled_tpl_base.width,
+            scaled_tpl_base.height,
+        )
+        .unwrap();
+        #[cfg(not(feature = "opencv-oracle"))]
+        let scaled_tpl_cv = scaled_tpl_base;
         let scaled_tpl_pure =
             maa_vision::resize_template_pure(&base_tpl, scaled_tpl_cv.width, scaled_tpl_cv.height)
                 .unwrap();

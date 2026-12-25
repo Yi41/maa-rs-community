@@ -264,10 +264,12 @@ pub fn resize_template_pure(
     ))
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, feature = "opencv-oracle"))]
+mod opencv_parity_tests {
     use super::*;
-    use crate::resolution::{resize_frame, scale_template};
+    use crate::resolution::{
+        resize_frame_opencv as resize_frame, scale_template_opencv as scale_template,
+    };
 
     fn synthetic_rgba_frame(id: &str, w: u32, h: u32) -> Frame {
         let mut rgba = vec![0u8; (w * h * 4) as usize];

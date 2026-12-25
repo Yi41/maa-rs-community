@@ -115,6 +115,8 @@ const state = {
   pageError: "",
   stream: { connected: false, last_error: null },
   pollingDaemon: false,
+  autoStartAttempted: false,
+  startingDaemon: false,
   pollingCore: false,
   pollingStream: false,
   pollingConfig: false,
@@ -241,6 +243,12 @@ function renderTop() {
     $("phase").textContent = "daemon 不可达";
     $("daemon-version").textContent = `pid ${d.pid ?? "?"}`;
     setInfo("等待 daemon 重启并自动重连…");
+  }
+  const startDaemonBtn = $("btn-start-daemon");
+  if (startDaemonBtn) {
+    startDaemonBtn.hidden = !!d?.connected;
+    startDaemonBtn.disabled = !!state.startingDaemon;
+    startDaemonBtn.textContent = state.startingDaemon ? "启动中…" : "启动 maad";
   }
   renderStreamPill();
 }
@@ -807,6 +815,8 @@ function buildGenericFightParams(asFullPlan) {
       max_runs: maxRuns,
       min_remaining_sanity: minSanity,
       require_auto_deploy: requireAuto,
+      auto_enable_proxy: requireAuto,
+      allow_lobby_navigation: true,
       allow_medicine: false,
       max_medicine_uses: 0,
     };
@@ -820,6 +830,8 @@ function buildGenericFightParams(asFullPlan) {
     allow_medicine: false,
     max_medicine_uses: 0,
     require_auto_deploy: requireAuto,
+    auto_enable_proxy: requireAuto,
+    allow_lobby_navigation: true,
     max_tiny_frames: 10,
     confirm_timeout: { secs: 15, nanos: 0 },
     battle_timeout: { secs: 300, nanos: 0 },
@@ -1145,6 +1157,16 @@ async function action(method, params = {}, after) {
   renderQueue();
   let ok = true;
   try {
+    if (
+      invoke &&
+      state.daemon?.connected &&
+      !canWrite() &&
+      !state.authority?.owner &&
+      method !== "control.release"
+    ) {
+      state.epoch = await invoke("take_control", { expectedEpoch: null });
+      state.authority = await safeRpc("control.status");
+    }
     const result = await rpc(method, params);
     if (after) await after(result);
   } catch (e) {
@@ -1348,6 +1370,10 @@ async function pollDaemon(force = false) {
       state.status = null;
       renderCatalog();
       renderCore();
+      if (!state.autoStartAttempted && !state.startingDaemon) {
+        state.autoStartAttempted = true;
+        void startDaemon(true);
+      }
     }
   } catch (e) {
     state.daemon = { phase: "unreachable", connected: false, last_error: String(e) };
@@ -1505,6 +1531,29 @@ function initInputs() {
   $("log-level").value = state.logLevel;
 }
 
+async function startDaemon(silent = false) {
+  if (!invoke || state.startingDaemon) return false;
+  state.startingDaemon = true;
+  renderTop();
+  try {
+    const d = await invoke("start_daemon", { resourceDir: null });
+    state.daemon = d;
+    if (!silent) toast("maad 已自动启动并连接", "ok");
+    await pollDaemon(true);
+    return true;
+  } catch (e) {
+    if (!silent) {
+      state.pageError = `启动 maad 失败：${errText(e)}`;
+      toast(state.pageError, "err");
+      renderTop();
+    }
+    return false;
+  } finally {
+    state.startingDaemon = false;
+    renderTop();
+  }
+}
+
 async function takeControl() {
   const a = state.authority;
   if (!a || state.busy) return;
@@ -1593,6 +1642,9 @@ function bindEvents() {
     state.pageError = "";
     renderError();
   });
+  if ($("btn-start-daemon")) {
+    $("btn-start-daemon").addEventListener("click", () => void startDaemon(false));
+  }
   $("refresh").addEventListener("click", async () => {
     state.pageError = "";
     await pollDaemon(true);

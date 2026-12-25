@@ -278,6 +278,7 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                 }
             }
             let mut retry_round: u32 = 0;
+            let mut last_unmatched_frame: Option<(u32, u32, Vec<u8>, Vec<Observation>)> = None;
             loop {
                 if retry_round > 0 {
                     if let Some(reason) = check_boundary_and_cancel(self.ctx) {
@@ -350,6 +351,62 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                 };
                 let frame_id = frame.id.clone();
                 let frame_size = (frame.width as i32, frame.height as i32);
+                let is_final_cycle = retry_round == retry_times;
+
+                // Fast static-frame retry skip: when a non-final retry frame is byte-identical
+                // to the previous unmatched round's frame, reuse its cached unmatched observations
+                // (emitting identical traces/attempts) instead of re-running OpenCV & ONNX OCR.
+                if !is_final_cycle {
+                    if let Some((pw, ph, prev_rgba, cached_obs)) = &last_unmatched_frame {
+                        if frame.width == *pw
+                            && frame.height == *ph
+                            && frame.rgba == *prev_rgba
+                            && cached_obs.len() == candidates.len()
+                        {
+                            let mut eval_trace: Vec<Candidate> =
+                                Vec::with_capacity(candidates.len());
+                            for (idx, (cname, _)) in candidates.iter().enumerate() {
+                                if let Some(reason) = check_boundary_and_cancel(self.ctx) {
+                                    return self.abort_outcome(reason);
+                                }
+                                if let Some(out) = limit_failure(self.ctx, &self.sink, self.started)
+                                {
+                                    return out;
+                                }
+                                let attempt = {
+                                    let entry = attempts.entry(cname.clone()).or_insert(0);
+                                    *entry += 1;
+                                    *entry
+                                };
+                                let mut obs = cached_obs[idx].clone();
+                                obs.elapsed_ms = 0.0;
+                                let (reason_code, reason) = unmatched_reason(&obs);
+                                let rejected = reason_code.clone();
+                                eval_trace.push(Candidate {
+                                    index: idx,
+                                    target: cname.clone(),
+                                    matched: false,
+                                    score: obs.result.score,
+                                    reason: Some(rejected),
+                                });
+                                let decision = Decision {
+                                    outcome: "unmatched".to_string(),
+                                    reason_code,
+                                    reason,
+                                    next: None,
+                                    candidates: eval_trace.clone(),
+                                };
+                                self.sink.emit(
+                                    self.ctx, self.chain, cname, attempt, &frame_id, obs, decision,
+                                    None,
+                                );
+                            }
+                            retry_round += 1;
+                            continue;
+                        }
+                    }
+                }
+
                 let prepared_frame = if frame.width >= MIN_USABLE_FRAME_WIDTH
                     && frame.height >= MIN_USABLE_FRAME_HEIGHT
                 {
@@ -357,15 +414,16 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                 } else {
                     None
                 };
+                let mut ocr_cache: HashMap<(i32, i32, i32, i32), CachedOcr> = HashMap::new();
                 if !watch_tasks.is_empty() {
                     for (wname, wtask) in &watch_tasks {
-                        let mut no_cache: Option<&mut OcrCacheMap> = None;
+                        let mut watch_cache = Some(&mut ocr_cache);
                         let (obs, fatal) = observe_resolved_with_prepared(
                             self.ctx,
                             wname,
                             wtask,
                             &frame,
-                            &mut no_cache,
+                            &mut watch_cache,
                             prepared_frame.as_ref(),
                         );
                         if fatal.is_none() && obs.result.matched {
@@ -377,9 +435,9 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                         }
                     }
                 }
-                let mut ocr_cache: HashMap<(i32, i32, i32, i32), CachedOcr> = HashMap::new();
                 let mut eval_trace: Vec<Candidate> = Vec::new();
-                let is_final_cycle = retry_round == retry_times;
+                let mut round_unmatched_obs: Vec<Observation> =
+                    Vec::with_capacity(candidates.len());
                 let mut transition_next: Option<Vec<String>> = None;
                 let mut transition_cur: Option<ResolvedTask> = None;
 
@@ -775,6 +833,9 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                         next,
                         candidates: eval_trace.clone(),
                     };
+                    if !is_final_cycle {
+                        round_unmatched_obs.push(obs.clone());
+                    }
                     self.sink.emit(
                         self.ctx, self.chain, cname, attempt, &frame_id, obs, decision, None,
                     );
@@ -790,6 +851,10 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                     continue 'outer;
                 }
                 if retry_round < retry_times {
+                    if round_unmatched_obs.len() == candidates.len() {
+                        last_unmatched_frame =
+                            Some((frame.width, frame.height, frame.rgba, round_unmatched_obs));
+                    }
                     retry_round += 1;
                     continue;
                 }

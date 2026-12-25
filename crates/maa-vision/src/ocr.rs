@@ -472,22 +472,22 @@ impl OcrEngine {
             if best != 0 && best != prev {
                 // PP-OCRv6 rec exports a softmaxed probability distribution; fall back to a
                 // logits softmax if a future model exports raw logits.
-                let mut max_v = f32::NEG_INFINITY;
+                // `best_val` is already the row maximum from the argmax pass above.
+                let mut in_unit_range = (0.0..=1.0001).contains(&best_val);
                 let mut row_sum = 0f64;
-                let mut in_unit_range = true;
-                for &v in row {
-                    if v > max_v {
-                        max_v = v;
-                    }
-                    row_sum += v as f64;
-                    if !(0.0..=1.0001).contains(&v) {
-                        in_unit_range = false;
+                if in_unit_range {
+                    for &v in row {
+                        if !(0.0..=1.0001).contains(&v) {
+                            in_unit_range = false;
+                            break;
+                        }
+                        row_sum += v as f64;
                     }
                 }
                 let prob = if in_unit_range && (row_sum - 1.0).abs() < 0.05 {
                     best_val as f64
                 } else {
-                    let sum_exp: f64 = row.iter().map(|&v| ((v - max_v) as f64).exp()).sum();
+                    let sum_exp: f64 = row.iter().map(|&v| ((v - best_val) as f64).exp()).sum();
                     1.0 / sum_exp
                 };
                 if best <= dict_len {

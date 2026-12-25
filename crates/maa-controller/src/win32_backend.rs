@@ -38,6 +38,13 @@ pub fn ensure_windows_dpi_awareness() -> bool {
     }
 }
 
+/// Default mouse-button press dwell duration (ms) between DOWN and UP in `send_tap`.
+/// Prevents 0 ms single-batch clicks from being dropped by Unity / DirectInput game loops.
+pub const DEFAULT_TAP_DWELL_MS: u64 = 28;
+
+/// Default keyboard press dwell duration (ms) between KEYDOWN and KEYUP in `send_key`.
+pub const DEFAULT_KEY_DWELL_MS: u64 = 25;
+
 /// Candidate top-level window discovered on the desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Win32WindowCandidate {
@@ -1384,11 +1391,14 @@ mod win32_impl {
                 };
                 if let Err(msg) = post_msg(hwnd, WM_MOUSEMOVE, 0, lparam)
                     .and_then(|()| post_msg(hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, lparam))
-                    .and_then(|()| post_msg(hwnd, WM_LBUTTONUP, 0, lparam))
                 {
                     return InputDispatchResult::permission_denied(msg);
                 }
-                return InputDispatchResult::accepted();
+                std::thread::sleep(Duration::from_millis(super::DEFAULT_TAP_DWELL_MS));
+                return match post_msg(hwnd, WM_LBUTTONUP, 0, lparam) {
+                    Ok(()) => InputDispatchResult::accepted(),
+                    Err(msg) => InputDispatchResult::unknown(msg),
+                };
             }
 
             let bounds = virtual_desktop_bounds();
@@ -1401,14 +1411,16 @@ mod win32_impl {
                 ));
             };
             let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-            let inputs = [
+            if let Err(msg) = send_inputs(&[
                 mouse_input(nx, ny, move_flags),
                 mouse_input(nx, ny, MOUSEEVENTF_LEFTDOWN),
-                mouse_input(nx, ny, MOUSEEVENTF_LEFTUP),
-            ];
-            match send_inputs(&inputs) {
+            ]) {
+                return InputDispatchResult::permission_denied(msg);
+            }
+            std::thread::sleep(Duration::from_millis(super::DEFAULT_TAP_DWELL_MS));
+            match send_inputs(&[mouse_input(nx, ny, MOUSEEVENTF_LEFTUP)]) {
                 Ok(()) => InputDispatchResult::accepted(),
-                Err(msg) => InputDispatchResult::permission_denied(msg),
+                Err(msg) => InputDispatchResult::unknown(msg),
             }
         }
 
@@ -1509,11 +1521,13 @@ mod win32_impl {
                 return denied;
             }
             if self.effective_input_mode() == PcInputMode::BackgroundSupported {
-                return match post_msg(hwnd, WM_KEYDOWN, WPARAM::from(vk), 1)
-                    .and_then(|()| post_msg(hwnd, WM_KEYUP, WPARAM::from(vk), WM_KEYUP_LPARAM))
-                {
+                if let Err(msg) = post_msg(hwnd, WM_KEYDOWN, WPARAM::from(vk), 1) {
+                    return InputDispatchResult::permission_denied(msg);
+                }
+                std::thread::sleep(Duration::from_millis(super::DEFAULT_KEY_DWELL_MS));
+                return match post_msg(hwnd, WM_KEYUP, WPARAM::from(vk), WM_KEYUP_LPARAM) {
                     Ok(()) => InputDispatchResult::accepted(),
-                    Err(msg) => InputDispatchResult::permission_denied(msg),
+                    Err(msg) => InputDispatchResult::unknown(msg),
                 };
             }
 
@@ -1541,9 +1555,13 @@ mod win32_impl {
                     },
                 },
             };
-            match send_inputs(&[down, up]) {
+            if let Err(msg) = send_inputs(&[down]) {
+                return InputDispatchResult::permission_denied(msg);
+            }
+            std::thread::sleep(Duration::from_millis(super::DEFAULT_KEY_DWELL_MS));
+            match send_inputs(&[up]) {
                 Ok(()) => InputDispatchResult::accepted(),
-                Err(msg) => InputDispatchResult::permission_denied(msg),
+                Err(msg) => InputDispatchResult::unknown(msg),
             }
         }
 

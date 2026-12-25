@@ -5,6 +5,7 @@
 //! `win32_impl` submodule behind RAII GDI guards so handles never leak on error paths.
 
 use maa_types::error::{MaaCode, MaaError};
+use maa_types::frame::Frame;
 
 use crate::pc_window::PcInputMode;
 use serde_json::json;
@@ -177,6 +178,103 @@ pub fn select_window<'a>(
             .context(json!({ "reason_code": "window_not_found", "title": query })))
         }
     }
+}
+
+/// Snapshot of a visible child window embedded inside a top-level PC window (for example an
+/// Android emulator's inner 16:9 render canvas underneath a custom-chrome Qt title/tab bar).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Win32ChildCandidate {
+    pub hwnd: usize,
+    pub rel_x: i32,
+    pub rel_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub visible: bool,
+}
+
+/// Selects an embedded game render child window inside a non-16:9 custom-chrome parent window.
+///
+/// Safety invariants:
+/// - Exact 16:9 parent windows immediately return `None` (zero impact on native 16:9 PC games).
+/// - Requires a visible child strictly inside the parent, at least `320x180`, covering `>= 60%`
+///   of parent area, and strictly closer to 16:9 aspect ratio than the parent.
+pub fn select_embedded_render_child(
+    parent_w: u32,
+    parent_h: u32,
+    children: &[Win32ChildCandidate],
+) -> Option<&Win32ChildCandidate> {
+    if parent_w < 320 || parent_h < 180 {
+        return None;
+    }
+    if u64::from(parent_w) * 9 == u64::from(parent_h) * 16 {
+        return None;
+    }
+    let parent_area = u64::from(parent_w) * u64::from(parent_h);
+    let target_ar = 16.0 / 9.0;
+    let parent_err = ((parent_w as f64) / (parent_h as f64) - target_ar).abs();
+
+    let mut best: Option<(&Win32ChildCandidate, f64, u64)> = None;
+    for child in children {
+        if !child.visible || child.width < 320 || child.height < 180 {
+            continue;
+        }
+        if child.rel_x < 0 || child.rel_y < 0 {
+            continue;
+        }
+        let end_x = (child.rel_x as u64).saturating_add(u64::from(child.width));
+        let end_y = (child.rel_y as u64).saturating_add(u64::from(child.height));
+        if end_x > u64::from(parent_w) || end_y > u64::from(parent_h) {
+            continue;
+        }
+        if child.width == parent_w && child.height == parent_h {
+            continue;
+        }
+        let area = u64::from(child.width) * u64::from(child.height);
+        if area * 5 < parent_area * 3 {
+            continue;
+        }
+        let ar_err = ((child.width as f64) / (child.height as f64) - target_ar).abs();
+        if ar_err + 1e-3 >= parent_err {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((_, best_err, best_area)) => {
+                ar_err + 1e-4 < best_err || ((ar_err - best_err).abs() <= 1e-4 && area > best_area)
+            }
+        };
+        if replace {
+            best = Some((child, ar_err, area));
+        }
+    }
+    best.map(|(c, _, _)| c)
+}
+
+/// Crops an RGBA [`Frame`] to a validated sub-rectangle `(rel_x, rel_y, width, height)`.
+pub fn crop_rgba_subrect(frame: Frame, rel_x: u32, rel_y: u32, width: u32, height: u32) -> Frame {
+    if rel_x == 0 && rel_y == 0 && width == frame.width && height == frame.height {
+        return frame;
+    }
+    if width == 0
+        || height == 0
+        || rel_x.saturating_add(width) > frame.width
+        || rel_y.saturating_add(height) > frame.height
+        || !frame.is_valid()
+    {
+        return frame;
+    }
+    let fw = frame.width as usize;
+    let rx = rel_x as usize;
+    let ry = rel_y as usize;
+    let cw = width as usize;
+    let ch = height as usize;
+    let row_bytes = cw * 4;
+    let mut out = Vec::with_capacity(ch * row_bytes);
+    for y in 0..ch {
+        let start = ((ry + y) * fw + rx) * 4;
+        out.extend_from_slice(&frame.rgba[start..start + row_bytes]);
+    }
+    Frame::new(frame.id, width, height, out)
 }
 
 /// Virtual desktop bounding box (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`,
@@ -666,6 +764,59 @@ mod tests {
     }
 
     #[test]
+    fn select_embedded_render_child_picks_16_9_canvas_under_mumu_titlebar() {
+        let children = vec![
+            Win32ChildCandidate {
+                hwnd: 0x101,
+                rel_x: 0,
+                rel_y: 0,
+                width: 1280,
+                height: 40,
+                visible: true,
+            },
+            Win32ChildCandidate {
+                hwnd: 0x202,
+                rel_x: 0,
+                rel_y: 40,
+                width: 1280,
+                height: 720,
+                visible: true,
+            },
+        ];
+        let picked = select_embedded_render_child(1280, 760, &children).expect("render child");
+        assert_eq!(picked.hwnd, 0x202);
+        assert_eq!(
+            (picked.rel_x, picked.rel_y, picked.width, picked.height),
+            (0, 40, 1280, 720)
+        );
+
+        // Exact 16:9 parent never swaps to a child.
+        assert!(select_embedded_render_child(1280, 720, &children).is_none());
+    }
+
+    #[test]
+    fn crop_rgba_subrect_extracts_exact_render_canvas() {
+        let mut rgba = vec![0u8; 4 * 6 * 4];
+        for y in 2..6 {
+            for x in 0..4 {
+                let idx = (y * 4 + x) * 4;
+                rgba[idx] = 99;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let f = Frame::new("f1", 4, 6, rgba);
+        let cropped = crop_rgba_subrect(f, 0, 2, 4, 4);
+        assert_eq!((cropped.width, cropped.height), (4, 4));
+        assert_eq!(cropped.rgba.len(), 4 * 4 * 4);
+        assert!(cropped
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[0] == 99 && px[3] == 255));
+    }
+
+    #[test]
     fn uipi_elevation_evaluation_detects_mismatch_and_allows_compatible() {
         assert_eq!(
             evaluate_uipi_elevation(true, Some(true), false),
@@ -732,17 +883,18 @@ mod win32_impl {
         MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        EnumChildWindows, EnumWindows, GetClientRect, GetForegroundWindow, GetSystemMetrics,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     };
 
     use super::{
-        bgra_top_down_to_rgba, evaluate_uipi_elevation, interpolate_drag_steps, map_key_to_vk,
-        normalize_virtual_desktop_point, pack_win32_client_lparam, select_window,
-        uipi_mismatch_message, UipiElevationStatus, VirtualDesktopBounds, Win32CaptureStrategy,
-        Win32WindowCandidate, Win32WindowSelector,
+        bgra_top_down_to_rgba, crop_rgba_subrect, evaluate_uipi_elevation, interpolate_drag_steps,
+        map_key_to_vk, normalize_virtual_desktop_point, pack_win32_client_lparam,
+        select_embedded_render_child, select_window, uipi_mismatch_message, UipiElevationStatus,
+        VirtualDesktopBounds, Win32CaptureStrategy, Win32ChildCandidate, Win32WindowCandidate,
+        Win32WindowSelector,
     };
 
     const MK_LBUTTON_WPARAM: WPARAM = 0x0001;
@@ -1011,6 +1163,59 @@ mod win32_impl {
         Ok(list)
     }
 
+    struct ChildEnumCtx {
+        parent_origin: POINT,
+        list: Vec<Win32ChildCandidate>,
+    }
+
+    unsafe extern "system" fn enum_child_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut ChildEnumCtx) };
+        let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+        if !visible {
+            return 1;
+        }
+        let (width, height) = read_client_size(hwnd);
+        if width < 320 || height < 180 {
+            return 1;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 {
+            return 1;
+        }
+        ctx.list.push(Win32ChildCandidate {
+            hwnd: hwnd as usize,
+            rel_x: origin.x - ctx.parent_origin.x,
+            rel_y: origin.y - ctx.parent_origin.y,
+            width,
+            height,
+            visible,
+        });
+        1
+    }
+
+    fn find_embedded_render_child(
+        top_hwnd: HWND,
+        parent_origin: POINT,
+        parent_w: u32,
+        parent_h: u32,
+    ) -> Option<Win32ChildCandidate> {
+        if u64::from(parent_w) * 9 == u64::from(parent_h) * 16 {
+            return None;
+        }
+        let mut ctx = ChildEnumCtx {
+            parent_origin,
+            list: Vec::new(),
+        };
+        unsafe {
+            EnumChildWindows(
+                top_hwnd,
+                Some(enum_child_windows_cb),
+                (&mut ctx as *mut _) as LPARAM,
+            );
+        }
+        select_embedded_render_child(parent_w, parent_h, &ctx.list).cloned()
+    }
+
     fn resolve_hwnd(window_id: &str) -> Result<HWND, MaaError> {
         let selector = Win32WindowSelector::parse(window_id)?;
         match selector {
@@ -1226,11 +1431,23 @@ mod win32_impl {
             let minimized = unsafe { IsIconic(hwnd) } != 0;
             let focused = unsafe { GetForegroundWindow() } == hwnd;
             let title = read_window_title(hwnd);
+            let client_rect =
+                if let Some(child) = find_embedded_render_child(hwnd, origin, width, height) {
+                    PcClientRect::new(
+                        origin.x + child.rel_x,
+                        origin.y + child.rel_y,
+                        child.width,
+                        child.height,
+                        dpi,
+                    )
+                } else {
+                    PcClientRect::new(origin.x, origin.y, width, height, dpi)
+                };
 
             Ok(PcWindowMetrics {
                 window_id: format!("hwnd:0x{:x}", hwnd as usize),
                 title,
-                client_rect: PcClientRect::new(origin.x, origin.y, width, height, dpi),
+                client_rect,
                 window_state: WindowState {
                     visibility: if visible {
                         WindowVisibility::Visible
@@ -1418,9 +1635,22 @@ mod win32_impl {
                 }
             }
 
-            frame.ok_or_else(|| {
+            let captured = frame.ok_or_else(|| {
                 MaaError::new(MaaCode::DeviceError, "Win32 capture produced no frame")
-            })
+            })?;
+            let mut origin = POINT { x: 0, y: 0 };
+            if unsafe { ClientToScreen(hwnd, &mut origin) } != 0 {
+                if let Some(child) = find_embedded_render_child(hwnd, origin, width, height) {
+                    return Ok(crop_rgba_subrect(
+                        captured,
+                        child.rel_x as u32,
+                        child.rel_y as u32,
+                        child.width,
+                        child.height,
+                    ));
+                }
+            }
+            Ok(captured)
         }
 
         fn send_tap(&self, window_id: &str, point: MappedPcPoint) -> InputDispatchResult {
@@ -1432,19 +1662,27 @@ mod win32_impl {
                 return denied;
             }
             if self.effective_input_mode() == PcInputMode::BackgroundSupported {
+                let mut target_hwnd = hwnd;
+                let (pw, ph) = read_client_size(hwnd);
+                let mut origin = POINT { x: 0, y: 0 };
+                if unsafe { ClientToScreen(hwnd, &mut origin) } != 0 {
+                    if let Some(child) = find_embedded_render_child(hwnd, origin, pw, ph) {
+                        target_hwnd = child.hwnd as HWND;
+                    }
+                }
                 let Some(lparam) = pack_win32_client_lparam(point.client_x, point.client_y) else {
                     return InputDispatchResult::dropped(format!(
                         "client point ({}, {}) out of Win32 LPARAM range",
                         point.client_x, point.client_y
                     ));
                 };
-                if let Err(msg) = post_msg(hwnd, WM_MOUSEMOVE, 0, lparam)
-                    .and_then(|()| post_msg(hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, lparam))
+                if let Err(msg) = post_msg(target_hwnd, WM_MOUSEMOVE, 0, lparam)
+                    .and_then(|()| post_msg(target_hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, lparam))
                 {
                     return InputDispatchResult::permission_denied(msg);
                 }
                 std::thread::sleep(Duration::from_millis(super::DEFAULT_TAP_DWELL_MS));
-                return match post_msg(hwnd, WM_LBUTTONUP, 0, lparam) {
+                return match post_msg(target_hwnd, WM_LBUTTONUP, 0, lparam) {
                     Ok(()) => InputDispatchResult::accepted(),
                     Err(msg) => InputDispatchResult::unknown(msg),
                 };

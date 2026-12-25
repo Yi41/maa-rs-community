@@ -751,9 +751,15 @@ fn build_doctor_report(
         .get("connection")
         .and_then(|c| c.get("provider"))
         .and_then(Value::as_str)
+        .or_else(|| status.get("provider").and_then(Value::as_str))
+        .or_else(|| {
+            probe
+                .and_then(|p| p.get("provider"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("none");
     let discovered_windows = windows
-        .and_then(|w| w.get("surfaces"))
+        .and_then(|w| w.get("targets").or_else(|| w.get("surfaces")))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -780,10 +786,15 @@ fn build_doctor_report(
                     "benchmark observed {black} black frame(s); check window occlusion or PrintWindow/BitBlt compatibility"
                 ));
             }
-            let p95 = b.get("latency_ms_p95").and_then(Value::as_u64).unwrap_or(0);
-            if p95 > 100 {
+            let p95 = b
+                .get("latency_ms")
+                .and_then(|l| l.get("p95"))
+                .and_then(Value::as_f64)
+                .or_else(|| b.get("latency_ms_p95").and_then(Value::as_f64))
+                .unwrap_or(0.0);
+            if p95 > 100.0 {
                 warnings.push(format!(
-                    "high capture latency p95={p95}ms (>100ms); consider keeping window visible or reducing capture resolution"
+                    "high capture latency p95={p95:.1}ms (>100ms); consider keeping window visible or reducing capture resolution"
                 ));
             }
         }
@@ -1095,5 +1106,31 @@ mod tests {
         let (m, p) = call_parts(&["maa", "blackbox", "--reason", "stall"]);
         assert_eq!(m, "core.dump_blackbox");
         assert_eq!(p["reason"], "stall");
+    }
+
+    #[test]
+    fn doctor_report_reads_targets_probe_provider_and_nested_latency_p95() {
+        let status = json!({"state": "connected"});
+        let windows = json!({
+            "provider": "pc_window",
+            "supported": true,
+            "targets": [
+                {"surface_id": "hwnd:0x1", "label": "MuMu安卓设备-1"}
+            ]
+        });
+        let probe = json!({
+            "provider": "pc_window",
+            "benchmark": {
+                "black_frames": 0,
+                "latency_ms": {"p50": 15.6, "p95": 16.5}
+            },
+            "warnings": []
+        });
+        let resource = json!({"ocr": {"rec_version": "PP-OCRv6_small_rec_infer"}});
+        let report = build_doctor_report(&status, Some(&windows), Some(&probe), Some(&resource));
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["provider"], "pc_window");
+        assert_eq!(report["discovered_windows_count"], 1);
+        assert_eq!(report["ocr_ready"], true);
     }
 }

@@ -278,6 +278,85 @@ impl<'a> PreparedTemplateFrame<'a> {
     }
 }
 
+/// Detects a uniform non-black top title/tab bar (20..=96px) on a custom-chrome emulator window
+/// whose remaining height matches exact 16:9 (for example MuMu 1280x760 = 40px bar + 1280x720).
+fn detect_top_chrome_bar(rgba: &[u8], w: usize, h: usize, stride_x: usize) -> Option<Rect> {
+    let expected_h = (w * 9 + 8) / 16;
+    if expected_h < 180 || h <= expected_h {
+        return None;
+    }
+    let excess = h - expected_h;
+    if !(20..=96).contains(&excess) {
+        return None;
+    }
+    let ar_err = ((w as f64) / (expected_h as f64) - (16.0 / 9.0)).abs();
+    if ar_err > 0.005 {
+        return None;
+    }
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let row1 = w * 4;
+    let mut x = 0;
+    while x < w {
+        let idx = row1 + x * 4;
+        rs.push(rgba[idx]);
+        gs.push(rgba[idx + 1]);
+        bs.push(rgba[idx + 2]);
+        x += stride_x;
+    }
+    if rs.is_empty() {
+        return None;
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    let (mr, mg, mb) = (rs[mid], gs[mid], bs[mid]);
+    if mr.max(mg).max(mb) < 24 {
+        return None;
+    }
+    let close_to_bar = |idx: usize| -> bool {
+        let dr = i32::from(rgba[idx]).abs_diff(i32::from(mr));
+        let dg = i32::from(rgba[idx + 1]).abs_diff(i32::from(mg));
+        let db = i32::from(rgba[idx + 2]).abs_diff(i32::from(mb));
+        dr + dg + db <= 42
+    };
+    let mut bar_total = 0usize;
+    let mut bar_match = 0usize;
+    let y_end = excess.saturating_sub(2).max(2);
+    for y in (1..y_end).step_by(3) {
+        let row = y * w * 4;
+        let mut sx = 0;
+        while sx < w {
+            bar_total += 1;
+            if close_to_bar(row + sx * 4) {
+                bar_match += 1;
+            }
+            sx += stride_x;
+        }
+    }
+    if bar_total == 0 || bar_match * 10 < bar_total * 6 {
+        return None;
+    }
+    let check_y = (excess + 2).min(h - 1);
+    let check_row = check_y * w * 4;
+    let mut below_total = 0usize;
+    let mut below_match = 0usize;
+    let mut sx = 0;
+    while sx < w {
+        below_total += 1;
+        if close_to_bar(check_row + sx * 4) {
+            below_match += 1;
+        }
+        sx += stride_x;
+    }
+    if below_total == 0 || below_match * 2 >= below_total {
+        return None;
+    }
+    Some(Rect::new(0, excess as i32, w as i32, expected_h as i32))
+}
+
 fn is_black_pixel(rgba: &[u8], idx: usize) -> bool {
     rgba[idx] <= 8 && rgba[idx + 1] <= 8 && rgba[idx + 2] <= 8
 }
@@ -348,6 +427,15 @@ pub fn detect_letterbox_viewport(frame: &Frame) -> Rect {
     let mut right = w;
     while right > left && is_black_col(&frame.rgba, w, h, right - 1, stride_y) {
         right -= 1;
+    }
+
+    // Fallback for single-HWND custom-chrome emulators (e.g. MuMu 1280x760 with a 40px top
+    // light/gray tab bar): when no top black bar exists and height exceeds 16:9 by a plausible
+    // titlebar height (20..=96px), detect a uniform non-black top chrome strip cleanly.
+    if top == 0 && left == 0 && right == w {
+        if let Some(chrome_rect) = detect_top_chrome_bar(&frame.rgba, w, h, stride_x) {
+            return chrome_rect;
+        }
     }
 
     if top == 0 && bottom == h && left == 0 && right == w {

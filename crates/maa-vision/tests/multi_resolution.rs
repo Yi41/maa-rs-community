@@ -347,3 +347,35 @@ fn pure_rust_resizer_matches_opencv_across_pc_resolutions() {
         );
     }
 }
+
+#[test]
+fn custom_chrome_emulator_top_white_bar_1280x760_strips_to_exact_1280x720() {
+    let w = 1280u32;
+    let h = 760u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    // Top 40px: light gray/white MuMu tab bar (~#f3f3f3) with small dark tab text accents
+    for y in 0..40usize {
+        for x in 0..(w as usize) {
+            let idx = (y * w as usize + x) * 4;
+            let is_accent = (100..160).contains(&x) && (12..24).contains(&y);
+            rgba[idx] = if is_accent { 40 } else { 243 };
+            rgba[idx + 1] = if is_accent { 40 } else { 243 };
+            rgba[idx + 2] = if is_accent { 40 } else { 243 };
+            rgba[idx + 3] = 255;
+        }
+    }
+    // Rows 40..760: dark game title screen with bright content in the middle and dark bottom
+    for y in 40..(h as usize) {
+        for x in 0..(w as usize) {
+            let idx = (y * w as usize + x) * 4;
+            let val = if (160..660).contains(&y) { 64 } else { 5 };
+            rgba[idx] = val;
+            rgba[idx + 1] = val;
+            rgba[idx + 2] = val;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let frame = Frame::new("mumu-1280x760", w, h, rgba);
+    let vp = maa_vision::detect_letterbox_viewport(&frame);
+    assert_eq!(vp, Rect::new(0, 40, 1280, 720));
+}

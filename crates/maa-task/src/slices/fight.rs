@@ -964,6 +964,17 @@ pub(crate) fn fight_observe_prepared(
     observe_resolved_with_prepared(ctx, name, task, frame, &mut no_cache, prepared)
 }
 
+pub(crate) fn fight_observe_prepared_cached(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    task: &ResolvedTask,
+    frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
+    ocr_cache: &mut Option<&mut OcrCacheMap>,
+) -> (Observation, Option<FatalObservation>) {
+    observe_resolved_with_prepared(ctx, name, task, frame, ocr_cache, prepared)
+}
+
 pub(crate) fn fight_watch_popups(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
@@ -984,6 +995,18 @@ pub(crate) fn fight_watch_popups_prepared(
     frame: &Frame,
     prepared: Option<&PreparedTemplateFrame<'_>>,
 ) -> FightWatch {
+    let mut ocr_cache = OcrCacheMap::new();
+    let mut cache_opt = Some(&mut ocr_cache);
+    fight_watch_popups_prepared_cached(ctx, resolver, frame, prepared, &mut cache_opt)
+}
+
+pub(crate) fn fight_watch_popups_prepared_cached(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
+    ocr_cache: &mut Option<&mut OcrCacheMap>,
+) -> FightWatch {
     for name in FIGHT_WATCH_TEMPLATE_NODES {
         let task = match resolver.resolve(name) {
             Ok(t) => t,
@@ -992,7 +1015,8 @@ pub(crate) fn fight_watch_popups_prepared(
                 return FightWatch::Fatal(name.to_string(), fight_unknown_obs(msg.clone()), msg);
             }
         };
-        let (obs, fatal) = fight_observe_prepared(ctx, name, &task, frame, prepared);
+        let (obs, fatal) =
+            fight_observe_prepared_cached(ctx, name, &task, frame, prepared, ocr_cache);
         if let Some(f) = fatal {
             return FightWatch::Fatal(name.to_string(), obs, f.message);
         }
@@ -1013,7 +1037,8 @@ pub(crate) fn fight_watch_popups_prepared(
                     );
                 }
             };
-            let (obs, fatal) = fight_observe_prepared(ctx, name, &task, frame, prepared);
+            let (obs, fatal) =
+                fight_observe_prepared_cached(ctx, name, &task, frame, prepared, ocr_cache);
             if let Some(f) = fatal {
                 return FightWatch::Fatal(name.to_string(), obs, f.message);
             }

@@ -1712,9 +1712,9 @@ pub use slices::{
 // Crate-internal re-exports consumed by sibling modules (`generic_fight_vision`,
 // `infrast_shift_live`, `infrast_shift_vision`).
 pub(crate) use slices::fight::{
-    fight_observe_prepared, fight_ocr_read, fight_parse_cost, fight_parse_sanity_pair,
-    fight_roi_from_array, fight_watch_popups_prepared, FightWatch, FIGHT_SANITY_COST_ROI,
-    FIGHT_SANITY_ROI, FIGHT_STAGE_TITLE_ROI,
+    fight_observe_prepared, fight_observe_prepared_cached, fight_ocr_read, fight_parse_cost,
+    fight_parse_sanity_pair, fight_roi_from_array, fight_watch_popups_prepared_cached, FightWatch,
+    FIGHT_SANITY_COST_ROI, FIGHT_SANITY_ROI, FIGHT_STAGE_TITLE_ROI,
 };
 
 #[cfg(test)]

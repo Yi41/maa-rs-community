@@ -13,7 +13,7 @@ use maa_vision::{
 };
 
 use crate::infrast_shift::{BaseSnapshot, InfrastPopup, InfrastScreen, MAX_DRONES};
-use crate::{fight_observe_prepared, EngineContext, TaskResolver};
+use crate::{fight_observe_prepared_cached, EngineContext, OcrCacheMap, TaskResolver};
 
 /// Required dangerous/redline popup nodes checked before any RIIC base screen is accepted.
 /// Missing or failing to evaluate any required watch node fails closed as `UnknownPopup`.
@@ -88,9 +88,10 @@ fn try_observe_node(
     node: &str,
     frame: &Frame,
     prepared: Option<&PreparedTemplateFrame<'_>>,
+    ocr_cache: &mut Option<&mut OcrCacheMap>,
 ) -> Option<Rect> {
     let task = resolver.resolve(node).ok()?;
-    let (obs, fatal) = fight_observe_prepared(ctx, node, &task, frame, prepared);
+    let (obs, fatal) = fight_observe_prepared_cached(ctx, node, &task, frame, prepared, ocr_cache);
     if fatal.is_some() || !obs.result.matched {
         return None;
     }
@@ -100,13 +101,13 @@ fn try_observe_node(
 fn try_observe_pair(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
-    primary: &str,
-    fallback: &str,
+    nodes: (&str, &str),
     frame: &Frame,
     prepared: Option<&PreparedTemplateFrame<'_>>,
+    ocr_cache: &mut Option<&mut OcrCacheMap>,
 ) -> Option<Rect> {
-    try_observe_node(ctx, resolver, primary, frame, prepared)
-        .or_else(|| try_observe_node(ctx, resolver, fallback, frame, prepared))
+    try_observe_node(ctx, resolver, nodes.0, frame, prepared, ocr_cache)
+        .or_else(|| try_observe_node(ctx, resolver, nodes.1, frame, prepared, ocr_cache))
 }
 
 /// Observe a live RGBA frame and classify it into an [`InfrastObservation`] suitable for
@@ -148,9 +149,11 @@ pub fn observe_infrast_frame(
         };
     }
 
-    // Prepare letterbox/viewport transform once for all nodes evaluated on this frame.
+    // Prepare letterbox/viewport transform and per-frame OCR cache once for all nodes on this frame.
     let prepared = prepare_template_frame(frame).ok();
     let prep = prepared.as_ref();
+    let mut ocr_cache = OcrCacheMap::new();
+    let mut cache_opt = Some(&mut ocr_cache);
 
     // 2. Required dangerous/redline popup watcher (strictly fail-closed)
     for &node in INFRAST_WATCH_NODES {
@@ -164,7 +167,8 @@ pub fn observe_infrast_frame(
                 };
             }
         };
-        let (obs, fatal) = fight_observe_prepared(ctx, node, &task, frame, prep);
+        let (obs, fatal) =
+            fight_observe_prepared_cached(ctx, node, &task, frame, prep, &mut cache_opt);
         if fatal.is_some() {
             return InfrastObservation {
                 screen: InfrastScreen::Popup(InfrastPopup::UnknownPopup),
@@ -182,42 +186,55 @@ pub fn observe_infrast_frame(
     }
 
     // 3. RIIC overview confirmation (`InfrastEnteredFlag`) + facility anchors
-    if let Some(overview_rect) = try_observe_node(ctx, resolver, "InfrastEnteredFlag", frame, prep)
-    {
+    if let Some(overview_rect) = try_observe_node(
+        ctx,
+        resolver,
+        "InfrastEnteredFlag",
+        frame,
+        prep,
+        &mut cache_opt,
+    ) {
         let targets = InfrastTargets {
             overview: Some(overview_rect),
             control: try_observe_pair(
                 ctx,
                 resolver,
-                "InfrastControl",
-                "InfrastControlMini",
+                ("InfrastControl", "InfrastControlMini"),
                 frame,
                 prep,
+                &mut cache_opt,
             ),
-            dorm: try_observe_pair(ctx, resolver, "InfrastDorm", "InfrastDormMini", frame, prep),
+            dorm: try_observe_pair(
+                ctx,
+                resolver,
+                ("InfrastDorm", "InfrastDormMini"),
+                frame,
+                prep,
+                &mut cache_opt,
+            ),
             office: try_observe_pair(
                 ctx,
                 resolver,
-                "InfrastOffice",
-                "InfrastOfficeMini",
+                ("InfrastOffice", "InfrastOfficeMini"),
                 frame,
                 prep,
+                &mut cache_opt,
             ),
             reception: try_observe_pair(
                 ctx,
                 resolver,
-                "InfrastReception",
-                "InfrastReceptionMini",
+                ("InfrastReception", "InfrastReceptionMini"),
                 frame,
                 prep,
+                &mut cache_opt,
             ),
             training: try_observe_pair(
                 ctx,
                 resolver,
-                "InfrastTraining",
-                "InfrastTrainingMini",
+                ("InfrastTraining", "InfrastTrainingMini"),
                 frame,
                 prep,
+                &mut cache_opt,
             ),
         };
         return InfrastObservation {

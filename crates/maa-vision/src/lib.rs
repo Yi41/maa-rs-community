@@ -3,12 +3,18 @@
 //! Native dependencies are intentional (see plan §0.1-E): `opencv` is pinned to `=0.102.0`
 //! (system OpenCV 4.x), `ort` to `=2.0.0-rc.15` (bundled ONNX Runtime 1.31.0 binaries).
 
+pub mod color_match;
 pub mod fast_match;
 pub mod ocr;
 pub mod ocr_eval;
 pub mod resolution;
 pub mod template;
 
+pub use color_match::{
+    bgr_to_gray_pixel, bgr_to_gray_plane, bgr_to_hsv_pixel, bgr_to_hsv_plane, calc_color_mask,
+    match_pure_color_count, morph_close_3x3_replicate, rgb_to_gray_plane, rgb_to_hsv_plane,
+    score_binary_color_f1_map,
+};
 pub use fast_match::{
     match_template_zncc_exact, match_template_zncc_if_dirty, match_template_zncc_pyramid,
     FastMatchFrameCache, FastMatchResult, PreparedRgbTemplate,

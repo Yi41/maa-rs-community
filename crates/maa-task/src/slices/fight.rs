@@ -280,6 +280,22 @@ pub(crate) fn fight_roi_from_array(a: [i32; 4]) -> Rect {
     Rect::new(a[0], a[1], a[2], a[3])
 }
 
+/// Maps a 1280x720 baseline OCR ROI into native `frame` pixel coordinates, accounting for
+/// high-DPI scaling (1080p/1440p/4K) and PC 16:10 letterbox / 21:9 pillarbox black bars.
+/// Returns `baseline_roi` unchanged on exact 1280x720 frames.
+pub(crate) fn map_baseline_roi_to_frame(baseline_roi: Rect, frame: &Frame) -> Rect {
+    if frame.width == maa_vision::BASELINE_WIDTH && frame.height == maa_vision::BASELINE_HEIGHT {
+        return baseline_roi;
+    }
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let mapped = match maa_vision::ViewportTransform::from_frame(frame) {
+        Ok(tr) => tr.rect_to_source(baseline_roi),
+        Err(_) => baseline_roi.scale_from_baseline(fw, fh),
+    };
+    mapped.clamp_to(fw, fh).unwrap_or(mapped)
+}
+
 /// Read-only OCR probe with explicit observation output. It deliberately never invents a
 /// match when no expected text was supplied; callers apply their focused guard predicate.
 pub(crate) fn fight_ocr_read(
@@ -289,6 +305,7 @@ pub(crate) fn fight_ocr_read(
     frame: &Frame,
 ) -> (Observation, Option<FatalObservation>) {
     let started = Instant::now();
+    let roi = map_baseline_roi_to_frame(roi, frame);
     let mut params = serde_json::Map::new();
     params.insert("text".to_string(), json!(expected));
     params.insert("region".to_string(), json!(roi.to_array()));
@@ -509,8 +526,8 @@ fn fight_observe_sanity_guard(
     frame: &Frame,
 ) -> FightSanityGuardObservation {
     let started = Instant::now();
-    let sanity_roi = fight_roi_from_array(FIGHT_SANITY_ROI);
-    let cost_roi = fight_roi_from_array(FIGHT_SANITY_COST_ROI);
+    let sanity_roi = map_baseline_roi_to_frame(fight_roi_from_array(FIGHT_SANITY_ROI), frame);
+    let cost_roi = map_baseline_roi_to_frame(fight_roi_from_array(FIGHT_SANITY_COST_ROI), frame);
     let mut params = serde_json::Map::new();
     params.insert(
         "regions".to_string(),
@@ -1855,4 +1872,62 @@ pub(crate) fn sanity_observe_lobby_anchor(
         },
         None,
     )
+}
+
+#[cfg(test)]
+mod pc_ocr_roi_mapping_tests {
+    use super::*;
+
+    fn non_black_frame(w: u32, h: u32) -> Frame {
+        let mut rgba = vec![40u8; (w * h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Frame::new(format!("f-{w}x{h}"), w, h, rgba)
+    }
+
+    fn letterboxed_frame(outer_w: u32, outer_h: u32, ox: u32, oy: u32, iw: u32, ih: u32) -> Frame {
+        let mut rgba = vec![0u8; (outer_w * outer_h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        for y in 0..ih {
+            for x in 0..iw {
+                let dst = (((oy + y) * outer_w + (ox + x)) * 4) as usize;
+                rgba[dst] = 80;
+                rgba[dst + 1] = 100;
+                rgba[dst + 2] = 120;
+            }
+        }
+        Frame::new(format!("boxed-{outer_w}x{outer_h}"), outer_w, outer_h, rgba)
+    }
+
+    #[test]
+    fn maps_baseline_ocr_roi_across_720p_1080p_1440p_16_10_and_21_9() {
+        let base = fight_roi_from_array(FIGHT_SANITY_ROI); // [1080, 15, 190, 55]
+
+        // 1280x720 identity
+        assert_eq!(
+            map_baseline_roi_to_frame(base, &non_black_frame(1280, 720)),
+            base
+        );
+
+        // 1920x1080 (1.5x)
+        let r1080 = map_baseline_roi_to_frame(base, &non_black_frame(1920, 1080));
+        assert_eq!(r1080, Rect::new(1620, 23, 285, 83));
+
+        // 2560x1440 (2.0x)
+        let r1440 = map_baseline_roi_to_frame(base, &non_black_frame(2560, 1440));
+        assert_eq!(r1440, Rect::new(2160, 30, 380, 110));
+
+        // 16:10 laptop (1920x1200) with 60px top/bottom black bars -> +60y offset
+        let r1610 =
+            map_baseline_roi_to_frame(base, &letterboxed_frame(1920, 1200, 0, 60, 1920, 1080));
+        assert_eq!(r1610, Rect::new(1620, 83, 285, 83));
+
+        // 21:9 ultrawide (2560x1080) with 320px left/right black bars -> +320x offset
+        let r219 =
+            map_baseline_roi_to_frame(base, &letterboxed_frame(2560, 1080, 320, 0, 1920, 1080));
+        assert_eq!(r219, Rect::new(1940, 23, 285, 83));
+    }
 }

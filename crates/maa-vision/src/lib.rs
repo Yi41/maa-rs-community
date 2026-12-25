@@ -13,8 +13,8 @@ pub mod template;
 
 pub use color_match::{
     bgr_to_gray_pixel, bgr_to_gray_plane, bgr_to_hsv_pixel, bgr_to_hsv_plane, calc_color_mask,
-    match_pure_color_count, morph_close_3x3_replicate, rgb_to_gray_plane, rgb_to_hsv_plane,
-    score_binary_color_f1_map,
+    match_pure_color_count, match_template_ex_pure, morph_close_3x3_replicate, rgb_to_gray_plane,
+    rgb_to_hsv_plane, score_binary_color_f1_map, zncc_score_map_masked_rgb,
 };
 pub use fast_match::{
     match_template_zncc_exact, match_template_zncc_if_dirty, match_template_zncc_pyramid,

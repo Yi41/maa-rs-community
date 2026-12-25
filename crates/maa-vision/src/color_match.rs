@@ -464,6 +464,312 @@ pub fn match_pure_color_count(
     })
 }
 
+/// Computes the full 2D `TM_CCOEFF_NORMED` correlation map over an RGB ROI (`iw x ih`)
+/// and RGB template (`tw x th`), optionally restricted to active pixels where `mask[i] > 0`.
+///
+/// Matches OpenCV 4.x `matchTemplate(TM_CCOEFF_NORMED, mask)` semantics on `CV_8UC3` inputs
+/// with `CV_8UC1` binary masks.
+pub fn zncc_score_map_masked_rgb(
+    img_rgb: &[u8],
+    iw: usize,
+    ih: usize,
+    tpl_rgb: &[u8],
+    tw: usize,
+    th: usize,
+    mask: Option<&[u8]>,
+) -> (Vec<f32>, usize, usize) {
+    if iw < tw || ih < th || tw == 0 || th == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let out_w = iw - tw + 1;
+    let out_h = ih - th + 1;
+    let total = tw * th;
+
+    // 1. Gather active template pixel coordinates and channel means.
+    let mut active_idx: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
+    let mut sum_t = [0.0f64; 3];
+    for ty in 0..th {
+        let row = ty * tw;
+        for tx in 0..tw {
+            let idx = row + tx;
+            if let Some(m) = mask {
+                if m[idx] == 0 {
+                    continue;
+                }
+            }
+            let base = idx * 3;
+            let t0 = f64::from(tpl_rgb[base]);
+            let t1 = f64::from(tpl_rgb[base + 1]);
+            let t2 = f64::from(tpl_rgb[base + 2]);
+            sum_t[0] += t0;
+            sum_t[1] += t1;
+            sum_t[2] += t2;
+            active_idx.push((tx, ty, t0, t1, t2));
+        }
+    }
+    let k = active_idx.len();
+    if k == 0 {
+        return (vec![0.0f32; out_w * out_h], out_w, out_h);
+    }
+    let k_f = k as f64;
+    let mean_t = [sum_t[0] / k_f, sum_t[1] / k_f, sum_t[2] / k_f];
+
+    // Pre-center active template samples: (tx, ty, t0', t1', t2') and compute template energy.
+    let mut energy_t = 0.0f64;
+    let mut active_centered: Vec<(usize, usize, f64, f64, f64)> = Vec::with_capacity(k);
+    for (tx, ty, t0, t1, t2) in active_idx {
+        let c0 = t0 - mean_t[0];
+        let c1 = t1 - mean_t[1];
+        let c2 = t2 - mean_t[2];
+        energy_t += c0 * c0 + c1 * c1 + c2 * c2;
+        active_centered.push((tx, ty, c0, c1, c2));
+    }
+    if energy_t <= 1e-12 {
+        return (vec![0.0f32; out_w * out_h], out_w, out_h);
+    }
+    let _ = total;
+
+    // 2. Evaluate masked ZNCC at every (ox, oy) window.
+    let mut scores = vec![0.0f32; out_w * out_h];
+    for oy in 0..out_h {
+        let out_row = oy * out_w;
+        for ox in 0..out_w {
+            let mut sum_i = [0.0f64; 3];
+            let mut sum_i2 = [0.0f64; 3];
+            let mut num = 0.0f64;
+            for &(tx, ty, tc0, tc1, tc2) in &active_centered {
+                let p = ((oy + ty) * iw + (ox + tx)) * 3;
+                let i0 = f64::from(img_rgb[p]);
+                let i1 = f64::from(img_rgb[p + 1]);
+                let i2 = f64::from(img_rgb[p + 2]);
+                sum_i[0] += i0;
+                sum_i[1] += i1;
+                sum_i[2] += i2;
+                sum_i2[0] += i0 * i0;
+                sum_i2[1] += i1 * i1;
+                sum_i2[2] += i2 * i2;
+                num += i0 * tc0 + i1 * tc1 + i2 * tc2;
+            }
+            let energy_i = (sum_i2[0] - (sum_i[0] * sum_i[0]) / k_f).max(0.0)
+                + (sum_i2[1] - (sum_i[1] * sum_i[1]) / k_f).max(0.0)
+                + (sum_i2[2] - (sum_i[2] * sum_i[2]) / k_f).max(0.0);
+            let denom = (energy_i * energy_t).sqrt();
+            if denom > 1e-12 {
+                let s = (num / denom) as f32;
+                if s.is_finite() {
+                    scores[out_row + ox] = s;
+                }
+            }
+        }
+    }
+    (scores, out_w, out_h)
+}
+
+/// Complete pure-Rust zero-OpenCV equivalent of `template::match_template_ex`, supporting
+/// `Ccoeff`, `maskRange`, `HSVCount`, `RGBCount`, `colorScales`, `colorWithClose`, and
+/// `pure_color`.
+pub fn match_template_ex_pure(
+    frame: &Frame,
+    roi: Option<Rect>,
+    templ: &TemplateData,
+    threshold: f64,
+    opts: &TemplateMatchOptions,
+) -> Result<TemplateMatch, MaaError> {
+    if opts.method != MatchMethod::Ccoeff && opts.pure_color {
+        return match_pure_color_count(frame, roi, templ, threshold, opts);
+    }
+    if !frame.is_valid() {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!(
+                "invalid frame {}: {}x{} but {} bytes",
+                frame.id,
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            ),
+        ));
+    }
+    if templ.width <= 0 || templ.height <= 0 {
+        return Err(MaaError::new(
+            MaaCode::VisionError,
+            format!(
+                "invalid template {} dimensions {}x{}",
+                templ.name, templ.width, templ.height
+            ),
+        ));
+    }
+
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let region = match roi {
+        None => Rect::new(0, 0, fw, fh),
+        Some(r) => {
+            if r.w <= 0 || r.h <= 0 {
+                return Err(MaaError::new(
+                    MaaCode::VisionError,
+                    format!("empty ROI {}x{}", r.w, r.h),
+                ));
+            }
+            let x = r.x.clamp(0, fw);
+            let y = r.y.clamp(0, fh);
+            let x2 = (r.x + r.w).clamp(0, fw);
+            let y2 = (r.y + r.h).clamp(0, fh);
+            if x2 <= x || y2 <= y {
+                return Err(MaaError::new(
+                    MaaCode::VisionError,
+                    format!("ROI {:?} outside frame {}x{}", r, fw, fh),
+                ));
+            }
+            Rect::new(x, y, x2 - x, y2 - y)
+        }
+    };
+
+    let base = TemplateMatch {
+        template: templ.name.clone(),
+        method: "MatchTemplate".to_string(),
+        score: 0.0,
+        threshold,
+        matched: false,
+        rect: None,
+        note: None,
+    };
+    if region.w < templ.width || region.h < templ.height {
+        return Ok(TemplateMatch {
+            note: Some(format!(
+                "roi {}x{} is smaller than template {}x{}",
+                region.w, region.h, templ.width, templ.height
+            )),
+            ..base
+        });
+    }
+
+    let rw = region.w as usize;
+    let rh = region.h as usize;
+    let tw = templ.width as usize;
+    let th = templ.height as usize;
+
+    let mut img_rgb = Vec::with_capacity(rw * rh * 3);
+    let mut img_gray = Vec::with_capacity(rw * rh);
+    let frame_w = frame.width as usize;
+    for dy in 0..rh {
+        let row_start = ((region.y as usize + dy) * frame_w + region.x as usize) * 4;
+        let row_slice = &frame.rgba[row_start..row_start + rw * 4];
+        for px in row_slice.as_chunks::<4>().0 {
+            img_rgb.push(px[0]);
+            img_rgb.push(px[1]);
+            img_rgb.push(px[2]);
+            img_gray.push(bgr_to_gray_pixel(px[2], px[1], px[0]));
+        }
+    }
+
+    let mut tpl_rgb = Vec::with_capacity(templ.bgr.len());
+    for px in templ.bgr.as_chunks::<3>().0 {
+        tpl_rgb.push(px[2]);
+        tpl_rgb.push(px[1]);
+        tpl_rgb.push(px[0]);
+    }
+    let tpl_gray = bgr_to_gray_plane(&templ.bgr);
+
+    let mask_opt = if let Some((lo, hi)) = opts.mask_range {
+        let m = calc_color_mask(
+            tw,
+            th,
+            &tpl_rgb,
+            &tpl_gray,
+            &[ColorRange::Gray {
+                lower: lo,
+                upper: hi,
+            }],
+            false,
+        );
+        let active = m.iter().filter(|&&v| v != 0).count();
+        if active == 0 {
+            return Ok(TemplateMatch {
+                score: 0.0,
+                matched: false,
+                rect: Some(Rect::new(region.x, region.y, templ.width, templ.height)),
+                ..base
+            });
+        }
+        if active == m.len() {
+            None
+        } else {
+            Some(m)
+        }
+    } else {
+        None
+    };
+
+    let (zncc_vals, out_w, _out_h) =
+        zncc_score_map_masked_rgb(&img_rgb, rw, rh, &tpl_rgb, tw, th, mask_opt.as_deref());
+
+    let final_vals = if opts.method == MatchMethod::Ccoeff {
+        zncc_vals
+    } else {
+        let (img_color, tpl_color) = match opts.method {
+            MatchMethod::HsvCount => (rgb_to_hsv_plane(&img_rgb), bgr_to_hsv_plane(&templ.bgr)),
+            MatchMethod::RgbCount => (img_rgb, tpl_rgb),
+            MatchMethod::Ccoeff => unreachable!(),
+        };
+        let templ_mask = calc_color_mask(
+            tw,
+            th,
+            &tpl_color,
+            &tpl_gray,
+            &opts.color_scales,
+            opts.color_with_close,
+        );
+        let image_mask = calc_color_mask(
+            rw,
+            rh,
+            &img_color,
+            &img_gray,
+            &opts.color_scales,
+            opts.color_with_close,
+        );
+        let (f1_vals, f1_w, _f1_h) =
+            score_binary_color_f1_map(&image_mask, rw, rh, &templ_mask, tw, th);
+        if f1_w != out_w || f1_vals.len() != zncc_vals.len() {
+            return Err(MaaError::new(
+                MaaCode::VisionError,
+                "pure count method result size mismatch",
+            ));
+        }
+        zncc_vals
+            .iter()
+            .zip(f1_vals.iter())
+            .map(|(&z, &f1)| z * f1)
+            .collect()
+    };
+
+    let mut max_val = f64::NEG_INFINITY;
+    let mut best_x = 0i32;
+    let mut best_y = 0i32;
+    if out_w > 0 {
+        for (i, &raw) in final_vals.iter().enumerate() {
+            let v = raw as f64;
+            if v.is_finite() && (0.0..=1.0 + 1e-5).contains(&v) && v > max_val {
+                max_val = v;
+                best_x = (i % out_w) as i32;
+                best_y = (i / out_w) as i32;
+            }
+        }
+    }
+    let score = if max_val.is_finite() { max_val } else { 0.0 };
+    Ok(TemplateMatch {
+        score,
+        matched: score >= threshold,
+        rect: Some(Rect::new(
+            region.x + best_x,
+            region.y + best_y,
+            templ.width,
+            templ.height,
+        )),
+        ..base
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +959,98 @@ mod tests {
             cv_rgb.score
         );
         assert!(pure_rgb.matched);
+    }
+
+    #[test]
+    fn pure_match_template_ex_masked_ccoeff_and_combined_hsv_match_opencv() {
+        let fw = 84u32;
+        let fh = 60u32;
+        let mut rgba = vec![0u8; (fw * fh * 4) as usize];
+        for y in 0..fh as usize {
+            for x in 0..fw as usize {
+                let idx = (y * fw as usize + x) * 4;
+                rgba[idx] = ((x * 3 + y * 2) % 70 + 15) as u8;
+                rgba[idx + 1] = ((x * 2 + y * 5) % 70 + 15) as u8;
+                rgba[idx + 2] = ((x * 4 + y) % 70 + 15) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+        // Build a 20x14 template with a black border (masked out by maskRange=(80, 255))
+        // and a bright textured orange interior stamped at (28, 18).
+        let tw = 20usize;
+        let th = 14usize;
+        let mut tpl_rgb = vec![0u8; tw * th * 3];
+        for y in 0..th {
+            for x in 0..tw {
+                let inside = (2..tw - 2).contains(&x) && (2..th - 2).contains(&y);
+                let (r, g, b) = if inside {
+                    (
+                        (180 + (x * 4) % 60) as u8,
+                        (95 + (y * 5) % 55) as u8,
+                        (40 + ((x + y) * 3) % 45) as u8,
+                    )
+                } else {
+                    (5u8, 5u8, 5u8)
+                };
+                let t_idx = (y * tw + x) * 3;
+                tpl_rgb[t_idx] = r;
+                tpl_rgb[t_idx + 1] = g;
+                tpl_rgb[t_idx + 2] = b;
+
+                // Stamp ONLY the interior onto the frame so the masked border has different background!
+                if inside {
+                    let f_idx = (((18 + y) * fw as usize) + (28 + x)) * 4;
+                    rgba[f_idx] = r;
+                    rgba[f_idx + 1] = g;
+                    rgba[f_idx + 2] = b;
+                    rgba[f_idx + 3] = 255;
+                }
+            }
+        }
+
+        let frame = Frame::new("masked-parity", fw, fh, rgba);
+        let templ = TemplateData::from_rgb("masked.png", tw as u32, th as u32, &tpl_rgb);
+        let roi = Some(Rect::new(12, 8, 60, 44));
+
+        // 1. Masked Ccoeff
+        let masked_opts = TemplateMatchOptions {
+            method: MatchMethod::Ccoeff,
+            mask_range: Some((80, 255)),
+            color_scales: Vec::new(),
+            color_with_close: false,
+            pure_color: false,
+        };
+        let cv_m = match_template_ex(&frame, roi, &templ, 0.9, &masked_opts).unwrap();
+        let pure_m = match_template_ex_pure(&frame, roi, &templ, 0.9, &masked_opts).unwrap();
+        assert_eq!(pure_m.rect, cv_m.rect);
+        assert!(
+            (pure_m.score - cv_m.score).abs() <= 1e-4,
+            "masked Ccoeff parity mismatch: pure={} cv={}",
+            pure_m.score,
+            cv_m.score
+        );
+        assert!(pure_m.matched);
+
+        // 2. Combined HSVCount (pure_color = false -> ZNCC * F1) with maskRange + color_with_close
+        let combined_opts = TemplateMatchOptions {
+            method: MatchMethod::HsvCount,
+            mask_range: Some((80, 255)),
+            color_scales: vec![ColorRange::Color {
+                lower: [0, 80, 120],
+                upper: [35, 255, 255],
+            }],
+            color_with_close: true,
+            pure_color: false,
+        };
+        let cv_c = match_template_ex(&frame, roi, &templ, 0.85, &combined_opts).unwrap();
+        let pure_c = match_template_ex_pure(&frame, roi, &templ, 0.85, &combined_opts).unwrap();
+        assert_eq!(pure_c.rect, cv_c.rect);
+        assert!(
+            (pure_c.score - cv_c.score).abs() <= 1e-4,
+            "combined HSVCount parity mismatch: pure={} cv={}",
+            pure_c.score,
+            cv_c.score
+        );
+        assert!(pure_c.matched);
     }
 }

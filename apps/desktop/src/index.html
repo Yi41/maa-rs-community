@@ -18,6 +18,7 @@
         <span id="resource-info">resource —</span>
       </div>
       <span id="stream-pill" class="pill warn" title="events.subscribe 推送流状态">事件流 连接中</span>
+      <button id="btn-ui-mode" title="在「日常模式」（精简一键长草界面）与「专业运维」（完整策略/审计/事件流控制台）间切换">日常模式</button>
       <button id="refresh" title="重新探测 daemon 并刷新队列/日志/trace">刷新</button>
     </header>
 
@@ -133,6 +134,11 @@
 
           <details class="card fold" id="task-card" open>
             <summary><h2>任务</h2><span id="queue-count" class="muted small"></span></summary>
+            <div id="quick-daily-bar" class="row quick-daily-bar">
+              <button id="btn-preset-readonly" type="button" title="一键勾选只读体检组合（SanityInspect + AwardInspect + InfrastInspect，零消耗）">只读体检</button>
+              <button id="btn-preset-safe-daily" type="button" title="一键勾选保守日常编排（DailyRun：StartUp + 基建收获/换班 + 领奖，消耗项默认关闭）">安全日常</button>
+              <button id="btn-preset-fight" type="button" title="一键勾选 GenericFight 并展开关卡/次数参数面板">通用刷图</button>
+            </div>
             <div id="catalog-list" class="catalog-list muted">等待 daemon…</div>
             <div id="pc-task-config" class="pc-task-config" hidden>
               <fieldset id="daily-run-config" class="group" hidden>

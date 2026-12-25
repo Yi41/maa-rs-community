@@ -1429,6 +1429,45 @@ function syncProviderFields() {
   if ($("pc-window-fields")) $("pc-window-fields").hidden = !isPc;
 }
 
+function applyUiMode(mode) {
+  const simple = mode === "simple";
+  document.body.classList.toggle("simple-mode", simple);
+  const btn = $("btn-ui-mode");
+  if (btn) {
+    btn.textContent = simple ? "专业运维" : "日常模式";
+    btn.classList.toggle("primary", simple);
+  }
+  try {
+    localStorage.setItem("maa.uiMode", simple ? "simple" : "pro");
+  } catch (_) {
+    // ignore storage failure
+  }
+}
+
+function selectTaskPreset(types, dailyConservative) {
+  const implemented = new Set(state.catalog.filter((e) => e.implemented).map((e) => e.type));
+  state.selectedTaskTypes.clear();
+  let matched = 0;
+  for (const t of types) {
+    if (implemented.has(t)) {
+      state.selectedTaskTypes.add(t);
+      matched += 1;
+    }
+  }
+  if (dailyConservative) {
+    const safeSteps = new Set(["start_up", "infrast_collect", "infrast_shift", "award"]);
+    for (const box of document.querySelectorAll("input.daily-step-check")) {
+      box.checked = safeSteps.has(box.dataset.step);
+    }
+  }
+  renderCatalog();
+  if (matched === 0) {
+    toast("当前 daemon 尚未返回匹配任务，请先等待连接或刷新", "warn");
+    return false;
+  }
+  return true;
+}
+
 function saveInputs() {
   try {
     localStorage.setItem("maa.connProvider", $("conn-provider")?.value || "adb");
@@ -1452,6 +1491,7 @@ function initInputs() {
       return d;
     }
   };
+  applyUiMode(get("maa.uiMode", "pro"));
   if ($("conn-provider")) $("conn-provider").value = get("maa.connProvider", "adb");
   $("adb-path").value = get("maa.adbPath", "D:\\MuMuPlayer\\nx_main\\adb.exe");
   $("serial").value = get("maa.serial", "127.0.0.1:16384");
@@ -1760,6 +1800,34 @@ function bindEvents() {
   if ($("daily-run-config")) {
     $("daily-run-config").addEventListener("change", (e) => {
       if (e.target.closest("input.daily-step-check")) renderPcTaskConfig();
+    });
+  }
+  if ($("btn-ui-mode")) {
+    $("btn-ui-mode").addEventListener("click", () => {
+      const next = document.body.classList.contains("simple-mode") ? "pro" : "simple";
+      applyUiMode(next);
+      toast(next === "simple" ? "已切换至精简「日常模式」" : "已切换至完整「专业运维」视图", "ok");
+    });
+  }
+  if ($("btn-preset-readonly")) {
+    $("btn-preset-readonly").addEventListener("click", () => {
+      if (selectTaskPreset(["SanityInspect", "AwardInspect", "InfrastInspect"], false)) {
+        toast("已勾选只读体检组合（点击「添加所选任务」加入队列）", "ok");
+      }
+    });
+  }
+  if ($("btn-preset-safe-daily")) {
+    $("btn-preset-safe-daily").addEventListener("click", () => {
+      if (selectTaskPreset(["DailyRun"], true)) {
+        toast("已勾选保守日常编排（非消耗项开启；请核对后点击「添加所选任务」）", "ok");
+      }
+    });
+  }
+  if ($("btn-preset-fight")) {
+    $("btn-preset-fight").addEventListener("click", () => {
+      if (selectTaskPreset(["GenericFight"], false)) {
+        toast("已勾选 GenericFight，请确认关卡代号与次数后添加", "ok");
+      }
     });
   }
   $("btn-refresh-queue").addEventListener("click", () => pollCoreNow());

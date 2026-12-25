@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use maa_types::error::{MaaCode, MaaError};
 use maa_types::frame::Frame;
@@ -11,16 +11,44 @@ use opencv::core::{self, Mat, Scalar, CV_8UC3};
 use opencv::imgproc;
 use opencv::prelude::*;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TemplateData {
     pub name: String,
     pub width: i32,
     pub height: i32,
     /// Interleaved BGR bytes (3 channels, row-major).
     pub bgr: Vec<u8>,
+    /// Lazily-cached zero-mean RGB template for the pure-Rust ZNCC fast path.
+    prepared_rgb: OnceLock<Option<crate::fast_match::PreparedRgbTemplate>>,
+}
+
+impl Clone for TemplateData {
+    fn clone(&self) -> Self {
+        let prepared_rgb = OnceLock::new();
+        if let Some(cached) = self.prepared_rgb.get() {
+            let _ = prepared_rgb.set(cached.clone());
+        }
+        Self {
+            name: self.name.clone(),
+            width: self.width,
+            height: self.height,
+            bgr: self.bgr.clone(),
+            prepared_rgb,
+        }
+    }
 }
 
 impl TemplateData {
+    pub fn from_bgr(name: impl Into<String>, width: i32, height: i32, bgr: Vec<u8>) -> Self {
+        Self {
+            name: name.into(),
+            width,
+            height,
+            bgr,
+            prepared_rgb: OnceLock::new(),
+        }
+    }
+
     pub fn from_png(path: &Path) -> Result<Self, MaaError> {
         let img = image::open(path)
             .map_err(|e| {
@@ -31,24 +59,35 @@ impl TemplateData {
             })?
             .to_rgb8();
         let (w, h) = img.dimensions();
-        Ok(Self {
-            name: path
-                .file_name()
+        Ok(Self::from_bgr(
+            path.file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| path.display().to_string()),
-            width: w as i32,
-            height: h as i32,
-            bgr: rgb_to_bgr(img.as_raw()),
-        })
+            w as i32,
+            h as i32,
+            rgb_to_bgr(img.as_raw()),
+        ))
     }
 
     pub fn from_rgb(name: impl Into<String>, width: u32, height: u32, rgb: &[u8]) -> Self {
-        Self {
-            name: name.into(),
-            width: width as i32,
-            height: height as i32,
-            bgr: rgb_to_bgr(rgb),
+        Self::from_bgr(name, width as i32, height as i32, rgb_to_bgr(rgb))
+    }
+
+    /// Returns the lazily cached [`crate::fast_match::PreparedRgbTemplate`] for this template,
+    /// computing mean/zero-mean/energy at most once per `TemplateData` instance.
+    pub fn prepared_rgb(&self) -> Option<&crate::fast_match::PreparedRgbTemplate> {
+        if self.width <= 0 || self.height <= 0 {
+            return None;
         }
+        self.prepared_rgb
+            .get_or_init(|| {
+                crate::fast_match::PreparedRgbTemplate::from_bgr(
+                    self.width as u32,
+                    self.height as u32,
+                    &self.bgr,
+                )
+            })
+            .as_ref()
     }
 }
 
@@ -317,15 +356,11 @@ pub fn match_template(
     }
 
     if should_use_fast_zncc_path(region, templ.width, templ.height) {
-        if let Some(prepared) = crate::fast_match::PreparedRgbTemplate::from_bgr(
-            templ.width as u32,
-            templ.height as u32,
-            &templ.bgr,
-        ) {
+        if let Some(prepared) = templ.prepared_rgb() {
             if prepared.energy() > 1e-12 {
                 let fast = crate::fast_match::match_template_zncc_exact(
                     frame,
-                    &prepared,
+                    prepared,
                     Some(region),
                     threshold,
                 );
@@ -459,13 +494,9 @@ pub fn match_templates_batch(
                 && region.h >= templ.height
                 && should_use_fast_zncc_path(region, templ.width, templ.height)
             {
-                if let Some(prepared) = crate::fast_match::PreparedRgbTemplate::from_bgr(
-                    templ.width as u32,
-                    templ.height as u32,
-                    &templ.bgr,
-                ) {
+                if let Some(prepared) = templ.prepared_rgb() {
                     if prepared.energy() > 1e-12 {
-                        let fast = frame_cache.match_exact(&prepared, Some(region), threshold);
+                        let fast = frame_cache.match_exact(prepared, Some(region), threshold);
                         if fast.rect.is_some() {
                             results.push(TemplateMatch {
                                 template: templ.name.clone(),
@@ -977,6 +1008,7 @@ mod cache_tests {
             width: tw as i32,
             height: th as i32,
             bgr: tpl_bgr,
+            prepared_rgb: OnceLock::new(),
         };
         let roi = Rect::new(2360, 1270, 160, 100);
         let m = match_template(&frame, Some(roi), &tpl, 0.99).unwrap();
@@ -1024,6 +1056,7 @@ mod cache_tests {
             width: tw as i32,
             height: th as i32,
             bgr: tpl_bgr.clone(),
+            prepared_rgb: OnceLock::new(),
         };
         let roi = Rect::new(150, 70, 120, 80);
         let cv_hit = match_template(&frame, Some(roi), &tpl, 0.90).unwrap();
@@ -1083,6 +1116,7 @@ mod cache_tests {
             width: tw as i32,
             height: th as i32,
             bgr,
+            prepared_rgb: OnceLock::new(),
         };
         let tight_roi = Rect::new(40, 30, 32, 28);
         let hit = match_template(&frame, Some(tight_roi), &tpl, 0.99).unwrap();
@@ -1124,6 +1158,7 @@ mod cache_tests {
                     width: tw as i32,
                     height: th as i32,
                     bgr,
+                    prepared_rgb: OnceLock::new(),
                 }
             };
         let tpl_a = make_tpl("btn-a", 20, 16, 25, 18, 1);
@@ -1139,5 +1174,21 @@ mod cache_tests {
         assert_eq!(batch[0].rect, Some(Rect::new(25, 18, 20, 16)));
         assert!(batch[1].matched);
         assert_eq!(batch[1].rect, Some(Rect::new(108, 72, 18, 20)));
+    }
+
+    #[test]
+    fn prepared_rgb_is_lazily_cached_and_reused_by_pointer() {
+        let mut rgb = Vec::with_capacity(16 * 16 * 3);
+        for i in 0..(16 * 16) {
+            rgb.push((i % 251) as u8);
+            rgb.push(((i * 3) % 251) as u8);
+            rgb.push(((i * 7) % 251) as u8);
+        }
+        let tpl = TemplateData::from_rgb("cached.png", 16, 16, &rgb);
+        let p1 = tpl.prepared_rgb().expect("valid prepared rgb");
+        let p2 = tpl.prepared_rgb().expect("cached prepared rgb");
+        assert!(std::ptr::eq(p1, p2));
+        let cloned = tpl.clone();
+        assert_eq!(cloned.prepared_rgb().unwrap().energy(), p1.energy());
     }
 }

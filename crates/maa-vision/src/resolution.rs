@@ -605,12 +605,12 @@ pub fn scale_template(
         continuous.data_bytes().map_err(vision_err)?.to_vec()
     };
 
-    Ok(TemplateData {
-        name: templ.name.clone(),
-        width: target_w,
-        height: target_h,
-        bgr: out_bgr,
-    })
+    Ok(TemplateData::from_bgr(
+        templ.name.clone(),
+        target_w,
+        target_h,
+        out_bgr,
+    ))
 }
 
 /// Scales a 1280x720-baseline `TemplateData` so it matches natively inside a `frame_w x frame_h` frame.

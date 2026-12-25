@@ -256,12 +256,12 @@ pub fn resize_template_pure(
         target_h as usize,
         interp,
     );
-    Ok(TemplateData {
-        name: templ.name.clone(),
-        width: target_w,
-        height: target_h,
+    Ok(TemplateData::from_bgr(
+        templ.name.clone(),
+        target_w,
+        target_h,
         bgr,
-    })
+    ))
 }
 
 #[cfg(test)]

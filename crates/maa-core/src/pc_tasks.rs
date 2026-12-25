@@ -5,15 +5,16 @@
 //! policy enforcement rather than growing with task-specific glue.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use maa_task::daily_orchestrator::{
     run_daily_plan_persisted, DailyCheckpoint, DailyPlan, DailyRunOutcome, DailyStepKind,
     StepExecutionResult,
 };
-use maa_task::generic_fight::{GenericFightOutcome, GenericFightPlan};
+use maa_task::generic_fight::{FightBlockReason, GenericFightOutcome, GenericFightPlan};
 use maa_task::generic_fight_driver::{run_generic_fight_live, FightDriverConfig, FightDriverStop};
-use maa_task::infrast_shift::{InfrastShiftConfig, InfrastShiftOutcome};
+use maa_task::infrast_shift::{InfrastBlockReason, InfrastShiftConfig, InfrastShiftOutcome};
 use maa_task::infrast_shift_driver::{
     run_infrast_shift_live, InfrastDriverConfig, InfrastDriverStop,
 };
@@ -372,15 +373,25 @@ fn run_generic_fight_task(
             runs_completed,
             sanity_spent,
             medicine_used,
-        }) => (
-            RunStatus::Failed,
-            "error",
-            "generic_fight_blocked",
-            format!(
-                "blocked ({reason:?}): runs={runs_completed}, sanity_spent={sanity_spent}, medicine_used={medicine_used}"
-            ),
-            Some(MaaCode::VisionError),
-        ),
+        }) => {
+            let is_redline = matches!(
+                reason,
+                FightBlockReason::RedlineOriginiteBlocked | FightBlockReason::DangerousPopup(_)
+            );
+            (
+                RunStatus::Failed,
+                "error",
+                if is_redline {
+                    "redline_blocked"
+                } else {
+                    "generic_fight_blocked"
+                },
+                format!(
+                    "blocked ({reason:?}): runs={runs_completed}, sanity_spent={sanity_spent}, medicine_used={medicine_used}"
+                ),
+                Some(MaaCode::VisionError),
+            )
+        }
         FightDriverStop::Cancelled => (
             RunStatus::Cancelled,
             "unmatched",
@@ -508,13 +519,20 @@ fn run_infrast_shift_task(
         InfrastDriverStop::Outcome(InfrastShiftOutcome::Blocked {
             reason,
             ops_executed,
-        }) => (
-            RunStatus::Failed,
-            "error",
-            "infrast_shift_blocked",
-            format!("blocked ({reason:?}): ops={ops_executed}"),
-            Some(MaaCode::VisionError),
-        ),
+        }) => {
+            let is_redline = matches!(reason, InfrastBlockReason::DangerousPopup(_));
+            (
+                RunStatus::Failed,
+                "error",
+                if is_redline {
+                    "redline_blocked"
+                } else {
+                    "infrast_shift_blocked"
+                },
+                format!("blocked ({reason:?}): ops={ops_executed}"),
+                Some(MaaCode::VisionError),
+            )
+        }
         InfrastDriverStop::Cancelled => (
             RunStatus::Cancelled,
             "unmatched",
@@ -586,6 +604,28 @@ fn run_infrast_shift_task(
     }
 }
 
+fn is_hard_redline_outcome(outcome: &RunOutcome) -> bool {
+    if outcome
+        .error
+        .as_ref()
+        .and_then(|e| e.context.get("reason_code"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|rc| {
+            rc.contains("redline")
+                || rc == "dangerous_popup"
+                || rc == "blocked_dangerous"
+                || rc == "policy_denied"
+        })
+    {
+        return true;
+    }
+    outcome.reason.as_deref().is_some_and(|r| {
+        r.contains("hard_redline_")
+            || r.contains("mail_reward_redline")
+            || r.contains("RedlineOriginiteBlocked")
+    })
+}
+
 fn map_run_outcome_to_daily_step(step: DailyStepKind, outcome: RunOutcome) -> StepExecutionResult {
     match outcome.status {
         RunStatus::Completed => StepExecutionResult::Completed {
@@ -595,15 +635,18 @@ fn map_run_outcome_to_daily_step(step: DailyStepKind, outcome: RunOutcome) -> St
         },
         RunStatus::Cancelled => StepExecutionResult::Cancelled,
         RunStatus::Failed => {
+            let is_redline = is_hard_redline_outcome(&outcome);
+            let is_device_error = outcome
+                .error
+                .as_ref()
+                .is_some_and(|e| e.maa_code == MaaCode::DeviceError);
             let reason = outcome
                 .reason
                 .or_else(|| outcome.error.as_ref().map(|e| e.message.clone()))
                 .unwrap_or_else(|| format!("{step:?} failed"));
-            if outcome
-                .error
-                .as_ref()
-                .is_some_and(|e| e.maa_code == MaaCode::DeviceError)
-            {
+            if is_redline {
+                StepExecutionResult::RedlineBlocked { detail: reason }
+            } else if is_device_error {
                 StepExecutionResult::Disconnected { detail: reason }
             } else if step.is_consuming() {
                 StepExecutionResult::AmbiguousUnknown { detail: reason }
@@ -678,6 +721,9 @@ fn run_daily_task(
         &mut checkpoint,
         &checkpoint_path,
         |step, _attempt| {
+            if ctx.cancel.load(Ordering::Relaxed) {
+                return StepExecutionResult::Cancelled;
+            }
             let outcome = match step {
                 DailyStepKind::StartUp => maa_task::run_startup(ctx, on_trace),
                 DailyStepKind::MailClaim => maa_task::run_mail_claim(ctx, on_trace),
@@ -889,5 +935,79 @@ pub fn run_pc_task(
             )),
             reason: Some(format!("unsupported pc task `{other}`")),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed_outcome(code: MaaCode, reason_code: &str, reason: &str) -> RunOutcome {
+        RunOutcome {
+            status: RunStatus::Failed,
+            last_node: Some("TestNode".to_string()),
+            steps: 1,
+            traces: 1,
+            error: Some(err_data(
+                code,
+                reason,
+                json!({ "reason_code": reason_code }),
+            )),
+            reason: Some(reason.to_string()),
+        }
+    }
+
+    #[test]
+    fn daily_step_mapper_escalates_redlines_even_on_non_consuming_steps() {
+        let infrast_redline = failed_outcome(
+            MaaCode::VisionError,
+            "redline_blocked",
+            "blocked (DangerousPopup(OriginitePrompt)): ops=0",
+        );
+        assert!(matches!(
+            map_run_outcome_to_daily_step(DailyStepKind::InfrastShift, infrast_redline),
+            StepExecutionResult::RedlineBlocked { .. }
+        ));
+
+        let policy_denied = failed_outcome(
+            MaaCode::ValidationFailed,
+            "policy_denied",
+            "capability denied by safety kernel",
+        );
+        assert!(matches!(
+            map_run_outcome_to_daily_step(DailyStepKind::StartUp, policy_denied),
+            StepExecutionResult::RedlineBlocked { .. }
+        ));
+
+        let slice_popup = failed_outcome(
+            MaaCode::VisionError,
+            "blocked",
+            "hard_redline_popup_detected: dangerous node `UseStone` matched",
+        );
+        assert!(matches!(
+            map_run_outcome_to_daily_step(DailyStepKind::InfrastCollect, slice_popup),
+            StepExecutionResult::RedlineBlocked { .. }
+        ));
+    }
+
+    #[test]
+    fn daily_step_mapper_preserves_disconnect_ambiguous_and_transient_classification() {
+        let disconnect = failed_outcome(MaaCode::DeviceError, "capture_failed", "window closed");
+        assert!(matches!(
+            map_run_outcome_to_daily_step(DailyStepKind::InfrastShift, disconnect),
+            StepExecutionResult::Disconnected { .. }
+        ));
+
+        let fight_timeout = failed_outcome(MaaCode::Timeout, "max_ticks_exceeded", "timed out");
+        assert!(matches!(
+            map_run_outcome_to_daily_step(DailyStepKind::GenericFight, fight_timeout),
+            StepExecutionResult::AmbiguousUnknown { .. }
+        ));
+
+        let award_timeout = failed_outcome(MaaCode::Timeout, "timeout", "ui lag");
+        assert!(matches!(
+            map_run_outcome_to_daily_step(DailyStepKind::Award, award_timeout),
+            StepExecutionResult::TransientFailure { .. }
+        ));
     }
 }

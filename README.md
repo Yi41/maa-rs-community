@@ -399,7 +399,7 @@ mkdir -p .cargo && cp config/ort-linux-glibc235.toml .cargo/config.toml
 - 仓库**不包含**完整的上游资源（`vendor/` 由 `resource.lock` 固定并 gitignore），但提交了 `testdata/` 离线夹具，其中有少量模板截图与 ROI 帧图，仅用于离线回归。
 - 模板图来自游戏画面，**游戏美术著作权归游戏权利人所有**，再分发前需单独评估。第三方依赖与资源来源见 [`docs/compliance/THIRD_PARTY.md`](docs/compliance/THIRD_PARTY.md)，该清单**不构成法律结论**。
 - 使用自动化工具可能违反游戏服务条款，账号风险由使用者自行承担。本项目不提供绕过反作弊或规避服务条款的能力。
-- 根目录的 `README-b4cb5d9-overlay.md`、`README-m2ux-overlay.md`、`TESTS-b4cb5d9-overlay.md` 是历史增量留存，不代表当前状态。
+- 历史 `b4cb5d9` / M2-UX 增量说明文件已从根目录清理（保留于 git 历史），当前状态以本文档、`docs/STATUS.md` 与 `docs/acceptance/` 为准。
 
 <div align="center">
 <br>

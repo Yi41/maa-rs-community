@@ -118,7 +118,7 @@
 
 - `artifacts/`、`vendor/`、`target/`、`runtime/`、`.cargo/`、`*.log` 均 gitignore，不随仓库分发；`artifacts/windows-*` 是本机验证日志与截图，只在本地作为证据留存。
 - `daemon*.json`、`discovery*.json`、`*token*`、`last_error.json` 永不入库：任何文档与回传内容都不得包含 bearer token、`write_key`、发现文件内容或个人凭据。
-- 根目录的 [`README-b4cb5d9-overlay.md`](../README-b4cb5d9-overlay.md)、[`README-m2ux-overlay.md`](../README-m2ux-overlay.md)、[`TESTS-b4cb5d9-overlay.md`](../TESTS-b4cb5d9-overlay.md) 是历史基线（`b4cb5d9` / M2-UX）的**增量说明留存**，不代表当前状态，按要求保留不删；当前状态以根 [`README.md`](../README.md)、[`STATUS.md`](STATUS.md) 与 `acceptance/` 为准。
+- 历史上曾位于根目录的 `README-b4cb5d9-overlay.md`、`README-m2ux-overlay.md`、`TESTS-b4cb5d9-overlay.md`（`b4cb5d9` / M2-UX 增量说明）已从工作树清理，可在 git 历史中查阅；当前状态以根 [`README.md`](../README.md)、[`STATUS.md`](STATUS.md) 与 `acceptance/` 为准。
 - [`AGENTS.md`](../AGENTS.md) 是给 AI 编码助手的仓库约定（构建、CRLF、测试与提交习惯），与新读者关系不大。
 
 ## 9. 文档维护约定

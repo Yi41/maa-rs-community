@@ -880,3 +880,8 @@ body.direct-on .topbar { box-shadow: inset 0 -2px 0 var(--err), var(--shadow-1);
   .catalog-list { max-height: 132px; }
   .run-grid { gap: 4px 12px; }
 }
+
+.pc-task-config { margin: 6px 0; display: flex; flex-direction: column; gap: 6px; }
+.pc-task-config[hidden] { display: none; }
+.daily-steps { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; font-size: 12px; margin-bottom: 6px; }
+.daily-steps label { display: flex; align-items: center; gap: 5px; cursor: pointer; }

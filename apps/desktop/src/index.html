@@ -125,6 +125,7 @@
               <button id="btn-connect" class="primary">连接</button>
               <button id="btn-disconnect">断开</button>
               <button id="btn-probe" disabled title="只读自检：检测 PC 窗口 UIPI 权限、截屏耗时、黑屏与黑边（无需控制权）">自检</button>
+              <button id="btn-bench" disabled title="只读抓帧测速：连续抓取 15 帧统计 FPS、p50/p95/max 延迟、黑帧与脏块（无需控制权）">测速</button>
               <button id="btn-blackbox" disabled title="只读导出当前内存黑匣子关键帧包到 state_dir/blackbox/（无需控制权）">黑盒</button>
             </div>
             <div class="kv"><span>设备连接</span><span id="conn-info">—</span></div>
@@ -133,6 +134,43 @@
           <details class="card fold" id="task-card" open>
             <summary><h2>任务</h2><span id="queue-count" class="muted small"></span></summary>
             <div id="catalog-list" class="catalog-list muted">等待 daemon…</div>
+            <div id="pc-task-config" class="pc-task-config" hidden>
+              <fieldset id="daily-run-config" class="group" hidden>
+                <legend>DailyRun 日常编排步骤（消耗项默认关闭）</legend>
+                <div class="daily-steps">
+                  <label><input type="checkbox" class="daily-step-check" data-step="start_up" checked /> StartUp 回大厅</label>
+                  <label><input type="checkbox" class="daily-step-check" data-step="infrast_collect" checked /> 基建收获</label>
+                  <label><input type="checkbox" class="daily-step-check" data-step="infrast_shift" checked /> 基建换班</label>
+                  <label><input type="checkbox" class="daily-step-check" data-step="award" checked /> 日常领奖</label>
+                  <label><input type="checkbox" class="daily-step-check" data-step="mail_claim" /> 邮件领取（消耗）</label>
+                  <label><input type="checkbox" class="daily-step-check" data-step="mall_credit" /> 信用商店（消耗）</label>
+                  <label><input type="checkbox" class="daily-step-check" data-step="recruit" /> 公招开始（消耗）</label>
+                  <label><input type="checkbox" class="daily-step-check" data-step="generic_fight" /> 通用刷图（消耗）</label>
+                </div>
+                <label class="field">
+                  <span>断点 ID（可选，字母/数字/-/_）</span>
+                  <input id="daily-checkpoint-id" type="text" spellcheck="false" placeholder="如 daily-2026-12-25（支持崩溃续跑）" />
+                </label>
+              </fieldset>
+              <fieldset id="generic-fight-config" class="group" hidden>
+                <legend>GenericFight 刷图参数</legend>
+                <div class="row">
+                  <label class="field" style="flex:1">
+                    <span>关卡代号</span>
+                    <input id="gf-stage-code" type="text" spellcheck="false" value="1-7" placeholder="1-7 / CE-6 / EX-8" />
+                  </label>
+                  <label class="field" style="width:76px">
+                    <span>次数</span>
+                    <input id="gf-max-runs" type="number" min="1" max="999" step="1" value="1" />
+                  </label>
+                  <label class="field" style="width:86px">
+                    <span>保留理智</span>
+                    <input id="gf-min-sanity" type="number" min="0" max="999" step="1" value="0" />
+                  </label>
+                </div>
+                <label class="small"><input id="gf-require-auto" type="checkbox" checked /> 强制检查代理指挥勾选（不碎石、不吃药）</label>
+              </fieldset>
+            </div>
             <div class="row">
               <button id="btn-add-selected" class="primary">添加所选任务</button>
               <button id="btn-refresh-queue">刷新队列</button>

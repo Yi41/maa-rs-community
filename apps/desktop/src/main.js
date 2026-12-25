@@ -420,6 +420,7 @@ function updateButtons() {
   $("btn-connect").disabled = !daemonOk || busy || ["connected", "connecting", "running", "paused"].includes(st);
   $("btn-disconnect").disabled = !daemonOk || busy || st === "idle" || st === "unknown";
   if ($("btn-probe")) $("btn-probe").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown" || st === "running" || st === "paused";
+  if ($("btn-bench")) $("btn-bench").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown" || st === "running" || st === "paused";
   if ($("btn-blackbox")) $("btn-blackbox").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown";
   if ($("btn-refresh-windows")) $("btn-refresh-windows").disabled = !daemonOk || state.busy;
   $("btn-add-selected").disabled = !daemonOk || busy || !editable;
@@ -766,6 +767,95 @@ function renderCatalog() {
       return `<label class="catalog-item"><span class="ellipsis" title="${esc(entry.display_name || "")}"><input type="checkbox" class="catalog-check" data-task-type="${esc(entry.type)}" ${checked} ${disabled} /> <b>${esc(entry.type)}</b> <span class="muted small">${esc(entry.display_name || "")}</span></span>${impl}</label>`;
     })
     .join("");
+  renderPcTaskConfig();
+}
+
+function isDailyFightStepEnabled() {
+  const box = document.querySelector('input.daily-step-check[data-step="generic_fight"]');
+  return !!(box && box.checked);
+}
+
+function renderPcTaskConfig() {
+  const wrap = $("pc-task-config");
+  const dailyFs = $("daily-run-config");
+  const fightFs = $("generic-fight-config");
+  if (!wrap || !dailyFs || !fightFs) return;
+  const showDaily = state.selectedTaskTypes.has("DailyRun");
+  const showFight = state.selectedTaskTypes.has("GenericFight") || (showDaily && isDailyFightStepEnabled());
+  dailyFs.hidden = !showDaily;
+  fightFs.hidden = !showFight;
+  wrap.hidden = !showDaily && !showFight;
+}
+
+function buildGenericFightParams(asFullPlan) {
+  const stageCode = ($("gf-stage-code")?.value || "").trim().toUpperCase();
+  if (!/^[A-Z0-9]+-[A-Z0-9-]+$/.test(stageCode) || stageCode.length < 3 || stageCode.length > 16) {
+    throw new Error("关卡代号格式无效（示例：1-7、CE-6、PR-A-2）");
+  }
+  const maxRuns = Number($("gf-max-runs")?.value);
+  if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > 999) {
+    throw new Error("刷图次数需为 1..999 的整数");
+  }
+  const minSanity = Number($("gf-min-sanity")?.value || 0);
+  if (!Number.isInteger(minSanity) || minSanity < 0) {
+    throw new Error("保留理智需为非负整数");
+  }
+  const requireAuto = $("gf-require-auto") ? !!$("gf-require-auto").checked : true;
+  if (!asFullPlan) {
+    return {
+      stage_code: stageCode,
+      max_runs: maxRuns,
+      min_remaining_sanity: minSanity,
+      require_auto_deploy: requireAuto,
+      allow_medicine: false,
+      max_medicine_uses: 0,
+    };
+  }
+  return {
+    target: { kind: "stage_code", code: stageCode },
+    max_runs: maxRuns,
+    max_sanity_spend: null,
+    max_single_stage_cost: 36,
+    min_remaining_sanity: minSanity,
+    allow_medicine: false,
+    max_medicine_uses: 0,
+    require_auto_deploy: requireAuto,
+    max_tiny_frames: 10,
+    confirm_timeout: { secs: 15, nanos: 0 },
+    battle_timeout: { secs: 300, nanos: 0 },
+    settle_timeout: { secs: 15, nanos: 0 },
+  };
+}
+
+function buildDailyRunParams() {
+  const boxes = Array.from(document.querySelectorAll("input.daily-step-check"));
+  const steps = boxes.map((box) => {
+    const kind = box.dataset.step;
+    return {
+      kind,
+      enabled: !!box.checked,
+      on_failure: { policy: kind === "start_up" ? "abort_all" : "skip_and_continue" },
+    };
+  });
+  if (!steps.some((s) => s.enabled)) {
+    throw new Error("DailyRun 至少需要勾选一个编排步骤");
+  }
+  const fightEnabled = steps.some((s) => s.kind === "generic_fight" && s.enabled);
+  const params = {
+    plan: {
+      steps,
+      fight_plan: fightEnabled ? buildGenericFightParams(true) : null,
+      infrast_shift_config: null,
+    },
+  };
+  const ckpt = ($("daily-checkpoint-id")?.value || "").trim();
+  if (ckpt) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(ckpt)) {
+      throw new Error("断点 ID 仅允许 1..64 位字母、数字、'-' 或 '_'");
+    }
+    params.checkpoint_id = ckpt;
+  }
+  return params;
 }
 
 async function addSelectedTasks() {
@@ -775,7 +865,15 @@ async function addSelectedTasks() {
     return;
   }
   for (const type of selected) {
-    const params = type === "StartUp" ? { start_game_enabled: false } : {};
+    let params = {};
+    try {
+      if (type === "StartUp") params = { start_game_enabled: false };
+      else if (type === "GenericFight") params = buildGenericFightParams(false);
+      else if (type === "DailyRun") params = buildDailyRunParams();
+    } catch (e) {
+      toast(e.message || String(e), "err");
+      break;
+    }
     const ok = await action("task.append", { type, params });
     if (!ok) break;
   }
@@ -1588,6 +1686,41 @@ function bindEvents() {
       }
     });
   }
+  if ($("btn-bench")) {
+    $("btn-bench").addEventListener("click", async () => {
+      const btn = $("btn-bench");
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const r = await rpc("core.probe_surface", { bench_frames: 15 });
+        const hint = $("device-hint");
+        const warnings = Array.isArray(r?.warnings) ? r.warnings : [];
+        if (r?.supported === false) {
+          toast(`当前为 ${r.provider || "adb"} 模式，不支持 PC 抓帧测速`, "warn");
+          return;
+        }
+        const b = r?.benchmark;
+        if (b) {
+          const fps = typeof b.effective_fps === "number" ? b.effective_fps.toFixed(1) : "—";
+          const avgDirty = typeof b.avg_dirty_tiles === "number" ? b.avg_dirty_tiles.toFixed(1) : "—";
+          const summary = `抓帧测速（${b.frames_captured}/${b.frames_requested} 帧）：${fps} FPS · p50=${b.latency_ms_p50}ms · p95=${b.latency_ms_p95}ms · max=${b.latency_ms_max}ms · 黑帧=${b.black_frames} · 平均脏块=${avgDirty}/256`;
+          const full = warnings.length ? `${summary}；告警：${warnings.join("；")}` : summary;
+          if (hint) {
+            hint.textContent = full;
+            hint.hidden = false;
+          }
+          toast(summary, b.black_frames > 0 || warnings.length > 0 ? "warn" : "ok");
+        } else {
+          toast("抓帧测速未返回 benchmark 字段（请确认 daemon 已更新到 Wave 4+）", "warn");
+        }
+      } catch (e) {
+        toast(`抓帧测速失败：${errText(e)}`, "err");
+      } finally {
+        btn.disabled = false;
+        updateButtons();
+      }
+    });
+  }
   if ($("btn-blackbox")) {
     $("btn-blackbox").addEventListener("click", async () => {
       const btn = $("btn-blackbox");
@@ -1622,7 +1755,13 @@ function bindEvents() {
     if (!box) return;
     if (box.checked) state.selectedTaskTypes.add(box.dataset.taskType);
     else state.selectedTaskTypes.delete(box.dataset.taskType);
+    renderPcTaskConfig();
   });
+  if ($("daily-run-config")) {
+    $("daily-run-config").addEventListener("change", (e) => {
+      if (e.target.closest("input.daily-step-check")) renderPcTaskConfig();
+    });
+  }
   $("btn-refresh-queue").addEventListener("click", () => pollCoreNow());
   $("btn-start").addEventListener("click", () =>
     action("task.start", {}, (r) => {

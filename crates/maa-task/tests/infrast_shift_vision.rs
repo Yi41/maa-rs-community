@@ -9,7 +9,7 @@ use maa_task::infrast_shift::{
     InfrastStepResult, OperatorState,
 };
 use maa_task::infrast_shift_vision::{
-    map_infrast_popup_node, observe_infrast_frame, parse_drone_count,
+    map_infrast_popup_node, observe_infrast_frame, parse_drone_count, INFRAST_WATCH_NODES,
 };
 use maa_task::{EngineContext, TaskResolver};
 use maa_types::frame::Frame;
@@ -153,6 +153,7 @@ fn build_fixture(
     let tasks_json = if include_all_watch_nodes {
         r#"{
           "UseStone": { "algorithm": "MatchTemplate", "template": "stone.png", "templThreshold": 0.9, "roi": [520, 260, 220, 130] },
+          "StoneConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
           "OfflineConfirm": { "algorithm": "MatchTemplate", "template": "offline.png", "templThreshold": 0.9, "roi": [520, 420, 220, 130] },
           "OfflineConfirmAfterBattle": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
           "AbandonAction": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
@@ -442,4 +443,79 @@ fn parse_drone_count_and_map_popup_node_cover_edge_cases() {
         map_infrast_popup_node("AbandonAction"),
         InfrastPopup::UnknownPopup
     );
+}
+
+#[test]
+fn stone_confirm_is_watched_and_triggers_originite_prompt_redline() {
+    assert!(
+        INFRAST_WATCH_NODES.contains(&"StoneConfirm"),
+        "INFRAST_WATCH_NODES must include StoneConfirm"
+    );
+
+    let stone = distinct_patch_rgb(96, 48, 0);
+    let overview = distinct_patch_rgb(96, 48, 2);
+    let unused = distinct_patch_rgb(96, 48, 5);
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    std::fs::create_dir_all(tmp.join("template")).unwrap();
+    std::fs::create_dir_all(tmp.join("tasks")).unwrap();
+    for (name, rgb) in [
+        ("stone.png", &stone),
+        ("overview.png", &overview),
+        ("unused.png", &unused),
+    ] {
+        image::RgbImage::from_raw(96, 48, rgb.clone())
+            .unwrap()
+            .save(tmp.join("template").join(name))
+            .unwrap();
+    }
+    let tasks_json = r#"{
+      "UseStone": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
+      "StoneConfirm": { "algorithm": "MatchTemplate", "template": "stone.png", "templThreshold": 0.9, "roi": [520, 260, 220, 130] },
+      "OfflineConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
+      "OfflineConfirmAfterBattle": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
+      "AbandonAction": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
+      "InfrastEnteredFlag": { "algorithm": "MatchTemplate", "template": "overview.png", "templThreshold": 0.9, "roi": [40, 560, 220, 120] }
+    }"#;
+    std::fs::write(tmp.join("tasks/fixture.json"), tasks_json).unwrap();
+
+    let ocr = tmp.join("PaddleOCR");
+    std::fs::create_dir_all(ocr.join("det")).unwrap();
+    std::fs::create_dir_all(ocr.join("rec")).unwrap();
+    std::fs::write(ocr.join("det/inference.onnx"), b"fixture-det").unwrap();
+    std::fs::write(ocr.join("det/version.txt"), "fixture_det\n").unwrap();
+    std::fs::write(ocr.join("rec/inference.onnx"), b"fixture-rec").unwrap();
+    std::fs::write(ocr.join("rec/keys.txt"), "a\nb\n").unwrap();
+    std::fs::write(ocr.join("rec/version.txt"), "fixture_rec\n").unwrap();
+    std::fs::write(tmp.join("ocr_config.json"), "{}\n").unwrap();
+
+    let res = ResourceSet::load(tmp, ClientVariant::Cn, None).unwrap();
+    let templates = TemplateLibrary::new();
+    let ctrl = MockController::new(vec![]);
+    let cancel = AtomicBool::new(false);
+    let ctx = EngineContext {
+        run_id: "infrast-stone-confirm",
+        task_id: 9,
+        task_type: "InfrastShift",
+        resources: &res,
+        surface: SurfaceRef::from_controller(&ctrl),
+        ocr: None,
+        templates: &templates,
+        cancel: &cancel,
+        max_steps: 10,
+        max_wall_ms: 0,
+        boundary: None,
+    };
+
+    let mut frame = blank_1280x720_frame();
+    paste_rgb(&mut frame, Rect::new(80, 600, 96, 48), &overview);
+    paste_rgb(&mut frame, Rect::new(560, 300, 96, 48), &stone);
+
+    let resolver = TaskResolver::new(&res);
+    let obs = observe_infrast_frame(&ctx, &resolver, &frame);
+    assert_eq!(
+        obs.screen,
+        InfrastScreen::Popup(InfrastPopup::OriginitePrompt)
+    );
+    assert_eq!(obs.matched_node.as_deref(), Some("StoneConfirm"));
 }

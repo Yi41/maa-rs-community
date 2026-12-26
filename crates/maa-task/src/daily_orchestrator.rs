@@ -243,8 +243,22 @@ impl DailyCheckpoint {
     fn is_settled_for_resume(&self, kind: DailyStepKind) -> bool {
         matches!(
             self.status_of(kind),
-            StepStatus::Completed | StepStatus::Skipped | StepStatus::AmbiguousUnknown
+            StepStatus::Completed
+                | StepStatus::Skipped
+                | StepStatus::AmbiguousUnknown
+                | StepStatus::RedlineBlocked
         )
+    }
+
+    fn first_redline_blocked(&self, plan: &DailyPlan) -> Option<DailyStepKind> {
+        for spec in &plan.steps {
+            if self.status_of(spec.kind) == StepStatus::RedlineBlocked {
+                return Some(spec.kind);
+            }
+        }
+        self.statuses
+            .iter()
+            .find_map(|(&kind, &status)| (status == StepStatus::RedlineBlocked).then_some(kind))
     }
 
     /// Atomically persist the checkpoint to `path` (write sibling temp file + `sync_all` + rename)
@@ -348,16 +362,25 @@ pub enum DailyRunOutcome {
     },
 }
 
-/// Execute (or resume) a [`DailyPlan`] using a caller-provided step runner and checkpoint.
-pub fn run_daily_plan<F>(
+fn run_daily_plan_inner<F, P, E>(
     plan: &DailyPlan,
     checkpoint: &mut DailyCheckpoint,
     mut execute_step: F,
-) -> Result<DailyRunOutcome, DailyPlanError>
+    mut persist: P,
+) -> Result<DailyRunOutcome, E>
 where
     F: FnMut(DailyStepKind, u32) -> StepExecutionResult,
+    P: FnMut(&DailyCheckpoint) -> Result<(), E>,
 {
-    plan.validate()?;
+    // Hard-redline lock: never silently resume past or re-run a checkpoint that previously
+    // hit a hard redline until an operator explicitly clears or creates a new run.
+    if let Some(failed_step) = checkpoint.first_redline_blocked(plan) {
+        return Ok(DailyRunOutcome::Aborted {
+            failed_step,
+            reason: "redline_blocked_in_checkpoint".to_string(),
+            redline: true,
+        });
+    }
 
     for spec in &plan.steps {
         if !spec.enabled {
@@ -369,12 +392,13 @@ where
                     status: StepStatus::Skipped,
                     note: "disabled_by_plan".to_string(),
                 });
+                persist(checkpoint)?;
             }
             continue;
         }
 
-        // Resumability & anti-double-spend invariant: never re-run Completed, Skipped, or
-        // AmbiguousUnknown steps.
+        // Resumability & anti-double-spend invariant: never re-run Completed, Skipped,
+        // AmbiguousUnknown, or RedlineBlocked steps.
         if checkpoint.is_settled_for_resume(spec.kind) {
             continue;
         }
@@ -399,6 +423,7 @@ where
                         status: StepStatus::Completed,
                         note: detail,
                     });
+                    persist(checkpoint)?;
                     break;
                 }
                 StepExecutionResult::Skipped { reason } => {
@@ -409,6 +434,7 @@ where
                         status: StepStatus::Skipped,
                         note: reason,
                     });
+                    persist(checkpoint)?;
                     break;
                 }
                 StepExecutionResult::Cancelled => {
@@ -418,6 +444,7 @@ where
                         status: StepStatus::Pending,
                         note: "cancelled".to_string(),
                     });
+                    persist(checkpoint)?;
                     return Ok(DailyRunOutcome::Cancelled { at_step: spec.kind });
                 }
                 StepExecutionResult::Disconnected { detail } => {
@@ -428,6 +455,7 @@ where
                         status: StepStatus::Failed,
                         note: format!("disconnected: {detail}"),
                     });
+                    persist(checkpoint)?;
                     return Ok(DailyRunOutcome::Aborted {
                         failed_step: spec.kind,
                         reason: format!("disconnected: {detail}"),
@@ -444,6 +472,7 @@ where
                         status: StepStatus::RedlineBlocked,
                         note: detail.clone(),
                     });
+                    persist(checkpoint)?;
                     return Ok(DailyRunOutcome::Aborted {
                         failed_step: spec.kind,
                         reason: detail,
@@ -462,6 +491,7 @@ where
                         status: StepStatus::AmbiguousUnknown,
                         note: detail.clone(),
                     });
+                    persist(checkpoint)?;
                     if spec.kind.is_consuming()
                         || matches!(
                             spec.on_failure,
@@ -485,6 +515,7 @@ where
                             status: StepStatus::Pending,
                             note: format!("transient_retry {retries_used}/{max_retries}: {detail}"),
                         });
+                        persist(checkpoint)?;
                         continue;
                     }
                     match spec.on_failure {
@@ -497,6 +528,7 @@ where
                                 status: StepStatus::Skipped,
                                 note: format!("skipped_after_failure: {detail}"),
                             });
+                            persist(checkpoint)?;
                             break;
                         }
                         StepFailurePolicy::AbortAll | StepFailurePolicy::RetryThenAbort { .. } => {
@@ -507,6 +539,7 @@ where
                                 status: StepStatus::Failed,
                                 note: detail.clone(),
                             });
+                            persist(checkpoint)?;
                             return Ok(DailyRunOutcome::Aborted {
                                 failed_step: spec.kind,
                                 reason: detail,
@@ -536,13 +569,27 @@ where
     })
 }
 
+/// Execute (or resume) a [`DailyPlan`] using a caller-provided step runner and checkpoint.
+pub fn run_daily_plan<F>(
+    plan: &DailyPlan,
+    checkpoint: &mut DailyCheckpoint,
+    execute_step: F,
+) -> Result<DailyRunOutcome, DailyPlanError>
+where
+    F: FnMut(DailyStepKind, u32) -> StepExecutionResult,
+{
+    plan.validate()?;
+    run_daily_plan_inner(plan, checkpoint, execute_step, |_| Ok(()))
+}
+
 /// Execute (or resume) a [`DailyPlan`], atomically saving `checkpoint` to `checkpoint_path`
-/// before and after the run so crash recovery never replays completed or ambiguous steps.
+/// before the run and immediately after every step transition so crash recovery never replays
+/// completed, ambiguous, or redline-blocked steps.
 pub fn run_daily_plan_persisted<F>(
     plan: &DailyPlan,
     checkpoint: &mut DailyCheckpoint,
     checkpoint_path: &Path,
-    mut execute_step: F,
+    execute_step: F,
 ) -> Result<DailyRunOutcome, String>
 where
     F: FnMut(DailyStepKind, u32) -> StepExecutionResult,
@@ -550,10 +597,9 @@ where
     plan.validate().map_err(|e| e.to_string())?;
     checkpoint.save_atomic(checkpoint_path)?;
 
-    let outcome = run_daily_plan(plan, checkpoint, |step, attempt| {
-        execute_step(step, attempt)
-    })
-    .map_err(|e| e.to_string())?;
+    let outcome = run_daily_plan_inner(plan, checkpoint, execute_step, |ckpt| {
+        ckpt.save_atomic(checkpoint_path)
+    })?;
 
     checkpoint.save_atomic(checkpoint_path)?;
     Ok(outcome)

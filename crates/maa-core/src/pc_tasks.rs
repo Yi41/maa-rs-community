@@ -593,6 +593,13 @@ fn run_infrast_shift_task(
             "infrast shift cancelled".to_string(),
             None,
         ),
+        InfrastDriverStop::RedlineBlocked { node, detail } => (
+            RunStatus::Failed,
+            "error",
+            "redline_blocked",
+            format!("redline blocked ({node}): {detail}"),
+            Some(MaaCode::VisionError),
+        ),
         InfrastDriverStop::CaptureFailed(msg) => (
             RunStatus::Failed,
             "error",
@@ -1065,6 +1072,16 @@ mod tests {
         );
         assert!(matches!(
             map_run_outcome_to_daily_step(DailyStepKind::InfrastCollect, slice_popup),
+            StepExecutionResult::RedlineBlocked { .. }
+        ));
+
+        let live_redline = failed_outcome(
+            MaaCode::VisionError,
+            "redline_blocked",
+            "redline blocked (StoneConfirm): redline popup `StoneConfirm` detected; aborting",
+        );
+        assert!(matches!(
+            map_run_outcome_to_daily_step(DailyStepKind::InfrastShift, live_redline),
             StepExecutionResult::RedlineBlocked { .. }
         ));
     }

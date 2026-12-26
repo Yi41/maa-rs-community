@@ -38,6 +38,38 @@ impl Default for InfrastDriverConfig {
     }
 }
 
+/// Structured error returned by live RIIC snapshot readers and shift-op executors so
+/// cancellation and hard-redline popups are never flattened into generic failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InfrastLiveError {
+    /// Atomic cancellation flag was raised.
+    Cancelled,
+    /// A hard-redline popup (or required redline watch failure) interrupted execution.
+    RedlineBlocked { node: String, detail: String },
+    /// Non-redline operational, capture, or vision failure.
+    Failed(String),
+}
+
+impl std::fmt::Display for InfrastLiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::RedlineBlocked { node, detail } => {
+                write!(f, "redline blocked ({node}): {detail}")
+            }
+            Self::Failed(detail) => write!(f, "{detail}"),
+        }
+    }
+}
+
+impl std::error::Error for InfrastLiveError {}
+
+impl From<String> for InfrastLiveError {
+    fn from(value: String) -> Self {
+        Self::Failed(value)
+    }
+}
+
 /// Terminal stop reason for [`run_infrast_shift_live`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InfrastDriverStop {
@@ -45,6 +77,9 @@ pub enum InfrastDriverStop {
     Outcome(InfrastShiftOutcome),
     /// Atomic cancellation flag was raised.
     Cancelled,
+    /// A hard-redline popup (or required redline watch failure) interrupted snapshot reading
+    /// or shift-op execution.
+    RedlineBlocked { node: String, detail: String },
     /// Surface capture returned an error.
     CaptureFailed(String),
     /// Snapshot provider failed to read the RIIC base state on a confirmed overview screen.
@@ -89,8 +124,8 @@ pub fn run_infrast_shift_live<S, E>(
     mut op_executor: E,
 ) -> Result<InfrastDriverReport, InfrastShiftConfigError>
 where
-    S: FnMut(&EngineContext<'_>, &InfrastTargets) -> Result<BaseSnapshot, String>,
-    E: FnMut(&EngineContext<'_>, &InfrastTargets, &ShiftOp) -> Result<(), String>,
+    S: FnMut(&EngineContext<'_>, &InfrastTargets) -> Result<BaseSnapshot, InfrastLiveError>,
+    E: FnMut(&EngineContext<'_>, &InfrastTargets, &ShiftOp) -> Result<(), InfrastLiveError>,
 {
     let mut machine = InfrastShiftMachine::new(config)?;
     let resolver = TaskResolver::new(ctx.resources);
@@ -146,7 +181,7 @@ where
         {
             match snapshot_provider(ctx, &targets) {
                 Ok(snapshot) => obs.into_screen_with_snapshot(snapshot),
-                Err(detail) => {
+                Err(err) => {
                     audit.push(InfrastDriverAuditEntry {
                         tick,
                         frame_id,
@@ -154,8 +189,17 @@ where
                         matched_node,
                         action: None,
                     });
+                    let stop = match err {
+                        InfrastLiveError::Cancelled => InfrastDriverStop::Cancelled,
+                        InfrastLiveError::RedlineBlocked { node, detail } => {
+                            InfrastDriverStop::RedlineBlocked { node, detail }
+                        }
+                        InfrastLiveError::Failed(detail) => {
+                            InfrastDriverStop::SnapshotFailed(detail)
+                        }
+                    };
                     return Ok(InfrastDriverReport {
-                        stop: InfrastDriverStop::SnapshotFailed(detail),
+                        stop,
                         ticks: tick,
                         ops_dispatched,
                         audit,
@@ -227,9 +271,18 @@ where
                     action: Some(InfrastShiftAction::ExecuteOp(op.clone())),
                 });
 
-                if let Err(detail) = op_executor(ctx, &targets, &op) {
+                if let Err(err) = op_executor(ctx, &targets, &op) {
+                    let stop = match err {
+                        InfrastLiveError::Cancelled => InfrastDriverStop::Cancelled,
+                        InfrastLiveError::RedlineBlocked { node, detail } => {
+                            InfrastDriverStop::RedlineBlocked { node, detail }
+                        }
+                        InfrastLiveError::Failed(detail) => {
+                            InfrastDriverStop::ExecutorFailed { op, detail }
+                        }
+                    };
                     return Ok(InfrastDriverReport {
-                        stop: InfrastDriverStop::ExecutorFailed { op, detail },
+                        stop,
                         ticks: tick,
                         ops_dispatched,
                         audit,

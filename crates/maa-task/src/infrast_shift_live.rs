@@ -20,6 +20,7 @@ use maa_vision::{
 use crate::infrast_shift::{
     BaseSnapshot, FacilityKind, FacilityRoom, OperatorState, ShiftOp, MAX_DRONES, MAX_MORALE,
 };
+use crate::infrast_shift_driver::InfrastLiveError;
 use crate::infrast_shift_vision::{parse_drone_count, InfrastTargets, INFRAST_WATCH_NODES};
 use crate::{fight_observe_prepared, EngineContext, TaskResolver};
 
@@ -35,6 +36,12 @@ pub const RIIC_CLEAR_BUTTON_ROI: Rect = Rect::new(370, 592, 275, 128);
 pub const RIIC_CONFIRM_BUTTON_RECT: Rect = Rect::new(1108, 667, 22, 22);
 /// Canonical 1280x720 click target for the top-left return button back to RIIC overview.
 pub const RIIC_RETURN_BUTTON_RECT: Rect = Rect::new(64, 34, 80, 44);
+/// Canonical 1280x720 ROI for the selected drone spend quantity inside the drone acceleration dialog.
+pub const RIIC_DRONE_SPEND_AMOUNT_ROI: Rect = Rect::new(560, 290, 160, 56);
+/// Canonical 1280x720 click target for the `-` decrement button in the drone acceleration dialog.
+pub const RIIC_DRONE_MINUS_RECT: Rect = Rect::new(430, 385, 52, 52);
+/// Canonical 1280x720 click target for the `+` increment button in the drone acceleration dialog.
+pub const RIIC_DRONE_PLUS_RECT: Rect = Rect::new(798, 385, 52, 52);
 
 /// Configurable 1280x720 canonical ROI profile for live RIIC OCR and button clicks.
 ///
@@ -55,6 +62,12 @@ pub struct InfrastRoiProfile {
     pub confirm_button_rect: Rect,
     #[serde(default = "default_return_button_rect")]
     pub return_button_rect: Rect,
+    #[serde(default = "default_drone_spend_amount_roi")]
+    pub drone_spend_amount_roi: Rect,
+    #[serde(default = "default_drone_minus_rect")]
+    pub drone_minus_rect: Rect,
+    #[serde(default = "default_drone_plus_rect")]
+    pub drone_plus_rect: Rect,
 }
 
 fn default_drone_roi() -> Rect {
@@ -75,6 +88,15 @@ fn default_confirm_button_rect() -> Rect {
 fn default_return_button_rect() -> Rect {
     RIIC_RETURN_BUTTON_RECT
 }
+fn default_drone_spend_amount_roi() -> Rect {
+    RIIC_DRONE_SPEND_AMOUNT_ROI
+}
+fn default_drone_minus_rect() -> Rect {
+    RIIC_DRONE_MINUS_RECT
+}
+fn default_drone_plus_rect() -> Rect {
+    RIIC_DRONE_PLUS_RECT
+}
 
 impl Default for InfrastRoiProfile {
     fn default() -> Self {
@@ -85,6 +107,9 @@ impl Default for InfrastRoiProfile {
             clear_button_roi: RIIC_CLEAR_BUTTON_ROI,
             confirm_button_rect: RIIC_CONFIRM_BUTTON_RECT,
             return_button_rect: RIIC_RETURN_BUTTON_RECT,
+            drone_spend_amount_roi: RIIC_DRONE_SPEND_AMOUNT_ROI,
+            drone_minus_rect: RIIC_DRONE_MINUS_RECT,
+            drone_plus_rect: RIIC_DRONE_PLUS_RECT,
         }
     }
 }
@@ -417,34 +442,119 @@ pub fn find_operator_ocr_rect(
         .map(|l| l.rect)
 }
 
+/// Parse the currently selected drone spend amount from OCR lines inside the drone dialog.
+pub fn parse_drone_spend_amount(lines: &[OcrLine], min_score: f64) -> Option<u32> {
+    lines
+        .iter()
+        .filter(|l| l.score.is_finite() && l.score >= min_score)
+        .filter_map(|l| {
+            let norm = normalize_ocr_text(&l.text);
+            parse_drone_count(&norm).map(|v| (l.score, v))
+        })
+        .max_by(|(sa, _), (sb, _)| sa.total_cmp(sb))
+        .map(|(_, v)| v)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DroneAdjustStep {
+    Plus,
+    Minus,
+}
+
+/// Drive a bounded adjustment loop until the OCR-verified drone spend amount equals `target_amount`.
+/// Fails closed without confirming if OCR is unreadable, stuck, moves away from `target_amount`,
+/// or exceeds the bounded step budget.
+fn drive_drone_spend_adjustment<S, R, T>(
+    target_amount: u32,
+    state: &mut S,
+    mut read_amount: R,
+    mut tap_step: T,
+) -> Result<(), InfrastLiveError>
+where
+    R: FnMut(&S) -> Result<Option<u32>, InfrastLiveError>,
+    T: FnMut(&mut S, DroneAdjustStep) -> Result<(), InfrastLiveError>,
+{
+    let max_steps = (MAX_DRONES as usize).saturating_add(4);
+    let mut prev_distance: Option<u32> = None;
+    let mut no_progress_streak = 0u32;
+
+    for _ in 0..=max_steps {
+        let current = read_amount(state)?.ok_or_else(|| {
+            InfrastLiveError::Failed(
+                "unable to OCR-verify selected drone spend amount; aborting before DroneConfirm"
+                    .to_string(),
+            )
+        })?;
+        if current == target_amount {
+            return Ok(());
+        }
+        let dist = current.abs_diff(target_amount);
+        if let Some(prev) = prev_distance {
+            if dist >= prev {
+                no_progress_streak += 1;
+                if no_progress_streak >= 2 {
+                    return Err(InfrastLiveError::Failed(format!(
+                        "drone spend adjustment stuck at {current} (target {target_amount}); aborting before DroneConfirm"
+                    )));
+                }
+            } else {
+                no_progress_streak = 0;
+            }
+        }
+        prev_distance = Some(dist);
+
+        let dir = if current < target_amount {
+            DroneAdjustStep::Plus
+        } else {
+            DroneAdjustStep::Minus
+        };
+        tap_step(state, dir)?;
+    }
+
+    Err(InfrastLiveError::Failed(format!(
+        "drone spend adjustment exceeded step budget for target {target_amount}; aborting before DroneConfirm"
+    )))
+}
+
 fn check_frame_safe(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
     frame: &Frame,
     prepared: Option<&PreparedTemplateFrame<'_>>,
-) -> Result<(), String> {
+) -> Result<(), InfrastLiveError> {
     if ctx.cancel.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
+        return Err(InfrastLiveError::Cancelled);
     }
     if frame.width < MIN_USABLE_FRAME_WIDTH || frame.height < MIN_USABLE_FRAME_HEIGHT {
-        return Err(format!(
+        return Err(InfrastLiveError::Failed(format!(
             "unusable tiny PC frame {}x{}",
             frame.width, frame.height
-        ));
+        )));
     }
     if is_frame_all_black(frame) {
-        return Err("all-black PC capture frame".to_string());
+        return Err(InfrastLiveError::Failed(
+            "all-black PC capture frame".to_string(),
+        ));
     }
     for &node in INFRAST_WATCH_NODES {
         let task = resolver
             .resolve(node)
-            .map_err(|e| format!("required redline watch node `{node}` missing: {e}"))?;
+            .map_err(|e| InfrastLiveError::RedlineBlocked {
+                node: node.to_string(),
+                detail: format!("required redline watch node `{node}` missing: {e}"),
+            })?;
         let (obs, fatal) = fight_observe_prepared(ctx, node, &task, frame, prepared);
         if fatal.is_some() {
-            return Err(format!("redline watch node `{node}` vision error"));
+            return Err(InfrastLiveError::RedlineBlocked {
+                node: node.to_string(),
+                detail: format!("redline watch node `{node}` vision error"),
+            });
         }
         if obs.result.matched {
-            return Err(format!("redline popup `{node}` detected; aborting"));
+            return Err(InfrastLiveError::RedlineBlocked {
+                node: node.to_string(),
+                detail: format!("redline popup `{node}` detected; aborting"),
+            });
         }
     }
     Ok(())
@@ -465,27 +575,31 @@ fn try_node_rect(
     obs.result.rect
 }
 
-fn tap_rect_checked(ctx: &EngineContext<'_>, rect: Rect, label: &str) -> Result<(), String> {
+fn tap_rect_checked(
+    ctx: &EngineContext<'_>,
+    rect: Rect,
+    label: &str,
+) -> Result<(), InfrastLiveError> {
     if ctx.cancel.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
+        return Err(InfrastLiveError::Cancelled);
     }
     let (cx, cy) = rect.center();
     let res = ctx.surface.dispatch_tap(cx, cy);
     if res.status != InputDispatchStatus::Accepted {
-        return Err(format!(
+        return Err(InfrastLiveError::Failed(format!(
             "tap `{label}` rejected ({:?}): {}",
             res.status,
             res.detail.unwrap_or_default()
-        ));
+        )));
     }
     Ok(())
 }
 
-fn sleep_poll(ctx: &EngineContext<'_>, interval: Duration) -> Result<(), String> {
+fn sleep_poll(ctx: &EngineContext<'_>, interval: Duration) -> Result<(), InfrastLiveError> {
     if crate::generic_fight_driver::sleep_cancellable(ctx.cancel, interval) {
         Ok(())
     } else {
-        Err("cancelled".to_string())
+        Err(InfrastLiveError::Cancelled)
     }
 }
 
@@ -550,7 +664,7 @@ fn return_to_overview(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
     live_cfg: &InfrastLiveConfig,
-) -> Result<(), String> {
+) -> Result<(), InfrastLiveError> {
     let max_polls = live_cfg.max_step_polls.max(1);
     for _ in 0..max_polls {
         let frame = ctx
@@ -581,7 +695,9 @@ fn return_to_overview(
         }
         sleep_poll(ctx, live_cfg.poll_interval)?;
     }
-    Err("timed out returning to RIIC overview".to_string())
+    Err(InfrastLiveError::Failed(
+        "timed out returning to RIIC overview".to_string(),
+    ))
 }
 
 /// Read a live [`BaseSnapshot`] from a confirmed RIIC overview screen via OCR and multi-resolution
@@ -595,9 +711,9 @@ pub fn read_live_riic_snapshot(
     ctx: &EngineContext<'_>,
     targets: &InfrastTargets,
     live_cfg: &InfrastLiveConfig,
-) -> Result<BaseSnapshot, String> {
+) -> Result<BaseSnapshot, InfrastLiveError> {
     if ctx.cancel.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
+        return Err(InfrastLiveError::Cancelled);
     }
     let ocr = ctx.ocr.ok_or_else(|| {
         "OCR engine is required for live RIIC snapshot reading (none initialized)".to_string()
@@ -701,9 +817,9 @@ pub fn read_live_riic_snapshot(
     }
 
     if rooms.is_empty() || roster_map.is_empty() {
-        return Err(
+        return Err(InfrastLiveError::Failed(
             "no readable RIIC rooms or operators detected during live snapshot scan".to_string(),
-        );
+        ));
     }
 
     let mut roster: Vec<OperatorState> = roster_map.into_values().collect();
@@ -722,9 +838,9 @@ pub fn execute_live_shift_op(
     targets: &InfrastTargets,
     op: &ShiftOp,
     live_cfg: &InfrastLiveConfig,
-) -> Result<(), String> {
+) -> Result<(), InfrastLiveError> {
     if ctx.cancel.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
+        return Err(InfrastLiveError::Cancelled);
     }
     let resolver = TaskResolver::new(ctx.resources);
 
@@ -735,9 +851,9 @@ pub fn execute_live_shift_op(
             operators,
         } => {
             if *kind == FacilityKind::Training {
-                return Err(format!(
+                return Err(InfrastLiveError::Failed(format!(
                     "refusing to modify protected Training room `{room_id}`"
-                ));
+                )));
             }
             let ocr = ctx.ocr.ok_or_else(|| {
                 "OCR engine is required for live operator selection (none initialized)".to_string()
@@ -797,9 +913,9 @@ pub fn execute_live_shift_op(
                 }
             }
             if !opened_list {
-                return Err(format!(
+                return Err(InfrastLiveError::Failed(format!(
                     "could not open operator selection list for `{room_id}`"
-                ));
+                )));
             }
 
             // 3. Clear existing operators in the room
@@ -870,19 +986,19 @@ pub fn execute_live_shift_op(
                             .center();
                         let swipe_res = ctx.surface.dispatch_swipe((sx, sy), (ex, ey), 350);
                         if swipe_res.status != InputDispatchStatus::Accepted {
-                            return Err(format!(
+                            return Err(InfrastLiveError::Failed(format!(
                                 "operator list swipe rejected ({:?}): {}",
                                 swipe_res.status,
                                 swipe_res.detail.unwrap_or_default()
-                            ));
+                            )));
                         }
                         sleep_poll(ctx, live_cfg.poll_interval)?;
                     }
                 }
                 if !found {
-                    return Err(format!(
+                    return Err(InfrastLiveError::Failed(format!(
                         "operator `{target_op}` not found in selection grid for `{room_id}`; aborting without confirm"
-                    ));
+                    )));
                 }
             }
 
@@ -932,15 +1048,21 @@ pub fn execute_live_shift_op(
             amount,
         } => {
             if !matches!(kind, FacilityKind::Trading | FacilityKind::Manufacturing) {
-                return Err(format!(
+                return Err(InfrastLiveError::Failed(format!(
                     "refusing to spend drones on unsupported facility kind `{kind:?}` (`{room_id}`)"
-                ));
+                )));
             }
             if *amount == 0 || *amount > MAX_DRONES {
-                return Err(format!(
+                return Err(InfrastLiveError::Failed(format!(
                     "invalid drone spend amount {amount} for `{room_id}` (must be 1..={MAX_DRONES})"
-                ));
+                )));
             }
+            let ocr = ctx.ocr.ok_or_else(|| {
+                InfrastLiveError::Failed(
+                    "OCR engine is required to verify drone spend amount before DroneConfirm"
+                        .to_string(),
+                )
+            })?;
 
             let overview_frame = ctx
                 .surface
@@ -983,17 +1105,65 @@ pub fn execute_live_shift_op(
             tap_rect_checked(ctx, assist_rect, assist_node)?;
             sleep_poll(ctx, live_cfg.poll_interval)?;
 
-            let confirm_frame = ctx
+            let mut cur_frame = ctx
                 .surface
                 .capture()
                 .map_err(|e| format!("drone confirm capture failed for `{room_id}`: {e}"))?;
-            let confirm_prep = prepare_template_frame(&confirm_frame).ok();
-            check_frame_safe(ctx, &resolver, &confirm_frame, confirm_prep.as_ref())?;
+            {
+                let cur_prep = prepare_template_frame(&cur_frame).ok();
+                check_frame_safe(ctx, &resolver, &cur_frame, cur_prep.as_ref())?;
+            }
+
+            drive_drone_spend_adjustment(
+                *amount,
+                &mut cur_frame,
+                |frame| {
+                    let vt = ViewportTransform::from_frame(frame)
+                        .map_err(|e| format!("drone dialog viewport transform failed: {e}"))?;
+                    let amount_roi = vt
+                        .baseline_rect_to_source_clamped(
+                            live_cfg.rois.drone_spend_amount_roi,
+                            frame.width as i32,
+                            frame.height as i32,
+                        )
+                        .ok_or_else(|| "failed to map drone spend amount ROI".to_string())?;
+                    let res = ocr
+                        .ocr_region(frame, amount_roi)
+                        .map_err(|e| format!("drone spend amount OCR failed: {e}"))?;
+                    Ok(parse_drone_spend_amount(&res.lines, live_cfg.min_ocr_score))
+                },
+                |frame, step| {
+                    let vt = ViewportTransform::from_frame(frame)
+                        .map_err(|e| format!("drone dialog viewport transform failed: {e}"))?;
+                    let (btn_baseline, label) = match step {
+                        DroneAdjustStep::Plus => (live_cfg.rois.drone_plus_rect, "DronePlus"),
+                        DroneAdjustStep::Minus => (live_cfg.rois.drone_minus_rect, "DroneMinus"),
+                    };
+                    let btn_rect = vt
+                        .baseline_rect_to_source_clamped(
+                            btn_baseline,
+                            frame.width as i32,
+                            frame.height as i32,
+                        )
+                        .ok_or_else(|| format!("failed to map `{label}` rect"))?;
+                    tap_rect_checked(ctx, btn_rect, label)?;
+                    sleep_poll(ctx, live_cfg.poll_interval)?;
+                    *frame = ctx
+                        .surface
+                        .capture()
+                        .map_err(|e| format!("drone adjust capture failed for `{room_id}`: {e}"))?;
+                    let next_prep = prepare_template_frame(frame).ok();
+                    check_frame_safe(ctx, &resolver, frame, next_prep.as_ref())?;
+                    Ok(())
+                },
+            )?;
+
+            let confirm_prep = prepare_template_frame(&cur_frame).ok();
             let confirm_rect = try_node_rect(
                 ctx,
                 &resolver,
                 "DroneConfirm",
-                &confirm_frame,
+                &cur_frame,
                 confirm_prep.as_ref(),
             )
             .ok_or_else(|| "DroneConfirm button not visible; aborting drone spend".to_string())?;
@@ -1219,7 +1389,7 @@ mod tests {
 
         let snap_err = read_live_riic_snapshot(&ctx, &targets, &cfg)
             .expect_err("snapshot without OCR must fail closed");
-        assert!(snap_err.contains("OCR engine is required"));
+        assert!(snap_err.to_string().contains("OCR engine is required"));
 
         let train_err = execute_live_shift_op(
             &ctx,
@@ -1232,7 +1402,7 @@ mod tests {
             &cfg,
         )
         .expect_err("Training room mutation must be refused");
-        assert!(train_err.contains("protected Training room"));
+        assert!(train_err.to_string().contains("protected Training room"));
 
         let bad_kind_err = execute_live_shift_op(
             &ctx,
@@ -1245,7 +1415,9 @@ mod tests {
             &cfg,
         )
         .expect_err("drone spend on Dormitory must be refused");
-        assert!(bad_kind_err.contains("unsupported facility kind"));
+        assert!(bad_kind_err
+            .to_string()
+            .contains("unsupported facility kind"));
 
         let bad_amt_err = execute_live_shift_op(
             &ctx,
@@ -1258,13 +1430,113 @@ mod tests {
             &cfg,
         )
         .expect_err("over-cap drone spend must be refused");
-        assert!(bad_amt_err.contains("invalid drone spend amount"));
+        assert!(bad_amt_err
+            .to_string()
+            .contains("invalid drone spend amount"));
+
+        let no_ocr_drone_err = execute_live_shift_op(
+            &ctx,
+            &targets,
+            &ShiftOp::SpendDrones {
+                room_id: "trade_1".to_string(),
+                kind: FacilityKind::Trading,
+                amount: 20,
+            },
+            &cfg,
+        )
+        .expect_err("drone spend without OCR must fail closed before any click");
+        assert!(no_ocr_drone_err
+            .to_string()
+            .contains("OCR engine is required"));
 
         cancel.store(true, Ordering::SeqCst);
         let cancel_err = read_live_riic_snapshot(&ctx, &targets, &cfg)
             .expect_err("cancelled snapshot must fail");
-        assert_eq!(cancel_err, "cancelled");
+        assert_eq!(cancel_err, InfrastLiveError::Cancelled);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn drone_spend_adjustment_verifies_exact_amount_and_fails_closed_when_stuck_or_unreadable() {
+        let mut cur = 50u32;
+        let mut taps = Vec::new();
+        drive_drone_spend_adjustment(
+            47,
+            &mut cur,
+            |v| Ok(Some(*v)),
+            |v, step| {
+                taps.push(step);
+                match step {
+                    DroneAdjustStep::Plus => *v += 1,
+                    DroneAdjustStep::Minus => *v -= 1,
+                }
+                Ok(())
+            },
+        )
+        .expect("should decrement to exact target");
+        assert_eq!(cur, 47);
+        assert_eq!(taps, vec![DroneAdjustStep::Minus; 3]);
+
+        // Unreadable OCR fails closed immediately with zero taps.
+        let mut dummy = ();
+        let mut tap_count = 0usize;
+        let unreadable = drive_drone_spend_adjustment(
+            20,
+            &mut dummy,
+            |_| Ok(None),
+            |_, _| {
+                tap_count += 1;
+                Ok(())
+            },
+        )
+        .expect_err("unreadable drone count must fail closed");
+        assert!(matches!(unreadable, InfrastLiveError::Failed(_)));
+        assert_eq!(tap_count, 0);
+
+        // Stuck UI fails closed instead of confirming wrong amount.
+        let stuck = drive_drone_spend_adjustment(20, &mut dummy, |_| Ok(Some(200)), |_, _| Ok(()))
+            .expect_err("stuck drone dialog must abort before DroneConfirm");
+        assert!(stuck.to_string().contains("stuck at 200"));
+
+        // Redline popup during adjustment propagates typed RedlineBlocked.
+        let redline = drive_drone_spend_adjustment(
+            20,
+            &mut dummy,
+            |_| Ok(Some(50)),
+            |_, _| {
+                Err(InfrastLiveError::RedlineBlocked {
+                    node: "StoneConfirm".to_string(),
+                    detail: "redline popup".to_string(),
+                })
+            },
+        )
+        .expect_err("redline during drone adjustment must propagate");
+        assert!(matches!(
+            redline,
+            InfrastLiveError::RedlineBlocked { ref node, .. } if node == "StoneConfirm"
+        ));
+    }
+
+    #[test]
+    fn parse_drone_spend_amount_filters_low_score_and_nan() {
+        let lines = vec![
+            OcrLine {
+                text: "200".to_string(),
+                score: f64::NAN,
+                rect: Rect::new(0, 0, 20, 20),
+            },
+            OcrLine {
+                text: "180".to_string(),
+                score: 0.2,
+                rect: Rect::new(0, 0, 20, 20),
+            },
+            OcrLine {
+                text: " 45 / 200 ".to_string(),
+                score: 0.91,
+                rect: Rect::new(0, 0, 20, 20),
+            },
+        ];
+        assert_eq!(parse_drone_spend_amount(&lines, 0.5), Some(45));
     }
 
     #[test]

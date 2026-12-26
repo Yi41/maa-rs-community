@@ -917,4 +917,114 @@ mod mail_reward_tests {
             Ok(())
         );
     }
+
+    #[test]
+    fn mail_ocr_normalizes_whitespace_blocks_gacha_and_sanity_and_enforces_whole_line_whitelist() {
+        for sneaky in [
+            vec!["源 石", "龙门币"],
+            vec!["合\u{3000}成\u{200b}玉", "100"],
+            vec!["源", "石"],
+            vec!["寻 访 凭 证", "1"],
+            vec!["十连寻访", "龙门币"],
+            vec!["应急理智顶液", "1"],
+            vec!["理智合剂", "龙门币"],
+            vec!["理智小样", "2"],
+        ] {
+            assert_eq!(
+                mail_classify_reward_lines(&lines(&sneaky)),
+                (false, "mail_reward_redline"),
+                "sneaky={sneaky:?}"
+            );
+        }
+
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["？ ？ ？", "龙门币"])),
+            (false, "mail_reward_ambiguous")
+        );
+
+        // Whole-line whitelist: mixed mail with one safe item and one unrecognized item MUST fail closed.
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["龙门币", "限定干员信物"])),
+            (false, "mail_reward_unknown")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["龙门币异铁"])),
+            (false, "mail_reward_unknown")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["2000"])),
+            (false, "mail_reward_unknown")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["活动奖励", "500"])),
+            (false, "mail_reward_unknown")
+        );
+
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&[
+                "活动奖励",
+                "龙门币",
+                "２０００",
+                "高级作战记录",
+                "×5",
+            ])),
+            (true, "mail_reward_safe")
+        );
+    }
+
+    #[test]
+    fn sub_error_ignored_never_swallows_cancel_or_redline_outcomes() {
+        use crate::process_runner::is_non_ignorable_sub_outcome;
+        use crate::{RunOutcome, RunStatus};
+        use maa_types::error::{MaaCode, MaaError};
+
+        let cancelled = RunOutcome {
+            status: RunStatus::Cancelled,
+            last_node: Some("SubNode".to_string()),
+            steps: 1,
+            traces: 1,
+            error: None,
+            reason: Some("cancelled".to_string()),
+        };
+        assert!(is_non_ignorable_sub_outcome(&cancelled));
+
+        for reason in [
+            "blocked_node",
+            "mail_reward_redline",
+            "mail_reward_ocr_unavailable",
+            "redline_blocked",
+            "ERR_POLICY_DENY_HARD_REDLINE",
+        ] {
+            let blocked = RunOutcome {
+                status: RunStatus::Failed,
+                last_node: Some("SubNode".to_string()),
+                steps: 1,
+                traces: 1,
+                error: Some(
+                    MaaError::new(MaaCode::VisionError, "blocked")
+                        .context(serde_json::json!({ "reason_code": reason }))
+                        .data(),
+                ),
+                reason: Some(reason.to_string()),
+            };
+            assert!(
+                is_non_ignorable_sub_outcome(&blocked),
+                "reason `{reason}` must not be swallowed by sub_error_ignored"
+            );
+        }
+
+        let recoverable = RunOutcome {
+            status: RunStatus::Failed,
+            last_node: Some("SubNode".to_string()),
+            steps: 1,
+            traces: 1,
+            error: Some(
+                MaaError::new(MaaCode::Timeout, "timeout")
+                    .context(serde_json::json!({ "reason_code": "timeout_no_next_matched" }))
+                    .data(),
+            ),
+            reason: Some("timeout_no_next_matched".to_string()),
+        };
+        assert!(!is_non_ignorable_sub_outcome(&recoverable));
+    }
 }

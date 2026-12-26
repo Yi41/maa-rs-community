@@ -1,6 +1,31 @@
 use crate::slices::startup_mail::*;
 use crate::*;
 
+fn is_non_ignorable_reason(code: &str) -> bool {
+    code == "blocked_node"
+        || code.starts_with("mail_reward_")
+        || code == "dangerous_popup"
+        || code == "blocked_dangerous"
+        || code == "policy_denied"
+        || code.to_ascii_lowercase().contains("redline")
+}
+
+/// Returns `true` when a sub-task outcome represents user cancellation or a safety/redline
+/// interception that `sub_error_ignored = true` must NEVER swallow.
+pub(crate) fn is_non_ignorable_sub_outcome(out: &RunOutcome) -> bool {
+    if out.status == RunStatus::Cancelled {
+        return true;
+    }
+    if out.reason.as_deref().is_some_and(is_non_ignorable_reason) {
+        return true;
+    }
+    out.error
+        .as_ref()
+        .and_then(|e| e.context.get("reason_code"))
+        .and_then(|v| v.as_str())
+        .is_some_and(is_non_ignorable_reason)
+}
+
 /// Runs an upstream-style candidate-list ProcessTask with the supplied initial list/options.
 pub fn run_task_list(
     ctx: &EngineContext<'_>,
@@ -783,7 +808,10 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                                 times_limits,
                                 depth + 1,
                             );
-                            if sub_out.status != RunStatus::Completed && !ctask.sub_error_ignored {
+                            if sub_out.status != RunStatus::Completed
+                                && (!ctask.sub_error_ignored
+                                    || is_non_ignorable_sub_outcome(&sub_out))
+                            {
                                 return sub_out;
                             }
                         }

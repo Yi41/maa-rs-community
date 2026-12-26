@@ -19,7 +19,7 @@ use maa_task::infrast_shift::{
     InfrastShiftConfig, InfrastShiftOutcome, OperatorState, ShiftOp,
 };
 use maa_task::infrast_shift_driver::{
-    run_infrast_shift_live, InfrastDriverConfig, InfrastDriverStop,
+    run_infrast_shift_live, InfrastDriverConfig, InfrastDriverStop, InfrastLiveError,
 };
 use maa_task::{EngineContext, TaskResolver};
 use maa_types::error::{MaaCode, MaaError};
@@ -202,6 +202,7 @@ fn build_fixture(root: &Path) -> (ResourceSet, Patches) {
     let tasks_json = r#"{
       "UseMedicine": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
       "UseStone": { "algorithm": "MatchTemplate", "template": "stone.png", "templThreshold": 0.9, "roi": [520, 260, 220, 130] },
+      "StoneConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
       "NoStone": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
       "MedicineConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
       "AbandonAction": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
@@ -516,4 +517,132 @@ fn atomic_cancel_aborts_live_infrast_driver_cleanly() {
     assert_eq!(report.stop, InfrastDriverStop::Cancelled);
     assert_eq!(report.ticks, 0);
     assert_eq!(report.ops_dispatched, 0);
+}
+
+#[test]
+fn live_driver_preserves_typed_redline_and_cancel_from_snapshot_and_executor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (res, patches) = build_fixture(dir.path());
+    let templates = TemplateLibrary::new();
+    let cancel = AtomicBool::new(false);
+
+    let mut overview = blank_1280x720_frame();
+    paste_rgb(&mut overview, Rect::new(80, 590, 96, 48), &patches.overview);
+    paste_rgb(&mut overview, Rect::new(520, 130, 96, 48), &patches.control);
+
+    let metrics = PcWindowMetrics {
+        window_id: "0x7001".to_string(),
+        title: "Arknights".to_string(),
+        client_rect: PcClientRect::new(0, 0, 1280, 720, 96),
+        window_state: WindowState {
+            visibility: WindowVisibility::Visible,
+            focus: WindowFocus::Focused,
+            minimized: Some(false),
+        },
+        input_mode: PcInputMode::ForegroundOnly,
+        key_input_supported: false,
+    };
+
+    // Case 1: snapshot_provider returns RedlineBlocked -> InfrastDriverStop::RedlineBlocked
+    let backend1 = Arc::new(MockPcBackend::new(metrics.clone(), vec![overview.clone()]));
+    let session1 = PcWindowRuntimeProvider::new("pc-infrast-redline-snap", backend1)
+        .open()
+        .unwrap();
+    let ctx1 = EngineContext {
+        run_id: "infrast-redline-snap",
+        task_id: 5,
+        task_type: "InfrastShift",
+        resources: &res,
+        surface: SurfaceRef::from_surface(&session1),
+        ocr: None,
+        templates: &templates,
+        cancel: &cancel,
+        max_steps: 10,
+        max_wall_ms: 0,
+        boundary: None,
+    };
+    let rep1 = run_infrast_shift_live(
+        &ctx1,
+        InfrastShiftConfig::default(),
+        InfrastDriverConfig {
+            max_ticks: 5,
+            poll_interval: Duration::ZERO,
+        },
+        |_c, _t| {
+            Err(InfrastLiveError::RedlineBlocked {
+                node: "StoneConfirm".to_string(),
+                detail: "redline popup `StoneConfirm` detected".to_string(),
+            })
+        },
+        |_c, _t, _op| panic!("executor must not run after snapshot redline"),
+    )
+    .unwrap();
+    assert!(matches!(
+        rep1.stop,
+        InfrastDriverStop::RedlineBlocked { ref node, .. } if node == "StoneConfirm"
+    ));
+
+    // Case 2: op_executor returns Cancelled -> InfrastDriverStop::Cancelled
+    let backend2 = Arc::new(MockPcBackend::new(
+        metrics,
+        vec![overview.clone(), overview],
+    ));
+    let session2 = PcWindowRuntimeProvider::new("pc-infrast-cancel-exec", backend2)
+        .open()
+        .unwrap();
+    let ctx2 = EngineContext {
+        run_id: "infrast-cancel-exec",
+        task_id: 6,
+        task_type: "InfrastShift",
+        resources: &res,
+        surface: SurfaceRef::from_surface(&session2),
+        ocr: None,
+        templates: &templates,
+        cancel: &cancel,
+        max_steps: 10,
+        max_wall_ms: 0,
+        boundary: None,
+    };
+    let rep2 = run_infrast_shift_live(
+        &ctx2,
+        InfrastShiftConfig::default(),
+        InfrastDriverConfig {
+            max_ticks: 5,
+            poll_interval: Duration::ZERO,
+        },
+        |_c, _t| {
+            Ok(BaseSnapshot {
+                rooms: vec![
+                    FacilityRoom {
+                        room_id: "control_1".to_string(),
+                        kind: FacilityKind::ControlCenter,
+                        capacity: 1,
+                        assigned: vec!["Amiya".to_string()],
+                    },
+                    FacilityRoom {
+                        room_id: "dorm_1".to_string(),
+                        kind: FacilityKind::Dormitory,
+                        capacity: 2,
+                        assigned: vec![],
+                    },
+                ],
+                roster: vec![
+                    OperatorState {
+                        id: "Amiya".to_string(),
+                        morale: 2.0,
+                        affinities: Default::default(),
+                    },
+                    OperatorState {
+                        id: "Kaltsit".to_string(),
+                        morale: 24.0,
+                        affinities: Default::default(),
+                    },
+                ],
+                current_drones: 50,
+            })
+        },
+        |_c, _t, _op| Err(InfrastLiveError::Cancelled),
+    )
+    .unwrap();
+    assert_eq!(rep2.stop, InfrastDriverStop::Cancelled);
 }

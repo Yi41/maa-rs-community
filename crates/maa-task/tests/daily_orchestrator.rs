@@ -1,6 +1,7 @@
 use maa_task::daily_orchestrator::{
-    run_daily_plan, DailyCheckpoint, DailyPlan, DailyPlanError, DailyRunOutcome, DailyStepKind,
-    DailyStepSpec, StepExecutionResult, StepFailurePolicy, StepStatus,
+    run_daily_plan, run_daily_plan_persisted, DailyCheckpoint, DailyPlan, DailyPlanError,
+    DailyRunOutcome, DailyStepKind, DailyStepSpec, StepExecutionResult, StepFailurePolicy,
+    StepStatus,
 };
 use maa_task::generic_fight::GenericFightPlan;
 
@@ -241,4 +242,154 @@ fn validation_rejects_missing_fight_plan_and_excessive_retries() {
     let mut p2 = DailyPlan::default();
     p2.steps[0].on_failure = StepFailurePolicy::RetryThenAbort { max_retries: 99 };
     assert_eq!(p2.validate(), Err(DailyPlanError::RetryCapExceeded(99)));
+}
+
+#[test]
+fn persisted_daily_plan_saves_atomically_after_each_step_and_survives_mid_run_crash() {
+    let plan = DailyPlan {
+        steps: vec![
+            DailyStepSpec {
+                kind: DailyStepKind::StartUp,
+                enabled: true,
+                on_failure: StepFailurePolicy::AbortAll,
+            },
+            DailyStepSpec {
+                kind: DailyStepKind::MallCredit,
+                enabled: true,
+                on_failure: StepFailurePolicy::AbortAll,
+            },
+            DailyStepSpec {
+                kind: DailyStepKind::Award,
+                enabled: true,
+                on_failure: StepFailurePolicy::SkipAndContinue,
+            },
+        ],
+        fight_plan: None,
+        infrast_shift_config: None,
+    };
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("maa_daily_step_persist_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let ckpt_path = tmp_dir.join("daily_checkpoint.json");
+
+    let mut cp = DailyCheckpoint::new("run-crash-mid");
+    let crash_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_daily_plan_persisted(&plan, &mut cp, &ckpt_path, |step, _| match step {
+            DailyStepKind::StartUp => StepExecutionResult::Completed {
+                detail: "started".to_string(),
+            },
+            DailyStepKind::MallCredit => {
+                // Before MallCredit finishes, StartUp MUST already be persisted on disk.
+                let on_disk = DailyCheckpoint::load_from_path(&ckpt_path)
+                    .expect("checkpoint must already be persisted after StartUp");
+                assert_eq!(
+                    on_disk.status_of(DailyStepKind::StartUp),
+                    StepStatus::Completed
+                );
+                assert_eq!(
+                    on_disk.status_of(DailyStepKind::MallCredit),
+                    StepStatus::Pending
+                );
+                panic!("simulated crash during step 2");
+            }
+            _ => unreachable!(),
+        })
+    }));
+    assert!(crash_res.is_err(), "simulated crash must unwind");
+
+    // Reload from disk and resume: StartUp must NOT be replayed.
+    let mut recovered = DailyCheckpoint::load_from_path(&ckpt_path).expect("load persisted ckpt");
+    assert_eq!(
+        recovered.status_of(DailyStepKind::StartUp),
+        StepStatus::Completed
+    );
+    let mut replayed = Vec::new();
+    let resumed_out = run_daily_plan_persisted(&plan, &mut recovered, &ckpt_path, |step, _| {
+        replayed.push(step);
+        StepExecutionResult::Completed {
+            detail: "ok".to_string(),
+        }
+    })
+    .expect("resume succeeds");
+    assert_eq!(
+        replayed,
+        vec![DailyStepKind::MallCredit, DailyStepKind::Award]
+    );
+    assert_eq!(
+        resumed_out,
+        DailyRunOutcome::Completed {
+            steps_completed: 3,
+            steps_skipped: 0,
+        }
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn resume_locks_redline_blocked_checkpoint_without_replaying_any_step() {
+    let mut plan = DailyPlan::default();
+    for s in &mut plan.steps {
+        if s.kind == DailyStepKind::GenericFight {
+            s.enabled = true;
+        }
+    }
+    plan.fight_plan = Some(GenericFightPlan::for_stage("CE-6", 1));
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("maa_daily_redline_lock_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let ckpt_path = tmp_dir.join("daily_checkpoint.json");
+
+    let mut cp = DailyCheckpoint::new("run-redline-lock");
+    let first = run_daily_plan_persisted(&plan, &mut cp, &ckpt_path, |step, _| {
+        if step == DailyStepKind::GenericFight {
+            StepExecutionResult::RedlineBlocked {
+                detail: "StoneConfirm".to_string(),
+            }
+        } else {
+            StepExecutionResult::Completed {
+                detail: "ok".to_string(),
+            }
+        }
+    })
+    .expect("persisted run");
+    assert_eq!(
+        first,
+        DailyRunOutcome::Aborted {
+            failed_step: DailyStepKind::GenericFight,
+            reason: "StoneConfirm".to_string(),
+            redline: true,
+        }
+    );
+
+    let mut reloaded = DailyCheckpoint::load_from_path(&ckpt_path).expect("reload ckpt");
+    assert_eq!(
+        reloaded.status_of(DailyStepKind::GenericFight),
+        StepStatus::RedlineBlocked
+    );
+
+    let mut resumed_steps = Vec::new();
+    let second = run_daily_plan_persisted(&plan, &mut reloaded, &ckpt_path, |step, _| {
+        resumed_steps.push(step);
+        StepExecutionResult::Completed {
+            detail: "should_never_run".to_string(),
+        }
+    })
+    .expect("resume returns redline abort");
+    assert!(
+        resumed_steps.is_empty(),
+        "resuming a RedlineBlocked checkpoint must not execute any step"
+    );
+    assert_eq!(
+        second,
+        DailyRunOutcome::Aborted {
+            failed_step: DailyStepKind::GenericFight,
+            reason: "redline_blocked_in_checkpoint".to_string(),
+            redline: true,
+        }
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

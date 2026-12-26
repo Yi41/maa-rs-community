@@ -19,6 +19,7 @@ use crate::{fight_observe_prepared_cached, EngineContext, OcrCacheMap, TaskResol
 /// Missing or failing to evaluate any required watch node fails closed as `UnknownPopup`.
 pub const INFRAST_WATCH_NODES: &[&str] = &[
     "UseStone",
+    "StoneConfirm",
     "OfflineConfirm",
     "OfflineConfirmAfterBattle",
     "AbandonAction",

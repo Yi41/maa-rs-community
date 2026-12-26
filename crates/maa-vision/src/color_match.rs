@@ -125,7 +125,10 @@ pub fn rgb_to_hsv_plane(rgb: &[u8]) -> Vec<u8> {
 /// bit-for-bit equivalent to OpenCV `morphologyEx(MORPH_CLOSE, 3x3 MORPH_RECT, BORDER_REPLICATE)`
 /// on `CV_8UC1` masks.
 pub fn morph_close_3x3_replicate(mask: &[u8], width: usize, height: usize) -> Vec<u8> {
-    if width == 0 || height == 0 || mask.len() != width * height {
+    let Some(total) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    if total == 0 || mask.len() != total {
         return Vec::new();
     }
     let mut dilated = vec![0u8; width * height];
@@ -183,8 +186,13 @@ pub fn calc_color_mask(
     ranges: &[ColorRange],
     with_close: bool,
 ) -> Vec<u8> {
-    let n = width * height;
-    if n == 0 || color_pixels.len() < n * 3 || gray_pixels.len() < n {
+    let Some(n) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    let Some(color_len) = n.checked_mul(3) else {
+        return Vec::new();
+    };
+    if n == 0 || color_pixels.len() < color_len || gray_pixels.len() < n {
         return Vec::new();
     }
     let mut mask = vec![0u8; n];
@@ -240,27 +248,31 @@ pub fn score_binary_color_f1_map(
     if iw < tw || ih < th || tw == 0 || th == 0 {
         return (Vec::new(), 0, 0);
     }
+    let (Some(img_len), Some(tpl_len)) = (iw.checked_mul(ih), tw.checked_mul(th)) else {
+        return (Vec::new(), 0, 0);
+    };
+    if image_mask.len() < img_len || templ_mask.len() < tpl_len {
+        return (Vec::new(), 0, 0);
+    }
     let out_w = iw - tw + 1;
     let out_h = ih - th + 1;
-    let ops = out_w
-        .saturating_mul(out_h)
-        .saturating_mul(tw.saturating_mul(th));
+    let ops = out_w.saturating_mul(out_h).saturating_mul(tpl_len);
     if ops >= crate::fft2d::FFT_CROSSOVER_OPS {
-        let mut tpl_bin = vec![0.0f64; tw * th];
+        let mut tpl_bin = vec![0.0f64; tpl_len];
         let mut tp_fn = 0.0f64;
-        for (i, &v) in templ_mask.iter().enumerate() {
-            if v != 0 {
+        for (i, &v) in templ_mask[..tpl_len].iter().enumerate() {
+            if v > 1 {
                 tpl_bin[i] = 1.0;
                 tp_fn += 1.0;
             }
         }
-        let mut img_bin = vec![0.0f64; iw * ih];
+        let mut img_bin = vec![0.0f64; img_len];
         let stride = iw + 1;
         let mut integral = vec![0u32; (ih + 1) * stride];
         for y in 0..ih {
             let mut row_sum = 0u32;
             for x in 0..iw {
-                let b = u32::from(image_mask[y * iw + x] != 0);
+                let b = u32::from(image_mask[y * iw + x] > 1);
                 if b != 0 {
                     img_bin[y * iw + x] = 1.0;
                 }
@@ -374,10 +386,7 @@ pub fn match_pure_color_count(
             ),
         ));
     }
-    if templ.width <= 0
-        || templ.height <= 0
-        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
-    {
+    if !templ.has_valid_bgr_len() {
         return Err(MaaError::new(
             MaaCode::VisionError,
             format!("invalid template data: {}", templ.name),
@@ -515,9 +524,20 @@ pub fn zncc_score_map_masked_rgb(
     if iw < tw || ih < th || tw == 0 || th == 0 {
         return (Vec::new(), 0, 0);
     }
+    let (Some(img_px), Some(total)) = (iw.checked_mul(ih), tw.checked_mul(th)) else {
+        return (Vec::new(), 0, 0);
+    };
+    let (Some(img_bytes), Some(tpl_bytes)) = (img_px.checked_mul(3), total.checked_mul(3)) else {
+        return (Vec::new(), 0, 0);
+    };
+    if img_rgb.len() < img_bytes
+        || tpl_rgb.len() < tpl_bytes
+        || mask.is_some_and(|m| m.len() < total)
+    {
+        return (Vec::new(), 0, 0);
+    }
     let out_w = iw - tw + 1;
     let out_h = ih - th + 1;
-    let total = tw * th;
     let ops = out_w.saturating_mul(out_h).saturating_mul(total);
     if ops >= crate::fft2d::FFT_CROSSOVER_OPS {
         let mut mask_f = vec![1.0f64; total];
@@ -611,7 +631,12 @@ pub fn zncc_score_map_masked_rgb(
                 mk.accumulate_ccorr(&img_sq_plane, iw, ih, &mut sum_i2m);
                 for idx in 0..(out_w * out_h) {
                     let s = sum_im[idx];
-                    img_var_map[idx] += (sum_i2m[idx] - (s * s) / n).max(0.0);
+                    let sq = sum_i2m[idx];
+                    let var = (sq - (s * s) / n).max(0.0);
+                    let eps = 1e-12_f64.max(sq.abs() * 1e-10);
+                    if var > eps {
+                        img_var_map[idx] += var;
+                    }
                 }
             } else {
                 sum_int.fill(0.0);
@@ -638,7 +663,11 @@ pub fn zncc_score_map_masked_rgb(
                         let sq = sq_int[y2 * stride + x2] + sq_int[y * stride + x]
                             - sq_int[y * stride + x2]
                             - sq_int[y2 * stride + x];
-                        img_var_map[row_off + x] += (sq - (s * s) / n).max(0.0);
+                        let var = (sq - (s * s) / n).max(0.0);
+                        let eps = 1e-12_f64.max(sq.abs() * 1e-10);
+                        if var > eps {
+                            img_var_map[row_off + x] += var;
+                        }
                     }
                 }
             }
@@ -723,8 +752,8 @@ pub fn zncc_score_map_masked_rgb(
                 + (sum_i2[1] - (sum_i[1] * sum_i[1]) / k_f).max(0.0)
                 + (sum_i2[2] - (sum_i[2] * sum_i[2]) / k_f).max(0.0);
             let denom = (energy_i * energy_t).sqrt();
-            if denom > 1e-12 {
-                let s = (num / denom) as f32;
+            if denom > 1e-12 && denom.is_finite() {
+                let s = (num / denom).clamp(-1.0, 1.0) as f32;
                 if s.is_finite() {
                     scores[out_row + ox] = s;
                 }
@@ -759,10 +788,7 @@ pub fn match_template_ex_pure(
             ),
         ));
     }
-    if templ.width <= 0
-        || templ.height <= 0
-        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
-    {
+    if !templ.has_valid_bgr_len() {
         return Err(MaaError::new(
             MaaCode::VisionError,
             format!("invalid template data: {}", templ.name),
@@ -928,6 +954,110 @@ pub fn match_template_ex_pure(
         )),
         ..base
     })
+}
+
+#[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn score_binary_color_f1_map_unifies_threshold_and_validates_lengths() {
+        assert_eq!(
+            score_binary_color_f1_map(&[255; 3], 4, 4, &[255; 4], 2, 2)
+                .0
+                .len(),
+            0
+        );
+        assert_eq!(
+            score_binary_color_f1_map(&[255; 16], 4, 4, &[255; 2], 2, 2)
+                .0
+                .len(),
+            0
+        );
+
+        let (iw_s, ih_s, tw_s, th_s) = (8, 8, 4, 4);
+        let (direct_scores, _, _) = score_binary_color_f1_map(
+            &vec![1u8; iw_s * ih_s],
+            iw_s,
+            ih_s,
+            &vec![1u8; tw_s * th_s],
+            tw_s,
+            th_s,
+        );
+        assert!(direct_scores.iter().all(|&v| v == 0.0));
+
+        let (iw_l, ih_l, tw_l, th_l) = (64, 64, 16, 16);
+        let (fft_scores, ow, oh) = score_binary_color_f1_map(
+            &vec![1u8; iw_l * ih_l],
+            iw_l,
+            ih_l,
+            &vec![1u8; tw_l * th_l],
+            tw_l,
+            th_l,
+        );
+        assert_eq!(ow * oh, fft_scores.len());
+        assert!(fft_scores.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn zncc_clamps_direct_path_and_suppresses_constant_window_fft_noise() {
+        assert_eq!(
+            zncc_score_map_masked_rgb(&[0; 3], 4, 4, &[0; 12], 2, 2, None)
+                .0
+                .len(),
+            0
+        );
+
+        let (tw, th) = (4usize, 4usize);
+        let mut tpl = Vec::with_capacity(tw * th * 3);
+        for i in 0..(tw * th) {
+            tpl.push(((i * 17) % 251) as u8);
+            tpl.push(((i * 31 + 7) % 251) as u8);
+            tpl.push(((i * 43 + 13) % 251) as u8);
+        }
+        let (direct, _, _) = zncc_score_map_masked_rgb(&tpl, tw, th, &tpl, tw, th, None);
+        assert_eq!(direct.len(), 1);
+        assert!((-1.0..=1.0).contains(&direct[0]), "score={}", direct[0]);
+
+        let (iw, ih, ltw, lth) = (64usize, 64usize, 16usize, 16usize);
+        let flat_img = vec![200u8; iw * ih * 3];
+        let mut big_tpl = Vec::with_capacity(ltw * lth * 3);
+        for i in 0..(ltw * lth) {
+            big_tpl.push(((i * 19 + 5) % 251) as u8);
+            big_tpl.push(((i * 29 + 11) % 251) as u8);
+            big_tpl.push(((i * 37 + 17) % 251) as u8);
+        }
+        let mut partial_mask = vec![255u8; ltw * lth];
+        partial_mask[0] = 0;
+        let (scores_masked, _, _) =
+            zncc_score_map_masked_rgb(&flat_img, iw, ih, &big_tpl, ltw, lth, Some(&partial_mask));
+        assert!(
+            scores_masked.iter().all(|&s| s == 0.0),
+            "constant image window produced spurious masked FFT ZNCC score"
+        );
+        let (scores_unmasked, _, _) =
+            zncc_score_map_masked_rgb(&flat_img, iw, ih, &big_tpl, ltw, lth, None);
+        assert!(
+            scores_unmasked.iter().all(|&s| s == 0.0),
+            "constant image window produced spurious unmasked FFT ZNCC score"
+        );
+    }
+
+    #[test]
+    fn color_match_rejects_overflowing_template_dimensions() {
+        let frame = Frame::new("f", 16, 16, vec![0u8; 16 * 16 * 4]);
+        let bad = TemplateData::from_bgr("overflow", 50_000, 50_000, Vec::new());
+        let opts = TemplateMatchOptions {
+            method: MatchMethod::RgbCount,
+            pure_color: true,
+            ..Default::default()
+        };
+        assert!(match_pure_color_count(&frame, None, &bad, 0.8, &opts).is_err());
+        assert!(
+            match_template_ex_pure(&frame, None, &bad, 0.8, &TemplateMatchOptions::default())
+                .is_err()
+        );
+    }
 }
 
 #[cfg(all(test, feature = "opencv-oracle"))]

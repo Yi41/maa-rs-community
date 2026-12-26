@@ -468,26 +468,81 @@ pub fn match_template_zncc_pyramid(
     let coarse_integral = RgbIntegral::from_rgb(cw, ch, coarse_rgb);
 
     // Keep top 6 well-separated coarse peaks (minimum 4 coarse pixels apart)
-    let max_cx = cw - coarse_tmpl.width;
-    let max_cy = ch - coarse_tmpl.height;
+    let coarse_out_w = cw - coarse_tmpl.width + 1;
+    let coarse_out_h = ch - coarse_tmpl.height + 1;
+    let coarse_ops = coarse_out_w
+        .saturating_mul(coarse_out_h)
+        .saturating_mul(coarse_tmpl.width.saturating_mul(coarse_tmpl.height));
     let mut peaks: Vec<(f64, usize, usize)> = Vec::with_capacity(8);
-
-    for cy in 0..=max_cy {
-        for cx in 0..=max_cx {
-            let s = coarse_integral.zncc_at(&coarse_tmpl, cx, cy);
-            if peaks.len() < 6 || s > peaks.last().map_or(f64::NEG_INFINITY, |p| p.0) {
-                if let Some(existing) = peaks
-                    .iter_mut()
-                    .find(|p| p.1.abs_diff(cx) <= 2 && p.2.abs_diff(cy) <= 2)
-                {
-                    if s > existing.0 {
-                        *existing = (s, cx, cy);
-                    }
-                } else {
-                    peaks.push((s, cx, cy));
+    let push_peak = |peaks: &mut Vec<(f64, usize, usize)>, s: f64, cx: usize, cy: usize| {
+        if peaks.len() < 6 || s > peaks.last().map_or(f64::NEG_INFINITY, |p| p.0) {
+            if let Some(existing) = peaks
+                .iter_mut()
+                .find(|p| p.1.abs_diff(cx) <= 2 && p.2.abs_diff(cy) <= 2)
+            {
+                if s > existing.0 {
+                    *existing = (s, cx, cy);
                 }
-                peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
-                peaks.truncate(6);
+            } else {
+                peaks.push((s, cx, cy));
+            }
+            peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+            peaks.truncate(6);
+        }
+    };
+
+    if coarse_ops >= crate::fft2d::FFT_CROSSOVER_OPS {
+        let mut dot_map = vec![0.0f64; coarse_out_w * coarse_out_h];
+        crate::fft2d::accumulate_ccorr_2d_fft_rgb_u8_zero_mean(
+            &coarse_integral.rgb,
+            coarse_integral.width,
+            0,
+            0,
+            coarse_integral.width,
+            coarse_integral.height,
+            &coarse_tmpl.zero_mean_rgb,
+            coarse_tmpl.width,
+            coarse_tmpl.height,
+            &mut dot_map,
+        );
+        let n = (coarse_tmpl.width * coarse_tmpl.height) as f64;
+        for cy in 0..coarse_out_h {
+            let row_off = cy * coarse_out_w;
+            for cx in 0..coarse_out_w {
+                let mut img_var = 0.0f64;
+                for c in 0..3 {
+                    let s = RgbIntegral::rect_sum(
+                        &coarse_integral.sum[c],
+                        coarse_integral.stride,
+                        cx,
+                        cy,
+                        coarse_tmpl.width,
+                        coarse_tmpl.height,
+                    );
+                    let sq = RgbIntegral::rect_sum(
+                        &coarse_integral.sq_sum[c],
+                        coarse_integral.stride,
+                        cx,
+                        cy,
+                        coarse_tmpl.width,
+                        coarse_tmpl.height,
+                    );
+                    img_var += (sq - (s * s) / n).max(0.0);
+                }
+                let denom = (coarse_tmpl.energy * img_var).sqrt();
+                let score = if denom <= 1e-12 || !denom.is_finite() {
+                    0.0
+                } else {
+                    (dot_map[row_off + cx] / denom).clamp(-1.0, 1.0)
+                };
+                push_peak(&mut peaks, score, cx, cy);
+            }
+        }
+    } else {
+        for cy in 0..coarse_out_h {
+            for cx in 0..coarse_out_w {
+                let s = coarse_integral.zncc_at(&coarse_tmpl, cx, cy);
+                push_peak(&mut peaks, s, cx, cy);
             }
         }
     }
@@ -548,7 +603,12 @@ pub fn match_template_zncc_if_dirty(
 ) -> (FastMatchResult, bool) {
     if let Some(prev) = cached {
         if !dirty_mask.intersects_rect(roi, frame.width, frame.height) {
-            return (prev.clone(), true);
+            let mut reused = prev.clone();
+            if reused.threshold.to_bits() != threshold.to_bits() {
+                reused.threshold = threshold;
+                reused.matched = reused.rect.is_some() && reused.score >= threshold;
+            }
+            return (reused, true);
         }
     }
     let res = match_template_zncc_exact(frame, template, Some(roi), threshold);
@@ -653,7 +713,12 @@ impl FastMatchFrameCache {
     ) -> (FastMatchResult, bool) {
         if let Some(prev) = cached {
             if !dirty_mask.intersects_rect(roi, self.width(), self.height()) {
-                return (prev.clone(), true);
+                let mut reused = prev.clone();
+                if reused.threshold.to_bits() != threshold.to_bits() {
+                    reused.threshold = threshold;
+                    reused.matched = reused.rect.is_some() && reused.score >= threshold;
+                }
+                return (reused, true);
             }
         }
         let res = self.match_exact(tmpl, Some(roi), threshold);
@@ -887,5 +952,45 @@ mod tests {
             cache.match_if_dirty(&tmpl_a, roi_a, &clean_mask, Some(&cached_a), 0.95);
         assert!(reused);
         assert_eq!(reused_res, cached_a);
+    }
+
+    #[test]
+    fn dirty_tile_cache_reuse_updates_matched_when_threshold_changes() {
+        let pat = make_textured_pattern(20, 20);
+        let frame = embed_pattern_in_frame(128, 96, 20, 20, &pat, 40, 30);
+        let tmpl = PreparedRgbTemplate::from_rgb(20, 20, &pat).unwrap();
+        let roi = Rect::new(32, 24, 48, 40);
+        let clean = DirtyTileMask::EMPTY;
+
+        let prev = FastMatchResult {
+            score: 0.88,
+            threshold: 0.80,
+            matched: true,
+            rect: Some(Rect::new(40, 30, 20, 20)),
+            used_pyramid: false,
+        };
+
+        let (res_hi, reused_hi) =
+            match_template_zncc_if_dirty(&frame, &tmpl, roi, &clean, Some(&prev), 0.95);
+        assert!(reused_hi);
+        assert_eq!(res_hi.threshold, 0.95);
+        assert!(!res_hi.matched);
+
+        let cache = FastMatchFrameCache::from_frame(&frame).unwrap();
+        let (res_lo, reused_lo) = cache.match_if_dirty(&tmpl, roi, &clean, Some(&res_hi), 0.85);
+        assert!(reused_lo);
+        assert_eq!(res_lo.threshold, 0.85);
+        assert!(res_lo.matched);
+    }
+
+    #[test]
+    fn pyramid_large_coarse_search_uses_fft_and_finds_exact_match() {
+        let pat = make_textured_pattern(64, 48);
+        let frame = embed_pattern_in_frame(256, 192, 64, 48, &pat, 117, 83);
+        let pyr = match_template_zncc_pyramid(&frame, 64, 48, &pat, None, 0.95);
+        assert!(pyr.used_pyramid);
+        assert!(pyr.matched);
+        assert!(pyr.score > 0.9999, "score={}", pyr.score);
+        assert_eq!(pyr.rect, Some(Rect::new(117, 83, 64, 48)));
     }
 }

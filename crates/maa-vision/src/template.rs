@@ -77,6 +77,18 @@ impl TemplateData {
         Self::from_bgr(name, width as i32, height as i32, rgb_to_bgr(rgb))
     }
 
+    /// Returns `true` when `width > 0`, `height > 0`, and `bgr.len() == width * height * 3`
+    /// without signed `i32` or `usize` multiplication overflow.
+    pub fn has_valid_bgr_len(&self) -> bool {
+        if self.width <= 0 || self.height <= 0 {
+            return false;
+        }
+        (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .is_some_and(|expected| self.bgr.len() == expected)
+    }
+
     /// Returns the lazily cached [`crate::fast_match::PreparedRgbTemplate`] for this template,
     /// computing mean/zero-mean/energy at most once per `TemplateData` instance.
     pub fn prepared_rgb(&self) -> Option<&crate::fast_match::PreparedRgbTemplate> {
@@ -261,10 +273,15 @@ impl TemplateLibrary {
     }
 
     pub fn insert(&self, key: impl Into<String>, data: TemplateData) {
+        let key = key.into();
         self.templates
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.into(), Arc::new(data));
+            .insert(key.clone(), Arc::new(data));
+        self.scaled
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(k, _, _), _| k != &key);
     }
 
     pub fn len(&self) -> usize {
@@ -344,10 +361,7 @@ pub fn match_template(
         note: None,
     };
 
-    if templ.width <= 0
-        || templ.height <= 0
-        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
-    {
+    if !templ.has_valid_bgr_len() {
         return Err(MaaError::new(
             MaaCode::VisionError,
             format!("invalid template data: {}", templ.name),
@@ -440,10 +454,7 @@ pub fn match_template_opencv(
         note: None,
     };
 
-    if templ.width <= 0
-        || templ.height <= 0
-        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
-    {
+    if !templ.has_valid_bgr_len() {
         return Err(MaaError::new(
             MaaCode::VisionError,
             format!("invalid template data: {}", templ.name),
@@ -566,12 +577,7 @@ pub fn match_templates_batch(
                 })?,
                 None => full,
             };
-            if templ.width > 0
-                && templ.height > 0
-                && templ.bgr.len() == (templ.width * templ.height * 3) as usize
-                && region.w >= templ.width
-                && region.h >= templ.height
-            {
+            if templ.has_valid_bgr_len() && region.w >= templ.width && region.h >= templ.height {
                 if let Some(prepared) = templ.prepared_rgb() {
                     if prepared.energy() > 1e-12 {
                         let fast = frame_cache.match_exact(prepared, Some(region), threshold);
@@ -669,10 +675,7 @@ fn clamp_color_rect(frame: &Frame, roi: Option<Rect>) -> Result<Rect, MaaError> 
 
 #[cfg(feature = "opencv-oracle")]
 fn validate_template(templ: &TemplateData) -> Result<(), MaaError> {
-    if templ.width <= 0
-        || templ.height <= 0
-        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
-    {
+    if !templ.has_valid_bgr_len() {
         return Err(MaaError::new(
             MaaCode::VisionError,
             format!("invalid template data: {}", templ.name),
@@ -1292,5 +1295,36 @@ mod cache_tests {
         assert!(std::ptr::eq(p1, p2));
         let cloned = tpl.clone();
         assert_eq!(cloned.prepared_rgb().unwrap().energy(), p1.energy());
+    }
+
+    #[test]
+    fn template_library_insert_invalidates_scaled_cache_for_overwritten_key() {
+        let lib = TemplateLibrary::new();
+        let dummy = Path::new("unused.png");
+        let v1 = vec![10u8; 32 * 32 * 3];
+        let v2 = vec![220u8; 32 * 32 * 3];
+
+        lib.insert("btn.png", TemplateData::from_rgb("btn.png", 32, 32, &v1));
+        let scaled_v1 = lib
+            .get_or_load_scaled("btn.png", dummy, 1920, 1080)
+            .unwrap();
+        assert_eq!(lib.scaled_cache_len(), 1);
+        assert_eq!(scaled_v1.bgr[0], 10);
+
+        lib.insert("btn.png", TemplateData::from_rgb("btn.png", 32, 32, &v2));
+        assert_eq!(lib.scaled_cache_len(), 0);
+        let scaled_v2 = lib
+            .get_or_load_scaled("btn.png", dummy, 1920, 1080)
+            .unwrap();
+        assert_eq!(scaled_v2.bgr[0], 220);
+    }
+
+    #[test]
+    fn match_template_rejects_overflowing_template_dimensions() {
+        let frame = Frame::new("f", 32, 32, vec![0u8; 32 * 32 * 4]);
+        let bad = TemplateData::from_bgr("overflow", 50_000, 50_000, Vec::new());
+        assert!(!bad.has_valid_bgr_len());
+        assert!(match_template(&frame, None, &bad, 0.8).is_err());
+        assert!(match_templates_batch(&frame, &[(&bad, None, 0.8)]).is_err());
     }
 }

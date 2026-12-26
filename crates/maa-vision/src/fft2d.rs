@@ -383,6 +383,18 @@ pub struct Fft2dKernel {
 
 impl Fft2dKernel {
     pub fn prepare(iw: usize, ih: usize, templ: &[f64], tw: usize, th: usize) -> Self {
+        if tw == 0 || th == 0 || tw.checked_mul(th).is_none_or(|n| templ.len() < n) {
+            return Self {
+                fft_w: 1,
+                fft_h: 1,
+                tw: 0,
+                th: 0,
+                plan_w: FftPlan1DF64::new(1),
+                plan_h: FftPlan1DF64::new(1),
+                re: Vec::new(),
+                im: Vec::new(),
+            };
+        }
         let fft_w = choose_tile_dim(iw.max(tw), tw.max(1));
         let fft_h = choose_tile_dim(ih.max(th), th.max(1));
         let total = fft_w * fft_h;
@@ -423,8 +435,17 @@ impl Fft2dKernel {
         if self.tw == 0 || self.th == 0 || iw < self.tw || ih < self.th {
             return;
         }
+        let Some(img_len) = iw.checked_mul(ih) else {
+            return;
+        };
         let out_w = iw - self.tw + 1;
         let out_h = ih - self.th + 1;
+        let Some(out_len) = out_w.checked_mul(out_h) else {
+            return;
+        };
+        if img.len() < img_len || acc.len() < out_len {
+            return;
+        }
         let fft_w = self.fft_w;
         let fft_h = self.fft_h;
         let step_w = fft_w - self.tw + 1;
@@ -514,6 +535,16 @@ pub fn accumulate_ccorr_2d_fft(
     if tw == 0 || th == 0 || iw < tw || ih < th {
         return;
     }
+    let (Some(img_len), Some(tpl_len), Some(out_len)) = (
+        iw.checked_mul(ih),
+        tw.checked_mul(th),
+        (iw - tw + 1).checked_mul(ih - th + 1),
+    ) else {
+        return;
+    };
+    if img.len() < img_len || templ.len() < tpl_len || acc.len() < out_len {
+        return;
+    }
     let kernel = Fft2dKernel::prepare(iw, ih, templ, tw, th);
     kernel.accumulate_ccorr(img, iw, ih, acc);
 }
@@ -534,6 +565,19 @@ pub fn accumulate_ccorr_2d_fft_rgb(
     }
     let out_w = iw - tw + 1;
     let out_h = ih - th + 1;
+    let (Some(img_len), Some(tpl_len), Some(out_len)) = (
+        iw.checked_mul(ih),
+        tw.checked_mul(th),
+        out_w.checked_mul(out_h),
+    ) else {
+        return;
+    };
+    if imgs.iter().any(|s| s.len() < img_len)
+        || templs.iter().any(|s| s.len() < tpl_len)
+        || acc.len() < out_len
+    {
+        return;
+    }
     let fft_w = choose_tile_dim(iw, tw);
     let fft_h = choose_tile_dim(ih, th);
     let step_w = fft_w - tw + 1;
@@ -1072,6 +1116,27 @@ pub fn accumulate_ccorr_2d_fft_rgb_u8_zero_mean(
     }
     let out_w = sw - tw + 1;
     let out_h = sh - th + 1;
+    let (Some(end_x), Some(end_y), Some(tpl_len), Some(out_len)) = (
+        sx.checked_add(sw),
+        sy.checked_add(sh),
+        tw.checked_mul(th).and_then(|n| n.checked_mul(3)),
+        out_w.checked_mul(out_h),
+    ) else {
+        return;
+    };
+    if end_x > img_stride_px {
+        return;
+    }
+    let Some(req_rgb_bytes) = (end_y - 1)
+        .checked_mul(img_stride_px)
+        .and_then(|base| base.checked_add(end_x))
+        .and_then(|px| px.checked_mul(3))
+    else {
+        return;
+    };
+    if rgb.len() < req_rgb_bytes || tpl_zero_mean_rgb.len() < tpl_len || acc.len() < out_len {
+        return;
+    }
     let fft_w = choose_tile_dim(sw, tw);
     let fft_h = choose_tile_dim(sh, th);
     let step_w = fft_w - tw + 1;
@@ -1369,5 +1434,56 @@ mod tests {
                 got[y * out_w + x]
             );
         }
+    }
+
+    #[test]
+    fn public_fft2d_apis_reject_mismatched_slice_lengths_without_panicking() {
+        let mut acc = vec![0.0f64; 4];
+        let short = vec![1.0f64; 2];
+        let valid_img = vec![1.0f64; 16];
+        let valid_tpl = vec![1.0f64; 4];
+
+        let k = Fft2dKernel::prepare(4, 4, &short, 2, 2);
+        k.accumulate_ccorr(&valid_img, 4, 4, &mut acc);
+        assert!(acc.iter().all(|&v| v == 0.0));
+
+        accumulate_ccorr_2d_fft(&short, 4, 4, &valid_tpl, 2, 2, &mut acc);
+        accumulate_ccorr_2d_fft(&valid_img, 4, 4, &short, 2, 2, &mut acc);
+        accumulate_ccorr_2d_fft(&valid_img, 4, 4, &valid_tpl, 2, 2, &mut acc[..1]);
+
+        accumulate_ccorr_2d_fft_rgb(
+            [&valid_img, &short, &valid_img],
+            4,
+            4,
+            [&valid_tpl, &valid_tpl, &valid_tpl],
+            2,
+            2,
+            &mut acc,
+        );
+        accumulate_ccorr_2d_fft_rgb_u8_zero_mean(
+            &[0u8; 6],
+            4,
+            0,
+            0,
+            4,
+            4,
+            &[0.0f32; 12],
+            2,
+            2,
+            &mut acc,
+        );
+        accumulate_ccorr_2d_fft_rgb_u8_zero_mean(
+            &[0u8; 4 * 4 * 3],
+            4,
+            2,
+            0,
+            4,
+            4,
+            &[0.0f32; 12],
+            2,
+            2,
+            &mut acc,
+        );
+        assert!(acc.iter().all(|&v| v == 0.0));
     }
 }

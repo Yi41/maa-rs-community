@@ -130,18 +130,11 @@ impl ResourceSet {
     /// Resolves a MAA template name (e.g. `StartUp/StartButton.png` or a bare
     /// basename) to effective template files, respecting variant overrides.
     pub fn resolve_template_paths(&self, name: &str) -> Vec<PathBuf> {
-        let norm = if name.ends_with(".png") {
-            name.to_string()
-        } else {
-            format!("{name}.png")
-        };
+        let norm = normalize_template_name(name);
         if let Some(p) = self.template_files.get(&norm) {
             return vec![p.clone()];
         }
-        let base = Path::new(&norm)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or(norm);
+        let base = norm.rsplit('/').next().unwrap_or(&norm).to_string();
         if let Some(rels) = self.template_by_basename.get(&base) {
             return rels
                 .iter()
@@ -320,11 +313,7 @@ fn load_internal(
             stats.match_template_nodes += 1;
             let (templates, explicit) = node.resolve_templates(name, &nodes);
             for t in templates {
-                let tnorm = if t.ends_with(".png") {
-                    t.clone()
-                } else {
-                    format!("{t}.png")
-                };
+                let tnorm = normalize_template_name(&t);
                 if explicit {
                     stats.explicit_template_refs += 1;
                 } else {
@@ -527,31 +516,50 @@ fn read_task_file(
     }
 }
 
+const MAX_COLLECT_DEPTH: usize = 32;
+
+fn normalize_template_name(name: &str) -> String {
+    let slash = name.replace('\\', "/");
+    let trimmed = slash.trim_start_matches("./").trim_start_matches('/');
+    if trimmed.ends_with(".png") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.png")
+    }
+}
+
 fn collect_files(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    collect_files_rec(dir, ext, &mut out);
+    collect_files_rec(dir, ext, 0, &mut out);
     out.sort();
     out
 }
 
-fn collect_files_rec(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+fn collect_files_rec(dir: &Path, ext: &str, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth >= MAX_COLLECT_DEPTH {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
-            collect_files_rec(&p, ext, out);
-        } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {
+        if ft.is_dir() {
+            collect_files_rec(&p, ext, depth + 1, out);
+        } else if ft.is_file() && p.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(p);
         }
     }
 }
 
 fn collect_templates(dir: &Path, out: &mut BTreeMap<String, PathBuf>) {
-    let mut files = Vec::new();
-    collect_files_rec(dir, "png", &mut files);
-    for abs in files {
+    for abs in collect_files(dir, "png") {
         if let Ok(rel) = abs.strip_prefix(dir) {
             out.insert(rel.to_string_lossy().replace('\\', "/"), abs.clone());
         }
@@ -563,14 +571,12 @@ fn template_exists(
     by_basename: &BTreeMap<String, Vec<String>>,
     name: &str,
 ) -> bool {
-    if files.contains_key(name) {
+    let norm = normalize_template_name(name);
+    if files.contains_key(&norm) {
         return true;
     }
-    let base = Path::new(name)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    by_basename.get(&base).is_some_and(|v| !v.is_empty())
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    by_basename.get(base).is_some_and(|v| !v.is_empty())
 }
 
 fn is_dynamic_ref(t: &str) -> bool {
@@ -604,12 +610,12 @@ fn sha256_file(path: &Path) -> Option<String> {
 fn effective_path(root: &Path, variant: ClientVariant, rel: &str) -> Option<PathBuf> {
     if let Some(overlay) = variant.overlay_dir() {
         let p = root.join("global").join(overlay).join("resource").join(rel);
-        if p.exists() {
+        if p.is_file() {
             return Some(p);
         }
     }
     let p = root.join(rel);
-    if p.exists() {
+    if p.is_file() {
         Some(p)
     } else {
         None
@@ -634,16 +640,31 @@ fn check_digest(
     expected: &Option<String>,
     actual: &Option<String>,
 ) {
-    if let (Some(e), Some(a)) = (expected, actual) {
-        if !e.eq_ignore_ascii_case(a) {
-            errors.push(diag(
-                "ModelDigestMismatch",
-                "error",
-                format!("resource.lock digest mismatch for {label}: lock {e}, actual {a}"),
-                Some("resource.lock".to_string()),
-                None,
-                Some(json_path.to_string()),
-            ));
+    if let Some(e) = expected {
+        match actual {
+            Some(a) if e.eq_ignore_ascii_case(a) => {}
+            Some(a) => {
+                errors.push(diag(
+                    "ModelDigestMismatch",
+                    "error",
+                    format!("resource.lock digest mismatch for {label}: lock {e}, actual {a}"),
+                    Some("resource.lock".to_string()),
+                    None,
+                    Some(json_path.to_string()),
+                ));
+            }
+            None => {
+                errors.push(diag(
+                    "ModelDigestMismatch",
+                    "error",
+                    format!(
+                        "resource.lock digest verification failed for {label}: expected {e}, actual digest unavailable"
+                    ),
+                    Some("resource.lock".to_string()),
+                    None,
+                    Some(json_path.to_string()),
+                ));
+            }
         }
     }
 }
@@ -708,36 +729,75 @@ fn load_ocr_assets(
     info.keys_sha256 = keys_sha256.clone();
 
     // Self-check against the manifests shipped in resource/.
-    if let (Some(expected), Some(actual)) = (&rec_manifest_onnx, &rec_sha256) {
-        if !expected.eq_ignore_ascii_case(actual) {
-            errors.push(diag(
-                "ModelDigestMismatch",
-                "error",
-                format!(
-                    "PaddleOCR/rec/inference.onnx sha256 mismatch: manifest {expected}, actual {actual}"
-                ),
-                Some("PaddleOCR/rec/version.txt".to_string()),
-                None,
-                Some("$.ocr.rec.inference_onnx_sha256".to_string()),
-            ));
-        } else {
-            info.digests_checked = true;
+    let mut manifest_digest_ok = false;
+    let mut manifest_digest_failed = false;
+    if let Some(expected) = &rec_manifest_onnx {
+        match &rec_sha256 {
+            Some(actual) if expected.eq_ignore_ascii_case(actual) => {
+                manifest_digest_ok = true;
+            }
+            Some(actual) => {
+                manifest_digest_failed = true;
+                errors.push(diag(
+                    "ModelDigestMismatch",
+                    "error",
+                    format!(
+                        "PaddleOCR/rec/inference.onnx sha256 mismatch: manifest {expected}, actual {actual}"
+                    ),
+                    Some("PaddleOCR/rec/version.txt".to_string()),
+                    None,
+                    Some("$.ocr.rec.inference_onnx_sha256".to_string()),
+                ));
+            }
+            None => {
+                manifest_digest_failed = true;
+                errors.push(diag(
+                    "ModelDigestMismatch",
+                    "error",
+                    format!(
+                        "PaddleOCR/rec/inference.onnx sha256 unavailable to verify manifest {expected}"
+                    ),
+                    Some("PaddleOCR/rec/version.txt".to_string()),
+                    None,
+                    Some("$.ocr.rec.inference_onnx_sha256".to_string()),
+                ));
+            }
         }
     }
-    if let (Some(expected), Some(actual)) = (&rec_manifest_keys, &keys_sha256) {
-        if !expected.eq_ignore_ascii_case(actual) {
-            errors.push(diag(
-                "ModelDigestMismatch",
-                "error",
-                format!(
-                    "PaddleOCR/rec/keys.txt sha256 mismatch: manifest {expected}, actual {actual}"
-                ),
-                Some("PaddleOCR/rec/version.txt".to_string()),
-                None,
-                Some("$.ocr.keys.sha256".to_string()),
-            ));
+    if let Some(expected) = &rec_manifest_keys {
+        match &keys_sha256 {
+            Some(actual) if expected.eq_ignore_ascii_case(actual) => {
+                manifest_digest_ok = true;
+            }
+            Some(actual) => {
+                manifest_digest_failed = true;
+                errors.push(diag(
+                    "ModelDigestMismatch",
+                    "error",
+                    format!(
+                        "PaddleOCR/rec/keys.txt sha256 mismatch: manifest {expected}, actual {actual}"
+                    ),
+                    Some("PaddleOCR/rec/version.txt".to_string()),
+                    None,
+                    Some("$.ocr.keys.sha256".to_string()),
+                ));
+            }
+            None => {
+                manifest_digest_failed = true;
+                errors.push(diag(
+                    "ModelDigestMismatch",
+                    "error",
+                    format!(
+                        "PaddleOCR/rec/keys.txt sha256 unavailable to verify manifest {expected}"
+                    ),
+                    Some("PaddleOCR/rec/version.txt".to_string()),
+                    None,
+                    Some("$.ocr.keys.sha256".to_string()),
+                ));
+            }
         }
     }
+    info.digests_checked = manifest_digest_ok && !manifest_digest_failed;
 
     // Check against resource.lock when provided.
     if let Some(lock) = lock {
@@ -790,11 +850,47 @@ fn load_ocr_assets(
         );
     }
 
-    let ocr_config = ocr_config_path
-        .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .unwrap_or(Value::Null);
+    let ocr_config = match ocr_config_path.as_deref() {
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    errors.push(diag(
+                        "ParseError",
+                        "error",
+                        "ocr_config.json must be a JSON object",
+                        Some("ocr_config.json".to_string()),
+                        None,
+                        Some("$.ocr.config".to_string()),
+                    ));
+                    Value::Null
+                }
+                Err(e) => {
+                    errors.push(diag(
+                        "ParseError",
+                        "error",
+                        format!("invalid ocr_config.json: {e}"),
+                        Some("ocr_config.json".to_string()),
+                        None,
+                        Some("$.ocr.config".to_string()),
+                    ));
+                    Value::Null
+                }
+            },
+            Err(e) => {
+                errors.push(diag(
+                    "ParseError",
+                    "error",
+                    format!("cannot read ocr_config.json: {e}"),
+                    Some("ocr_config.json".to_string()),
+                    None,
+                    Some("$.ocr.config".to_string()),
+                ));
+                Value::Null
+            }
+        },
+        None => Value::Null,
+    };
 
     Some(OcrAssets {
         det_model: det_model?,
@@ -834,4 +930,119 @@ pub fn list_task_files(root: &Path, variant: ClientVariant) -> BTreeSet<String> 
         }
     }
     set
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn make_valid_ocr_fixture(root: &Path) {
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::create_dir_all(root.join("template/StartUp")).unwrap();
+        std::fs::write(
+            root.join("template/StartUp/StartButton.png"),
+            b"not-a-real-png-but-indexed",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tasks/base.json"),
+            r#"{"Start": {"algorithm": "MatchTemplate", "template": "StartUp\\StartButton.png", "action": "ClickSelf"}}"#,
+        )
+        .unwrap();
+        let ocr = root.join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).unwrap();
+        std::fs::create_dir_all(ocr.join("rec")).unwrap();
+        std::fs::write(ocr.join("det/inference.onnx"), b"det").unwrap();
+        std::fs::write(
+            ocr.join("det/version.txt"),
+            "det-v1
+",
+        )
+        .unwrap();
+        std::fs::write(ocr.join("rec/inference.onnx"), b"rec").unwrap();
+        std::fs::write(
+            ocr.join("rec/keys.txt"),
+            "a
+b
+",
+        )
+        .unwrap();
+        std::fs::write(
+            ocr.join("rec/version.txt"),
+            "rec-v1
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ocr_config.json"),
+            r#"{"equivalence_classes": []}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn template_lookup_normalizes_backslash_separators() {
+        let dir = TempDir::new().unwrap();
+        make_valid_ocr_fixture(dir.path());
+        let set = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let by_backslash = set.resolve_template_paths(r"StartUp\StartButton.png");
+        let by_backslash_no_ext = set.resolve_template_paths(r"StartUp\StartButton");
+        let by_slash = set.resolve_template_paths("StartUp/StartButton.png");
+        assert_eq!(by_backslash.len(), 1);
+        assert_eq!(by_backslash, by_slash);
+        assert_eq!(by_backslash_no_ext, by_slash);
+    }
+
+    #[test]
+    fn ocr_config_parse_error_and_manifest_mismatch_are_reported() {
+        let dir = TempDir::new().unwrap();
+        make_valid_ocr_fixture(dir.path());
+        std::fs::write(dir.path().join("ocr_config.json"), "{invalid json").unwrap();
+        let report = validate(dir.path(), ClientVariant::Cn, None);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|d| d.code == "ParseError" && d.json_path.as_deref() == Some("$.ocr.config")),
+            "expected ParseError for corrupt ocr_config.json, got: {:?}",
+            report.errors
+        );
+
+        // Valid onnx digest + mismatched keys digest must not mark digests_checked = true
+        std::fs::write(dir.path().join("ocr_config.json"), "{}").unwrap();
+        let rec_sha = sha256_file(&dir.path().join("PaddleOCR/rec/inference.onnx")).unwrap();
+        std::fs::write(
+            dir.path().join("PaddleOCR/rec/version.txt"),
+            format!(
+                "rec-v1
+ONNX SHA-256: {rec_sha}
+Dictionary SHA-256: 0000
+"
+            ),
+        )
+        .unwrap();
+        let report2 = validate(dir.path(), ClientVariant::Cn, None);
+        assert!(!report2.ocr.digests_checked);
+        assert!(report2
+            .errors
+            .iter()
+            .any(|d| d.code == "ModelDigestMismatch"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_files_skips_symlink_cycles_without_panicking() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        make_valid_ocr_fixture(dir.path());
+        let loop_link = dir.path().join("tasks/loop_back");
+        symlink(dir.path().join("tasks"), &loop_link).unwrap();
+        let report = validate(dir.path(), ClientVariant::Cn, None);
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
+    }
 }

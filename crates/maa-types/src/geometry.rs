@@ -78,16 +78,26 @@ impl Rect {
         }
     }
 
-    /// Clamp to the frame bounds; returns `None` when the result is empty.
+    /// Clamp to the frame bounds; returns `None` when the frame/rect is non-positive or empty.
     pub fn clamp_to(&self, frame_w: i32, frame_h: i32) -> Option<Self> {
-        let x1 = self.x.clamp(0, frame_w);
-        let y1 = self.y.clamp(0, frame_h);
-        let x2 = (self.x + self.w).clamp(0, frame_w);
-        let y2 = (self.y + self.h).clamp(0, frame_h);
+        if frame_w <= 0 || frame_h <= 0 || self.w <= 0 || self.h <= 0 {
+            return None;
+        }
+        let fw = i64::from(frame_w);
+        let fh = i64::from(frame_h);
+        let x1 = i64::from(self.x).clamp(0, fw);
+        let y1 = i64::from(self.y).clamp(0, fh);
+        let x2 = (i64::from(self.x) + i64::from(self.w)).clamp(0, fw);
+        let y2 = (i64::from(self.y) + i64::from(self.h)).clamp(0, fh);
         if x2 <= x1 || y2 <= y1 {
             None
         } else {
-            Some(Self::new(x1, y1, x2 - x1, y2 - y1))
+            Some(Self::new(
+                x1 as i32,
+                y1 as i32,
+                (x2 - x1) as i32,
+                (y2 - y1) as i32,
+            ))
         }
     }
 
@@ -99,7 +109,14 @@ impl Rect {
     }
 
     pub fn contains(&self, x: i32, y: i32) -> bool {
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+        if self.w <= 0 || self.h <= 0 {
+            return false;
+        }
+        let x = i64::from(x);
+        let y = i64::from(y);
+        let rx = i64::from(self.x);
+        let ry = i64::from(self.y);
+        x >= rx && x < rx + i64::from(self.w) && y >= ry && y < ry + i64::from(self.h)
     }
 }
 
@@ -121,5 +138,22 @@ mod tests {
             let back = scaled.scale_to_baseline(w, h);
             assert_eq!(back, base, "roundtrip failed for {w}x{h}");
         }
+    }
+
+    #[test]
+    fn clamp_to_guards_negative_dims_and_integer_overflow() {
+        assert_eq!(Rect::new(0, 0, 10, 10).clamp_to(-100, 100), None);
+        assert_eq!(Rect::new(0, 0, 10, 10).clamp_to(100, -1), None);
+        assert_eq!(Rect::new(0, 0, 10, 10).clamp_to(0, 100), None);
+        assert_eq!(Rect::new(10, 10, -5, 10).clamp_to(100, 100), None);
+        assert_eq!(Rect::new(10, 10, 10, 0).clamp_to(100, 100), None);
+
+        // Overflowing x + w / y + h must clamp cleanly without panic or wraparound.
+        assert_eq!(
+            Rect::new(50, 20, i32::MAX, i32::MAX).clamp_to(1280, 720),
+            Some(Rect::new(50, 20, 1230, 700))
+        );
+        assert_eq!(Rect::new(i32::MAX, 0, 10, 10).clamp_to(1280, 720), None);
+        assert!(!Rect::new(i32::MAX - 5, 0, 10, 10).contains(0, 0));
     }
 }

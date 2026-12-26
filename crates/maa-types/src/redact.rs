@@ -10,11 +10,13 @@ pub const REDACTED: &str = "***";
 
 pub fn is_sensitive_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
+    let compact: String = k.chars().filter(|&c| c != '_' && c != '-').collect();
     k.contains("token")
         || k.contains("authorization")
         || k.contains("password")
-        || k.contains("write_key")
-        || k == "lease_id"
+        || compact.contains("writekey")
+        || compact == "leaseid"
+        || compact.ends_with("leaseid")
         || k.contains("secret")
 }
 
@@ -51,7 +53,11 @@ pub fn redact_text(input: &str) -> String {
         "password",
         "secret",
         "write_key",
+        "write-key",
+        "writekey",
         "lease_id",
+        "lease-id",
+        "leaseid",
     ] {
         s = redact_key_snippets(&s, key);
     }
@@ -61,16 +67,26 @@ pub fn redact_text(input: &str) -> String {
 fn redact_bearer(input: &str) -> String {
     let bytes = input.as_bytes();
     let lower = input.to_ascii_lowercase();
-    let needle = "bearer ";
-    let mut out = String::new();
+    let needle = "bearer";
+    let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if let Some(pos) = lower[i..].find(needle) {
             let start = i + pos;
-            out.push_str(&input[i..start]);
-            out.push_str(&input[start..start + needle.len()]);
+            let after = start + needle.len();
+            let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let mut ws = after;
+            while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+                ws += 1;
+            }
+            if !before_ok || ws == after {
+                out.push_str(&input[i..after]);
+                i = after;
+                continue;
+            }
+            out.push_str(&input[i..ws]);
             out.push_str(REDACTED);
-            let mut j = start + needle.len();
+            let mut j = ws;
             while j < bytes.len() && !is_boundary(bytes[j]) {
                 j += 1;
             }
@@ -95,10 +111,12 @@ fn redact_key_snippets(input: &str, key: &str) -> String {
         };
         let kstart = i + pos;
         let kend = kstart + key.len();
-        let before_ok = kstart == 0 || !bytes[kstart - 1].is_ascii_alphanumeric();
-        // Skip an optional closing quote for `"key": ...` style.
+        let before_ok = kstart == 0
+            || !bytes[kstart - 1].is_ascii_alphanumeric()
+            || (bytes[kstart - 1].is_ascii_lowercase() && bytes[kstart].is_ascii_uppercase());
+        // Skip an optional closing quote for `"key": ...` or `'key': ...` style.
         let mut p = kend;
-        if p < bytes.len() && bytes[p] == b'"' {
+        if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
             p += 1;
         }
         while p < bytes.len() && bytes[p].is_ascii_whitespace() {
@@ -136,11 +154,18 @@ fn redact_key_snippets(input: &str, key: &str) -> String {
             } else {
                 i = bytes.len();
             }
-        } else if input[p..].to_ascii_lowercase().starts_with("bearer ") {
+        } else if input[p..].to_ascii_lowercase().starts_with("bearer")
+            && p + 6 < bytes.len()
+            && matches!(bytes[p + 6], b' ' | b'\t')
+        {
             // The bearer pass already rewrote `Bearer <token>` to `Bearer ***`;
             // keep that informative form instead of redacting the word `Bearer`.
-            out.push_str(&input[p..p + 7]);
-            p += 7;
+            let mut ws = p + 6;
+            while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+                ws += 1;
+            }
+            out.push_str(&input[p..ws]);
+            p = ws;
             let vstart = p;
             while p < bytes.len() && !is_boundary(bytes[p]) {
                 p += 1;
@@ -218,5 +243,46 @@ mod tests {
                 "keeps the key name: {r}"
             );
         }
+    }
+
+    #[test]
+    fn redacts_multispace_bearer_single_quoted_keys_and_camelcase_keys() {
+        let s1 = "Authorization: Bearer   secret-multi-space failed";
+        let r1 = redact_text(s1);
+        assert!(!r1.contains("secret-multi-space"), "{r1}");
+        assert_eq!(r1, "Authorization: Bearer   *** failed");
+
+        let s2 = "Bearer\tsecret-tab-tok done";
+        let r2 = redact_text(s2);
+        assert!(!r2.contains("secret-tab-tok"), "{r2}");
+        assert_eq!(r2, "Bearer\t*** done");
+
+        let s3 = "{'token': 'sq-tok-1', 'password': 'sq-pw-2'}";
+        let r3 = redact_text(s3);
+        assert!(!r3.contains("sq-tok-1") && !r3.contains("sq-pw-2"), "{r3}");
+
+        for (text, secret) in [
+            ("accessToken=camel-tok-1", "camel-tok-1"),
+            ("writeKey=camel-wk-2", "camel-wk-2"),
+            ("aiWriteKey=camel-wk-3", "camel-wk-3"),
+            ("leaseId=camel-lease-4", "camel-lease-4"),
+            (r#"{"apiSecret": "camel-sec-5"}"#, "camel-sec-5"),
+        ] {
+            let r = redact_text(text);
+            assert!(!r.contains(secret), "leaked secret in {r}");
+            assert!(r.contains("***"), "missing redaction in {r}");
+        }
+
+        let v = json!({
+            "writeKey": "wk-val",
+            "aiWriteKey": "wk-val-2",
+            "leaseId": "lease-val",
+            "ok": 42
+        });
+        let rv = redact_value(&v);
+        assert_eq!(rv["writeKey"], "***");
+        assert_eq!(rv["aiWriteKey"], "***");
+        assert_eq!(rv["leaseId"], "***");
+        assert_eq!(rv["ok"], 42);
     }
 }

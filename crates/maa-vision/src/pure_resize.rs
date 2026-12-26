@@ -98,7 +98,10 @@ fn resize_separable<const C: usize>(
     dst_h: usize,
     interp: ResizeInterp,
 ) -> Vec<u8> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != src_w * src_h * C {
+    let Some(expected_src) = src_w.checked_mul(src_h).and_then(|n| n.checked_mul(C)) else {
+        return Vec::new();
+    };
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
         return Vec::new();
     }
     if src_w == dst_w && src_h == dst_h {
@@ -224,12 +227,15 @@ pub fn resize_template_pure(
     target_w: i32,
     target_h: i32,
 ) -> Result<TemplateData, MaaError> {
-    if templ.width <= 0 || templ.height <= 0 {
+    if !templ.has_valid_bgr_len() {
         return Err(MaaError::new(
             MaaCode::VisionError,
             format!(
-                "invalid template {} dimensions {}x{}",
-                templ.name, templ.width, templ.height
+                "invalid template {} data: {}x{} but {} bytes",
+                templ.name,
+                templ.width,
+                templ.height,
+                templ.bgr.len()
             ),
         ));
     }
@@ -262,6 +268,21 @@ pub fn resize_template_pure(
         target_h,
         bgr,
     ))
+}
+
+#[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn resize_template_pure_rejects_corrupt_or_overflowing_bgr_length() {
+        let truncated = TemplateData::from_bgr("bad.png", 16, 16, vec![0u8; 10]);
+        assert!(resize_template_pure(&truncated, 8, 8).is_err());
+        assert!(resize_template_pure(&truncated, 16, 16).is_err());
+
+        let overflow = TemplateData::from_bgr("huge.png", 50_000, 50_000, Vec::new());
+        assert!(resize_template_pure(&overflow, 8, 8).is_err());
+    }
 }
 
 #[cfg(all(test, feature = "opencv-oracle"))]

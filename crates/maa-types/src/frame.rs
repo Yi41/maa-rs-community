@@ -11,6 +11,18 @@ pub const TILE_GRID_ROWS: usize = 16;
 /// Total tiles in a [`FrameTileSignature`].
 pub const TILE_COUNT: usize = TILE_GRID_COLS * TILE_GRID_ROWS;
 
+/// Exact half-open pixel span `[start, end)` covered by tile `idx` along an axis of length `dim`.
+/// Shared by [`Frame::tile_signature`] and [`DirtyTileMask::intersects_rect`] so non-divisible
+/// resolutions (such as 1920x1080) never suffer a 1-tile boundary skew.
+#[inline]
+fn tile_axis_span(idx: usize, dim: usize, grid: usize) -> (usize, usize) {
+    let start = ((idx as u64 * dim as u64) / grid as u64) as usize;
+    let end = ((((idx + 1) as u64 * dim as u64) / grid as u64) as usize)
+        .max(start.saturating_add(1))
+        .min(dim);
+    (start, end)
+}
+
 /// Stack-allocated 256-tile RGB signature of a [`Frame`].
 ///
 /// Each tile samples a 3×3 interior sub-grid (9 pixels = 27 RGB bytes) using FNV-1a, allowing
@@ -82,23 +94,29 @@ impl DirtyTileMask {
         if self.is_empty() {
             return false;
         }
-        let Some(clamped) = rect.clamp_to(frame_w as i32, frame_h as i32) else {
+        let (Ok(fw_i32), Ok(fh_i32)) = (i32::try_from(frame_w), i32::try_from(frame_h)) else {
+            return true;
+        };
+        let Some(clamped) = rect.clamp_to(fw_i32, fh_i32) else {
             return true;
         };
         let fw = frame_w as usize;
         let fh = frame_h as usize;
         let x0 = clamped.x as usize;
         let y0 = clamped.y as usize;
-        let x1 = (clamped.x + clamped.w - 1) as usize;
-        let y1 = (clamped.y + clamped.h - 1) as usize;
+        let x1_excl = x0 + clamped.w as usize;
+        let y1_excl = y0 + clamped.h as usize;
 
-        let c0 = (x0 * TILE_GRID_COLS / fw).min(TILE_GRID_COLS - 1);
-        let c1 = (x1 * TILE_GRID_COLS / fw).min(TILE_GRID_COLS - 1);
-        let r0 = (y0 * TILE_GRID_ROWS / fh).min(TILE_GRID_ROWS - 1);
-        let r1 = (y1 * TILE_GRID_ROWS / fh).min(TILE_GRID_ROWS - 1);
-
-        for row in r0..=r1 {
-            for col in c0..=c1 {
+        for row in 0..TILE_GRID_ROWS {
+            let (ty0, ty1) = tile_axis_span(row, fh, TILE_GRID_ROWS);
+            if ty1 <= y0 || ty0 >= y1_excl {
+                continue;
+            }
+            for col in 0..TILE_GRID_COLS {
+                let (tx0, tx1) = tile_axis_span(col, fw, TILE_GRID_COLS);
+                if tx1 <= x0 || tx0 >= x1_excl {
+                    continue;
+                }
                 if self.is_tile_dirty(col, row) {
                     return true;
                 }
@@ -217,7 +235,10 @@ impl Frame {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.rgba.len() == (self.width as usize) * (self.height as usize) * 4
+        (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .is_some_and(|expected| self.rgba.len() == expected)
     }
 
     /// Fast (<5µs) deterministic 64-bit FNV-1a fingerprint sampled across a 16×16 grid of RGB
@@ -290,12 +311,10 @@ impl Frame {
         let h = self.height as usize;
 
         for row in 0..TILE_GRID_ROWS {
-            let y0 = (row * h) / TILE_GRID_ROWS;
-            let y1 = (((row + 1) * h) / TILE_GRID_ROWS).max(y0 + 1).min(h);
+            let (y0, y1) = tile_axis_span(row, h, TILE_GRID_ROWS);
             let tile_h = y1 - y0;
             for col in 0..TILE_GRID_COLS {
-                let x0 = (col * w) / TILE_GRID_COLS;
-                let x1 = (((col + 1) * w) / TILE_GRID_COLS).max(x0 + 1).min(w);
+                let (x0, x1) = tile_axis_span(col, w, TILE_GRID_COLS);
                 let tile_w = x1 - x0;
 
                 let mut hash = FNV32_OFFSET;
@@ -437,5 +456,34 @@ mod tests {
         let resize_mask = sig1.diff(&f3.tile_signature());
         assert!(resize_mask.is_all());
         assert_eq!(resize_mask.dirty_tile_count(), 256);
+    }
+
+    #[test]
+    fn frame_is_valid_rejects_overflowing_dimensions_without_panicking() {
+        let huge = Frame::new("overflow", u32::MAX, u32::MAX, Vec::new());
+        assert!(!huge.is_valid());
+        let _ = huge.sample_fingerprint();
+        let _ = huge.tile_signature();
+    }
+
+    #[test]
+    fn dirty_tile_mask_intersects_rect_matches_tile_boundaries_on_1080p() {
+        // 1920x1080: row 0 covers y in [0, 67), row 1 covers y in [67, 135).
+        // Under naive floor(y * 16 / 1080), y = 67 erroneously mapped to row 0.
+        let mut mask = DirtyTileMask::EMPTY;
+        // Mark only tile (col=0, row=1) dirty.
+        let idx = TILE_GRID_COLS; // row=1, col=0
+        mask.bits[idx >> 6] |= 1u64 << (idx & 63);
+
+        assert!(
+            mask.intersects_rect(Rect::new(0, 67, 10, 1), 1920, 1080),
+            "pixel y=67 belongs to row 1 and must intersect dirty tile (0, 1)"
+        );
+        assert!(
+            !mask.intersects_rect(Rect::new(0, 66, 10, 1), 1920, 1080),
+            "pixel y=66 belongs to row 0 and must not intersect dirty tile (0, 1)"
+        );
+        // Oversized u32 frame dimensions must fail closed without wrapping i32.
+        assert!(mask.intersects_rect(Rect::new(0, 0, 10, 10), u32::MAX, 1080));
     }
 }

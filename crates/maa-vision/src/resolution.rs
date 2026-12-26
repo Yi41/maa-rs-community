@@ -296,14 +296,22 @@ fn detect_top_chrome_bar(rgba: &[u8], w: usize, h: usize, stride_x: usize) -> Op
     let mut rs = Vec::new();
     let mut gs = Vec::new();
     let mut bs = Vec::new();
-    let row1 = w * 4;
-    let mut x = 0;
-    while x < w {
-        let idx = row1 + x * 4;
-        rs.push(rgba[idx]);
-        gs.push(rgba[idx + 1]);
-        bs.push(rgba[idx + 2]);
-        x += stride_x;
+    let max_bar_y = excess.saturating_sub(2).max(1);
+    let sample_rows = [
+        (excess / 4).clamp(1, max_bar_y),
+        (excess / 2).clamp(1, max_bar_y),
+        ((excess * 3) / 4).clamp(1, max_bar_y),
+    ];
+    for y in sample_rows {
+        let row = y * w * 4;
+        let mut x = 0;
+        while x < w {
+            let idx = row + x * 4;
+            rs.push(rgba[idx]);
+            gs.push(rgba[idx + 1]);
+            bs.push(rgba[idx + 2]);
+            x += stride_x;
+        }
     }
     if rs.is_empty() {
         return None;
@@ -343,17 +351,23 @@ fn detect_top_chrome_bar(rgba: &[u8], w: usize, h: usize, stride_x: usize) -> Op
     if bar_total == 0 || bar_match * 10 < bar_total * 6 {
         return None;
     }
-    let check_y = (excess + 2).min(h - 1);
-    let check_row = check_y * w * 4;
+    let below_rows = [
+        (excess + 2).min(h - 1),
+        (excess + 6).min(h - 1),
+        (excess + 12).min(h - 1),
+    ];
     let mut below_total = 0usize;
     let mut below_match = 0usize;
-    let mut sx = 0;
-    while sx < w {
-        below_total += 1;
-        if close_to_bar(check_row + sx * 4) {
-            below_match += 1;
+    for check_y in below_rows {
+        let check_row = check_y * w * 4;
+        let mut sx = 0;
+        while sx < w {
+            below_total += 1;
+            if close_to_bar(check_row + sx * 4) {
+                below_match += 1;
+            }
+            sx += stride_x;
         }
-        sx += stride_x;
     }
     if below_total == 0 || below_match * 2 >= below_total {
         return None;
@@ -433,35 +447,32 @@ pub fn detect_letterbox_viewport(frame: &Frame) -> Rect {
         right -= 1;
     }
 
+    if !(top == 0 && bottom == h && left == 0 && right == w) {
+        let vw = right.saturating_sub(left);
+        let vh = bottom.saturating_sub(top);
+        if vw >= 320 && vh >= 180 && (vw * vh * 5) >= (w * h * 2) {
+            let target_ar = 16.0 / 9.0;
+            let orig_ar = (w as f64) / (h as f64);
+            let crop_ar = (vw as f64) / (vh as f64);
+            let orig_err = (orig_ar - target_ar).abs();
+            let crop_err = (crop_ar - target_ar).abs();
+            if crop_err + 1e-3 < orig_err {
+                return Rect::new(left as i32, top as i32, vw as i32, vh as i32);
+            }
+        }
+    }
+
     // Fallback for single-HWND custom-chrome emulators (e.g. MuMu 1280x760 with a 40px top
-    // light/gray tab bar): when no top black bar exists and height exceeds 16:9 by a plausible
-    // titlebar height (20..=96px), detect a uniform non-black top chrome strip cleanly.
+    // light/gray tab bar): only after black letterbox/pillarbox stripping finds no valid crop
+    // (so a genuine bottom black bar is never folded into the top chrome height), detect a
+    // uniform non-black top chrome strip when no top/side black bars exist.
     if top == 0 && left == 0 && right == w {
         if let Some(chrome_rect) = detect_top_chrome_bar(&frame.rgba, w, h, stride_x) {
             return chrome_rect;
         }
     }
 
-    if top == 0 && bottom == h && left == 0 && right == w {
-        return full;
-    }
-
-    let vw = right.saturating_sub(left);
-    let vh = bottom.saturating_sub(top);
-    if vw < 320 || vh < 180 || (vw * vh * 5) < (w * h * 2) {
-        return full;
-    }
-
-    let target_ar = 16.0 / 9.0;
-    let orig_ar = (w as f64) / (h as f64);
-    let crop_ar = (vw as f64) / (vh as f64);
-    let orig_err = (orig_ar - target_ar).abs();
-    let crop_err = (crop_ar - target_ar).abs();
-    if crop_err + 1e-3 < orig_err {
-        Rect::new(left as i32, top as i32, vw as i32, vh as i32)
-    } else {
-        full
-    }
+    full
 }
 
 /// Crops an RGBA `Frame` to `region` (clamped to frame bounds).
@@ -707,10 +718,7 @@ pub fn scale_template(
     target_w: i32,
     target_h: i32,
 ) -> Result<TemplateData, MaaError> {
-    if templ.width <= 0
-        || templ.height <= 0
-        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
-    {
+    if !templ.has_valid_bgr_len() {
         return Err(MaaError::new(
             MaaCode::VisionError,
             format!("invalid template data: {}", templ.name),
@@ -756,10 +764,7 @@ pub fn scale_template_opencv(
     target_w: i32,
     target_h: i32,
 ) -> Result<TemplateData, MaaError> {
-    if templ.width <= 0
-        || templ.height <= 0
-        || templ.bgr.len() != (templ.width * templ.height * 3) as usize
-    {
+    if !templ.has_valid_bgr_len() {
         return Err(MaaError::new(
             MaaCode::VisionError,
             format!("invalid template data: {}", templ.name),
@@ -823,4 +828,97 @@ pub fn scale_template_for_frame(
     }
     let (tw, th) = scale.scaled_template_size(templ.width, templ.height);
     scale_template(templ, tw, th)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_letterbox_viewport_does_not_mix_bottom_black_bar_into_top_chrome() {
+        let (w, h) = (1280usize, 760usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                if y >= 720 {
+                    rgba[idx] = 0;
+                    rgba[idx + 1] = 0;
+                    rgba[idx + 2] = 0;
+                } else if y < 40 {
+                    rgba[idx] = 180;
+                    rgba[idx + 1] = 180;
+                    rgba[idx + 2] = 180;
+                } else {
+                    rgba[idx] = ((x * 7 + y * 3) % 200 + 30) as u8;
+                    rgba[idx + 1] = ((x * 5 + y * 11) % 200 + 30) as u8;
+                    rgba[idx + 2] = ((x * 13 + y * 2) % 200 + 30) as u8;
+                }
+                rgba[idx + 3] = 255;
+            }
+        }
+        let frame = Frame::new("bottom-bar", w as u32, h as u32, rgba);
+        assert_eq!(
+            detect_letterbox_viewport(&frame),
+            Rect::new(0, 0, 1280, 720)
+        );
+    }
+
+    #[test]
+    fn detect_top_chrome_bar_resists_single_row_border_and_separator_noise() {
+        let (w, h) = (1280usize, 760usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                if y <= 1 {
+                    rgba[idx] = 250;
+                    rgba[idx + 1] = 250;
+                    rgba[idx + 2] = 250;
+                } else if y < 40 {
+                    rgba[idx] = 52;
+                    rgba[idx + 1] = 56;
+                    rgba[idx + 2] = 64;
+                } else {
+                    rgba[idx] = ((x * 9 + y * 5) % 180 + 40) as u8;
+                    rgba[idx + 1] = ((x * 3 + y * 7) % 180 + 40) as u8;
+                    rgba[idx + 2] = ((x * 11 + y * 3) % 180 + 40) as u8;
+                }
+                rgba[idx + 3] = 255;
+            }
+        }
+        let frame = Frame::new("chrome-noisy-border", w as u32, h as u32, rgba);
+        assert_eq!(
+            detect_letterbox_viewport(&frame),
+            Rect::new(0, 40, 1280, 720)
+        );
+
+        let mut flat = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                if y == 42 {
+                    flat[idx] = 220;
+                    flat[idx + 1] = 30;
+                    flat[idx + 2] = 30;
+                } else {
+                    flat[idx] = 90;
+                    flat[idx + 1] = 95;
+                    flat[idx + 2] = 100;
+                }
+                flat[idx + 3] = 255;
+            }
+        }
+        let flat_frame = Frame::new("uniform-with-line", w as u32, h as u32, flat);
+        assert_eq!(
+            detect_letterbox_viewport(&flat_frame),
+            Rect::new(0, 0, 1280, 760)
+        );
+    }
+
+    #[test]
+    fn scale_template_rejects_overflowing_dimensions() {
+        let bad = TemplateData::from_bgr("overflow", 50_000, 50_000, Vec::new());
+        assert!(scale_template(&bad, 64, 64).is_err());
+    }
 }

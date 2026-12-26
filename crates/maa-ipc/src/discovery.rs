@@ -67,31 +67,43 @@ impl DiscoveryFile {
     }
 
     pub fn write(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = parent_dir_to_create(path) {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        #[cfg(unix)]
-        {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "daemon.json".to_string());
+        let nonce = format!("{:016x}", rand::random::<u64>());
+        let tmp_name = format!(".{file_name}.{}.{nonce}.tmp", std::process::id());
+        let tmp = match parent_dir_to_create(path) {
+            Some(p) => p.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
+        let write_res = (|| -> std::io::Result<()> {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| format!("create {}: {e}", tmp.display()))?;
-            f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(text.as_bytes())?;
             f.sync_all().ok();
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("create {}: {e}", tmp.display()));
         }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("rename {}: {e}", path.display()));
         }
-        std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
         Ok(())
     }
 
@@ -108,7 +120,7 @@ pub fn write_last_error(
     detail: Option<serde_json::Value>,
 ) {
     let path = last_error_path();
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = parent_dir_to_create(&path) {
         let _ = std::fs::create_dir_all(parent);
     }
     let body = serde_json::json!({
@@ -125,4 +137,71 @@ pub fn write_last_error(
             serde_json::to_string_pretty(&body).unwrap_or_default()
         ),
     );
+}
+
+fn parent_dir_to_create(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_discovery(pid: u32) -> DiscoveryFile {
+        DiscoveryFile {
+            schema_version: 1,
+            pid,
+            version: "0.1.0".to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            ws_url: "ws://127.0.0.1:18080/rpc".to_string(),
+            token: "secret-token".to_string(),
+            started_at: "2026-12-26T00:00:00.000Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn f_p2_111_relative_parent_skipped_and_private_mode_enforced() {
+        assert!(parent_dir_to_create(Path::new("daemon.json")).is_none());
+        assert_eq!(
+            parent_dir_to_create(Path::new("sub/daemon.json")),
+            Some(Path::new("sub"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("daemon.json");
+        let disc = sample_discovery(42);
+        disc.write(&target).expect("atomic write should succeed");
+        assert_eq!(DiscoveryFile::read(&target).unwrap(), disc);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn f_p2_111_concurrent_writes_succeed_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("daemon.json");
+        let mut handles = Vec::new();
+        for i in 0..8u32 {
+            let p = target.clone();
+            handles.push(std::thread::spawn(move || {
+                sample_discovery(100 + i).write(&p)
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().expect("concurrent write should succeed");
+        }
+        let parsed = DiscoveryFile::read(&target).expect("final discovery must parse");
+        assert!((100..108).contains(&parsed.pid));
+        let leftover_tmps = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_tmps, 0);
+    }
 }

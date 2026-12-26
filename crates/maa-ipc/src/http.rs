@@ -34,6 +34,8 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 pub struct HttpServerConfig {
@@ -108,6 +110,46 @@ fn is_valid_loopback_host_port(raw: &str) -> bool {
         }
     }
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+/// Strictly validates a loopback WebSocket URL (`ws://127.0.0.1:<port>...` or `ws://[::1]:<port>...`),
+/// rejecting userinfo (`@`), backslashes, control characters, and non-loopback hosts.
+pub(crate) fn is_loopback_ws_url(url: &str) -> bool {
+    if url != url.trim() || url.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("ws://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    if rest[authority_end..].starts_with('\\') {
+        return false;
+    }
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let Some((host, port_str)) = split_host_port_strict(authority) else {
+        return false;
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    port != 0 && (host == "127.0.0.1" || host == "[::1]")
+}
+
+fn split_host_port_strict(authority: &str) -> Option<(&str, &str)> {
+    if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let host = &authority[..=close];
+        let port = authority[close + 1..].strip_prefix(':')?;
+        Some((host, port))
+    } else {
+        authority.split_once(':')
+    }
 }
 
 /// Validates the HTTP `Host` header against loopback hosts (blocks DNS rebinding).
@@ -222,11 +264,14 @@ pub async fn read_http_request(
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            if pos > MAX_HEADER_BYTES {
+                return Err(HttpParseError::HeadersTooLarge);
+            }
+            break pos;
+        }
         if buf.len() > MAX_HEADER_BYTES {
             return Err(HttpParseError::HeadersTooLarge);
-        }
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
         }
         let n = match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
             Ok(Ok(0)) => return Err(HttpParseError::Io),
@@ -459,17 +504,7 @@ pub fn check_http_security(
         ));
     }
 
-    // 4. Rate limit
-    if !limiter.allow() {
-        return Err(HttpSecurityRejection::new(
-            429,
-            "Too Many Requests",
-            vec![("Retry-After", "1")],
-            json!({"error": "rate_limited", "message": "too many requests"}),
-        ));
-    }
-
-    // 5. Constant-time Bearer token check
+    // 4. Constant-time Bearer token check (before rate limit so unauthenticated traffic cannot DoS quota)
     let expected = format!("Bearer {expected_token}");
     let auth_ok = req
         .headers
@@ -481,6 +516,16 @@ pub fn check_http_security(
             "Unauthorized",
             vec![("WWW-Authenticate", "Bearer")],
             json!({"error": "unauthorized", "message": "missing or invalid bearer token"}),
+        ));
+    }
+
+    // 5. Rate limit (authenticated requests only)
+    if !limiter.allow() {
+        return Err(HttpSecurityRejection::new(
+            429,
+            "Too Many Requests",
+            vec![("Retry-After", "1")],
+            json!({"error": "rate_limited", "message": "too many requests"}),
         ));
     }
 
@@ -564,10 +609,13 @@ pub async fn serve_http(
     let sse_slots = Arc::new(Semaphore::new(config.max_sse_connections));
     let conn_slots = Arc::new(Semaphore::new(config.max_concurrent_connections.max(1)));
 
+    if *shutdown.borrow() {
+        return Ok(());
+    }
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() { break; }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { break; }
             }
             accepted = listener.accept() => {
                 match accepted {
@@ -592,7 +640,7 @@ pub async fn serve_http(
                         let cfg = config.clone();
                         let limiter = limiter.clone();
                         let sse_slots = sse_slots.clone();
-                        let sd = core.shutdown_rx();
+                        let sd = shutdown.clone();
                         tokio::spawn(async move {
                             let _conn_permit = conn_permit;
                             handle_ipc_http_conn(core, stream, token, cfg, limiter, sse_slots, sd).await;
@@ -600,6 +648,12 @@ pub async fn serve_http(
                     }
                     Err(e) => {
                         core.push_log("warn", "maa-ipc-http", format!("accept failed: {e}"), json!({}));
+                        tokio::select! {
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() { break; }
+                            }
+                            _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                        }
                     }
                 }
             }
@@ -687,19 +741,8 @@ async fn handle_ipc_http_conn(
                     return;
                 }
             };
-            if let Some(first) = outs.into_iter().next() {
-                let body: Value = serde_json::from_str(&first).unwrap_or_else(|_| json!({}));
-                let _ = write_json_response(&mut stream, 200, "OK", &[], &body).await;
-            } else {
-                let _ = write_json_response(
-                    &mut stream,
-                    202,
-                    "Accepted",
-                    &[],
-                    &json!({"accepted": true}),
-                )
-                .await;
-            }
+            let (status, reason, body) = format_rpc_http_outputs(outs);
+            let _ = write_json_response(&mut stream, status, reason, &[], &body).await;
         }
         ("GET", "/events") => {
             let Ok(_permit) = sse_slots.try_acquire() else {
@@ -720,10 +763,15 @@ async fn handle_ipc_http_conn(
                           X-Accel-Buffering: no\r\n\
                           X-Content-Type-Options: nosniff\r\n\
                           Connection: keep-alive\r\n\r\n";
-            if stream.write_all(header.as_bytes()).await.is_err() {
+            if *shutdown.borrow() {
                 return;
             }
-            let _ = stream.flush().await;
+            if write_all_timeout(&mut stream, header.as_bytes(), SSE_WRITE_TIMEOUT)
+                .await
+                .is_err()
+            {
+                return;
+            }
 
             // Subscribe before replay so no events are missed between replay and live stream.
             let mut ev_rx = core.subscribe_events();
@@ -742,16 +790,29 @@ async fn handle_ipc_http_conn(
                 }
             }
 
-            let mut keepalive = tokio::time::interval(config.sse_keepalive);
-            keepalive.tick().await; // consume immediate first tick
+            let mut keepalive = (!config.sse_keepalive.is_zero())
+                .then(|| tokio::time::interval(config.sse_keepalive));
+            if let Some(ka) = keepalive.as_mut() {
+                ka.tick().await; // consume immediate first tick
+            }
             loop {
+                if *shutdown.borrow() {
+                    break;
+                }
                 tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() { break; }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() { break; }
                     }
-                    _ = keepalive.tick() => {
-                        if stream.write_all(b": keepalive\n\n").await.is_err()
-                            || stream.flush().await.is_err()
+                    _ = async {
+                        if let Some(ka) = keepalive.as_mut() {
+                            ka.tick().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        if write_all_timeout(&mut stream, b": keepalive\n\n", SSE_WRITE_TIMEOUT)
+                            .await
+                            .is_err()
                         {
                             break;
                         }
@@ -808,6 +869,39 @@ async fn handle_ipc_http_conn(
     }
 }
 
+async fn write_all_timeout(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    tokio::time::timeout(timeout, async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "SSE write timed out"))?
+}
+
+#[cfg(feature = "server")]
+fn format_rpc_http_outputs(outs: Vec<String>) -> (u16, &'static str, Value) {
+    match outs.len() {
+        0 => (202, "Accepted", json!({"accepted": true})),
+        1 => {
+            let first = outs.into_iter().next().unwrap_or_default();
+            let body: Value = serde_json::from_str(&first).unwrap_or_else(|_| json!({}));
+            (200, "OK", body)
+        }
+        _ => {
+            let body = Value::Array(
+                outs.into_iter()
+                    .map(|s| serde_json::from_str(&s).unwrap_or_else(|_| json!({})))
+                    .collect(),
+            );
+            (200, "OK", body)
+        }
+    }
+}
+
 pub async fn write_sse_event(
     stream: &mut TcpStream,
     id: Option<u64>,
@@ -821,8 +915,7 @@ pub async fn write_sse_event(
     frame.push_str(&format!("event: {event}\n"));
     let payload = serde_json::to_string(data).unwrap_or_else(|_| "{}".to_string());
     frame.push_str(&format!("data: {payload}\n\n"));
-    stream.write_all(frame.as_bytes()).await?;
-    stream.flush().await
+    write_all_timeout(stream, frame.as_bytes(), SSE_WRITE_TIMEOUT).await
 }
 
 #[cfg(feature = "server")]
@@ -902,42 +995,55 @@ pub async fn serve_jsonrpc_http(
     let conn_slots = Arc::new(Semaphore::new(config.max_concurrent_connections.max(1)));
     let health_body = Arc::new(health_body);
 
+    if *shutdown.borrow() {
+        return Ok(());
+    }
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() { break; }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { break; }
             }
             accepted = listener.accept() => {
-                if let Ok((stream, _peer)) = accepted {
-                    let Ok(conn_permit) = conn_slots.clone().try_acquire_owned() else {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let Ok(conn_permit) = conn_slots.clone().try_acquire_owned() else {
+                            tokio::spawn(async move {
+                                let mut stream = stream;
+                                let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                    let _ = stream
+                                        .write_all(
+                                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                    let _ = stream.shutdown().await;
+                                })
+                                .await;
+                            });
+                            continue;
+                        };
+                        let token = token.clone();
+                        let cfg = config.clone();
+                        let limiter = limiter.clone();
+                        let sse_slots = sse_slots.clone();
+                        let health = health_body.clone();
+                        let handler = handler.clone();
+                        let sd = shutdown.clone();
                         tokio::spawn(async move {
-                            let mut stream = stream;
-                            let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                                let _ = stream
-                                    .write_all(
-                                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                    )
-                                    .await;
-                                let _ = stream.shutdown().await;
-                            })
+                            let _conn_permit = conn_permit;
+                            handle_jsonrpc_http_conn(
+                                stream, token, cfg, limiter, sse_slots, health, handler, sd,
+                            )
                             .await;
                         });
-                        continue;
-                    };
-                    let token = token.clone();
-                    let cfg = config.clone();
-                    let limiter = limiter.clone();
-                    let sse_slots = sse_slots.clone();
-                    let health = health_body.clone();
-                    let handler = handler.clone();
-                    let sd = shutdown.clone();
-                    tokio::spawn(async move {
-                        let _conn_permit = conn_permit;
-                        handle_jsonrpc_http_conn(
-                            stream, token, cfg, limiter, sse_slots, health, handler, sd,
-                        )
-                        .await;
-                    });
+                    }
+                    Err(_) => {
+                        tokio::select! {
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() { break; }
+                            }
+                            _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                        }
+                    }
                 }
             }
         }
@@ -1048,7 +1154,13 @@ async fn handle_jsonrpc_http_conn(
                           X-Accel-Buffering: no\r\n\
                           X-Content-Type-Options: nosniff\r\n\
                           Connection: keep-alive\r\n\r\n";
-            if stream.write_all(header.as_bytes()).await.is_err() {
+            if *shutdown.borrow() {
+                return;
+            }
+            if write_all_timeout(&mut stream, header.as_bytes(), SSE_WRITE_TIMEOUT)
+                .await
+                .is_err()
+            {
                 return;
             }
             if write_sse_event(&mut stream, None, "endpoint", &json!("/mcp"))
@@ -1057,16 +1169,29 @@ async fn handle_jsonrpc_http_conn(
             {
                 return;
             }
-            let mut keepalive = tokio::time::interval(config.sse_keepalive);
-            keepalive.tick().await;
+            let mut keepalive = (!config.sse_keepalive.is_zero())
+                .then(|| tokio::time::interval(config.sse_keepalive));
+            if let Some(ka) = keepalive.as_mut() {
+                ka.tick().await;
+            }
             loop {
+                if *shutdown.borrow() {
+                    break;
+                }
                 tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() { break; }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() { break; }
                     }
-                    _ = keepalive.tick() => {
-                        if stream.write_all(b": keepalive\n\n").await.is_err()
-                            || stream.flush().await.is_err()
+                    _ = async {
+                        if let Some(ka) = keepalive.as_mut() {
+                            ka.tick().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        if write_all_timeout(&mut stream, b": keepalive\n\n", SSE_WRITE_TIMEOUT)
+                            .await
+                            .is_err()
                         {
                             break;
                         }
@@ -1116,32 +1241,52 @@ pub fn spawn_jsonrpc_http_server(
         .set_nonblocking(true)
         .map_err(|e| format!("cannot set nonblocking listener: {e}"))?;
 
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let (sd_tx, sd_rx) = watch::channel(false);
     let thread = std::thread::Builder::new()
         .name("maa-jsonrpc-http".into())
         .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
-            else {
-                return;
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("cannot start tokio runtime: {e}")));
+                    return;
+                }
             };
             rt.block_on(async move {
-                if let Ok(listener) = TcpListener::from_std(std_listener) {
-                    let _ =
-                        serve_jsonrpc_http(listener, token, config, health_body, handler, sd_rx)
-                            .await;
-                }
+                let listener = match TcpListener::from_std(std_listener) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("cannot adopt HTTP listener: {e}")));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                let _ =
+                    serve_jsonrpc_http(listener, token, config, health_body, handler, sd_rx).await;
             });
         })
         .map_err(|e| format!("cannot spawn HTTP server thread: {e}"))?;
 
-    Ok(JsonRpcHttpHandle {
-        local_addr,
-        shutdown_tx: Some(sd_tx),
-        thread: Some(thread),
-    })
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(JsonRpcHttpHandle {
+            local_addr,
+            shutdown_tx: Some(sd_tx),
+            thread: Some(thread),
+        }),
+        Ok(Err(msg)) => {
+            let _ = thread.join();
+            Err(msg)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err("HTTP server thread exited before signaling readiness".into())
+        }
+    }
 }
 
 /// Runs a loopback JSON-RPC + SSE server on the current thread until Ctrl-C.
@@ -1175,4 +1320,234 @@ pub fn run_jsonrpc_http_blocking(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod w3_http_tests {
+    use super::*;
+
+    #[test]
+    fn f_p2_105_loopback_ws_url_validation() {
+        for good in [
+            "ws://127.0.0.1:8080",
+            "ws://127.0.0.1:8080/rpc",
+            "ws://[::1]:9000",
+            "ws://[::1]:9000/events?x=1",
+        ] {
+            assert!(is_loopback_ws_url(good), "expected valid loopback url: {good}");
+        }
+        for bad in [
+            "ws://127.0.0.1:80@evil.com/rpc",
+            "ws://127.0.0.1:80@127.0.0.1:80/rpc",
+            "ws://127.0.0.1:0/rpc",
+            "ws://127.0.0.1:65536/rpc",
+            "ws://127.0.0.1:+8080/rpc",
+            "ws://127.0.0.1:80\\evil",
+            "ws://localhost:8080/rpc",
+            "ws://192.168.1.1:8080/rpc",
+            "ws://[::1]/rpc",
+            "http://127.0.0.1:8080/rpc",
+            " ws://127.0.0.1:8080/rpc",
+            "ws://127.0.0.1:8080/rpc\r\n",
+        ] {
+            assert!(!is_loopback_ws_url(bad), "expected rejected url: {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn f_p2_106_read_http_request_allows_header_plus_body_exceeding_max_header_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = vec![b'a'; 4096];
+        let pad = "x".repeat(14 * 1024);
+        let raw = format!(
+            "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {pad}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        assert!(raw.len() <= MAX_HEADER_BYTES);
+        assert!(raw.len() + body.len() > MAX_HEADER_BYTES);
+
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let mut packet = raw.into_bytes();
+            packet.extend_from_slice(&body);
+            s.write_all(&packet).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let (mut srv, _) = listener.accept().await.unwrap();
+        let req = read_http_request(&mut srv, MAX_BODY_BYTES, Duration::from_secs(2))
+            .await
+            .expect("header <= 16 KiB + body in same packet must not return 431");
+        assert_eq!(req.body.len(), 4096);
+        let _ = client.await;
+    }
+
+    #[tokio::test]
+    async fn f_p2_106_read_http_request_rejects_oversized_headers_even_with_terminator() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pad = "x".repeat(MAX_HEADER_BYTES + 64);
+        let raw = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {pad}\r\n\r\n");
+
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let _ = s.write_all(raw.as_bytes()).await;
+            let _ = s.shutdown().await;
+        });
+
+        let (mut srv, _) = listener.accept().await.unwrap();
+        let err = read_http_request(&mut srv, MAX_BODY_BYTES, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HttpParseError::HeadersTooLarge));
+        let _ = client.await;
+    }
+
+    #[test]
+    fn f_p2_107_unauthenticated_requests_do_not_consume_rate_limit_quota() {
+        let limiter = RateLimiter::new(1, Duration::from_secs(60));
+        let make_req = |auth: Option<&str>| {
+            let mut headers = HashMap::new();
+            headers.insert("host".to_string(), "127.0.0.1:8080".to_string());
+            if let Some(a) = auth {
+                headers.insert("authorization".to_string(), a.to_string());
+            }
+            ParsedHttpRequest {
+                method: "GET".to_string(),
+                path: "/health".to_string(),
+                query: String::new(),
+                headers,
+                body: Vec::new(),
+            }
+        };
+
+        for _ in 0..5 {
+            let err = check_http_security(&make_req(Some("Bearer wrong")), "secret", &limiter)
+                .unwrap_err();
+            assert_eq!(err.status, 401);
+        }
+        assert!(check_http_security(&make_req(Some("Bearer secret")), "secret", &limiter).is_ok());
+        let err = check_http_security(&make_req(Some("Bearer secret")), "secret", &limiter)
+            .unwrap_err();
+        assert_eq!(err.status, 429);
+    }
+
+    #[tokio::test]
+    async fn f_p2_108_sse_exits_immediately_when_shutdown_already_true() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(true);
+        let handler: JsonRpcHandler = Arc::new(|_| None);
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            serve_jsonrpc_http(
+                listener,
+                "tok".to_string(),
+                HttpServerConfig::default(),
+                json!({"ok": true}),
+                handler,
+                rx,
+            ),
+        )
+        .await
+        .expect("serve_jsonrpc_http must exit immediately when shutdown starts true");
+        assert!(res.is_ok());
+        assert!(addr.ip().is_loopback());
+    }
+
+    #[tokio::test]
+    async fn f_p2_109_sse_zero_keepalive_does_not_panic() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let cfg = HttpServerConfig {
+            sse_keepalive: Duration::ZERO,
+            ..HttpServerConfig::default()
+        };
+        let handler: JsonRpcHandler = Arc::new(|_| None);
+        let srv = tokio::spawn(serve_jsonrpc_http(
+            listener,
+            "tok".to_string(),
+            cfg,
+            json!({"ok": true}),
+            handler,
+            rx,
+        ));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /sse HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(text.contains("200 OK"), "unexpected response: {text}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(true);
+        drop(client);
+        let res = tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("server must shut down cleanly")
+            .expect("server task must not panic");
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn f_p2_112_accept_error_backoff_is_nonzero() {
+        assert!(!ACCEPT_ERROR_BACKOFF.is_zero());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn f_p2_113_format_rpc_http_outputs_preserves_multiple_frames() {
+        let (st0, _, body0) = format_rpc_http_outputs(vec![]);
+        assert_eq!(st0, 202);
+        assert_eq!(body0["accepted"], true);
+
+        let (st1, _, body1) =
+            format_rpc_http_outputs(vec![r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.into()]);
+        assert_eq!(st1, 200);
+        assert_eq!(body1["id"], 1);
+
+        let (st2, _, body2) = format_rpc_http_outputs(vec![
+            r#"{"jsonrpc":"2.0","id":1,"result":{"subscribed":true}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"event","params":{"seq":1}}"#.into(),
+        ]);
+        assert_eq!(st2, 200);
+        let arr = body2.as_array().expect("multiple outputs must serialize as JSON array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], 1);
+        assert_eq!(arr[1]["method"], "event");
+    }
+
+    #[test]
+    fn f_p2_114_spawn_jsonrpc_http_server_signals_readiness() {
+        use std::io::{Read, Write};
+        let handler: JsonRpcHandler = Arc::new(|_| None);
+        let handle = spawn_jsonrpc_http_server(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok".to_string(),
+            HttpServerConfig::default(),
+            json!({"ok": true}),
+            handler,
+        )
+        .expect("spawn_jsonrpc_http_server must succeed");
+
+        let mut s = std::net::TcpStream::connect(handle.local_addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!(
+            "GET /health HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer tok\r\n\r\n",
+            handle.local_addr()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.contains("200 OK"), "unexpected health response: {resp}");
+        handle.shutdown();
+    }
 }

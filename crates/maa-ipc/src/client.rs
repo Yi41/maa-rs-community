@@ -136,17 +136,27 @@ where
                 .map_err(|e| ClientError::Transport(format!("bad token header: {e}")))?,
         );
     }
-    let (mut ws, _) = tokio_tungstenite::connect_async(req)
-        .await
-        .map_err(|e| ClientError::Transport(format!("connect {url}: {e}")))?;
+    let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+    let (mut ws, _) = if let Some(dl) = deadline {
+        tokio::time::timeout_at(dl, tokio_tungstenite::connect_async(req))
+            .await
+            .map_err(|_| ClientError::Transport("events.subscribe connect timed out".into()))?
+    } else {
+        tokio_tungstenite::connect_async(req).await
+    }
+    .map_err(|e| ClientError::Transport(format!("connect {url}: {e}")))?;
     let id = json!(1);
     let request =
         json!({"jsonrpc": "2.0", "id": id, "method": "events.subscribe", "params": params});
-    ws.send(Message::Text(request.to_string()))
-        .await
-        .map_err(|e| ClientError::Transport(format!("send subscribe: {e}")))?;
-
-    let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+    let send_fut = ws.send(Message::Text(request.to_string()));
+    if let Some(dl) = deadline {
+        tokio::time::timeout_at(dl, send_fut)
+            .await
+            .map_err(|_| ClientError::Transport("events.subscribe send timed out".into()))?
+    } else {
+        send_fut.await
+    }
+    .map_err(|e| ClientError::Transport(format!("send subscribe: {e}")))?;
     let mut ack: Option<Value> = None;
     let mut delivered = 0usize;
     loop {
@@ -187,7 +197,10 @@ where
                 if method == "event" || method == "log" {
                     if let Some(limit) = max_messages {
                         if delivered >= limit {
-                            break;
+                            if ack.is_some() {
+                                break;
+                            }
+                            continue;
                         }
                     }
                     on_message(v);
@@ -240,7 +253,7 @@ pub async fn local_write(
 ) -> Result<Value, ClientError> {
     let writer = crate::DiscoveryFile::read(&path.with_extension("write.json"))
         .map_err(ClientError::Transport)?;
-    if url != writer.ws_url || !url.starts_with("ws://127.0.0.1:") {
+    if url != writer.ws_url || !crate::http::is_loopback_ws_url(url) {
         return Err(ClientError::Transport("writer endpoint mismatch".into()));
     }
     if !take && matches!(method, "policy.grant" | "policy.revoke") {
@@ -285,5 +298,71 @@ mod tests {
         assert!(ai_lease_grant_proof(&no_epoch, "human-secret", None).is_none());
         let random = ai_lease_grant_proof(&on, "human-secret", None).unwrap();
         assert_eq!(random["command_id"].as_str().unwrap().len(), 32);
+    }
+
+    #[tokio::test]
+    async fn f_p2_110_follow_events_waits_for_ack_after_max_messages() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            let _ = ws
+                .send(Message::Text(
+                    json!({"jsonrpc": "2.0", "method": "event", "params": {"seq": 1}}).to_string(),
+                ))
+                .await;
+            let _ = ws
+                .send(Message::Text(
+                    json!({"jsonrpc": "2.0", "method": "event", "params": {"seq": 2}}).to_string(),
+                ))
+                .await;
+            let _ = ws
+                .send(Message::Text(
+                    json!({"jsonrpc": "2.0", "id": 1, "result": {"subscribed": true}}).to_string(),
+                ))
+                .await;
+            let _ = ws.close(None).await;
+        });
+
+        let mut seen = Vec::new();
+        let ack = follow_events(
+            &format!("ws://{addr}/rpc"),
+            "",
+            json!({}),
+            Some(Duration::from_secs(2)),
+            Some(1),
+            |v| seen.push(v),
+        )
+        .await
+        .expect("must return subscribe ack even when max_messages events precede it");
+        assert_eq!(ack["subscribed"], true);
+        assert_eq!(seen.len(), 1);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn f_p2_110_follow_events_times_out_during_connect_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let err = follow_events(
+            &format!("ws://{addr}/rpc"),
+            "",
+            json!({}),
+            Some(Duration::from_millis(150)),
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ClientError::Transport(_)));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

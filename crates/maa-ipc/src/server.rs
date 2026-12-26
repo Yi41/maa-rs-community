@@ -131,99 +131,64 @@ pub fn kind_allowed(kinds: &Option<Vec<String>>, kind: EventKind) -> bool {
     }
 }
 
+fn catalog_entry(task_type: &str, display_name: &str, params_schema: Value) -> Value {
+    let (capability, consuming, irreversible) =
+        match maa_types::task::task_policy_metadata(task_type) {
+            Some(meta) => (meta.capability, meta.consuming, meta.irreversible),
+            None => ("task:consuming", true, true),
+        };
+    json!({
+        "type": task_type,
+        "display_name": display_name,
+        "implemented": true,
+        "policy_capability": capability,
+        "consuming": consuming,
+        "irreversible": irreversible,
+        "params_schema": params_schema,
+    })
+}
+
+fn empty_params_schema(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false,
+        "description": description,
+    })
+}
+
 fn catalog() -> Value {
     let schemas = maa_schema::generate_all();
     let params_schema = schemas
         .get("task-params.schema.json")
         .cloned()
         .unwrap_or(Value::Null);
-    let startup = maa_types::task::task_policy_metadata("StartUp").unwrap();
-    let award = maa_types::task::task_policy_metadata("Award").unwrap();
-    let mail_inspect = maa_types::task::task_policy_metadata("MailInspect").unwrap();
-    let mail_claim = maa_types::task::task_policy_metadata("MailClaim").unwrap();
-    let fight_inspect = maa_types::task::task_policy_metadata("FightInspect").unwrap();
-    let fight_start = maa_types::task::task_policy_metadata("FightStart").unwrap();
-    let recruit_inspect = maa_types::task::task_policy_metadata("RecruitInspect").unwrap();
-    let recruit_start = maa_types::task::task_policy_metadata("RecruitStart").unwrap();
-    let mall_inspect = maa_types::task::task_policy_metadata("MallInspect").unwrap();
-    let mall_buy = maa_types::task::task_policy_metadata("MallBuyCredit").unwrap();
-    let infrast_inspect = maa_types::task::task_policy_metadata("InfrastInspect").unwrap();
-    let sanity_inspect = maa_types::task::task_policy_metadata("SanityInspect").unwrap();
-    let award_inspect = maa_types::task::task_policy_metadata("AwardInspect").unwrap();
-    let mut entries = json!([
-        {
-            "type": "StartUp",
-            "display_name": "开始唤醒 / StartUp",
-            "implemented": true,
-            "policy_capability": startup.capability,
-            "consuming": startup.consuming,
-            "irreversible": startup.irreversible,
-            "params_schema": params_schema,
-        },
-        {
-            "type": "Award",
-            "display_name": "任务奖励 / Award（M2 垂直切片，不消耗理智）",
-            "implemented": true,
-            "policy_capability": award.capability,
-            "consuming": award.consuming,
-            "irreversible": award.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "M2 Award slice accepts an empty params object"
-            },
-        },
-        {
-            "type": "MailInspect",
-            "display_name": "邮件查看 / MailInspect（只读进入邮件列表，不领取）",
-            "implemented": true,
-            "policy_capability": mail_inspect.capability,
-            "consuming": mail_inspect.consuming,
-            "irreversible": mail_inspect.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "M2 MailInspect slice accepts an empty params object"
-            },
-        },
-        {
-            "type": "MailClaim",
-            "display_name": "邮件领取 / MailClaim（仅人工显式授权 mail:claim 后执行）",
-            "implemented": true,
-            "policy_capability": mail_claim.capability,
-            "consuming": mail_claim.consuming,
-            "irreversible": mail_claim.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "M2 MailClaim slice accepts an empty params object"
-            },
-        },
-        {
-            "type": "FightInspect",
-            "display_name": "关卡详情查看 / FightInspect（只读识别关卡与代理状态，零点击）",
-            "implemented": true,
-            "policy_capability": fight_inspect.capability,
-            "consuming": fight_inspect.consuming,
-            "irreversible": fight_inspect.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "M2 FightInspect slice accepts an empty params object"
-            },
-        },
-        {
-            "type": "FightStart",
-            "display_name": "单关作战 / FightStart（仅人工显式授权 fight:start 后执行，单次单关）",
-            "implemented": true,
-            "policy_capability": fight_start.capability,
-            "consuming": fight_start.consuming,
-            "irreversible": fight_start.irreversible,
-            "params_schema": {
+    Value::Array(vec![
+        catalog_entry("StartUp", "开始唤醒 / StartUp", params_schema),
+        catalog_entry(
+            "Award",
+            "任务奖励 / Award（M2 垂直切片，不消耗理智）",
+            empty_params_schema("M2 Award slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "MailInspect",
+            "邮件查看 / MailInspect（只读进入邮件列表，不领取）",
+            empty_params_schema("M2 MailInspect slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "MailClaim",
+            "邮件领取 / MailClaim（仅人工显式授权 mail:claim 后执行）",
+            empty_params_schema("M2 MailClaim slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "FightInspect",
+            "关卡详情查看 / FightInspect（只读识别关卡与代理状态，零点击）",
+            empty_params_schema("M2 FightInspect slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "FightStart",
+            "单关作战 / FightStart（仅人工显式授权 fight:start 后执行，单次单关）",
+            json!({
                 "type": "object",
                 "properties": {
                     "max_runs": {
@@ -235,133 +200,52 @@ fn catalog() -> Value {
                 },
                 "additionalProperties": false,
                 "description": "M2 FightStart hardening slice accepts {} or {\"max_runs\":1}; values >1 or other params are unsupported_capability"
-            },
-        },
-        {
-            "type": "RecruitInspect",
-            "display_name": "公开招募识别 / RecruitInspect（只读识别槽位与标签，零点击零消耗）",
-            "implemented": true,
-            "policy_capability": recruit_inspect.capability,
-            "consuming": recruit_inspect.consuming,
-            "irreversible": recruit_inspect.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "M2 RecruitInspect slice accepts an empty params object"
-            },
-        },
-        {
-            "type": "RecruitStart",
-            "display_name": "单槽位招募 / RecruitStart（仅人工显式授权 recruit:start 后执行普通标签单次确认）",
-            "implemented": true,
-            "policy_capability": recruit_start.capability,
-            "consuming": recruit_start.consuming,
-            "irreversible": recruit_start.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "M2 RecruitStart slice accepts an empty params object"
-            },
-        },
-        {
-            "type": "MallInspect",
-            "display_name": "信用商店识别 / MallInspect（只读识别信用点与商品，零购买零点击）",
-            "implemented": true,
-            "policy_capability": mall_inspect.capability,
-            "consuming": mall_inspect.consuming,
-            "irreversible": mall_inspect.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "M2 MallInspect slice accepts an empty params object"
-            },
-        },
-        {
-            "type": "MallBuyCredit",
-            "display_name": "信用商店购买 / MallBuyCredit（仅人工显式授权 mall:buy_credit 后用免费信用点单次购买普通商品）",
-            "implemented": true,
-            "policy_capability": mall_buy.capability,
-            "consuming": mall_buy.consuming,
-            "irreversible": mall_buy.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "M2 MallBuyCredit slice accepts an empty params object"
-            },
-        },
-        {
-            "type": "InfrastInspect",
-            "display_name": "基建概览识别 / InfrastInspect（只读识别房间与状态，零换班零点击）",
-            "implemented": true,
-            "policy_capability": infrast_inspect.capability,
-            "consuming": infrast_inspect.consuming,
-            "irreversible": infrast_inspect.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "M2 InfrastInspect slice accepts an empty params object"
-            },
-        }
-    ]);
-    // Appended separately so the literal above stays clear of the json! recursion limit.
-    if let Some(list) = entries.as_array_mut() {
-        list.push(json!({
-            "type": "SanityInspect",
-            "display_name": "理智读取 / SanityInspect（只读，1-7 关卡详情页或大厅，零点击零消耗）",
-            "implemented": true,
-            "policy_capability": sanity_inspect.capability,
-            "consuming": sanity_inspect.consuming,
-            "irreversible": sanity_inspect.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "SanityInspect slice accepts an empty params object"
-            },
-        }));
-        list.push(json!({
-            "type": "AwardInspect",
-            "display_name": "任务奖励读取 / AwardInspect（只读，仅已打开的任务页，零点击不领取）",
-            "implemented": true,
-            "policy_capability": award_inspect.capability,
-            "consuming": award_inspect.consuming,
-            "irreversible": award_inspect.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "AwardInspect slice accepts an empty params object"
-            },
-        }));
-        let infrast_collect = maa_types::task::task_policy_metadata("InfrastCollect").unwrap();
-        list.push(json!({
-            "type": "InfrastCollect",
-            "display_name": "基建收取 / InfrastCollect（仅人工授权 infrast:collect 后从已确认通知面板一键收取，不换班不用无人机）",
-            "implemented": true,
-            "policy_capability": infrast_collect.capability,
-            "consuming": infrast_collect.consuming,
-            "irreversible": infrast_collect.irreversible,
-            "params_schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-                "description": "InfrastCollect slice accepts an empty params object"
-            },
-        }));
-        let generic_fight = maa_types::task::task_policy_metadata("GenericFight").unwrap();
-        list.push(json!({
-            "type": "GenericFight",
-            "display_name": "通用代理作战 / GenericFight（多分辨率通用刷图驱动，消耗理智，需人工授权 fight:start）",
-            "implemented": true,
-            "policy_capability": generic_fight.capability,
-            "consuming": generic_fight.consuming,
-            "irreversible": generic_fight.irreversible,
-            "params_schema": {
+            }),
+        ),
+        catalog_entry(
+            "RecruitInspect",
+            "公开招募识别 / RecruitInspect（只读识别槽位与标签，零点击零消耗）",
+            empty_params_schema("M2 RecruitInspect slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "RecruitStart",
+            "单槽位招募 / RecruitStart（仅人工显式授权 recruit:start 后执行普通标签单次确认）",
+            empty_params_schema("M2 RecruitStart slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "MallInspect",
+            "信用商店识别 / MallInspect（只读识别信用点与商品，零购买零点击）",
+            empty_params_schema("M2 MallInspect slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "MallBuyCredit",
+            "信用商店购买 / MallBuyCredit（仅人工显式授权 mall:buy_credit 后用免费信用点单次购买普通商品）",
+            empty_params_schema("M2 MallBuyCredit slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "InfrastInspect",
+            "基建概览识别 / InfrastInspect（只读识别房间与状态，零换班零点击）",
+            empty_params_schema("M2 InfrastInspect slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "SanityInspect",
+            "理智读取 / SanityInspect（只读，1-7 关卡详情页或大厅，零点击零消耗）",
+            empty_params_schema("SanityInspect slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "AwardInspect",
+            "任务奖励读取 / AwardInspect（只读，仅已打开的任务页，零点击不领取）",
+            empty_params_schema("AwardInspect slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "InfrastCollect",
+            "基建收取 / InfrastCollect（仅人工授权 infrast:collect 后从已确认通知面板一键收取，不换班不用无人机）",
+            empty_params_schema("InfrastCollect slice accepts an empty params object"),
+        ),
+        catalog_entry(
+            "GenericFight",
+            "通用代理作战 / GenericFight（多分辨率通用刷图驱动，消耗理智，需人工授权 fight:start）",
+            json!({
                 "type": "object",
                 "properties": {
                     "plan": {"type": "object", "description": "完整 GenericFightPlan 对象（传 plan 时可省略 stage_code/max_runs）"},
@@ -376,17 +260,12 @@ fn catalog() -> Value {
                     "poll_interval_ms": {"type": "integer", "minimum": 0, "maximum": 10000}
                 },
                 "additionalProperties": false
-            },
-        }));
-        let infrast_shift = maa_types::task::task_policy_metadata("InfrastShift").unwrap();
-        list.push(json!({
-            "type": "InfrastShift",
-            "display_name": "基建换班 / InfrastShift（多分辨率基建排班驱动，不消耗理智，需人工授权 infrast:collect）",
-            "implemented": true,
-            "policy_capability": infrast_shift.capability,
-            "consuming": infrast_shift.consuming,
-            "irreversible": infrast_shift.irreversible,
-            "params_schema": {
+            }),
+        ),
+        catalog_entry(
+            "InfrastShift",
+            "基建换班 / InfrastShift（多分辨率基建排班驱动，不消耗理智，需人工授权 infrast:collect）",
+            json!({
                 "type": "object",
                 "properties": {
                     "config": {"type": "object", "description": "可选 InfrastShiftConfig，省略时使用默认配置"},
@@ -394,17 +273,12 @@ fn catalog() -> Value {
                     "poll_interval_ms": {"type": "integer", "minimum": 0, "maximum": 10000}
                 },
                 "additionalProperties": false
-            },
-        }));
-        let daily_run = maa_types::task::task_policy_metadata("DailyRun").unwrap();
-        list.push(json!({
-            "type": "DailyRun",
-            "display_name": "日常编排 / DailyRun（支持断点续跑的日常计划编排，默认按消耗型 fail-closed）",
-            "implemented": true,
-            "policy_capability": daily_run.capability,
-            "consuming": daily_run.consuming,
-            "irreversible": daily_run.irreversible,
-            "params_schema": {
+            }),
+        ),
+        catalog_entry(
+            "DailyRun",
+            "日常编排 / DailyRun（支持断点续跑的日常计划编排，默认按消耗型 fail-closed）",
+            json!({
                 "type": "object",
                 "required": ["plan"],
                 "properties": {
@@ -412,10 +286,9 @@ fn catalog() -> Value {
                     "checkpoint_id": {"type": "string", "minLength": 1, "description": "可选断点续跑 checkpoint ID"}
                 },
                 "additionalProperties": false
-            },
-        }));
-    }
-    entries
+            }),
+        ),
+    ])
 }
 
 fn discover_doc(core: &CoreService) -> Value {
@@ -897,11 +770,19 @@ fn execute(
             let since = opt_u64(&m, "since_seq")?;
             let kinds: Option<Vec<String>> = match m.get("kinds") {
                 None | Some(Value::Null) => None,
-                Some(Value::Array(a)) => Some(
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect::<Vec<_>>(),
-                ),
+                Some(Value::Array(a)) => {
+                    let mut out = Vec::with_capacity(a.len());
+                    for (i, v) in a.iter().enumerate() {
+                        let s = v.as_str().ok_or_else(|| {
+                            RpcError::new(
+                                INVALID_PARAMS,
+                                format!("`kinds[{i}]` must be a string"),
+                            )
+                        })?;
+                        out.push(s.to_string());
+                    }
+                    Some(out)
+                }
                 Some(_) => {
                     return Err(RpcError::new(
                         INVALID_PARAMS,
@@ -913,7 +794,7 @@ fn execute(
                 None | Some(Value::Null) | Some(Value::Bool(false)) => (false, 0u8),
                 Some(Value::Bool(true)) => (true, 0u8),
                 Some(Value::Object(obj)) => {
-                    let min = match obj.get("level").and_then(|v| v.as_str()) {
+                    let min = match opt_str(obj, "level")? {
                         None => 0u8,
                         Some(lvl) => {
                             if !matches!(
@@ -1057,6 +938,69 @@ async fn send_text(sink: &mut WsSink, text: String) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
+const MAX_WS_MESSAGE_BYTES: usize = crate::http::MAX_BODY_BYTES;
+const MAX_WS_FRAME_BYTES: usize = crate::http::MAX_BODY_BYTES;
+const MAX_WS_CONNECTIONS: usize = crate::http::DEFAULT_MAX_CONCURRENT_CONNECTIONS;
+const MAX_PENDING_WS_REQUESTS: usize = 64;
+
+#[allow(clippy::field_reassign_with_default)]
+fn ws_server_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+    cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+    cfg
+}
+
+async fn recv_opt<T: Clone>(
+    rx: &mut Option<broadcast::Receiver<T>>,
+) -> Result<T, broadcast::error::RecvError> {
+    match rx.as_mut() {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn sync_subscriptions(
+    core: &CoreService,
+    session: &ConnSession,
+    ev_rx: &mut Option<broadcast::Receiver<EventEnvelope>>,
+    log_rx: &mut Option<broadcast::Receiver<LogRecord>>,
+    active_kinds: &mut Option<Vec<String>>,
+    active_log_min_rank: &mut u8,
+) {
+    if session.events_subscribed {
+        if ev_rx.is_none() {
+            *ev_rx = Some(core.subscribe_events());
+        }
+        *active_kinds = session.kinds.clone();
+    } else {
+        *ev_rx = None;
+        *active_kinds = None;
+    }
+    if session.logs_subscribed {
+        if log_rx.is_none() {
+            *log_rx = Some(core.subscribe_logs());
+        }
+        *active_log_min_rank = session.log_min_rank;
+    } else {
+        *log_rx = None;
+        *active_log_min_rank = 0;
+    }
+}
+
+fn spawn_rpc_blocking(
+    core: &Arc<CoreService>,
+    session: &mut ConnSession,
+    text: String,
+) -> tokio::task::JoinHandle<(ConnSession, Vec<String>)> {
+    let core_for_blocking = Arc::clone(core);
+    let mut sess = std::mem::take(session);
+    tokio::task::spawn_blocking(move || {
+        let outs = handle_json(&core_for_blocking, &mut sess, text.as_str());
+        (sess, outs)
+    })
+}
+
 async fn ws_connection(
     core: Arc<CoreService>,
     stream: tokio::net::TcpStream,
@@ -1064,6 +1008,7 @@ async fn ws_connection(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     use futures_util::{SinkExt, StreamExt};
+    use std::collections::VecDeque;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::http::StatusCode;
     use tokio_tungstenite::tungstenite::Message;
@@ -1074,8 +1019,7 @@ async fn ws_connection(
             .headers()
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .map(|v| v == expected)
-            .unwrap_or(false);
+            .is_some_and(|v| crate::http::constant_time_eq(v.as_bytes(), expected.as_bytes()));
         if ok {
             Ok(resp)
         } else {
@@ -1084,10 +1028,16 @@ async fn ws_connection(
                 .body(Some(
                     "unauthorized: missing or invalid bearer token".to_string(),
                 ))
-                .unwrap())
+                .unwrap_or_else(|_| ErrorResponse::new(Some("unauthorized".to_string()))))
         }
     };
-    let ws = match tokio_tungstenite::accept_hdr_async(stream, callback).await {
+    let ws = match tokio_tungstenite::accept_hdr_async_with_config(
+        stream,
+        callback,
+        Some(ws_server_config()),
+    )
+    .await
+    {
         Ok(ws) => ws,
         Err(e) => {
             core.push_log(
@@ -1099,45 +1049,79 @@ async fn ws_connection(
             return;
         }
     };
+    if *shutdown.borrow() {
+        return;
+    }
     let (mut sink, mut rx) = ws.split();
     let mut session = ConnSession::default();
-    let mut ev_rx = core.subscribe_events();
-    let mut log_rx = core.subscribe_logs();
+    let mut ev_rx: Option<broadcast::Receiver<EventEnvelope>> = None;
+    let mut log_rx: Option<broadcast::Receiver<LogRecord>> = None;
+    let mut active_kinds: Option<Vec<String>> = None;
+    let mut active_log_min_rank: u8 = 0;
+    let mut pending_rpc: Option<tokio::task::JoinHandle<(ConnSession, Vec<String>)>> = None;
+    let mut pending_texts: VecDeque<String> = VecDeque::new();
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() { break; }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { break; }
             }
-            msg = rx.next() => {
-                match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        let core_for_blocking = Arc::clone(&core);
-                        let text_owned = text.to_string();
-                        let session_for_blocking = session;
-                        let (next_session, outs) = match tokio::task::spawn_blocking(move || {
-                            let mut sess = session_for_blocking;
-                            let outs =
-                                handle_json(&core_for_blocking, &mut sess, text_owned.as_str());
-                            (sess, outs)
-                        })
-                        .await
-                        {
-                            Ok(res) => res,
-                            Err(e) => {
-                                core.push_log(
-                                    "error",
-                                    "maa-ipc",
-                                    format!("ws blocking handler failed: {e}"),
-                                    json!({}),
-                                );
-                                return;
-                            }
-                        };
+            rpc_res = async {
+                match pending_rpc.as_mut() {
+                    Some(h) => h.await,
+                    None => std::future::pending().await,
+                }
+            }, if pending_rpc.is_some() => {
+                pending_rpc = None;
+                match rpc_res {
+                    Ok((next_session, outs)) => {
                         session = next_session;
+                        sync_subscriptions(
+                            &core,
+                            &session,
+                            &mut ev_rx,
+                            &mut log_rx,
+                            &mut active_kinds,
+                            &mut active_log_min_rank,
+                        );
                         for o in outs {
                             if send_text(&mut sink, o).await.is_err() { return; }
                         }
                         if session.shutdown_requested { break; }
+                        if let Some(next_text) = pending_texts.pop_front() {
+                            pending_rpc = Some(spawn_rpc_blocking(&core, &mut session, next_text));
+                        }
+                    }
+                    Err(e) => {
+                        core.push_log(
+                            "error",
+                            "maa-ipc",
+                            format!("ws blocking handler failed: {e}"),
+                            json!({}),
+                        );
+                        return;
+                    }
+                }
+            }
+            msg = rx.next() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let text_owned = text.to_string();
+                        if pending_rpc.is_none() {
+                            pending_rpc = Some(spawn_rpc_blocking(&core, &mut session, text_owned));
+                        } else if pending_texts.len() < MAX_PENDING_WS_REQUESTS {
+                            pending_texts.push_back(text_owned);
+                        } else {
+                            core.push_log(
+                                "warn",
+                                "maa-ipc",
+                                "ws pending request queue overflow; closing connection",
+                                json!({}),
+                            );
+                            break;
+                        }
                     }
                     Some(Ok(Message::Ping(p))) => {
                         if sink.send(Message::Pong(p)).await.is_err() { return; }
@@ -1147,10 +1131,10 @@ async fn ws_connection(
                     Some(Err(_)) => break,
                 }
             }
-            ev = ev_rx.recv(), if session.events_subscribed => {
+            ev = recv_opt(&mut ev_rx), if ev_rx.is_some() => {
                 match ev {
                     Ok(ev) => {
-                        if kind_allowed(&session.kinds, ev.kind)
+                        if kind_allowed(&active_kinds, ev.kind)
                             && send_text(&mut sink, event_notification(&ev)).await.is_err()
                         {
                             return;
@@ -1162,10 +1146,10 @@ async fn ws_connection(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            lg = log_rx.recv(), if session.logs_subscribed => {
+            lg = recv_opt(&mut log_rx), if log_rx.is_some() => {
                 match lg {
                     Ok(rec) => {
-                        if level_rank(&rec.level) >= session.log_min_rank
+                        if level_rank(&rec.level) >= active_log_min_rank
                             && send_text(&mut sink, log_notification(&rec)).await.is_err()
                         {
                             return;
@@ -1192,18 +1176,33 @@ pub async fn serve_ws(
     token: String,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    let conn_slots = Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONNECTIONS));
+    if *shutdown.borrow() {
+        return Ok(());
+    }
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() { break; }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { break; }
             }
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
+                        let Ok(permit) = conn_slots.clone().try_acquire_owned() else {
+                            core.push_log(
+                                "warn",
+                                "maa-ipc",
+                                "ws connection limit reached; rejecting client",
+                                json!({}),
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let core = core.clone();
                         let token = token.clone();
-                        let sd = core.shutdown_rx();
+                        let sd = shutdown.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             ws_connection(core, stream, token, sd).await;
                         });
                     }
@@ -1219,33 +1218,118 @@ pub async fn serve_ws(
 
 /// Runs the stdio (NDJSON) loop until EOF or `daemon.shutdown`.
 pub async fn serve_stdio(core: Arc<CoreService>) -> anyhow::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin).lines();
+    serve_stdio_io(
+        core,
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+    )
+    .await
+}
+
+async fn write_ndjson_line<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    line: &str,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    writer.write_all(line.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await
+}
+
+async fn serve_stdio_io<R, W>(
+    core: Arc<CoreService>,
+    reader: R,
+    mut writer: W,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut shutdown = core.shutdown_rx();
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let mut lines = reader.lines();
     let mut session = ConnSession::default();
-    while let Some(line) = reader.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let line_owned = line.to_string();
-        let core_for_blocking = Arc::clone(&core);
-        let mut sess = std::mem::take(&mut session);
-        let (sess_back, outs) = tokio::task::spawn_blocking(move || {
-            let outs = handle_json(&core_for_blocking, &mut sess, line_owned.as_str());
-            (sess, outs)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("stdio rpc dispatch task failed: {e}"))?;
-        session = sess_back;
-        for o in outs {
-            stdout.write_all(o.as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-        }
-        stdout.flush().await?;
-        if session.shutdown_requested || core.is_shutdown_requested() {
+    let mut ev_rx: Option<broadcast::Receiver<EventEnvelope>> = None;
+    let mut log_rx: Option<broadcast::Receiver<LogRecord>> = None;
+    let mut active_kinds: Option<Vec<String>> = None;
+    let mut active_log_min_rank: u8 = 0;
+    loop {
+        if *shutdown.borrow() || core.is_shutdown_requested() {
             break;
+        }
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            next = lines.next_line() => {
+                let Some(line) = next? else {
+                    break;
+                };
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let line_owned = line.to_string();
+                let (sess_back, outs) = spawn_rpc_blocking(&core, &mut session, line_owned)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("stdio rpc dispatch task failed: {e}"))?;
+                session = sess_back;
+                sync_subscriptions(
+                    &core,
+                    &session,
+                    &mut ev_rx,
+                    &mut log_rx,
+                    &mut active_kinds,
+                    &mut active_log_min_rank,
+                );
+                for o in outs {
+                    writer.write_all(o.as_bytes()).await?;
+                    writer.write_all(b"\n").await?;
+                }
+                writer.flush().await?;
+                if session.shutdown_requested || core.is_shutdown_requested() {
+                    break;
+                }
+            }
+            ev = recv_opt(&mut ev_rx), if ev_rx.is_some() => {
+                match ev {
+                    Ok(ev) => {
+                        if kind_allowed(&active_kinds, ev.kind) {
+                            write_ndjson_line(&mut writer, &event_notification(&ev)).await?;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        write_ndjson_line(
+                            &mut writer,
+                            &notification("event", json!({"kind": "lagged", "missed": n})),
+                        )
+                        .await?;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            lg = recv_opt(&mut log_rx), if log_rx.is_some() => {
+                match lg {
+                    Ok(rec) => {
+                        if level_rank(&rec.level) >= active_log_min_rank {
+                            write_ndjson_line(&mut writer, &log_notification(&rec)).await?;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        write_ndjson_line(
+                            &mut writer,
+                            &notification("log", json!({"kind": "lagged", "missed": n})),
+                        )
+                        .await?;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
     }
     Ok(())
@@ -1308,5 +1392,248 @@ mod wave1_ws_log_rx_tests {
             }
         }
         assert_eq!(iterations, 1);
+    }
+}
+
+#[cfg(test)]
+mod w3_server_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn make_test_core() -> (tempfile::TempDir, Arc<CoreService>) {
+        let dir = tempfile::tempdir().unwrap();
+        let res_dir = dir.path().join("resource");
+        std::fs::create_dir_all(res_dir.join("tasks")).unwrap();
+        std::fs::create_dir_all(res_dir.join("template")).unwrap();
+        let ocr = res_dir.join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).unwrap();
+        std::fs::create_dir_all(ocr.join("rec")).unwrap();
+        std::fs::write(ocr.join("det/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("det/version.txt"), "d\n").unwrap();
+        std::fs::write(ocr.join("rec/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("rec/keys.txt"), "a\n").unwrap();
+        std::fs::write(ocr.join("rec/version.txt"), "r\n").unwrap();
+        std::fs::write(res_dir.join("ocr_config.json"), "{}\n").unwrap();
+        std::fs::write(res_dir.join("tasks/fixture.json"), "{}").unwrap();
+
+        let mut cfg = maa_types::config::CoreConfig::default();
+        cfg.trace.trace_dir = Some(dir.path().join("state").to_string_lossy().into_owned());
+        cfg.ocr.preload = false;
+        let validation = maa_resource::validate(&res_dir, maa_resource::ClientVariant::Cn, None);
+        let resources =
+            maa_resource::ResourceSet::load(&res_dir, maa_resource::ClientVariant::Cn, None)
+                .unwrap();
+        let core = CoreService::new(cfg, resources, validation, None);
+        (dir, core)
+    }
+
+    async fn connect_ws(
+        addr: std::net::SocketAddr,
+        token: &str,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::Error,
+    > {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = format!("ws://{addr}/rpc").into_client_request().unwrap();
+        req.headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req).await?;
+        Ok(ws)
+    }
+
+    #[tokio::test]
+    async fn f_p2_115_ws_rejects_oversized_message_and_enforces_connection_cap() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (_dir, core) = make_test_core();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(serve_ws(core, listener, "secret".to_string(), sd_rx));
+
+        // Oversized text message must be rejected by WebSocketConfig limit.
+        let mut ws = connect_ws(addr, "secret").await.unwrap();
+        let huge = "a".repeat(MAX_WS_MESSAGE_BYTES + 1024);
+        let _ = ws.send(Message::Text(huge)).await;
+        let next = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("server must close oversized WS client");
+        assert!(
+            matches!(next, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+            "expected close/error on oversized frame, got {next:?}"
+        );
+        drop(ws);
+
+        // Concurrent connection cap: open MAX_WS_CONNECTIONS, verify the next is rejected.
+        let mut conns = Vec::with_capacity(MAX_WS_CONNECTIONS);
+        for _ in 0..MAX_WS_CONNECTIONS {
+            conns.push(connect_ws(addr, "secret").await.unwrap());
+        }
+        let extra = tokio::time::timeout(Duration::from_secs(2), connect_ws(addr, "secret"))
+            .await
+            .expect("rejected connection must not hang");
+        assert!(extra.is_err(), "connection beyond MAX_WS_CONNECTIONS must fail");
+
+        conns.pop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let reopened = tokio::time::timeout(Duration::from_secs(2), connect_ws(addr, "secret"))
+            .await
+            .unwrap();
+        assert!(reopened.is_ok(), "dropping one connection must free a slot");
+
+        let _ = sd_tx.send(true);
+        drop(conns);
+        drop(reopened);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    #[tokio::test]
+    async fn f_p2_116_ws_no_stale_lagged_before_subscribe() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (_dir, core) = make_test_core();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(serve_ws(
+            Arc::clone(&core),
+            listener,
+            "secret".to_string(),
+            sd_rx,
+        ));
+
+        let mut ws = connect_ws(addr, "secret").await.unwrap();
+        // Push many logs before client subscribes; lazy subscription must not emit lagged.
+        for i in 0..600 {
+            core.push_log("info", "test", format!("pre-sub log {i}"), json!({}));
+        }
+        let sub_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "events.subscribe",
+            "params": {"logs": {"level": "info"}}
+        });
+        ws.send(Message::Text(sub_req.to_string())).await.unwrap();
+        let ack_frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ack: Value = serde_json::from_str(ack_frame.to_text().unwrap()).unwrap();
+        assert_eq!(ack["id"], 1);
+        assert_eq!(ack["result"]["subscribed"], true);
+
+        core.push_log("info", "test", "live-after-sub", json!({}));
+        let live_frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let live: Value = serde_json::from_str(live_frame.to_text().unwrap()).unwrap();
+        assert_eq!(live["method"], "log");
+        assert_ne!(live["params"]["kind"], "lagged");
+        assert_eq!(live["params"]["message"], "live-after-sub");
+
+        let _ = sd_tx.send(true);
+        drop(ws);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    #[test]
+    fn f_p2_117_events_subscribe_rejects_invalid_kinds_and_logs_level() {
+        let (_dir, core) = make_test_core();
+        let mut session = ConnSession::default();
+
+        let (res_bad_kind, _) = dispatch(
+            &core,
+            &mut session,
+            "events.subscribe",
+            json!({"kinds": ["state.changed", 42]}),
+        );
+        assert_eq!(res_bad_kind.unwrap_err().code, INVALID_PARAMS);
+
+        let (res_bad_level, _) = dispatch(
+            &core,
+            &mut session,
+            "events.subscribe",
+            json!({"logs": {"level": 123}}),
+        );
+        assert_eq!(res_bad_level.unwrap_err().code, INVALID_PARAMS);
+
+        let (res_null_level, _) = dispatch(
+            &core,
+            &mut session,
+            "events.subscribe",
+            json!({"logs": {"level": null}}),
+        );
+        let ok = res_null_level.expect("null logs.level should remain valid");
+        assert_eq!(ok["log_min_level_rank"], 0);
+    }
+
+    #[tokio::test]
+    async fn f_p2_118_serve_stdio_pushes_logs_and_exits_on_shutdown() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (_dir, core) = make_test_core();
+        let (mut stdin_tx, stdin_rx) = tokio::io::duplex(4096);
+        let (stdout_tx, stdout_rx) = tokio::io::duplex(4096);
+
+        let task = tokio::spawn(serve_stdio_io(
+            Arc::clone(&core),
+            BufReader::new(stdin_rx),
+            stdout_tx,
+        ));
+        let mut out_lines = BufReader::new(stdout_rx).lines();
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "events.subscribe",
+            "params": {"logs": {"level": "info"}}
+        });
+        stdin_tx
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let ack_line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ack: Value = serde_json::from_str(&ack_line).unwrap();
+        assert_eq!(ack["result"]["subscribed"], true);
+
+        core.push_log("info", "stdio-test", "hello-stdio", json!({}));
+        let log_line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let log_msg: Value = serde_json::from_str(&log_line).unwrap();
+        assert_eq!(log_msg["method"], "log");
+        assert_eq!(log_msg["params"]["message"], "hello-stdio");
+
+        // Keep stdin_tx open; external shutdown must still terminate serve_stdio_io promptly.
+        core.request_shutdown();
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("serve_stdio_io must exit on external shutdown")
+            .unwrap();
+        assert!(res.is_ok());
+        drop(stdin_tx);
+    }
+
+    #[test]
+    fn f_p2_119_catalog_entry_fails_closed_for_unknown_task() {
+        let entry = catalog_entry("__UnknownTask__", "Unknown", json!({}));
+        assert_eq!(entry["policy_capability"], "task:consuming");
+        assert_eq!(entry["consuming"], true);
+        assert_eq!(entry["irreversible"], true);
+        assert_eq!(entry["implemented"], true);
     }
 }

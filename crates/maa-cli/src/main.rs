@@ -701,14 +701,17 @@ async fn main() -> Result<()> {
                 Ok(v) => v,
                 Err(e) => print_rpc_error(&e),
             };
-            let windows = call_once(
+            let windows = match call_once(
                 &url,
                 &token,
                 "core.discover_surfaces",
                 json!({"provider": "pc_window"}),
             )
             .await
-            .ok();
+            {
+                Ok(v) => Some(v),
+                Err(e) => Some(json!({ "error": e.to_string() })),
+            };
             let state = status.get("state").and_then(Value::as_str).unwrap_or("");
             let probe = if state == "connected" {
                 let p = match bench_frames {
@@ -722,9 +725,10 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
-            let resource_info = call_once(&url, &token, "resource.info", json!({}))
-                .await
-                .ok();
+            let resource_info = match call_once(&url, &token, "resource.info", json!({})).await {
+                Ok(v) => Some(v),
+                Err(e) => Some(json!({ "error": e.to_string() })),
+            };
             let report = build_doctor_report(
                 &status,
                 windows.as_ref(),
@@ -765,6 +769,9 @@ fn build_doctor_report(
         .unwrap_or_default();
 
     let mut warnings: Vec<String> = Vec::new();
+    if let Some(err) = windows.and_then(|w| w.get("error")).and_then(Value::as_str) {
+        warnings.push(format!("discover_surfaces failed: {err}"));
+    }
     if daemon_state != "connected" {
         warnings.push(format!(
             "surface not connected (state={daemon_state}); connect a PC window or ADB device to run live capture probe"
@@ -806,14 +813,19 @@ fn build_doctor_report(
         .and_then(Value::as_str)
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    if resource_info.is_some() && !ocr_ready {
+    if let Some(err) = resource_info
+        .and_then(|r| r.get("error"))
+        .and_then(Value::as_str)
+    {
+        warnings.push(format!("resource.info failed: {err}"));
+    } else if resource_info.is_some() && !ocr_ready {
         warnings.push(
             "OCR model metadata missing in resource.info; GenericFight/InfrastShift OCR checks will fail closed until PP-OCR models are installed"
                 .to_string(),
         );
     }
 
-    let ok = daemon_state == "connected" && warnings.is_empty();
+    let ok = daemon_state == "connected" && ocr_ready && warnings.is_empty();
     json!({
         "ok": ok,
         "read_only": true,
@@ -889,6 +901,49 @@ mod tests {
         assert_eq!(degraded["ok"], false);
         assert_eq!(degraded["ocr_ready"], false);
         assert_eq!(degraded["warnings"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn f_p2_124_doctor_report_fails_closed_on_rpc_errors_and_missing_ocr() {
+        let connected = json!({ "state": "connected", "connection": { "provider": "pc_window" } });
+        let ok_probe = json!({ "warnings": [], "benchmark": { "black_frames": 0, "latency_ms_p95": 15 } });
+        let ok_res = json!({ "client_variant": "CN", "ocr": { "rec_version": "PP-OCRv5" } });
+
+        let win_err = build_doctor_report(
+            &connected,
+            Some(&json!({ "error": "rpc timeout" })),
+            Some(&ok_probe),
+            Some(&ok_res),
+        );
+        assert_eq!(win_err["ok"], false);
+        assert!(win_err["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("discover_surfaces failed")));
+
+        let res_err = build_doctor_report(
+            &connected,
+            Some(&json!({ "surfaces": [] })),
+            Some(&ok_probe),
+            Some(&json!({ "error": "resource.info failed" })),
+        );
+        assert_eq!(res_err["ok"], false);
+        assert_eq!(res_err["ocr_ready"], false);
+        assert!(res_err["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("resource.info failed")));
+
+        let res_none = build_doctor_report(
+            &connected,
+            Some(&json!({ "surfaces": [] })),
+            Some(&ok_probe),
+            None,
+        );
+        assert_eq!(res_none["ok"], false);
+        assert_eq!(res_none["ocr_ready"], false);
     }
 
     #[test]

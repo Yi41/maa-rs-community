@@ -35,12 +35,12 @@ struct Args {
     /// Resource directory (defaults to $MAA_RS_RESOURCE or ./vendor/MaaAssistantArknights/resource).
     #[arg(long)]
     resource: Option<PathBuf>,
-    /// Client variant: CN | YoStarEN | YoStarJP | YoStarKr | txwy.
-    #[arg(long, default_value = "CN")]
-    variant: String,
-    /// 127.0.0.1 port for the WebSocket endpoint (0 = ephemeral).
-    #[arg(long, default_value_t = 0)]
-    ws_port: u16,
+    /// Client variant: CN | YoStarEN | YoStarJP | YoStarKr | txwy (overrides --config when set).
+    #[arg(long)]
+    variant: Option<String>,
+    /// 127.0.0.1 port for the WebSocket endpoint (0 = ephemeral; overrides --config when set).
+    #[arg(long)]
+    ws_port: Option<u16>,
     /// Optional 127.0.0.1 port for loopback HTTP/SSE transport (0 = ephemeral, off by default).
     #[arg(long)]
     http_port: Option<u16>,
@@ -134,7 +134,70 @@ fn write_session(core: &CoreService, phase: &str) {
     }
 }
 
+fn ai_key_is_configured(ai_key: Option<&str>) -> bool {
+    ai_key
+        .map(str::trim)
+        .is_some_and(|v| (32..=128).contains(&v.len()))
+}
+
+fn resolve_cli_config(config: &mut CoreConfig, args: &Args) -> Result<ClientVariant, String> {
+    if let Some(ws_port) = args.ws_port {
+        config.daemon.ws_port = ws_port;
+    }
+    if let Some(dir) = &args.state_dir {
+        config.trace.trace_dir = Some(dir.display().to_string());
+    }
+    let variant_raw = args
+        .variant
+        .as_deref()
+        .unwrap_or(config.client_variant.as_str());
+    let variant = ClientVariant::parse(variant_raw)
+        .ok_or_else(|| format!("unknown client variant: {variant_raw}"))?;
+    config.client_variant = variant.as_str().to_string();
+    Ok(variant)
+}
+
+async fn bind_http_listener(
+    http_port: u16,
+) -> Result<tokio::net::TcpListener, (i32, &'static str, String)> {
+    tokio::net::TcpListener::bind(("127.0.0.1", http_port))
+        .await
+        .map_err(|e| {
+            let (code, name) = if e.kind() == std::io::ErrorKind::AddrInUse {
+                (EXIT_ALREADY_RUNNING, "AlreadyRunning")
+            } else {
+                (EXIT_INTERNAL, "Internal")
+            };
+            (
+                code,
+                name,
+                format!("cannot bind loopback HTTP 127.0.0.1:{http_port}: {e}"),
+            )
+        })
+}
+
+fn try_acquire_instance_lock(lock_path: &Path) -> Result<std::fs::File, std::io::Error> {
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "another maad instance holds the lock",
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 fn apply_ai_policy(core: &CoreService, args: &Args, ai_key: Option<&str>) {
+    let ai_key_configured = ai_key_is_configured(ai_key);
     if let Err(e) = core.set_ai_policy(args.direct_input, args.ai_allow_config_patch) {
         fail(
             EXIT_INTERNAL,
@@ -166,7 +229,7 @@ fn apply_ai_policy(core: &CoreService, args: &Args, ai_key: Option<&str>) {
             json!({
                 "warning": "AI_CONSUMING_EXPERIMENT_ENABLED",
                 "allow_ai_consuming": true,
-                "ai_key_configured": ai_key.is_some(),
+                "ai_key_configured": ai_key_configured,
                 "note": "default remains human-led; human CLI must sign a short-TTL single-use grant bound to the active AI lease/epoch",
             })
         );
@@ -174,7 +237,7 @@ fn apply_ai_policy(core: &CoreService, args: &Args, ai_key: Option<&str>) {
             "warn",
             "maad",
             "AI consuming experiment enabled by start flag",
-            json!({"allow_ai_consuming": true, "ai_key_configured": ai_key.is_some()}),
+            json!({"allow_ai_consuming": true, "ai_key_configured": ai_key_configured}),
         );
     }
     if args.direct_input || args.ai_allow_config_patch {
@@ -184,7 +247,7 @@ fn apply_ai_policy(core: &CoreService, args: &Args, ai_key: Option<&str>) {
                 "warning": "DIRECT_WRITE_ENABLED",
                 "direct_input": args.direct_input,
                 "ai_config_patch": args.ai_allow_config_patch,
-                "ai_key_configured": ai_key.is_some(),
+                "ai_key_configured": ai_key_configured,
                 "disable": "maa kill-switch  (or GUI: 关闭直写)",
             })
         );
@@ -192,7 +255,7 @@ fn apply_ai_policy(core: &CoreService, args: &Args, ai_key: Option<&str>) {
             "warn",
             "maad",
             "DIRECT WRITE ENABLED by start flag",
-            json!({"direct_input": args.direct_input, "ai_config_patch": args.ai_allow_config_patch, "ai_key_configured": ai_key.is_some()}),
+            json!({"direct_input": args.direct_input, "ai_config_patch": args.ai_allow_config_patch, "ai_key_configured": ai_key_configured}),
         );
     }
 }
@@ -320,21 +383,11 @@ async fn main() {
         },
         None => CoreConfig::default(),
     };
-    config.daemon.ws_port = args.ws_port;
-    if let Some(dir) = &args.state_dir {
-        config.trace.trace_dir = Some(dir.display().to_string());
-    }
-
-    let variant = match ClientVariant::parse(&args.variant) {
-        Some(v) => v,
-        None => fail(
-            EXIT_VALIDATION,
-            "ValidationFailed",
-            &format!("unknown client variant: {}", args.variant),
-            None,
-        ),
+    let variant = match resolve_cli_config(&mut config, &args) {
+        Ok(v) => v,
+        Err(msg) => fail(EXIT_VALIDATION, "ValidationFailed", &msg, None),
     };
-    config.client_variant = variant.as_str().to_string();
+    let configured_ws_port = config.daemon.ws_port;
 
     let env_resource = std::env::var_os("MAA_RS_RESOURCE").map(PathBuf::from);
     let cfg_resource = config.resource_root.clone().map(PathBuf::from);
@@ -430,7 +483,7 @@ async fn main() {
                 EXIT_VALIDATION,
                 "ValidationFailed",
                 &format!("invalid control configuration: {e}"),
-                Some(json!({"env": "MAA_RS_WRITE_KEY"})),
+                Some(json!({"env": "MAA_RS_WRITE_KEY / MAA_RS_AI_WRITE_KEY"})),
             );
         }
         apply_ai_policy(&core, &args, ai.as_deref());
@@ -447,8 +500,73 @@ async fn main() {
         return;
     }
 
-    // ---------- ws mode: stale / live discovery check ----------
+    // ---------- ws mode: exclusive instance lock + stale / live discovery check ----------
     let disc_path = discovery::discovery_path();
+    let lock_path = disc_path.with_extension("lock");
+    let _instance_lock = match try_acquire_instance_lock(&lock_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            if !args.replace {
+                let detail = DiscoveryFile::read(&disc_path).ok().map(|old| {
+                    json!({"pid": old.pid, "ws_url": old.ws_url, "hint": "use --replace to take over"})
+                });
+                fail(
+                    EXIT_ALREADY_RUNNING,
+                    "AlreadyRunning",
+                    "daemon already running (instance lock held)",
+                    detail,
+                );
+            }
+            let mut shutdown_sent = false;
+            let mut acquired = None;
+            for _ in 0..20 {
+                if !shutdown_sent {
+                    if let Ok(old) = DiscoveryFile::read(&disc_path) {
+                        let _ = maa_ipc::client::local_write(
+                            &disc_path,
+                            &old.ws_url,
+                            &old.token,
+                            "daemon.shutdown",
+                            json!({}),
+                            true,
+                            None,
+                        )
+                        .await;
+                        shutdown_sent = true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                match try_acquire_instance_lock(&lock_path) {
+                    Ok(f) => {
+                        acquired = Some(f);
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(err) => fail(
+                        EXIT_INTERNAL,
+                        "Internal",
+                        &format!("cannot acquire instance lock {}: {err}", lock_path.display()),
+                        None,
+                    ),
+                }
+            }
+            match acquired {
+                Some(f) => f,
+                None => fail(
+                    EXIT_ALREADY_RUNNING,
+                    "AlreadyRunning",
+                    "existing daemon did not release instance lock after --replace",
+                    None,
+                ),
+            }
+        }
+        Err(e) => fail(
+            EXIT_INTERNAL,
+            "Internal",
+            &format!("cannot acquire instance lock {}: {e}", lock_path.display()),
+            None,
+        ),
+    };
     if disc_path.exists() {
         match DiscoveryFile::read(&disc_path) {
             Ok(old) => {
@@ -520,7 +638,7 @@ async fn main() {
     }
 
     // ---------- bind loopback only ----------
-    let port = args.ws_port;
+    let port = configured_ws_port;
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => l,
         Err(e) => {
@@ -550,6 +668,20 @@ async fn main() {
             &format!("local_addr failed: {e}"),
             None,
         ),
+    };
+
+    let http_listener = if let Some(http_port) = args.http_port {
+        match bind_http_listener(http_port).await {
+            Ok(l) => Some(l),
+            Err((code, name, msg)) => fail(
+                code,
+                name,
+                &msg,
+                Some(json!({"http_port": http_port})),
+            ),
+        }
+    } else {
+        None
     };
 
     // random 32-byte token
@@ -583,6 +715,7 @@ async fn main() {
         fail(EXIT_INTERNAL, "Internal", &e, None);
     }
     if let Err(e) = file.write(&disc_path) {
+        DiscoveryFile::remove(&disc_path.with_extension("write.json"));
         fail(
             EXIT_INTERNAL,
             "Internal",
@@ -604,16 +737,7 @@ async fn main() {
         json!({"ws_url": ws_url, "pid": std::process::id(), "variant": variant.as_str()}),
     );
 
-    if let Some(http_port) = args.http_port {
-        let http_listener = match tokio::net::TcpListener::bind(("127.0.0.1", http_port)).await {
-            Ok(l) => l,
-            Err(e) => fail(
-                EXIT_INTERNAL,
-                "Internal",
-                &format!("cannot bind loopback HTTP 127.0.0.1:{http_port}: {e}"),
-                Some(json!({"http_port": http_port})),
-            ),
-        };
+    if let Some(http_listener) = http_listener {
         let http_addr = http_listener.local_addr().ok();
         if let Some(a) = http_addr {
             core.push_log(
@@ -705,6 +829,70 @@ mod resource_discovery_tests {
 
         let err = core.enable_control("too-short", None).unwrap_err();
         assert!(!err.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f_p2_120_http_bind_failure_returns_already_running() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let (code, name, msg) = bind_http_listener(port).await.unwrap_err();
+        assert_eq!(code, EXIT_ALREADY_RUNNING);
+        assert_eq!(name, "AlreadyRunning");
+        assert!(msg.contains(&port.to_string()));
+        drop(occupied);
+    }
+
+    #[test]
+    fn f_p2_121_cli_omitted_flags_preserve_config_values() {
+        let args = Args::try_parse_from(["maad"]).unwrap();
+        let mut cfg = CoreConfig::default();
+        cfg.daemon.ws_port = 19001;
+        cfg.client_variant = "YoStarEN".to_string();
+
+        let variant = resolve_cli_config(&mut cfg, &args).unwrap();
+        assert_eq!(cfg.daemon.ws_port, 19001);
+        assert_eq!(variant, ClientVariant::YoStarEn);
+        assert_eq!(cfg.client_variant, "YoStarEN");
+    }
+
+    #[test]
+    fn f_p2_121_cli_explicit_flags_override_config_values() {
+        let args =
+            Args::try_parse_from(["maad", "--ws-port", "19002", "--variant", "YoStarJP"]).unwrap();
+        let mut cfg = CoreConfig::default();
+        cfg.daemon.ws_port = 19001;
+        cfg.client_variant = "YoStarEN".to_string();
+
+        let variant = resolve_cli_config(&mut cfg, &args).unwrap();
+        assert_eq!(cfg.daemon.ws_port, 19002);
+        assert_eq!(variant, ClientVariant::YoStarJp);
+        assert_eq!(cfg.client_variant, "YoStarJP");
+    }
+
+    #[test]
+    fn f_p2_122_ai_key_is_configured_rejects_invalid_values() {
+        assert!(!ai_key_is_configured(None));
+        assert!(!ai_key_is_configured(Some("")));
+        assert!(!ai_key_is_configured(Some("   ")));
+        assert!(!ai_key_is_configured(Some(&" ".repeat(32))));
+        assert!(!ai_key_is_configured(Some("too-short")));
+        assert!(!ai_key_is_configured(Some(&"a".repeat(129))));
+        assert!(ai_key_is_configured(Some(&"a".repeat(32))));
+        assert!(ai_key_is_configured(Some(&"a".repeat(128))));
+    }
+
+    #[test]
+    fn f_p2_123_instance_lock_is_exclusive_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("maad-lock-test-{}", std::process::id()));
+        let lock_path = dir.join("daemon.lock");
+        let guard = try_acquire_instance_lock(&lock_path).expect("initial lock must succeed");
+        let err = try_acquire_instance_lock(&lock_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        drop(guard);
+        let guard2 =
+            try_acquire_instance_lock(&lock_path).expect("lock must succeed after drop");
+        drop(guard2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

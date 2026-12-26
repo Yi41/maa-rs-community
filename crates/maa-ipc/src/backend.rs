@@ -86,7 +86,7 @@ impl Backend for WsBackend {
         let disc = crate::DiscoveryFile::read(&self.discovery).map_err(|_| {
             BackendError::transport("daemon discovery file not readable (is maad running?)")
         })?;
-        if !disc.ws_url.starts_with("ws://127.0.0.1:") {
+        if !crate::http::is_loopback_ws_url(&disc.ws_url) {
             return Err(BackendError::transport(
                 "refusing non-loopback daemon endpoint",
             ));

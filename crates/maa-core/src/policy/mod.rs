@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const MAX_GRANTS: usize = 64;
+const MAX_GRANTS_TOTAL: usize = 256;
+const MAX_CHECKPOINTS: usize = 256;
+const MAX_BUILTIN_USAGE_KEYS: usize = 4096;
+const MAX_RUN_AUTH_PER_GRANT: usize = 512;
 const MAX_AUDIT: usize = 256;
 const MAX_POLICY_FILE: u64 = 256 * 1024;
 const MAX_TTL_SECONDS: u64 = 7 * 24 * 3600;
@@ -419,6 +423,9 @@ impl PolicyStore {
             .checkpoints
             .get(run_id)
             .and_then(|cp| cp.claimed_by.clone());
+        if !inner.checkpoints.contains_key(run_id) {
+            prune_checkpoints(&mut inner, recorded_at);
+        }
         inner.checkpoints.insert(
             run_id.to_string(),
             SanityCheckpoint {
@@ -892,6 +899,7 @@ impl PolicyStore {
         if let Some(binding) = consuming_binding {
             inner.grant_bindings.insert(grant.id.clone(), binding);
         }
+        prune_revoked_grants(&mut inner);
         let should_persist = grant.scope == GrantScope::Persistent;
         inner.policy_version = inner.policy_version.saturating_add(1);
         if should_persist {
@@ -899,7 +907,13 @@ impl PolicyStore {
         }
         drop(inner);
         if should_persist {
-            self.persist()?;
+            if let Err(e) = self.persist() {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.grants.retain(|g| g.id != grant.id);
+                inner.grant_bindings.remove(&grant.id);
+                inner.run_authorizations.remove(&grant.id);
+                return Err(e);
+            }
         }
         Ok(grant)
     }
@@ -920,9 +934,9 @@ impl PolicyStore {
         if should_persist {
             inner.persist_revision = inner.persist_revision.saturating_add(1);
         }
+        prune_revoked_grants(&mut inner);
         let policy_version = inner.policy_version;
-        inner.next_audit += 1;
-        let audit_id = inner.next_audit;
+        let audit_id = next_audit_id(&mut inner);
         inner.audits.push_back(PolicyAudit {
             id: audit_id,
             ts: Utc::now().to_rfc3339(),
@@ -997,8 +1011,7 @@ impl PolicyStore {
         remaining: PolicyRemaining,
     ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.next_audit += 1;
-        let audit_id = inner.next_audit;
+        let audit_id = next_audit_id(&mut inner);
         let policy_version = inner.policy_version;
         inner.audits.push_back(PolicyAudit {
             id: audit_id,
@@ -1095,8 +1108,7 @@ impl PolicyStore {
         }
         let day = day_key(now);
         inner.daily_ledger.normalize(&day);
-        let audit_id = inner.next_audit;
-        inner.next_audit += 1;
+        let audit_id = next_audit_id(&mut inner);
 
         let redline_always = request.capability.is_empty()
             || !CAPABILITIES.contains(&request.capability.as_str())
@@ -1800,7 +1812,12 @@ impl PolicyStore {
                     let runs = inner.run_authorizations.entry(grant_id).or_default();
                     if !runs.contains(&run_key) {
                         runs.push(run_key);
+                        if runs.len() > MAX_RUN_AUTH_PER_GRANT {
+                            let excess = runs.len() - MAX_RUN_AUTH_PER_GRANT;
+                            runs.drain(0..excess);
+                        }
                     }
+                    prune_run_authorizations(&mut inner);
                 }
                 let remaining = {
                     let grant = &inner.grants[idx];
@@ -1817,6 +1834,7 @@ impl PolicyStore {
                     *entry += 1;
                     *entry
                 };
+                prune_builtin_usage(&mut inner, &res.day);
                 if let Some(v) = inner.builtin_reserved.get_mut(&key) {
                     *v = v.saturating_sub(1);
                     if *v == 0 {
@@ -1840,7 +1858,20 @@ impl PolicyStore {
             }
         };
         if persist_needed {
-            let _ = self.persist();
+            if let Err(e) = self.persist() {
+                self.record_event(
+                    "policy:persist",
+                    "daemon",
+                    "error",
+                    "policy_persist_failed",
+                    &format!("commit succeeded in memory but failed to persist policy.json: {}", e.message),
+                    None,
+                    Some("daemon"),
+                    None,
+                    None,
+                    PolicyRemaining::default(),
+                );
+            }
         }
         result
     }
@@ -1949,7 +1980,20 @@ impl PolicyStore {
         };
         drop(inner);
         if ledger_changed {
-            let _ = self.persist();
+            if let Err(e) = self.persist() {
+                self.record_event(
+                    "policy:persist",
+                    "daemon",
+                    "error",
+                    "policy_persist_failed",
+                    &format!("rollback succeeded in memory but failed to persist policy.json: {}", e.message),
+                    None,
+                    Some("daemon"),
+                    None,
+                    None,
+                    PolicyRemaining::default(),
+                );
+            }
         }
         result
     }
@@ -1973,6 +2017,9 @@ impl PolicyStore {
     }
 
     fn persist(&self) -> Result<(), MaaError> {
+        if !self.retain_persistent {
+            return Ok(());
+        }
         let mut state = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (grants, revision, ledger, fight_start_runs) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2039,6 +2086,113 @@ impl PolicyStore {
     }
 }
 
+fn next_audit_id(inner: &mut PolicyInner) -> u64 {
+    let id = inner.next_audit;
+    inner.next_audit = inner.next_audit.saturating_add(1);
+    id
+}
+
+fn prune_checkpoints(inner: &mut PolicyInner, now: DateTime<Utc>) {
+    inner.checkpoints.retain(|_, cp| {
+        let age = (now - cp.recorded_at).num_seconds();
+        (-5..=SANITY_CHECKPOINT_TTL_SECS).contains(&age)
+    });
+    while inner.checkpoints.len() >= MAX_CHECKPOINTS {
+        let evict_key = inner
+            .checkpoints
+            .iter()
+            .filter(|(_, cp)| cp.claimed_by.is_none())
+            .min_by_key(|(_, cp)| cp.recorded_at)
+            .or_else(|| inner.checkpoints.iter().min_by_key(|(_, cp)| cp.recorded_at))
+            .map(|(k, _)| k.clone());
+        let Some(key) = evict_key else {
+            break;
+        };
+        inner.checkpoints.remove(&key);
+    }
+}
+
+fn prune_revoked_grants(inner: &mut PolicyInner) {
+    if inner.grants.len() <= MAX_GRANTS_TOTAL {
+        return;
+    }
+    let excess = inner.grants.len() - MAX_GRANTS_TOTAL;
+    let mut drop_flags = vec![false; inner.grants.len()];
+    let mut dropped = 0usize;
+    for (idx, grant) in inner.grants.iter().enumerate() {
+        if dropped >= excess {
+            break;
+        }
+        let referenced = inner
+            .reservations
+            .values()
+            .any(|res| res.grant_idx == Some(idx));
+        if grant.revoked && !referenced {
+            drop_flags[idx] = true;
+            dropped += 1;
+        }
+    }
+    if dropped == 0 {
+        return;
+    }
+    let mut remap: Vec<Option<usize>> = Vec::with_capacity(inner.grants.len());
+    let mut new_grants = Vec::with_capacity(inner.grants.len() - dropped);
+    for (idx, grant) in inner.grants.drain(..).enumerate() {
+        if drop_flags[idx] {
+            inner.grant_bindings.remove(&grant.id);
+            inner.run_authorizations.remove(&grant.id);
+            remap.push(None);
+        } else {
+            let new_idx = new_grants.len();
+            new_grants.push(grant);
+            remap.push(Some(new_idx));
+        }
+    }
+    inner.grants = new_grants;
+    for res in inner.reservations.values_mut() {
+        if let Some(old_idx) = res.grant_idx {
+            res.grant_idx = remap[old_idx];
+        }
+    }
+}
+
+fn prune_builtin_usage(inner: &mut PolicyInner, day: &str) {
+    if inner.builtin_usage.len() <= MAX_BUILTIN_USAGE_KEYS {
+        return;
+    }
+    let day_prefix = format!("{day}|");
+    let reserved = &inner.builtin_reserved;
+    inner
+        .builtin_usage
+        .retain(|k, _| k.starts_with(&day_prefix) || reserved.contains_key(k));
+    if inner.builtin_usage.len() <= MAX_BUILTIN_USAGE_KEYS {
+        return;
+    }
+    let excess = inner.builtin_usage.len() - MAX_BUILTIN_USAGE_KEYS;
+    let evict_keys: Vec<String> = inner
+        .builtin_usage
+        .keys()
+        .filter(|k| !reserved.contains_key(*k))
+        .take(excess)
+        .cloned()
+        .collect();
+    for key in evict_keys {
+        inner.builtin_usage.remove(&key);
+    }
+}
+
+fn prune_run_authorizations(inner: &mut PolicyInner) {
+    let active_ids: Vec<String> = inner
+        .grants
+        .iter()
+        .filter(|g| !g.revoked)
+        .map(|g| g.id.clone())
+        .collect();
+    inner
+        .run_authorizations
+        .retain(|gid, _| active_ids.iter().any(|id| id == gid));
+}
+
 fn scope_matches(grant: &AutoGrant, request: &PolicyRequest, now: DateTime<Utc>) -> bool {
     match grant.scope {
         GrantScope::ThisRun => grant.run_id.is_some() && grant.run_id == request.run_id,
@@ -2046,7 +2200,7 @@ fn scope_matches(grant: &AutoGrant, request: &PolicyRequest, now: DateTime<Utc>)
             .expires_at
             .as_deref()
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_none_or(|exp| exp.with_timezone(&Utc) > now),
+            .is_some_and(|exp| exp.with_timezone(&Utc) > now),
         _ => true,
     }
 }

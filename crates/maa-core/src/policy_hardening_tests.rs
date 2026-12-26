@@ -455,11 +455,16 @@ fn mall_rollback_only_allows_new_command_and_old_command_cannot_replay() {
     );
 
     // Reusing the exact old command_id directly against Policy is also denied.
-    let direct = env.policy.reserve(
-        &mall_request(&env.holder, run, "task:mall-run-rb:1:1", 30.0),
-        None,
-    );
-    assert!(direct.is_err() || !direct.unwrap().0.allowed);
+    let (direct_dec, direct_ticket) = env
+        .policy
+        .reserve(
+            &mall_request(&env.holder, run, "task:mall-run-rb:1:1", 30.0),
+            None,
+        )
+        .unwrap();
+    assert!(!direct_dec.allowed);
+    assert_eq!(direct_dec.reason_code, "mall_command_id_duplicate");
+    assert!(direct_ticket.is_none());
     assert_eq!(env.controller.clicks().len(), 0);
 
     // A NEW command_id on the same run is admitted after the proven zero-write rollback.
@@ -518,10 +523,13 @@ fn mall_zero_cost_units_still_fails_closed_with_zero_write() {
     assert_eq!(env.policy.mall_run_state(&env.grant.id, run), None);
 
     // Even if a zero cost_units request reaches Policy, it fails closed before reserving.
-    let direct = env
+    let (direct_dec, direct_ticket) = env
         .policy
-        .reserve(&mall_request(&env.holder, run, "cmd-zero", 0.0), None);
-    assert!(direct.is_err() || !direct.unwrap().0.allowed);
+        .reserve(&mall_request(&env.holder, run, "cmd-zero", 0.0), None)
+        .unwrap();
+    assert!(!direct_dec.allowed);
+    assert_eq!(direct_dec.reason_code, "mall_price_untrusted");
+    assert!(direct_ticket.is_none());
     assert_eq!(env.controller.clicks().len(), 0);
     let (_, spent, pending) = env.policy.mall_daily_ledger_snapshot();
     assert_eq!((spent, pending), (0, 0));
@@ -564,11 +572,16 @@ fn mall_restart_preserves_reserved_pending_and_committed_spend() {
     // Reloaded daemon must still count the uncertain reservation against daily budget.
     let during_grant = issue_mall_grant(&during, "human", "human", 20);
     assert!(!during_grant.id.is_empty());
-    let over = during.reserve(
-        &mall_request("human", "mall-run-new", "cmd-new", 80.0),
-        None,
-    );
-    assert!(over.is_err() || !over.unwrap().0.allowed);
+    let (over_dec, over_ticket) = during
+        .reserve(
+            &mall_request("human", "mall-run-new", "cmd-new", 80.0),
+            None,
+        )
+        .unwrap();
+    assert!(!over_dec.allowed);
+    assert_eq!(over_dec.reason_code, "policy_budget_exhausted");
+    assert!(over_ticket.is_none());
+    drop(during);
 
     release_tx.send(()).unwrap();
     let outcome = join.join().unwrap();
@@ -585,11 +598,15 @@ fn mall_restart_preserves_reserved_pending_and_committed_spend() {
     assert_eq!(after.mall_run_state(&env.grant.id, run), Some("committed"));
     let after_grant = issue_mall_grant(&after, "human", "human", 20);
     assert!(!after_grant.id.is_empty());
-    let after_over = after.reserve(
-        &mall_request("human", "mall-run-after", "cmd-after", 80.0),
-        None,
-    );
-    assert!(after_over.is_err() || !after_over.unwrap().0.allowed);
+    let (after_dec, after_ticket) = after
+        .reserve(
+            &mall_request("human", "mall-run-after", "cmd-after", 80.0),
+            None,
+        )
+        .unwrap();
+    assert!(!after_dec.allowed);
+    assert_eq!(after_dec.reason_code, "policy_budget_exhausted");
+    assert!(after_ticket.is_none());
 }
 
 const FIGHT_PLAN_ID: &str = "plan-a";
@@ -1228,6 +1245,10 @@ fn fight_revoke_epoch_change_kill_switch_and_human_active_lease_deny_with_zero_c
     assert_eq!(revoked.controller.clicks().len(), 0);
     assert_eq!(fight_grant_used(&revoked.policy, &revoked.grant.id), 0);
     assert_eq!(
+        last_audit_reason(&revoked.policy, "fight:start"),
+        "policy_approval_required"
+    );
+    assert_eq!(
         revoked
             .policy
             .fight_start_state(&revoked.grant.id, "fight-revoked"),
@@ -1253,6 +1274,10 @@ fn fight_revoke_epoch_change_kill_switch_and_human_active_lease_deny_with_zero_c
     assert_eq!(epoch.controller.clicks().len(), 0);
     assert_eq!(fight_grant_used(&epoch.policy, &epoch.grant.id), 0);
     assert_eq!(
+        last_audit_reason(&epoch.policy, "fight:start"),
+        "policy_approval_required"
+    );
+    assert_eq!(
         epoch
             .policy
             .fight_start_state(&epoch.grant.id, "fight-epoch"),
@@ -1268,6 +1293,10 @@ fn fight_revoke_epoch_change_kill_switch_and_human_active_lease_deny_with_zero_c
     assert_eq!(r.status, InputDispatchStatus::PermissionDenied);
     assert_eq!(killed.controller.clicks().len(), 0);
     assert_eq!(fight_grant_used(&killed.policy, &killed.grant.id), 0);
+    assert_eq!(
+        last_audit_reason(&killed.policy, "fight:start"),
+        "policy_approval_required"
+    );
     assert_eq!(
         killed
             .policy
@@ -1343,6 +1372,9 @@ fn fight_restart_preserves_reserved_committed_and_unknown_start_locks() {
         during.fight_start_state(&env.grant.id, run),
         Some("reserved")
     );
+    drop(s);
+    drop(during_exec);
+    drop(during);
 
     release_tx.send(()).unwrap();
     let outcome = join.join().unwrap();
@@ -1669,6 +1701,12 @@ fn fight_retention_accepted_never_reconsumes_before_or_after_prune() {
         DispatchMode::Accepted,
     );
     assert_eq!(denied2.status, InputDispatchStatus::PermissionDenied);
+    // After revoke + prune, the denial reason shifts from `fight_run_already_started`
+    // (active grant lock) to `policy_approval_required` (revoked grant).
+    assert_eq!(
+        last_audit_reason(&env.policy, "fight:start"),
+        "policy_approval_required"
+    );
     assert_eq!(env.controller.clicks().len(), 1);
 }
 
@@ -1793,6 +1831,7 @@ fn fight_retention_survives_restart_and_preserves_recent_locks() {
         1
     );
     assert_eq!(reloaded.fight_start_run_count(), 0);
+    drop(reloaded);
 
     // Reload again to confirm pruning persisted cleanly.
     let reloaded2 = PolicyStore::load(&env.state_dir, true);
@@ -1980,7 +2019,7 @@ fn fight_retention_concurrent_prune_and_execution_is_safe() {
         - chrono::Duration::seconds(super::policy::FIGHT_START_RETENTION_SECS + 60))
     .to_rfc3339();
     let mut records = serde_json::Map::new();
-    for i in 0..32 {
+    for i in 0..512 {
         records.insert(
             format!("grant-conc-old-{i}:run-{i}"),
             serde_json::json!({
@@ -2105,7 +2144,7 @@ fn fight_retention_concurrent_prune_and_execution_is_safe() {
     let pruned = t_prune.join().unwrap();
     let ra = t_a.join().unwrap();
     let rb = t_b.join().unwrap();
-    assert_eq!(pruned, 32);
+    assert_eq!(pruned, 512);
     assert_eq!(ra.status, InputDispatchStatus::Accepted);
     assert_eq!(rb.status, InputDispatchStatus::Accepted);
     assert_eq!(ctl_a.clicks().len(), 1);
@@ -2439,8 +2478,11 @@ fn lock_key_is_cross_process_deterministic_golden_vectors() {
 
 #[test]
 fn lock_key_persisted_recovery_and_fail_closed_legacy_migration() {
-    let now_ts = chrono::Utc::now().to_rfc3339();
-    let day = chrono::Utc::now().format("%Y-%-m-%-d").to_string();
+    let fixed_now = chrono::DateTime::parse_from_rfc3339("2026-12-26T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let now_ts = fixed_now.to_rfc3339();
+    let day = fixed_now.format("%Y-%-m-%-d").to_string();
 
     // 1. Unambiguous single-colon legacy keys migrate cleanly to v1 and preserve locks.
     let dir_ok = tempfile::tempdir().unwrap();
@@ -2529,10 +2571,12 @@ fn lock_key_persisted_recovery_and_fail_closed_legacy_migration() {
     std::fs::write(dir_dup.path().join("policy.json"), dup_json.to_string()).unwrap();
     let p_dup = PolicyStore::load(dir_dup.path(), true);
     let err_dup = p_dup.prune_expired_fight_start_runs().unwrap_err();
-    assert!(
-        err_dup.message.contains("unreadable")
-            || format!("{err_dup:?}").contains("fight_state_untrusted"),
-        "unexpected error: {err_dup:?}"
+    assert_eq!(
+        err_dup
+            .context
+            .get("reason_code")
+            .and_then(serde_json::Value::as_str),
+        Some("fight_state_untrusted")
     );
 
     // 4. Mismatched record.grant_id vs key grant_id fails closed.
@@ -2555,7 +2599,14 @@ fn lock_key_persisted_recovery_and_fail_closed_legacy_migration() {
     )
     .unwrap();
     let p_mm = PolicyStore::load(dir_mismatch.path(), true);
-    assert!(p_mm.prune_expired_fight_start_runs().is_err());
+    let err_mm = p_mm.prune_expired_fight_start_runs().unwrap_err();
+    assert_eq!(
+        err_mm
+            .context
+            .get("reason_code")
+            .and_then(serde_json::Value::as_str),
+        Some("fight_state_untrusted")
+    );
 
     // 5. Ambiguous multi-colon legacy key in daily_ledger fails closed for Mall purchases.
     let dir_ambig_mall = tempfile::tempdir().unwrap();
@@ -2578,7 +2629,11 @@ fn lock_key_persisted_recovery_and_fail_closed_legacy_migration() {
     let p_am = Arc::new(PolicyStore::load(dir_ambig_mall.path(), true));
     let _mg = issue_mall_grant(&p_am, "human", "human", 2);
     let (dec, token) = p_am
-        .reserve(&mall_request("human", "run-new", "cmd-new", 20.0), None)
+        .reserve_at(
+            &mall_request("human", "run-new", "cmd-new", 20.0),
+            None,
+            fixed_now,
+        )
         .unwrap();
     assert!(!dec.allowed);
     assert!(token.is_none());
@@ -2660,4 +2715,159 @@ fn lock_key_concurrent_requests_with_special_ids_are_isolated_and_safe() {
         policy.fight_start_state(&grant.id, "run:1|b"),
         Some("committed")
     );
+}
+
+// ============================================================================
+// Adversarial Blind-Spot Hardening Tests (W2 / F-P2-096)
+// ============================================================================
+
+#[test]
+fn fight_capacity_exhausted_without_prunable_records_fails_closed() {
+    let state = tempfile::tempdir().unwrap();
+    let recent_ts = chrono::Utc::now().to_rfc3339();
+    let mut records = serde_json::Map::new();
+    for i in 0..512 {
+        records.insert(
+            format!("grant-recent-{i}:run-{i}"),
+            serde_json::json!({
+                "state": "committed",
+                "command_ids": [format!("cmd-recent-{i}")],
+                "grant_id": format!("grant-recent-{i}"),
+                "updated_at": recent_ts,
+            }),
+        );
+    }
+    write_persisted_fight_records(state.path(), &records);
+
+    let policy = Arc::new(PolicyStore::load(state.path(), true));
+    assert_eq!(policy.fight_start_run_count(), 512);
+    let _grant = issue_fight_grant(&policy, 1);
+    policy.record_sanity_checkpoint(
+        "cp-cap-full",
+        FIGHT_PLAN_ID,
+        FIGHT_PLAN_HASH,
+        30,
+        "ai",
+        FIGHT_EPOCH,
+    );
+    let (surface, ctl) = make_fight_surface_for(
+        &policy,
+        &state.path().join("art-cap-full"),
+        "fight-over-cap",
+        "cp-cap-full",
+        1,
+    );
+    let r = run_fight(
+        &surface,
+        FightStartPhase::Start,
+        Some(30),
+        DispatchMode::Accepted,
+    );
+    assert_eq!(r.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(
+        last_audit_reason(&policy, "fight:start"),
+        "fight_state_capacity_exhausted"
+    );
+    assert_eq!(ctl.clicks().len(), 0);
+    assert_eq!(policy.fight_start_run_count(), 512);
+}
+
+#[test]
+fn fight_tampered_plan_or_floor_in_task_params_denied_zero_click() {
+    let cases = [
+        ("plan_id", serde_json::json!("plan-evil"), "fight_plan_mismatch"),
+        (
+            "plan_hash",
+            serde_json::json!("hash-evil"),
+            "fight_plan_hash_mismatch",
+        ),
+        (
+            "stage",
+            serde_json::json!("1-8"),
+            "fight_plan_metadata_mismatch",
+        ),
+        (
+            "sanity_floor",
+            serde_json::json!(1),
+            "fight_plan_metadata_mismatch",
+        ),
+    ];
+    for (field, tampered, expected_code) in cases {
+        let env = FightEnv::new(1);
+        let cp_id = format!("cp-tamper-{field}");
+        env.record_checkpoint(&cp_id, 30);
+        let mut params = serde_json::json!({
+            "plan_id": FIGHT_PLAN_ID,
+            "plan_hash": FIGHT_PLAN_HASH,
+            "stage": "1-7",
+            "sanity_cost": 6,
+            "sanity_floor": 20,
+            "checkpoint_run_id": cp_id,
+        });
+        params[field] = tampered;
+        let surface = Arc::new(RecordingSurface {
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            inner: env.session.clone(),
+            artifacts: env.artifacts.clone(),
+            policy: env.policy.clone(),
+            executor: env.executor.clone(),
+            run_id: format!("fight-tamper-{field}"),
+            task_id: 1,
+            task_type: "FightStart".into(),
+            actor: "ai".into(),
+            actor_kind: "ai".into(),
+            lease_holder: "ai".into(),
+            lease_epoch: FIGHT_EPOCH,
+            run_barrier: env.executor.stop_generation(),
+            action_seq: std::sync::atomic::AtomicU64::new(0),
+            task_params: params,
+        });
+        let r = run_fight(
+            &surface,
+            FightStartPhase::Start,
+            Some(30),
+            DispatchMode::Accepted,
+        );
+        assert_eq!(r.status, InputDispatchStatus::PermissionDenied, "field={field}");
+        assert_eq!(
+            last_audit_reason(&env.policy, "fight:start"),
+            expected_code,
+            "field={field}"
+        );
+        assert_eq!(env.controller.clicks().len(), 0, "field={field}");
+    }
+}
+
+#[test]
+fn mall_unwhitelisted_product_or_over_unit_price_denied_zero_click() {
+    let env = MallEnv::new();
+    let surface = env.surface("mall-adv-prod", 1, 0);
+    let bad_product = WriteAuthorization::MallCreditPurchase {
+        product: "源石".into(),
+        price: 10,
+    };
+    let s = surface.inner.clone();
+    let r1 = surface.execute_input(
+        "mall:buy_credit",
+        DeviceWriteAction::Tap { x: 120.0, y: 120.0 },
+        Some(&bad_product),
+        move |_| s.dispatch_tap(120.0, 120.0),
+    );
+    assert_eq!(r1.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(
+        last_audit_reason(&env.policy, "mall:buy_credit"),
+        "mall_product_untrusted"
+    );
+    assert_eq!(env.controller.clicks().len(), 0);
+
+    let surface2 = env.surface("mall-adv-price", 2, 0);
+    let r2 = run_mall(&surface2, 51, DispatchMode::Accepted);
+    assert_eq!(r2.status, InputDispatchStatus::PermissionDenied);
+    assert_eq!(
+        last_audit_reason(&env.policy, "mall:buy_credit"),
+        "mall_price_untrusted"
+    );
+    assert_eq!(env.controller.clicks().len(), 0);
+    let (_, spent, pending) = env.policy.mall_daily_ledger_snapshot();
+    assert_eq!((spent, pending), (0, 0));
 }

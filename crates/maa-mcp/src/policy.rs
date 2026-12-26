@@ -233,8 +233,8 @@ pub fn tools() -> Vec<ToolDef> {
     ToolDef { name: "maa_swipe", method: "input.swipe", class: ToolClass::Direct,
         description: "DIRECT WRITE: swipe (x1,y1)->(x2,y2) in actual frame pixels, duration_ms 50..5000 (default 300).",
         schema: with_command_id(json!({"type":"object","required":["x1","y1","x2","y2"],"properties":{
-            "x1":{"type":"integer"},"y1":{"type":"integer"},"x2":{"type":"integer"},"y2":{"type":"integer"},
-            "duration_ms":{"type":"integer","minimum":1}},"additionalProperties":false})) },
+            "x1":{"type":"integer","minimum":0},"y1":{"type":"integer","minimum":0},"x2":{"type":"integer","minimum":0},"y2":{"type":"integer","minimum":0},
+            "duration_ms":{"type":"integer","minimum":50,"maximum":5000}},"additionalProperties":false})) },
     ToolDef { name: "maa_config_patch", method: "config.patch", class: ToolClass::ConfigPatch,
         description: "Apply a validated config patch {patch}. Off unless both gateway and daemon allow it.",
         schema: with_command_id(json!({"type":"object","required":["patch"],"properties":{

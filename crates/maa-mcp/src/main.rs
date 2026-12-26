@@ -129,19 +129,8 @@ fn main() {
                 None => {
                     let tok = hex::encode(rand::random::<[u8; 32]>());
                     let tok_path = runtime.join("maa-mcp-http.token");
-                    if let Some(parent) = tok_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if let Err(e) = std::fs::write(&tok_path, format!("{tok}\n")) {
+                    if let Err(e) = write_token_file(&tok_path, &tok) {
                         fatal(&format!("cannot write generated http token file: {e}"));
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            &tok_path,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
                     }
                     (tok, Some(tok_path))
                 }
@@ -178,4 +167,60 @@ fn main() {
 fn fatal(msg: &str) -> ! {
     eprintln!("{}", json!({"error": "maa-mcp", "message": msg}));
     std::process::exit(2);
+}
+
+/// Atomically write the generated HTTP bearer token file with owner-only permissions (`0o600`)
+/// on Unix so the secret is never world-readable (no create-then-chmod TOCTOU window).
+fn write_token_file(path: &std::path::Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".maa-mcp-http.token.{}.{}.tmp",
+        std::process::id(),
+        hex::encode(rand::random::<[u8; 8]>())
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(format!("{token}\n").as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_token_file_creates_private_token_without_leftover_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("maa-mcp-http.token");
+        write_token_file(&path, "deadbeef").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "deadbeef\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "token file must be mode 0600, got {mode:o}");
+        }
+        assert!(std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+    }
 }

@@ -289,6 +289,12 @@ pub(super) fn check_grant_budget(
     day: &str,
     totals: &ReservationTotals,
 ) -> Result<(), (&'static str, String)> {
+    if !request.cost_units.is_finite() || request.cost_units < 0.0 {
+        return Err((
+            "policy_condition_failed",
+            "request cost_units must be finite and non-negative".into(),
+        ));
+    }
     let daily = grant.daily_used.get(day).copied().unwrap_or(0) + totals.daily;
     if grant
         .budget
@@ -315,7 +321,7 @@ pub(super) fn check_grant_budget(
         (a, b) => a.or(b),
     };
     if let (Some(last), Some(cooldown)) = (last, grant.budget.cooldown_ms) {
-        if (now - last).num_milliseconds() < cooldown as i64 {
+        if i128::from((now - last).num_milliseconds()) < i128::from(cooldown) {
             return Err((
                 "policy_cooldown",
                 "grant cooldown has not elapsed; fallback ask".into(),
@@ -326,7 +332,7 @@ pub(super) fn check_grant_budget(
     if grant
         .budget
         .cost_units
-        .is_some_and(|max| grant.used_cost_units + totals.cost + request.cost_units.max(0.0) > max)
+        .is_some_and(|max| grant.used_cost_units + totals.cost + request.cost_units > max)
     {
         return Err((
             "policy_budget_exhausted",

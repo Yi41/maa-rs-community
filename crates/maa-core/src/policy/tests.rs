@@ -546,6 +546,8 @@ fn fight_hard_redline_markers_block_even_with_grant() {
             source: "task_engine".into(),
             task_type: Some("FightStart".into()),
             resource_kind: Some(kind.into()),
+            lease_holder: Some("gui".into()),
+            epoch: Some(1),
             ..PolicyRequest::default()
         });
         assert!(!d.allowed, "resource_kind={kind}");
@@ -563,6 +565,8 @@ fn fight_hard_redline_markers_block_even_with_grant() {
             actor: "gui".into(),
             source: "task_engine".into(),
             task_type: Some(task.into()),
+            lease_holder: Some("gui".into()),
+            epoch: Some(1),
             ..PolicyRequest::default()
         });
         assert!(!d.allowed, "task_type={task}");
@@ -752,10 +756,12 @@ fn recruit_capabilities_defaults_human_only_and_redline_markers() {
     ] {
         let d = p.authorize(&PolicyRequest {
             capability: "recruit:start".into(),
-            actor: "human".into(),
+            actor: "gui".into(),
             source: "task_engine".into(),
             task_type: Some("RecruitStart".into()),
             resource_kind: Some(kind.into()),
+            lease_holder: Some("gui".into()),
+            epoch: Some(1),
             ..PolicyRequest::default()
         });
         assert!(!d.allowed, "resource_kind={kind}");
@@ -765,9 +771,11 @@ fn recruit_capabilities_defaults_human_only_and_redline_markers() {
     for task in ["Recruit", "RecruitNow", "RecruitRefresh"] {
         let d = p.authorize(&PolicyRequest {
             capability: "recruit:start".into(),
-            actor: "human".into(),
+            actor: "gui".into(),
             source: "task_engine".into(),
             task_type: Some(task.into()),
+            lease_holder: Some("gui".into()),
+            epoch: Some(1),
             ..PolicyRequest::default()
         });
         assert!(!d.allowed, "task_type={task}");
@@ -1611,4 +1619,327 @@ fn stale_day_reservation_commit_and_rollback_do_not_wipe_newer_daily_ledger() {
     assert_eq!(p.mall_daily_ledger_snapshot(), ("2026-12-26".into(), 40, 0));
     assert!(p.rollback(t1b.unwrap()));
     assert_eq!(p.mall_daily_ledger_snapshot(), ("2026-12-26".into(), 40, 0));
+}
+
+#[test]
+fn check_grant_budget_large_cooldown_does_not_wrap_to_bypass() {
+    let now = Utc::now();
+    let day = day_key(now);
+    let g = AutoGrant {
+        id: "g-cool".into(),
+        capability: "input:tap".into(),
+        effect: GrantEffect::AutoAllow,
+        subject: "human".into(),
+        scope: GrantScope::Session,
+        budget: PolicyBudget {
+            count: Some(10),
+            cooldown_ms: Some(u64::MAX),
+            ..PolicyBudget::default()
+        },
+        conditions: GrantConditions::default(),
+        authorized_by: "human".into(),
+        source: "human_rpc".into(),
+        reason: "test".into(),
+        created_at: now.to_rfc3339(),
+        expires_at: None,
+        run_id: None,
+        lease_holder: None,
+        epoch: None,
+        used_count: 1,
+        used_cost_units: 0.0,
+        daily_used: BTreeMap::new(),
+        last_used_at: Some((now - Duration::seconds(1)).to_rfc3339()),
+        revoked: false,
+        plan_id: None,
+        plan_hash: None,
+        max_runs: None,
+        sanity_cost: None,
+        sanity_floor: None,
+        stage: None,
+    };
+    let totals = ReservationTotals::default();
+    let err = check_grant_budget(&g, &req("human"), now, &day, &totals).unwrap_err();
+    assert_eq!(err.0, "policy_cooldown");
+}
+
+#[test]
+fn check_grant_budget_rejects_nan_inf_and_negative_cost_units() {
+    let now = Utc::now();
+    let day = day_key(now);
+    let g = AutoGrant {
+        id: "g-cost".into(),
+        capability: "input:tap".into(),
+        effect: GrantEffect::AutoAllow,
+        subject: "human".into(),
+        scope: GrantScope::Session,
+        budget: PolicyBudget {
+            count: Some(10),
+            cost_units: Some(10.0),
+            ..PolicyBudget::default()
+        },
+        conditions: GrantConditions::default(),
+        authorized_by: "human".into(),
+        source: "human_rpc".into(),
+        reason: "test".into(),
+        created_at: now.to_rfc3339(),
+        expires_at: None,
+        run_id: None,
+        lease_holder: None,
+        epoch: None,
+        used_count: 0,
+        used_cost_units: 0.0,
+        daily_used: BTreeMap::new(),
+        last_used_at: None,
+        revoked: false,
+        plan_id: None,
+        plan_hash: None,
+        max_runs: None,
+        sanity_cost: None,
+        sanity_floor: None,
+        stage: None,
+    };
+    let totals = ReservationTotals::default();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, -5.0] {
+        let mut r = req("human");
+        r.cost_units = bad;
+        let err = check_grant_budget(&g, &r, now, &day, &totals).unwrap_err();
+        assert_eq!(err.0, "policy_condition_failed", "cost_units={bad:?}");
+    }
+}
+
+#[test]
+fn audit_ids_stay_strictly_unique_across_revoke_event_and_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = PolicyStore::load(dir.path(), true);
+    let g = p.grant(grant(GrantScope::Session), "human", None).unwrap();
+    let revoked = p.revoke(&g.id, "human").unwrap();
+    let revoke_id = revoked["audit_id"].as_u64().unwrap();
+    p.record_event(
+        "control:test",
+        "human",
+        "info",
+        "test_event",
+        "event between revoke and reserve",
+        None,
+        Some("human"),
+        None,
+        None,
+        PolicyRemaining::default(),
+    );
+    let (d, _) = p.reserve(&req("human"), None).unwrap();
+    let ids: Vec<u64> = p.status(10).recent_audit.iter().map(|a| a.id).collect();
+    let unique: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
+    assert_eq!(ids.len(), unique.len(), "duplicate audit ids: {ids:?}");
+    assert!(d.audit_id > revoke_id);
+}
+
+#[test]
+fn grant_bound_rolls_back_in_memory_persistent_grant_when_persist_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    // Force atomic rename in persist() to fail by creating a directory at policy.json.
+    std::fs::create_dir(dir.path().join("policy.json")).unwrap();
+    let p = PolicyStore::load(dir.path(), true);
+    let err = p.grant(grant(GrantScope::Persistent), "human", None);
+    assert!(err.is_err());
+    assert!(
+        p.status(10).grants.is_empty(),
+        "failed persistent grant must not remain in memory as a ghost grant"
+    );
+    assert_eq!(
+        p.authorize(&req("human")).reason_code,
+        "policy_approval_required"
+    );
+}
+
+#[test]
+fn commit_and_rollback_record_audit_event_when_persist_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = PolicyStore::load(dir.path(), true);
+    let mut g = grant(GrantScope::Persistent);
+    g.budget.cooldown_ms = None;
+    g.budget.count = Some(5);
+    p.grant(g, "human", None).unwrap();
+    let (_d, t1) = p.reserve(&req("human"), None).unwrap();
+    // Corrupt policy.json path into a directory so commit's persist fails.
+    std::fs::remove_file(dir.path().join("policy.json")).unwrap();
+    std::fs::create_dir(dir.path().join("policy.json")).unwrap();
+    let committed = p.commit_detailed(t1.unwrap());
+    assert!(committed.is_some());
+    assert!(
+        p.status(20)
+            .recent_audit
+            .iter()
+            .any(|a| a.reason_code == "policy_persist_failed"),
+        "commit persist failure must be audited instead of silently dropped"
+    );
+
+    // Also verify rollback_detailed audits persist failure on a mall reservation.
+    let dir2 = tempfile::tempdir().unwrap();
+    let p2 = PolicyStore::load(dir2.path(), true);
+    let mall_g = GrantRequest {
+        capability: "mall:buy_credit".into(),
+        subject: "human".into(),
+        scope: GrantScope::Session,
+        budget: PolicyBudget {
+            count: Some(5),
+            ..PolicyBudget::default()
+        },
+        ..GrantRequest::default()
+    };
+    p2.grant_bound(
+        mall_g,
+        "human",
+        None,
+        Some(GrantLeaseBinding {
+            lease_holder: "human".into(),
+            epoch: 1,
+        }),
+    )
+    .unwrap();
+    let mall_r = PolicyRequest {
+        capability: "mall:buy_credit".into(),
+        actor: "human".into(),
+        source: "task_engine".into(),
+        run_id: Some("rb-persist-run".into()),
+        task_id: Some(1),
+        task_type: Some("MallBuyCredit".into()),
+        command_id: Some("rb-persist-cmd".into()),
+        cost_units: 10.0,
+        resource_kind: Some("credit_points".into()),
+        mall_product: Some("聚酸酯".into()),
+        mall_currency: Some("CreditPoint".into()),
+        lease_holder: Some("human".into()),
+        epoch: Some(1),
+        ..PolicyRequest::default()
+    };
+    let (_d, t2) = p2.reserve(&mall_r, None).unwrap();
+    std::fs::remove_file(dir2.path().join("policy.json")).unwrap();
+    std::fs::create_dir(dir2.path().join("policy.json")).unwrap();
+    assert!(p2.rollback_detailed(t2.unwrap()).is_some());
+    assert!(
+        p2.status(20)
+            .recent_audit
+            .iter()
+            .any(|a| a.reason_code == "policy_persist_failed"),
+        "rollback persist failure must be audited instead of silently dropped"
+    );
+}
+
+#[test]
+fn in_memory_tables_stay_bounded_on_long_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = PolicyStore::load(dir.path(), true);
+    let now = Utc::now();
+    // 1. Checkpoints are capped at MAX_CHECKPOINTS.
+    for i in 0..(MAX_CHECKPOINTS + 50) {
+        p.record_sanity_checkpoint_at(
+            &format!("cp-{i}"),
+            "plan-a",
+            "hash-a",
+            30,
+            "ai",
+            1,
+            now + Duration::milliseconds(i as i64),
+        );
+    }
+    assert!(p.inner.lock().unwrap().checkpoints.len() <= MAX_CHECKPOINTS);
+
+    // 2. Revoked grants are pruned past MAX_GRANTS_TOTAL.
+    for _ in 0..(MAX_GRANTS_TOTAL + 20) {
+        let g = p.grant(grant(GrantScope::Session), "human", None).unwrap();
+        p.revoke(&g.id, "human").unwrap();
+    }
+    assert!(p.inner.lock().unwrap().grants.len() <= MAX_GRANTS_TOTAL);
+
+    // 3. Builtin usage map stays bounded on prune.
+    {
+        let mut inner = p.inner.lock().unwrap();
+        for i in 0..(MAX_BUILTIN_USAGE_KEYS + 100) {
+            inner.builtin_usage.insert(format!("2020-1-1|read|human|{i}"), 1);
+        }
+        prune_builtin_usage(&mut inner, &day_key(now));
+        assert!(inner.builtin_usage.len() <= MAX_BUILTIN_USAGE_KEYS);
+    }
+
+    // 4. run_authorizations removes entries for revoked grants.
+    {
+        let mut inner = p.inner.lock().unwrap();
+        inner.run_authorizations.insert(
+            "grant-nonexistent".into(),
+            vec![RunBindingKey {
+                grant_id: "grant-nonexistent".into(),
+                run_id: "r1".into(),
+            }],
+        );
+        prune_run_authorizations(&mut inner);
+        assert!(!inner.run_authorizations.contains_key("grant-nonexistent"));
+    }
+}
+
+#[test]
+fn persist_is_noop_when_retain_persistent_is_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.json");
+    let sentinel = br#"{"schema_version":1,"persist_revision":999,"grants":[]}"#;
+    std::fs::write(&policy_path, sentinel).unwrap();
+
+    let p = PolicyStore::load(dir.path(), false);
+    p.grant(grant(GrantScope::Persistent), "human", None)
+        .unwrap();
+    p.on_kill_switch();
+
+    assert_eq!(
+        std::fs::read(&policy_path).unwrap(),
+        sentinel,
+        "retain_persistent=false must never overwrite policy.json on disk"
+    );
+}
+
+#[test]
+fn scope_matches_time_window_fails_closed_when_expiry_missing_or_invalid() {
+    let now = Utc::now();
+    let base = |expires_at: Option<String>| AutoGrant {
+        id: "g-tw".into(),
+        capability: "input:tap".into(),
+        effect: GrantEffect::AutoAllow,
+        subject: "human".into(),
+        scope: GrantScope::TimeWindow,
+        budget: PolicyBudget::default(),
+        conditions: GrantConditions::default(),
+        authorized_by: "human".into(),
+        source: "human_rpc".into(),
+        reason: "test".into(),
+        created_at: now.to_rfc3339(),
+        expires_at,
+        run_id: None,
+        lease_holder: None,
+        epoch: None,
+        used_count: 0,
+        used_cost_units: 0.0,
+        daily_used: BTreeMap::new(),
+        last_used_at: None,
+        revoked: false,
+        plan_id: None,
+        plan_hash: None,
+        max_runs: None,
+        sanity_cost: None,
+        sanity_floor: None,
+        stage: None,
+    };
+    assert!(!scope_matches(&base(None), &req("human"), now));
+    assert!(!scope_matches(
+        &base(Some("not-a-timestamp".into())),
+        &req("human"),
+        now
+    ));
+    assert!(!scope_matches(
+        &base(Some((now - Duration::seconds(1)).to_rfc3339())),
+        &req("human"),
+        now
+    ));
+    assert!(scope_matches(
+        &base(Some((now + Duration::seconds(60)).to_rfc3339())),
+        &req("human"),
+        now
+    ));
 }

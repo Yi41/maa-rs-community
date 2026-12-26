@@ -330,18 +330,60 @@ pub fn spec(task_type: &str) -> Option<&'static TaskSpec> {
 /// Facts that a run of this task makes out of date, whatever its outcome: readings taken before
 /// it no longer describe the account.
 pub fn outdates(task_type: &str) -> &'static [&'static str] {
-    if spends_sanity(task_type) {
-        &["sanity.current"]
-    } else if task_type == "Award" {
-        &["award.claimable", "award.section"]
-    } else if task_type == "MallBuyCredit" {
-        &["credit.balance", "mall.purchasable"]
-    } else {
-        &[]
+    match task_type {
+        "Award" => &["award.claimable", "award.section"],
+        "MailClaim" => &["mail.claimable"],
+        "RecruitStart" => &["recruit.tags", "recruit.manual_review_required"],
+        "MallBuyCredit" => &["credit.balance", "mall.purchasable"],
+        "InfrastCollect" => &["infrast.notification_visible"],
+        "InfrastShift" => &["infrast.rooms", "infrast.notification_visible"],
+        "DailyRun" => &[
+            "sanity.current",
+            "credit.balance",
+            "mall.purchasable",
+            "recruit.tags",
+            "recruit.manual_review_required",
+            "infrast.rooms",
+            "infrast.notification_visible",
+            "award.claimable",
+            "award.section",
+            "mail.claimable",
+            "fight.ready",
+        ],
+        _ if spends_sanity(task_type) => &["sanity.current"],
+        _ => &[],
     }
 }
 
 /// Whether a run of this task may lower the account's sanity.
 pub fn spends_sanity(task_type: &str) -> bool {
     spec(task_type).is_some_and(|t| t.spends.iter().any(|s| s.resource == "sanity"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outdates_covers_all_state_mutating_write_tasks() {
+        assert_eq!(outdates("MallBuyCredit"), &["credit.balance", "mall.purchasable"]);
+        assert_eq!(outdates("Award"), &["award.claimable", "award.section"]);
+        assert_eq!(outdates("MailClaim"), &["mail.claimable"]);
+        assert_eq!(
+            outdates("RecruitStart"),
+            &["recruit.tags", "recruit.manual_review_required"]
+        );
+        assert_eq!(outdates("InfrastCollect"), &["infrast.notification_visible"]);
+        assert_eq!(
+            outdates("InfrastShift"),
+            &["infrast.rooms", "infrast.notification_visible"]
+        );
+        assert_eq!(outdates("FightStart"), &["sanity.current"]);
+        assert_eq!(outdates("GenericFight"), &["sanity.current"]);
+        assert!(outdates("DailyRun").contains(&"sanity.current"));
+        assert!(outdates("DailyRun").contains(&"mail.claimable"));
+        assert!(outdates("DailyRun").contains(&"credit.balance"));
+        assert!(outdates("SanityInspect").is_empty());
+        assert!(outdates("MailInspect").is_empty());
+    }
 }

@@ -47,9 +47,10 @@ pub fn compute(root: &Path) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for f in FILES {
         let p = root.join(f);
-        if p.is_file() {
-            out.insert((*f).to_string(), digest(&p)?);
+        if !p.is_file() {
+            bail!("required manifest file missing: {f} ({})", p.display());
         }
+        out.insert((*f).to_string(), digest(&p)?);
     }
     for d in DIRS {
         let mut entries: Vec<_> = std::fs::read_dir(root.join(d))
@@ -137,6 +138,17 @@ mod tests {
         assert_ne!(
             digest(&d.path().join("a.png")).unwrap(),
             digest(&d.path().join("b.png")).unwrap()
+        );
+    }
+
+    #[test]
+    fn compute_fails_when_required_file_is_missing() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("schemas")).unwrap();
+        let err = compute(d.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("required manifest file missing"),
+            "unexpected error: {err}"
         );
     }
 }

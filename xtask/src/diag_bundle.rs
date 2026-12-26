@@ -61,6 +61,14 @@ pub fn latest_runs(state: &Path, n: usize) -> Result<Vec<String>> {
     Ok(ids.split_off(skip))
 }
 
+fn is_valid_run_id(run: &str) -> bool {
+    !run.is_empty()
+        && run != "."
+        && run != ".."
+        && !run.contains(['/', '\\', ':', '\0'])
+        && !run.contains("..")
+}
+
 pub fn build(
     state: &Path,
     runs: &[String],
@@ -68,6 +76,11 @@ pub fn build(
     logs: Option<&Path>,
     out: &Path,
 ) -> Result<Value> {
+    for run in runs {
+        if !is_valid_run_id(run) {
+            bail!("invalid run id {run:?}");
+        }
+    }
     if out.exists() && std::fs::read_dir(out)?.next().is_some() {
         bail!("{} exists and is not empty", out.display());
     }
@@ -84,9 +97,6 @@ pub fn build(
     };
     let mut missing = Vec::new();
     for run in runs {
-        if run.contains(['/', '\\']) || run.contains("..") {
-            bail!("invalid run id {run}");
-        }
         let dir = state.join("runs").join(run);
         for (name, is_jsonl) in [("run.json", false), ("trace.jsonl", true)] {
             match std::fs::read_to_string(dir.join(name)) {
@@ -305,5 +315,23 @@ mod tests {
             latest_runs(state.path(), 2).unwrap(),
             vec!["run-2-01", "run-3-01"]
         );
+    }
+
+    #[test]
+    fn build_rejects_empty_dot_and_colon_run_ids() {
+        let state = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        for bad in ["", ".", "..", "C:run-1", "a/b", r"a\b"] {
+            let out = state.path().join("should-not-be-created");
+            let err = build(state.path(), &[bad.to_string()], ws.path(), None, &out).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid run id"),
+                "bad={bad:?} got {err}"
+            );
+            assert!(
+                !out.exists(),
+                "invalid run id {bad:?} must fail before creating output directory"
+            );
+        }
     }
 }

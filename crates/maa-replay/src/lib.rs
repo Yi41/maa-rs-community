@@ -172,10 +172,26 @@ pub fn capture_order(traces: &[NodeTrace]) -> Vec<String> {
     out
 }
 
+/// Rejects empty, `.`, `..`, path separators, Windows drive colons, and NUL bytes.
+pub fn validate_path_segment(id: &str, label: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains(['/', '\\', ':', '\0'])
+        || id.contains("..")
+    {
+        return Err(format!(
+            "invalid {label} `{id}`: must be a single safe path segment"
+        ));
+    }
+    Ok(())
+}
+
 /// Loads `<dir>/<frame_id>.png` for every id, keeping the recorded id on the frame.
 pub fn load_frames(dir: &Path, ids: &[String]) -> Result<Vec<Frame>, String> {
     ids.iter()
         .map(|id| {
+            validate_path_segment(id, "frame_id")?;
             let path = dir.join(format!("{id}.png"));
             let img = image::open(&path)
                 .map_err(|e| format!("frame {id}: cannot open {}: {e}", path.display()))?
@@ -224,7 +240,15 @@ pub fn replay_with_recorded(
 ) -> ReplayRun {
     let unknown_frame_ids: HashSet<String> = recorded
         .iter()
-        .filter(|t| t.action.as_ref().and_then(|a| a.dispatch_status.as_deref()) == Some("unknown"))
+        .filter(|t| {
+            t.action
+                .as_ref()
+                .and_then(|a| a.dispatch_status.as_deref())
+                == Some("unknown")
+                || t.stages
+                    .as_ref()
+                    .is_some_and(|s| s.dispatch_status == "unknown")
+        })
         .map(|t| t.frame_id.clone())
         .filter(|id| !id.is_empty())
         .collect();
@@ -302,6 +326,14 @@ pub struct DecisionKey {
     pub next: Option<String>,
     pub candidates: Vec<(String, bool)>,
     pub action: Option<(String, bool)>,
+    pub dispatch_status: Option<String>,
+}
+
+fn effective_dispatch_status(t: &NodeTrace) -> Option<String> {
+    t.action
+        .as_ref()
+        .and_then(|a| a.dispatch_status.clone())
+        .or_else(|| t.stages.as_ref().map(|s| s.dispatch_status.clone()))
 }
 
 impl DecisionKey {
@@ -320,6 +352,7 @@ impl DecisionKey {
                 .map(|c| (c.target.clone(), c.matched))
                 .collect(),
             action: t.action.as_ref().map(|a| (a.kind.clone(), a.ok)),
+            dispatch_status: effective_dispatch_status(t),
         }
     }
 }
@@ -431,6 +464,8 @@ pub fn lint(traces: &[NodeTrace]) -> Vec<LintIssue> {
                 format!("{} != {run}", t.run_id),
             );
         }
+        let stage_ds = t.stages.as_ref().map(|s| s.dispatch_status.as_str());
+        let action_ds = t.action.as_ref().and_then(|a| a.dispatch_status.as_deref());
         if let Some(s) = &t.stages {
             if s.verification == "verified"
                 && s.verifies_seq.is_none()
@@ -443,7 +478,28 @@ pub fn lint(traces: &[NodeTrace]) -> Vec<LintIssue> {
                     "verification=verified with no linked frame".into(),
                 );
             }
-            match (&t.action, s.dispatch_status.as_str()) {
+        }
+        if let (Some(sds), Some(ads)) = (stage_ds, action_ds) {
+            if sds != ads {
+                issue(
+                    t.seq,
+                    "error",
+                    "dispatch_status_mismatch",
+                    format!("stages.dispatch_status={sds} != action.dispatch_status={ads}"),
+                );
+            }
+        }
+        let mut statuses = Vec::with_capacity(2);
+        if let Some(sds) = stage_ds {
+            statuses.push(sds);
+        }
+        if let Some(ads) = action_ds {
+            if !statuses.contains(&ads) {
+                statuses.push(ads);
+            }
+        }
+        for status in statuses {
+            match (&t.action, status) {
                 (Some(a), "accepted") if !a.ok => issue(
                     t.seq,
                     "error",
@@ -478,4 +534,119 @@ pub fn lint(traces: &[NodeTrace]) -> Vec<LintIssue> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maa_types::trace::{ActionRecord, Decision, Observation, ObserveResult, Stages};
+
+    fn sample_trace(
+        seq: u64,
+        frame_id: &str,
+        stage_ds: Option<&str>,
+        action_ds: Option<&str>,
+        action_ok: bool,
+    ) -> NodeTrace {
+        NodeTrace {
+            seq,
+            ts: "2026-01-01T00:00:00Z".into(),
+            run_id: "run-1".into(),
+            task_id: 1,
+            task_type: "StartUp".into(),
+            chain: "StartUp".into(),
+            node: "NodeA".into(),
+            attempt: 1,
+            frame_id: frame_id.into(),
+            stages: stage_ds.map(|ds| Stages {
+                revision: 2,
+                pre_frame_id: Some(frame_id.into()),
+                post_frame_id: None,
+                dispatch_status: ds.into(),
+                verification: "unverified".into(),
+                verifies_seq: None,
+                follows_dispatch: None,
+                decision_ms: 1.0,
+                dispatch_ms: 1.0,
+                failure_reason: None,
+            }),
+            observation: Observation {
+                algorithm: "MatchTemplate".into(),
+                roi: None,
+                params: json!({}),
+                result: ObserveResult {
+                    matched: true,
+                    score: Some(0.95),
+                    threshold: Some(0.8),
+                    rect: None,
+                    ocr: None,
+                    alternatives: Vec::new(),
+                    error: None,
+                },
+                elapsed_ms: 1.0,
+            },
+            decision: Decision {
+                outcome: "matched".into(),
+                reason_code: "matched".into(),
+                reason: "matched".into(),
+                next: None,
+                candidates: Vec::new(),
+            },
+            action: Some(ActionRecord {
+                kind: "ClickSelf".into(),
+                params: json!({}),
+                point: Some([100.0, 100.0]),
+                ok: action_ok,
+                error: None,
+                elapsed_ms: 1.0,
+                dispatch_status: action_ds.map(str::to_string),
+            }),
+        }
+    }
+
+    #[test]
+    fn validate_path_segment_and_load_frames_reject_traversal() {
+        for bad in ["", ".", "..", "../secret", "a/b", r"a\b", "C:foo", "a..b", "a\0b"] {
+            assert!(
+                validate_path_segment(bad, "frame_id").is_err(),
+                "must reject {bad:?}"
+            );
+        }
+        assert!(validate_path_segment("frame-001_ok", "frame_id").is_ok());
+
+        let dir = std::env::temp_dir();
+        let err = load_frames(&dir, &["../escape".to_string()]).unwrap_err();
+        assert!(err.contains("invalid frame_id"), "got {err}");
+    }
+
+    #[test]
+    fn lint_and_decision_key_cover_both_dispatch_statuses() {
+        // Action-only unknown with ok=true must be caught even without stages.
+        let t_action_unknown = sample_trace(1, "f1", None, Some("unknown"), true);
+        let issues = lint(&[t_action_unknown]);
+        assert!(
+            issues.iter().any(|i| i.code == "unknown_but_ok"),
+            "expected unknown_but_ok: {issues:?}"
+        );
+
+        // Disagreement between stages.dispatch_status and action.dispatch_status must be caught.
+        let t_mismatch = sample_trace(1, "f1", Some("accepted"), Some("failed"), true);
+        let issues = lint(&[t_mismatch]);
+        assert!(
+            issues.iter().any(|i| i.code == "dispatch_status_mismatch"),
+            "expected dispatch_status_mismatch: {issues:?}"
+        );
+
+        // DecisionKey and diff must detect dispatch_status divergence.
+        let orig = sample_trace(1, "f1", Some("accepted"), Some("accepted"), true);
+        let rep = sample_trace(1, "f1", Some("unknown"), Some("unknown"), true);
+        assert_eq!(DecisionKey::of(&orig).dispatch_status.as_deref(), Some("accepted"));
+        assert_eq!(DecisionKey::of(&rep).dispatch_status.as_deref(), Some("unknown"));
+        let d = diff(&[orig], &[rep]);
+        assert!(!d.identical);
+        assert_eq!(
+            d.first_divergence.as_ref().map(|x| x.field.as_str()),
+            Some("dispatch_status")
+        );
+    }
 }

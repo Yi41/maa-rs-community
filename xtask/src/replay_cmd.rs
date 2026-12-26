@@ -34,6 +34,7 @@ fn load_traces(path: &Path) -> Result<Vec<NodeTrace>> {
 
 /// `<state>/runs/<run>/trace.jsonl` -> `<state>/frames/<run>`.
 fn default_frames_dir(trace: &Path, run_id: &str) -> Option<PathBuf> {
+    maa_replay::validate_path_segment(run_id, "run_id").ok()?;
     let state = trace.parent()?.parent()?.parent()?;
     Some(state.join("frames").join(run_id))
 }
@@ -58,11 +59,13 @@ pub fn run(a: ReplayArgs, workspace: &Path) -> Result<()> {
         .task_type
         .clone()
         .unwrap_or_else(|| traces[0].task_type.clone());
-    let frames_dir = a
-        .frames
-        .clone()
-        .or_else(|| default_frames_dir(&a.trace, &run_id))
-        .ok_or_else(|| anyhow!("pass --frames <dir>"))?;
+    let frames_dir = match a.frames.clone() {
+        Some(dir) => dir,
+        None => {
+            maa_replay::validate_path_segment(&run_id, "run_id").map_err(|e| anyhow!(e))?;
+            default_frames_dir(&a.trace, &run_id).ok_or_else(|| anyhow!("pass --frames <dir>"))?
+        }
+    };
     let root = a
         .resource
         .clone()
@@ -136,6 +139,23 @@ fn emit(v: &serde_json::Value, out: Option<&Path>) -> Result<()> {
         None => {
             println!("{text}");
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_frames_dir_rejects_traversal_run_id() {
+        let trace = PathBuf::from("state").join("runs").join("run-1").join("trace.jsonl");
+        assert!(default_frames_dir(&trace, "run-1").is_some());
+        for bad in ["", ".", "..", "../escape", "a/b", r"a\b", "C:foo"] {
+            assert!(
+                default_frames_dir(&trace, bad).is_none(),
+                "must reject {bad:?}"
+            );
         }
     }
 }

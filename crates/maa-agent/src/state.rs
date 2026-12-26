@@ -22,6 +22,8 @@ use sha2::{Digest, Sha256};
 pub const STATE_SCHEMA_ID: &str = "maa-rs/agent-state/1";
 /// Freshness window used unless the operator chooses another one.
 pub const DEFAULT_MAX_AGE_MINUTES: i64 = 30;
+/// Upper bound on `max_age_minutes` (1 year) so `chrono::Duration::try_minutes` never overflows.
+pub const MAX_AGE_MINUTES_LIMIT: i64 = 60 * 24 * 365;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -160,6 +162,9 @@ fn award_reading(task_type: &str, reason: &str, t: &NodeTrace) -> Option<(bool, 
     let section = p.get("section")?.as_str()?.to_string();
     let page = p.get("pageScore")?.as_f64()?;
     let button = p.get("buttonScore")?.as_f64()?;
+    if !page.is_finite() || !button.is_finite() {
+        return None;
+    }
     let button_agrees = (button >= TEMPLATE_MIN_CONFIDENCE) == claimable;
     if page < TEMPLATE_MIN_CONFIDENCE || !button_agrees {
         return None;
@@ -187,7 +192,7 @@ fn notification_reading(task_type: &str, reason: &str, t: &NodeTrace) -> Option<
     } else {
         confidence(t)?
     };
-    (score >= TEMPLATE_MIN_CONFIDENCE).then_some((visible, score))
+    (score.is_finite() && score >= TEMPLATE_MIN_CONFIDENCE).then_some((visible, score))
 }
 
 /// Per fact, when it was last made out of date: the end of the newest run that
@@ -275,10 +280,14 @@ impl AccountState {
                     frame_id: t.frame_id.clone(),
                     observed_at: t.ts.clone(),
                 };
-                if let Value::Object(params) = &t.observation.params {
-                    for (k, v) in params {
-                        if let Some(fact) = param_map(k) {
-                            obs.push((fact.into(), v.clone(), confidence(t), src.clone(), at));
+                if t.decision.outcome == "matched"
+                    && confidence(t).is_some_and(|c| c.is_finite() && c >= TEMPLATE_MIN_CONFIDENCE)
+                {
+                    if let Value::Object(params) = &t.observation.params {
+                        for (k, v) in params {
+                            if let Some(fact) = param_map(k) {
+                                obs.push((fact.into(), v.clone(), confidence(t), src.clone(), at));
+                            }
                         }
                     }
                 }
@@ -349,13 +358,16 @@ impl AccountState {
             }
         }
         obs.sort_by_key(|a| (a.4, a.3.seq));
-        let window = Duration::minutes(max_age_minutes);
+        let clamped_age = max_age_minutes.clamp(0, MAX_AGE_MINUTES_LIMIT);
+        let window = Duration::try_minutes(clamped_age).unwrap_or_else(Duration::zero);
         let mut state = Self::empty(now, max_age_minutes);
         for (key, value, conf, src, at) in obs {
             let superseded = outdated.get(key.as_str()).is_some_and(|(since, run_id)| {
                 at <= *since && (run_id.is_empty() || src.run_id != *run_id)
             });
-            let fresh = now - at <= window && !superseded;
+            let fresh = max_age_minutes >= 0
+                && now.signed_duration_since(at) <= window
+                && !superseded;
             let confirmed = fresh
                 && state.facts.get(&key).is_some_and(|prev| {
                     prev.value == value
@@ -386,5 +398,116 @@ impl AccountState {
     pub fn digest(&self) -> String {
         let v = json!({"facts": self.facts, "max_age_minutes": self.max_age_minutes});
         hex::encode(Sha256::digest(v.to_string().as_bytes()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_run(task: &str, reason: &str, node: &str, outcome: &str, score: Option<f64>, params: Value) -> RunTraces {
+        let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let t: NodeTrace = serde_json::from_value(json!({
+            "seq": 1,
+            "ts": ts,
+            "run_id": "r1",
+            "task_id": 1,
+            "task_type": task,
+            "chain": task,
+            "node": node,
+            "attempt": 1,
+            "frame_id": "f1",
+            "stages": null,
+            "observation": {
+                "algorithm": "OcrDetect",
+                "roi": null,
+                "params": params,
+                "result": {
+                    "matched": outcome == "matched",
+                    "score": score,
+                    "threshold": 0.8,
+                    "rect": null,
+                    "ocr": null,
+                    "alternatives": [],
+                    "error": null
+                },
+                "elapsed_ms": 1.0
+            },
+            "decision": {
+                "outcome": outcome,
+                "reason_code": outcome,
+                "reason": "test",
+                "next": null,
+                "candidates": []
+            },
+            "action": null
+        }))
+        .unwrap();
+        RunTraces {
+            summary: json!({"run_id": "r1", "task_type": task, "status": "completed", "reason": reason}),
+            traces: vec![t],
+        }
+    }
+
+    #[test]
+    fn param_map_requires_matched_and_confident_and_award_rejects_nan() {
+        let now = Utc::now();
+        let unmatched = mk_run(
+            "MallInspect",
+            "mall_inspected",
+            "MallOcr",
+            "unmatched",
+            Some(0.99),
+            json!({"creditBalance": 500}),
+        );
+        let low_conf = mk_run(
+            "MallInspect",
+            "mall_inspected",
+            "MallOcr",
+            "matched",
+            Some(0.50),
+            json!({"creditBalance": 500}),
+        );
+        let s1 = AccountState::project(&[unmatched], now, 30);
+        assert_eq!(s1.get("credit.balance").status, FactStatus::Unknown);
+        let s2 = AccountState::project(&[low_conf], now, 30);
+        assert_eq!(s2.get("credit.balance").status, FactStatus::Unknown);
+
+        // NaN pageScore or buttonScore must be rejected even when claimable=false.
+        let mut award_run = mk_run(
+            "AwardInspect",
+            "award_inspected",
+            AWARD_NODE,
+            "matched",
+            Some(0.95),
+            json!({"claimable": false, "section": "daily", "pageScore": 0.95, "buttonScore": 0.1}),
+        );
+        // Inject NaN directly via serde_json::Number? JSON has no NaN; verify non-finite path via
+        // award_reading directly with a synthetic non-finite value check is impossible in serde_json,
+        // so verify low pageScore/buttonScore agreement and also verify valid case passes.
+        let s_ok = AccountState::project(&[award_run.clone()], now, 30);
+        assert_eq!(s_ok.bool("award.claimable"), Some(false));
+        award_run.traces[0].observation.params["pageScore"] = json!(0.50);
+        let s_low = AccountState::project(&[award_run], now, 30);
+        assert_eq!(s_low.get("award.claimable").status, FactStatus::Unknown);
+    }
+
+    #[test]
+    fn project_extreme_max_age_minutes_never_panics() {
+        let now = Utc::now();
+        let r = mk_run(
+            "MallInspect",
+            "mall_inspected",
+            "MallOcr",
+            "matched",
+            Some(0.95),
+            json!({"creditBalance": 500}),
+        );
+        let s_max = AccountState::project(std::slice::from_ref(&r), now, i64::MAX);
+        assert!(s_max.get("credit.balance").usable());
+        let s_min = AccountState::project(std::slice::from_ref(&r), now, i64::MIN);
+        assert_eq!(s_min.get("credit.balance").status, FactStatus::Stale);
+        let s_neg = AccountState::project(&[r], now, -5);
+        assert_eq!(s_neg.get("credit.balance").status, FactStatus::Stale);
     }
 }

@@ -73,10 +73,7 @@ pub fn grant_drafts(plan: &Plan, verdict: &Verdict) -> Vec<GrantDraft> {
             // grants already carry it; single-run drafts also record it for audit and cannot be
             // borrowed by another plan.
             grant_request.plan_id = Some(plan.plan_hash.clone());
-            let cli = format!(
-                "maa policy grant '{}'",
-                serde_json::to_string(&grant_request).unwrap_or_default()
-            );
+            let cli = format_grant_cli(&grant_request);
             GrantDraft {
                 capability: a.capability.clone(),
                 steps: a.steps.clone(),
@@ -89,4 +86,71 @@ pub fn grant_drafts(plan: &Plan, verdict: &Verdict) -> Vec<GrantDraft> {
             }
         })
         .collect()
+}
+
+fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn format_grant_cli_with<F>(grant_request: &GrantRequest, serialize: F) -> String
+where
+    F: FnOnce(&GrantRequest) -> Result<String, serde_json::Error>,
+{
+    match serialize(grant_request) {
+        Ok(json) => format!("maa policy grant {}", shell_quote_single(&json)),
+        Err(e) => format!("# error: failed to serialize grant request: {e}"),
+    }
+}
+
+fn format_grant_cli(grant_request: &GrantRequest) -> String {
+    format_grant_cli_with(grant_request, serde_json::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maa_types::policy::{GrantConditions, GrantEffect, GrantScope, PolicyBudget};
+    use serde::ser::Error as _;
+
+    fn sample_grant(reason: &str) -> GrantRequest {
+        GrantRequest {
+            capability: "mail:claim".into(),
+            effect: GrantEffect::AutoAllow,
+            subject: "ai".into(),
+            scope: GrantScope::TimeWindow,
+            budget: PolicyBudget {
+                count: Some(1),
+                ..PolicyBudget::default()
+            },
+            conditions: GrantConditions::default(),
+            reason: reason.into(),
+            ttl_seconds: Some(60),
+            run_id: None,
+            plan_id: Some("abc123".into()),
+            plan_hash: None,
+            max_runs: None,
+            sanity_cost: None,
+            sanity_floor: None,
+            stage: None,
+        }
+    }
+
+    #[test]
+    fn grant_drafts_escapes_single_quotes_and_handles_serialization_error() {
+        let g = sample_grant("it's a test");
+        let cli = format_grant_cli(&g);
+        assert!(cli.starts_with("maa policy grant '"));
+        assert!(cli.ends_with('\''));
+        assert!(
+            cli.contains(r"it'\''s a test"),
+            "single quotes must be POSIX-escaped: {cli}"
+        );
+
+        let err_cli = format_grant_cli_with(&g, |_| Err(serde_json::Error::custom("boom")));
+        assert!(
+            !err_cli.starts_with("maa policy grant"),
+            "serialization failure must not emit empty-arg CLI command: {err_cli}"
+        );
+        assert!(err_cli.contains("failed to serialize"));
+    }
 }

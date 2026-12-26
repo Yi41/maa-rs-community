@@ -438,21 +438,38 @@ impl<'a> Scanner<'a> {
             stack.push(base);
         }
         while let Some(n) = stack.pop() {
-            if n == "Stop" || !self.nodes.contains_key(&n) {
+            if n == "Stop" {
                 continue;
             }
-            if self.executable.contains(&n) || self.inherited.contains(&n) {
+            let raw = if self.nodes.contains_key(&n) {
+                n.clone()
+            } else if let Some(resolved) = self.resolve_raw_id(&n) {
+                if resolved == "Stop" || !self.nodes.contains_key(&resolved) {
+                    continue;
+                }
+                if resolved != n {
+                    self.aliases
+                        .entry(resolved.clone())
+                        .or_default()
+                        .insert(n.clone());
+                }
+                resolved
+            } else {
+                self.unresolved.insert(n);
+                continue;
+            };
+            if self.executable.contains(&raw) || self.inherited.contains(&raw) {
                 continue;
             }
-            self.inherited.insert(n.clone());
-            if let Some(node) = self.nodes.get(&n) {
+            self.inherited.insert(raw.clone());
+            if let Some(node) = self.nodes.get(&raw) {
                 if let Some(bt) = node.base_task.as_deref() {
-                    if !bt.is_empty() && bt != "#none" && bt != n {
+                    if !bt.is_empty() && bt != "#none" && bt != raw {
                         stack.push(bt.to_string());
                     }
                 }
             }
-            if let Some((_, base)) = self.find_template_base(&n) {
+            if let Some((_, base)) = self.find_template_base(&raw) {
                 stack.push(base);
             }
         }
@@ -495,20 +512,22 @@ impl<'a> Scanner<'a> {
         None
     }
 
-    fn effective_lists(&mut self, name: &str) -> Option<Lists> {
+    fn effective_lists_inner(&mut self, name: &str) -> (Option<Lists>, bool) {
         if let Some(hit) = self.memo.get(name) {
-            return hit.clone();
+            return (hit.clone(), false);
         }
         if !self.visiting.insert(name.to_string()) {
-            return None;
+            return (None, true);
         }
-        let result = self.compute_effective_lists(name);
+        let (result, hit_cycle) = self.compute_effective_lists(name);
         self.visiting.remove(name);
-        self.memo.insert(name.to_string(), result.clone());
-        result
+        if !hit_cycle {
+            self.memo.insert(name.to_string(), result.clone());
+        }
+        (result, hit_cycle)
     }
 
-    fn compute_effective_lists(&mut self, name: &str) -> Option<Lists> {
+    fn compute_effective_lists(&mut self, name: &str) -> (Option<Lists>, bool) {
         if let Some(node) = self.nodes.get(name).cloned() {
             let direct = node_lists(&node);
             let base_bt = node
@@ -516,139 +535,194 @@ impl<'a> Scanner<'a> {
                 .clone()
                 .filter(|b| !b.is_empty() && b != "#none");
             if let Some(bt) = base_bt {
-                let base = self.effective_lists(&bt).unwrap_or_default();
-                return Some(merge_direct_over_base(&direct, &node, &base));
+                let (base, hit_cycle) = self.effective_lists_inner(&bt);
+                if base.is_none() && !hit_cycle && !self.resolvable(&bt) {
+                    self.unresolved.insert(bt);
+                }
+                let base = base.unwrap_or_default();
+                return (Some(merge_direct_over_base(&direct, &node, &base)), hit_cycle);
             }
             if let Some((p, base_name)) = self.find_template_base(name) {
-                let base = self.effective_lists(&base_name).unwrap_or_default();
+                let (base, hit_cycle) = self.effective_lists_inner(&base_name);
+                let base = base.unwrap_or_default();
                 let prefix = name[..p].to_string();
-                return Some(merge_template_over_base(&direct, &node, &base, &prefix));
+                return (
+                    Some(merge_template_over_base(&direct, &node, &base, &prefix)),
+                    hit_cycle,
+                );
             }
-            return Some(direct);
+            return (Some(direct), false);
         }
         // Implicit template task `B@A` (not defined in JSON).
-        let (p, base_name) = self.find_template_base(name)?;
-        let base = self.effective_lists(&base_name)?;
+        let Some((p, base_name)) = self.find_template_base(name) else {
+            return (None, false);
+        };
+        let (base, hit_cycle) = self.effective_lists_inner(&base_name);
+        let Some(base) = base else {
+            return (None, hit_cycle);
+        };
         let prefix = name[..p].to_string();
-        Some(prefix_lists(&base, &prefix))
+        (Some(prefix_lists(&base, &prefix)), hit_cycle)
     }
 
     fn expand_field(&mut self, task: &str, field: &str) -> Vec<String> {
+        self.expand_field_inner(task, field).0
+    }
+
+    fn expand_field_inner(&mut self, task: &str, field: &str) -> (Vec<String>, bool) {
         let key = (task.to_string(), field.to_string());
         if let Some(hit) = self.expanded_memo.get(&key) {
-            return hit.clone();
+            return (hit.clone(), false);
         }
         // A `Foo#next` entry inside Foo's own next list (or a cycle across nodes)
-        // would otherwise recurse without bound. Break the cycle conservatively.
+        // would otherwise recurse without bound. Break the cycle conservatively without
+        // poisoning the memo cache with an incomplete intermediate expansion.
         if !self.expanding_fields.insert(key.clone()) {
-            return Vec::new();
+            return (Vec::new(), true);
         }
-        let Some(lists) = self.effective_lists(task) else {
+        let (lists, mut hit_cycle) = self.effective_lists_inner(task);
+        let Some(lists) = lists else {
             self.expanding_fields.remove(&key);
-            return Vec::new();
+            return (Vec::new(), hit_cycle);
         };
         let entries = lists.field(field).clone();
         let mut out = Vec::new();
         for entry in &entries {
-            out.extend(self.expand_expr(entry.trim(), task));
+            let (expanded, child_cycle) = self.expand_expr_inner(entry.trim(), task);
+            hit_cycle |= child_cycle;
+            out.extend(expanded);
         }
         self.expanding_fields.remove(&key);
-        self.expanded_memo.insert(key, out.clone());
-        out
+        if !hit_cycle {
+            self.expanded_memo.insert(key, out.clone());
+        }
+        (out, hit_cycle)
     }
 
-    fn expand_expr(&mut self, expr: &str, owner: &str) -> Vec<String> {
+    fn expand_expr_inner(&mut self, expr: &str, owner: &str) -> (Vec<String>, bool) {
         if expr.is_empty() || expr == "Stop" || expr == "#none" {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         if expr == "#self" {
             return if self.resolvable(owner) {
-                vec![owner.to_string()]
+                (vec![owner.to_string()], false)
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
         }
         if expr == "#back" || expr == "#next" {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         if !expr
             .chars()
             .any(|c| matches!(c, '(' | ')' | '+' | '*' | '^' | ' ' | '\t'))
         {
-            return self.expand_atom(expr, owner);
+            return self.expand_atom_inner(expr, owner);
         }
-        // Expression path: static over-approximation = union of every task operand.
+        // Expression path: static over-approximation = union of every task operand,
+        // scoping `Prefix@(...)` strictly to its matching parentheses and ignoring
+        // integer multipliers such as `*10`.
         self.dynamic_expressions.insert(expr.to_string());
         let mut out = Vec::new();
-        let (prefix, body) = if let Some((head, rest)) = expr.split_once("@(") {
-            if !head.is_empty()
-                && head
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@'))
+        let mut hit_cycle = false;
+        let mut prefix_stack: Vec<Option<String>> = Vec::new();
+        let mut cur = String::new();
+
+        let flush = |this: &mut Self,
+                     token: &mut String,
+                     stack: &[Option<String>],
+                     out: &mut Vec<String>,
+                     hit_cycle: &mut bool| {
+            let tok = token.trim();
+            if !tok.is_empty()
+                && !matches!(tok, "#none" | "#back" | "#self" | "#next" | "Stop")
+                && !tok.chars().all(|c| c.is_ascii_digit())
             {
-                (Some(format!("{head}@")), rest)
-            } else {
-                (None, expr)
+                let mut atom = tok.to_string();
+                for p in stack.iter().rev().flatten() {
+                    atom = format!("{p}{atom}");
+                }
+                let (expanded, child_cycle) = this.expand_atom_inner(&atom, owner);
+                *hit_cycle |= child_cycle;
+                out.extend(expanded);
             }
-        } else {
-            (None, expr)
+            token.clear();
         };
-        for token in body.split(['(', ')', '+', '*', '^', ' ', '\t', '\r', '\n']) {
-            let token = token.trim();
-            if token.is_empty() || matches!(token, "#none" | "#back" | "#self" | "#next" | "Stop") {
-                continue;
+
+        for ch in expr.chars() {
+            match ch {
+                '(' => {
+                    let trimmed = cur.trim();
+                    if let Some(head) = trimmed.strip_suffix('@') {
+                        if !head.is_empty()
+                            && head
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@'))
+                        {
+                            prefix_stack.push(Some(format!("{head}@")));
+                            cur.clear();
+                            continue;
+                        }
+                    }
+                    flush(self, &mut cur, &prefix_stack, &mut out, &mut hit_cycle);
+                    prefix_stack.push(None);
+                }
+                ')' => {
+                    flush(self, &mut cur, &prefix_stack, &mut out, &mut hit_cycle);
+                    prefix_stack.pop();
+                }
+                '+' | '*' | '^' | ' ' | '\t' | '\r' | '\n' => {
+                    flush(self, &mut cur, &prefix_stack, &mut out, &mut hit_cycle);
+                }
+                _ => cur.push(ch),
             }
-            let atom = match &prefix {
-                Some(p) => format!("{p}{token}"),
-                None => token.to_string(),
-            };
-            out.extend(self.expand_atom(&atom, owner));
         }
-        out
+        flush(self, &mut cur, &prefix_stack, &mut out, &mut hit_cycle);
+        (out, hit_cycle)
     }
 
-    fn expand_atom(&mut self, atom: &str, owner: &str) -> Vec<String> {
+    fn expand_atom_inner(&mut self, atom: &str, owner: &str) -> (Vec<String>, bool) {
         let atom = atom.trim();
         if atom.is_empty() || atom == "Stop" || atom == "#none" {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         if let Some((pre, suf)) = atom.rsplit_once('#') {
             match suf {
                 "self" => {
                     return if self.resolvable(owner) {
-                        vec![owner.to_string()]
+                        (vec![owner.to_string()], false)
                     } else {
-                        Vec::new()
+                        (Vec::new(), false)
                     };
                 }
                 "back" => {
                     return if !pre.is_empty() && self.resolvable(pre) {
-                        vec![pre.to_string()]
+                        (vec![pre.to_string()], false)
                     } else {
-                        Vec::new()
+                        (Vec::new(), false)
                     };
                 }
                 _ if LIST_FIELDS.contains(&suf) => {
                     if pre.is_empty() {
-                        return Vec::new();
+                        return (Vec::new(), false);
                     }
                     if !self.resolvable(pre) {
                         self.unresolved.insert(atom.to_string());
-                        return Vec::new();
+                        return (Vec::new(), false);
                     }
-                    return self.expand_field(pre, suf);
+                    return self.expand_field_inner(pre, suf);
                 }
                 _ => {
                     self.unresolved.insert(atom.to_string());
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
             }
         }
         if self.resolvable(atom) {
-            vec![atom.to_string()]
+            (vec![atom.to_string()], false)
         } else {
             self.unresolved.insert(atom.to_string());
-            Vec::new()
+            (Vec::new(), false)
         }
     }
 
@@ -821,9 +895,7 @@ fn present_field_keys(node: &TaskNode) -> Vec<String> {
     push(node.ratio.is_some(), "ratio");
     push(node.detector.is_some(), "detector");
     for key in node.extra.keys() {
-        if !is_doc_field(key) {
-            out.push(key.clone());
-        }
+        out.push(key.clone());
     }
     out.sort();
     out.dedup();
@@ -1396,5 +1468,117 @@ mod tests {
         assert!(report.fields.iter().any(|r| r.name == "maskRange"));
         assert!(report.actions.iter().any(|r| r.name == "Swipe"));
         assert!(report.decisions.iter().any(|d| d.id == "D1"));
+    }
+
+    #[test]
+    fn documentation_fields_are_recorded_in_report() {
+        let nodes = nodes_from(json!({
+            "Entry": {
+                "algorithm": "JustReturn",
+                "action": "Stop",
+                "Doc": "entry comment",
+                "postDelay_Doc": "delay comment"
+            }
+        }));
+        let report = scan_startup(&nodes, "Entry", ClientVariant::Cn, None).unwrap();
+        assert!(report.unclassified_fields.is_empty());
+        let doc_names: Vec<&str> = report
+            .documentation_fields
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert!(doc_names.contains(&"Doc"), "got {doc_names:?}");
+        assert!(doc_names.contains(&"postDelay_Doc"), "got {doc_names:?}");
+        // Semantic node fields must still exclude doc fields.
+        let entry = report.nodes.iter().find(|n| n.node == "Entry").unwrap();
+        assert!(!entry.fields.iter().any(|f| is_doc_field(f)));
+    }
+
+    #[test]
+    fn cycle_truncation_does_not_poison_memo_cache() {
+        // Mutual recursion: A -> B#next, B -> A#next + Target.
+        // Expanding A first hits a cycle at A, so B's expansion during A's call is incomplete
+        // and must not be cached; expanding B directly afterward must still see Target and A's entries.
+        let nodes = nodes_from(json!({
+            "A": { "algorithm": "JustReturn", "next": ["B#next", "OnlyA"] },
+            "B": { "algorithm": "JustReturn", "next": ["A#next", "OnlyB"] },
+            "OnlyA": { "algorithm": "JustReturn", "action": "Stop" },
+            "OnlyB": { "algorithm": "JustReturn", "action": "Stop" }
+        }));
+        let mut g = Scanner::new(&nodes);
+        let a_next = g.expand_field("A", "next");
+        assert!(a_next.contains(&"OnlyA".to_string()));
+        assert!(a_next.contains(&"OnlyB".to_string()));
+        let b_next = g.expand_field("B", "next");
+        assert!(b_next.contains(&"OnlyA".to_string()), "got {b_next:?}");
+        assert!(b_next.contains(&"OnlyB".to_string()), "got {b_next:?}");
+    }
+
+    #[test]
+    fn expression_prefix_stays_scoped_and_multipliers_are_not_unresolved() {
+        let nodes = nodes_from(json!({
+            "Entry": {
+                "algorithm": "JustReturn",
+                "next": ["Wrap@(Alpha+Beta)+Gamma", "Gamma*10"]
+            },
+            "Alpha": { "algorithm": "JustReturn", "action": "Stop" },
+            "Beta": { "algorithm": "JustReturn", "action": "Stop" },
+            "Gamma": { "algorithm": "JustReturn", "action": "Stop" }
+        }));
+        let report = scan_startup(&nodes, "Entry", ClientVariant::Cn, None).unwrap();
+        assert!(
+            report.unresolved.is_empty(),
+            "unexpected unresolved: {:?}",
+            report.unresolved
+        );
+        let alpha = report.nodes.iter().find(|n| n.node == "Alpha").unwrap();
+        assert!(alpha.aliases.iter().any(|a| a == "Wrap@Alpha"));
+        let beta = report.nodes.iter().find(|n| n.node == "Beta").unwrap();
+        assert!(beta.aliases.iter().any(|a| a == "Wrap@Beta"));
+        let gamma = report.nodes.iter().find(|n| n.node == "Gamma").unwrap();
+        assert!(
+            !gamma.aliases.iter().any(|a| a == "Wrap@Gamma"),
+            "Wrap@ must not leak outside parentheses: {:?}",
+            gamma.aliases
+        );
+    }
+
+    #[test]
+    fn dangling_and_implicit_template_base_task_are_handled() {
+        let nodes = nodes_from(json!({
+            "Entry": {
+                "algorithm": "JustReturn",
+                "next": ["ImplicitBaseChild", "DanglingBaseChild"]
+            },
+            "Base": {
+                "algorithm": "JustReturn",
+                "action": "ClickSelf",
+                "template": "Base.png"
+            },
+            "ImplicitBaseChild": {
+                "baseTask": "Wrap@Base",
+                "action": "Stop"
+            },
+            "DanglingBaseChild": {
+                "baseTask": "MissingBaseNode",
+                "action": "Stop"
+            }
+        }));
+        let report = scan_startup(&nodes, "Entry", ClientVariant::Cn, None).unwrap();
+        assert!(
+            report.unresolved.iter().any(|u| u == "MissingBaseNode"),
+            "dangling baseTask must be reported unresolved: {:?}",
+            report.unresolved
+        );
+        let base = report
+            .nodes
+            .iter()
+            .find(|n| n.node == "Base")
+            .expect("implicit template baseTask must resolve Base");
+        assert!(
+            base.aliases.iter().any(|a| a == "Wrap@Base"),
+            "implicit template baseTask alias must be recorded: {:?}",
+            base.aliases
+        );
     }
 }

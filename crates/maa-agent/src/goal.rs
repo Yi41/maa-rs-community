@@ -20,7 +20,7 @@ pub struct GoalSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Objective {
     /// Make sure the game is at the lobby (StartUp).
     EnsureLobby,
@@ -90,6 +90,32 @@ pub const MAX_SANITY_RUNS: u32 = 5;
 impl GoalSpec {
     pub fn parse(json: &str) -> Result<Self, String> {
         let g: GoalSpec = serde_json::from_str(json).map_err(|e| format!("invalid goal: {e}"))?;
+        // Serde's `deny_unknown_fields` on internally tagged enums enforces struct variants,
+        // while unit variants ignore extra keys; reject any extra keys on unit objectives too.
+        if let Ok(raw) = serde_json::from_str::<serde_json::Value>(json) {
+            if let Some(objs) = raw.get("objectives").and_then(|v| v.as_array()) {
+                for (obj, raw_obj) in g.objectives.iter().zip(objs.iter()) {
+                    let is_unit = matches!(
+                        obj,
+                        Objective::EnsureLobby
+                            | Objective::CheckTaskRewards
+                            | Objective::ClaimTaskRewards
+                            | Objective::ClaimMail
+                            | Objective::InspectInfrast
+                            | Objective::CollectInfrast
+                    );
+                    if is_unit {
+                        if let Some(map) = raw_obj.as_object() {
+                            if let Some(extra) = map.keys().find(|k| k.as_str() != "kind") {
+                                return Err(format!(
+                                    "invalid goal: unknown field `{extra}` on objective"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if g.schema != GOAL_SCHEMA_ID {
             return Err(format!("goal.schema must be `{GOAL_SCHEMA_ID}`"));
         }
@@ -130,5 +156,25 @@ impl GoalSpec {
 
     pub fn json_schema() -> serde_json::Value {
         serde_json::to_value(schemars::schema_for!(GoalSpec)).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn objective_rejects_unknown_fields() {
+        let bad_struct = r#"{
+            "schema": "maa-rs/agent-goal/1",
+            "objectives": [{"kind": "spend_sanity", "max_runs": 1, "stage": "1-7"}]
+        }"#;
+        assert!(GoalSpec::parse(bad_struct).is_err());
+
+        let bad_unit = r#"{
+            "schema": "maa-rs/agent-goal/1",
+            "objectives": [{"kind": "ensure_lobby", "extra_flag": true}]
+        }"#;
+        assert!(GoalSpec::parse(bad_unit).is_err());
     }
 }

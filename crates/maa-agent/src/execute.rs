@@ -512,15 +512,22 @@ pub fn execute(
                             }
                             step_grant_id = Some(id);
                         } else {
-                            let why = format!(
-                                "awaiting_ai_grant: no usable `{}` grant for subject=ai bound to the current AI lease/epoch; human must sign a short-TTL single-use grant, then re-run with the same --approve hash (AI lease kept active)",
-                                step.capability
-                            );
+                            keep_lease = !multi_battle_plan;
+                            let why = if keep_lease {
+                                format!(
+                                    "awaiting_ai_grant: no usable `{}` grant for subject=ai bound to the current AI lease/epoch; human must sign a short-TTL single-use grant, then re-run with the same --approve hash (AI lease kept active)",
+                                    step.capability
+                                )
+                            } else {
+                                format!(
+                                    "awaiting_ai_grant: no usable `{}` multi-run grant for subject=ai bound to the current AI lease/epoch; AI lease released (human must sign a plan-bound multi-run grant, then re-run with the same --approve hash)",
+                                    step.capability
+                                )
+                            };
                             report
                                 .steps
                                 .push(report_only(step, Outcome::Paused, why.clone()));
                             report.stopped_reason = Some(why);
-                            keep_lease = !multi_battle_plan;
                             break;
                         }
                     }
@@ -751,4 +758,86 @@ pub fn execute(
     }
     report.final_state = Some(state);
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::goal::{Constraints, GoalSpec, Objective, GOAL_SCHEMA_ID};
+    use crate::plan::plan;
+    use crate::validate::validate;
+    use chrono::Utc;
+
+    #[test]
+    fn multi_battle_awaiting_grant_reports_lease_released() {
+        struct NoGrantBackend;
+        impl Backend for NoGrantBackend {
+            fn call(&self, method: &str, _params: Value) -> Result<Value, BackendError> {
+                match method {
+                    "control.acquire" => Ok(json!({"lease_id": "L1", "epoch": 1})),
+                    "control.release" => Ok(json!({"released": true})),
+                    "control.status" => Ok(json!({
+                        "kill_switch": false,
+                        "allow_ai_consuming": true,
+                        "allow_ai_multi_run": true
+                    })),
+                    "policy.status" => Ok(json!({"grants": [], "remaining": {}})),
+                    "trace.runs" => Ok(json!([
+                        {"run_id": "r-s", "task_type": "SanityInspect", "status": "completed"}
+                    ])),
+                    "trace.query" => {
+                        let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                        Ok(json!({
+                            "run_summary": {"run_id": "r-s", "task_type": "SanityInspect", "status": "completed", "reason": "sanity_inspected"},
+                            "traces": [{
+                                "seq": 1, "ts": ts, "run_id": "r-s", "task_id": 1,
+                                "task_type": "SanityInspect", "chain": "SanityInspect",
+                                "node": "SanityOcr", "attempt": 1, "frame_id": "f1", "stages": null,
+                                "observation": {
+                                    "algorithm": "OcrDetect", "roi": null,
+                                    "params": {"currentSanity": 100, "maxSanity": 135},
+                                    "result": {"matched": true, "score": 0.96, "threshold": 0.8, "rect": null, "ocr": null, "alternatives": [], "error": null},
+                                    "elapsed_ms": 1.0
+                                },
+                                "decision": {"outcome": "matched", "reason_code": "matched", "reason": "ok", "next": null, "candidates": []},
+                                "action": null
+                            }]
+                        }))
+                    }
+                    "task.append" => Ok(json!({"task_id": 1})),
+                    "task.start" => Ok(json!({"run_id": "r-s"})),
+                    _ => Ok(json!({})),
+                }
+            }
+        }
+        let g = GoalSpec {
+            schema: GOAL_SCHEMA_ID.into(),
+            note: String::new(),
+            objectives: vec![Objective::SpendSanity { max_runs: 2 }],
+            constraints: Constraints::default(),
+        };
+        let b = NoGrantBackend;
+        let st = collect_state(&b, 30).unwrap();
+        let p = plan(&g, &st);
+        let v = validate(&g, &st, &p);
+        assert!(v.ok, "{:?}", v.violations);
+        let report = execute(
+            &p,
+            &v,
+            &b,
+            &ExecOptions {
+                approved_hash: p.plan_hash.clone(),
+                ai_key: "k".into(),
+                poll: Duration::from_millis(1),
+                step_timeout: Duration::from_secs(5),
+                max_age_minutes: 30,
+                allow_ai_consuming: true,
+                allow_ai_multi_run: true,
+            },
+        );
+        assert!(report.lease_released);
+        let reason = report.stopped_reason.expect("must stop awaiting grant");
+        assert!(reason.contains("AI lease released"), "{reason}");
+        assert!(!reason.contains("AI lease kept active"), "{reason}");
+    }
 }

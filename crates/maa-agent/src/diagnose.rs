@@ -46,10 +46,15 @@ impl RunEvidence {
             }
             let page = backend.call("trace.query", params)?;
             out.absorb(&page);
-            since = page["query"]["next_since_seq"].as_u64();
-            if since.is_none() {
+            let Some(next_since) = page["query"]["next_since_seq"].as_u64() else {
+                return Ok(out);
+            };
+            if since.is_some_and(|prev| next_since <= prev) {
+                out.problems
+                    .push(format!("non_monotonic_next_since_seq:{next_since}"));
                 return Ok(out);
             }
+            since = Some(next_since);
         }
         out.problems.push("trace_page_limit_reached".into());
         Ok(out)
@@ -534,10 +539,13 @@ fn frame_candidates(
 ) -> BTreeMap<String, CandidateView> {
     let mut out = BTreeMap::new();
     let Some(step) = step else { return out };
-    for t in rows
-        .iter()
-        .filter(|t| t.frame_id == step.frame_id && t.seq <= step.seq)
-    {
+    for t in rows.iter().filter(|t| {
+        if step.frame_id.is_empty() {
+            t.seq == step.seq
+        } else {
+            t.frame_id == step.frame_id && t.seq <= step.seq
+        }
+    }) {
         for c in &t.decision.candidates {
             out.entry(c.target.clone()).or_insert(CandidateView {
                 matched: c.matched,
@@ -686,7 +694,9 @@ pub fn diagnose(ev: &RunEvidence) -> Diagnosis {
         missing.push("completed_summary_carries_an_error".into());
     }
     for pair in rows.windows(2) {
-        if pair[1].seq != pair[0].seq + 1 {
+        if pair[1].seq == pair[0].seq {
+            missing.push(format!("duplicate_seq:{}", pair[0].seq));
+        } else if pair[0].seq.checked_add(1) != Some(pair[1].seq) {
             missing.push(format!("seq_gap:{}..{}", pair[0].seq, pair[1].seq));
         }
     }
@@ -768,10 +778,13 @@ pub fn diagnose(ev: &RunEvidence) -> Diagnosis {
 
     let mut eliminated: Vec<Eliminated> = Vec::new();
     if let Some(failed) = first_failed {
-        for t in rows
-            .iter()
-            .filter(|t| t.frame_id == failed.frame_id && t.seq <= failed.seq)
-        {
+        for t in rows.iter().filter(|t| {
+            if failed.frame_id.is_empty() {
+                t.seq == failed.seq
+            } else {
+                t.frame_id == failed.frame_id && t.seq <= failed.seq
+            }
+        }) {
             for c in t.decision.candidates.iter().filter(|c| !c.matched) {
                 // Later rows repeat earlier candidates; keep the first record of each.
                 if !eliminated.iter().any(|e| e.target == c.target) {
@@ -790,7 +803,7 @@ pub fn diagnose(ev: &RunEvidence) -> Diagnosis {
         || (conclusion != Conclusion::Completed
             && actions
                 .last()
-                .is_some_and(|a| a.evidence != ActionEvidence::Verified));
+                .is_some_and(|a| a.evidence == ActionEvidence::Unknown));
     Diagnosis {
         schema: DIAGNOSIS_SCHEMA_ID,
         task_type: ev
@@ -1090,12 +1103,13 @@ pub fn sanitize(v: &Value) -> Value {
 /// `xtask replay --lint-only` accepts the file. It carries no pixels: replaying decisions would
 /// still need frames that a human has reviewed.
 pub fn sample_candidate(ev: &RunEvidence, d: &Diagnosis) -> Value {
+    let (_, rows) = ev.rows();
     sanitize(&json!({
         "schema": SAMPLE_SCHEMA_ID,
         "status": "candidate_needs_human_review",
         "expected": d,
         "run_summary": ev.summary,
-        "traces": ev.traces,
+        "traces": rows,
         "review": [
             "Confirm the diagnosis is right before treating it as expected behaviour",
             "Check OCR text for player names; only secrets, paths and long digit runs are masked",
@@ -1164,4 +1178,172 @@ pub fn write_sample(
     std::io::Write::write_all(&mut file, (text + "\n").as_bytes())
         .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn mk_trace(run_id: &str, seq: u64, frame_id: &str, outcome: &str) -> NodeTrace {
+        serde_json::from_value(json!({
+            "seq": seq,
+            "ts": "2026-12-26T00:00:00.000Z",
+            "run_id": run_id,
+            "task_id": 1,
+            "task_type": "StartUp",
+            "chain": "StartUp",
+            "node": format!("N{seq}"),
+            "attempt": 1,
+            "frame_id": frame_id,
+            "stages": null,
+            "observation": {
+                "algorithm": "MatchTemplate",
+                "roi": null,
+                "params": {},
+                "result": {
+                    "matched": outcome == "matched",
+                    "score": 0.9,
+                    "threshold": 0.8,
+                    "rect": null,
+                    "ocr": null,
+                    "alternatives": [],
+                    "error": null
+                },
+                "elapsed_ms": 1.0
+            },
+            "decision": {
+                "outcome": outcome,
+                "reason_code": if outcome == "error" { "action_failed" } else { "matched" },
+                "reason": "test",
+                "next": null,
+                "candidates": []
+            },
+            "action": null
+        }))
+        .expect("valid NodeTrace")
+    }
+
+    fn mk_summary(run_id: &str, status: &str, trace_count: usize) -> RunSummary {
+        serde_json::from_value(json!({
+            "run_id": run_id,
+            "task_id": 1,
+            "task_type": "StartUp",
+            "chain": "StartUp",
+            "status": status,
+            "started_at": "2026-12-26T00:00:00.000Z",
+            "finished_at": "2026-12-26T00:00:01.000Z",
+            "steps": trace_count,
+            "trace_count": trace_count,
+            "last_node": null,
+            "reason": null,
+            "failed_reason_code": null,
+            "error": null
+        }))
+        .expect("valid RunSummary")
+    }
+
+    #[test]
+    fn explicitly_failed_action_is_not_treated_as_uncertain() {
+        let mut t = mk_trace("r1", 1, "f1", "error");
+        t.action = Some(
+            serde_json::from_value(json!({
+                "kind": "ClickSelf",
+                "params": {},
+                "point": [100.0, 200.0],
+                "ok": false,
+                "dispatch_status": "failed",
+                "error": "adb write failed",
+                "elapsed_ms": 1.0
+            }))
+            .unwrap(),
+        );
+        let ev = RunEvidence {
+            summary: Some(mk_summary("r1", "failed", 1)),
+            traces: vec![t],
+            failure: None,
+            problems: vec![],
+        };
+        let d = diagnose(&ev);
+        assert_eq!(d.actions.len(), 1);
+        assert_eq!(d.actions[0].evidence, ActionEvidence::Failed);
+        assert!(
+            !d.suggested_recovery.contains("do not replay the action"),
+            "explicitly failed action must not be misclassified as uncertain: {}",
+            d.suggested_recovery
+        );
+    }
+
+    #[test]
+    fn from_daemon_stops_on_non_monotonic_next_since_seq() {
+        struct StuckBackend(Mutex<usize>);
+        impl Backend for StuckBackend {
+            fn call(&self, _method: &str, _params: Value) -> Result<Value, BackendError> {
+                let mut n = self.0.lock().unwrap();
+                *n += 1;
+                Ok(json!({
+                    "traces": [],
+                    "run_summary": null,
+                    "failure": null,
+                    "query": {"next_since_seq": 5}
+                }))
+            }
+        }
+        let b = StuckBackend(Mutex::new(0));
+        let ev = RunEvidence::from_daemon(&b, "r-stuck").unwrap();
+        assert_eq!(*b.0.lock().unwrap(), 2);
+        assert!(ev
+            .problems
+            .iter()
+            .any(|p| p == "non_monotonic_next_since_seq:5"));
+    }
+
+    #[test]
+    fn diagnose_handles_u64_max_seq_and_duplicate_seq_without_overflow() {
+        let t1 = mk_trace("r1", 2, "f1", "matched");
+        let t2 = mk_trace("r1", 2, "f2", "matched");
+        let t3 = mk_trace("r1", u64::MAX, "f3", "matched");
+        let ev = RunEvidence {
+            summary: Some(mk_summary("r1", "completed", 3)),
+            traces: vec![t1, t2, t3],
+            failure: None,
+            problems: vec![],
+        };
+        let d = diagnose(&ev);
+        assert!(d.missing_evidence.iter().any(|m| m == "duplicate_seq:2"));
+        assert!(!d.missing_evidence.iter().any(|m| m == "seq_gap:2..2"));
+        assert!(d
+            .missing_evidence
+            .iter()
+            .any(|m| m == &format!("seq_gap:2..{}", u64::MAX)));
+    }
+
+    #[test]
+    fn empty_frame_id_does_not_aggregate_history_and_sample_filters_run_id() {
+        let mut early = mk_trace("r1", 1, "", "unmatched");
+        early.decision.candidates = serde_json::from_value(json!([
+            {"index": 0, "target": "OldTarget", "matched": false, "score": 0.2, "reason": "low"}
+        ]))
+        .unwrap();
+        let mut fail = mk_trace("r1", 2, "", "error");
+        fail.decision.candidates = serde_json::from_value(json!([
+            {"index": 0, "target": "CurrentTarget", "matched": false, "score": 0.3, "reason": "low"}
+        ]))
+        .unwrap();
+        let foreign = mk_trace("r-other", 1, "f-other", "matched");
+        let ev = RunEvidence {
+            summary: Some(mk_summary("r1", "failed", 2)),
+            traces: vec![early, fail, foreign],
+            failure: None,
+            problems: vec![],
+        };
+        let d = diagnose(&ev);
+        let targets: Vec<&str> = d.eliminated.iter().map(|e| e.target.as_str()).collect();
+        assert_eq!(targets, vec!["CurrentTarget"]);
+
+        let cand = sample_candidate(&ev, &d);
+        let traces = cand["traces"].as_array().unwrap();
+        assert_eq!(traces.len(), 2);
+        assert!(traces.iter().all(|t| t["run_id"] == "r1"));
+    }
 }

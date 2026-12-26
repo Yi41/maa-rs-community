@@ -12,7 +12,9 @@ use maa_agent::diagnose::{
     diagnose_with_baseline, find_baseline, sanitize, write_sample, RunEvidence,
 };
 use maa_agent::execute::{collect_state, execute, ExecOptions};
-use maa_agent::state::DEFAULT_MAX_AGE_MINUTES;
+use maa_agent::state::{DEFAULT_MAX_AGE_MINUTES, MAX_AGE_MINUTES_LIMIT};
+
+const MAX_STEP_TIMEOUT_SECS: u64 = 86_400;
 use maa_agent::{grant_drafts, objective_labels, plan, validate, AccountState, GoalSpec};
 use maa_ipc::WsBackend;
 use serde_json::json;
@@ -27,7 +29,12 @@ struct Cli {
     #[arg(long, global = true)]
     daemon_file: Option<PathBuf>,
     /// Facts older than this are stale (treated as unknown).
-    #[arg(long, global = true, default_value_t = DEFAULT_MAX_AGE_MINUTES)]
+    #[arg(
+        long,
+        global = true,
+        default_value_t = DEFAULT_MAX_AGE_MINUTES,
+        value_parser = clap::value_parser!(i64).range(1..=MAX_AGE_MINUTES_LIMIT)
+    )]
     max_age_minutes: i64,
     #[command(subcommand)]
     cmd: Cmd,
@@ -56,7 +63,11 @@ enum Cmd {
         /// File with the AI write key (else MAA_RS_AI_WRITE_KEY).
         #[arg(long)]
         ai_key_file: Option<PathBuf>,
-        #[arg(long, default_value_t = 900)]
+        #[arg(
+            long,
+            default_value_t = 900,
+            value_parser = clap::value_parser!(u64).range(1..=MAX_STEP_TIMEOUT_SECS)
+        )]
         step_timeout_secs: u64,
         /// EXPERIMENTAL (ADR-008): permit consuming steps under the AI lease when the daemon
         /// was started with --allow-ai-consuming and a human signed a matching grant. Off by
@@ -224,5 +235,54 @@ fn main() {
                 serde_json::to_string_pretty(&sanitize(&json!(d))).unwrap_or_default()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_rejects_out_of_range_max_age_and_step_timeout() {
+        assert!(Cli::try_parse_from(["maa-agent", "--max-age-minutes", "0", "schema"]).is_err());
+        assert!(Cli::try_parse_from(["maa-agent", "--max-age-minutes", "-1", "schema"]).is_err());
+        assert!(
+            Cli::try_parse_from(["maa-agent", "--max-age-minutes", "999999999", "schema"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "maa-agent",
+            "run",
+            "--goal",
+            "g.json",
+            "--approve",
+            "abc",
+            "--step-timeout-secs",
+            "0"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "maa-agent",
+            "run",
+            "--goal",
+            "g.json",
+            "--approve",
+            "abc",
+            "--step-timeout-secs",
+            "999999999999"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "maa-agent",
+            "--max-age-minutes",
+            "60",
+            "run",
+            "--goal",
+            "g.json",
+            "--approve",
+            "abc",
+            "--step-timeout-secs",
+            "300"
+        ])
+        .is_ok());
     }
 }

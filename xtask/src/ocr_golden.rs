@@ -104,23 +104,12 @@ pub fn verify(root: &Path, golden: Option<&Path>, resource: Option<&Path>) -> Re
         .as_ref()
         .ok_or_else(|| anyhow!("resource has no OCR assets"))?;
 
-    let mut hash_checks = serde_json::Map::new();
-    for (manifest_key, actual) in [
-        ("det_onnx_sha256", assets.det_sha256.as_deref()),
-        ("rec_onnx_sha256", assets.rec_sha256.as_deref()),
-        ("rec_keys_sha256", assets.keys_sha256.as_deref()),
-    ] {
-        let expected = manifest["resource"][manifest_key]
-            .as_str()
-            .ok_or_else(|| anyhow!("manifest.resource.{manifest_key} missing"))?
-            .to_ascii_lowercase();
-        if let Some(actual) = actual {
-            if actual.to_ascii_lowercase() != expected {
-                bail!("OCR asset {manifest_key} mismatch: got {actual}, expected {expected}");
-            }
-        }
-        hash_checks.insert(manifest_key.to_string(), json!(expected));
-    }
+    let hash_checks = verify_ocr_asset_hashes(
+        &manifest,
+        assets.det_sha256.as_deref(),
+        assets.rec_sha256.as_deref(),
+        assets.keys_sha256.as_deref(),
+    )?;
 
     let expected_w = manifest["frame"]["width"]
         .as_u64()
@@ -177,6 +166,33 @@ pub fn verify(root: &Path, golden: Option<&Path>, resource: Option<&Path>) -> Re
         "min_score": min_score,
         "elapsed_ms": full.elapsed_ms,
     }))
+}
+
+fn verify_ocr_asset_hashes(
+    manifest: &Value,
+    det_sha256: Option<&str>,
+    rec_sha256: Option<&str>,
+    keys_sha256: Option<&str>,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut hash_checks = serde_json::Map::new();
+    for (manifest_key, actual) in [
+        ("det_onnx_sha256", det_sha256),
+        ("rec_onnx_sha256", rec_sha256),
+        ("rec_keys_sha256", keys_sha256),
+    ] {
+        let expected = manifest["resource"][manifest_key]
+            .as_str()
+            .ok_or_else(|| anyhow!("manifest.resource.{manifest_key} missing"))?
+            .to_ascii_lowercase();
+        let actual = actual
+            .ok_or_else(|| anyhow!("OCR asset {manifest_key} digest missing from resource"))?
+            .to_ascii_lowercase();
+        if actual != expected {
+            bail!("OCR asset {manifest_key} mismatch: got {actual}, expected {expected}");
+        }
+        hash_checks.insert(manifest_key.to_string(), json!(actual));
+    }
+    Ok(hash_checks)
 }
 
 fn select_best_golden_match(
@@ -300,5 +316,25 @@ mod tests {
         .expect("finite score after NaN must still match");
         assert_eq!(matched, "120/135");
         assert!((score - 0.93).abs() < 1e-12);
+    }
+
+    #[test]
+    fn verify_ocr_asset_hashes_rejects_missing_digests() {
+        let manifest = json!({
+            "resource": {
+                "det_onnx_sha256": "aaa",
+                "rec_onnx_sha256": "bbb",
+                "rec_keys_sha256": "ccc"
+            }
+        });
+        let ok = verify_ocr_asset_hashes(&manifest, Some("AAA"), Some("bbb"), Some("ccc")).unwrap();
+        assert_eq!(ok["det_onnx_sha256"], json!("aaa"));
+
+        let err = verify_ocr_asset_hashes(&manifest, None, Some("bbb"), Some("ccc")).unwrap_err();
+        assert!(err.to_string().contains("digest missing"), "got {err}");
+
+        let err = verify_ocr_asset_hashes(&manifest, Some("wrong"), Some("bbb"), Some("ccc"))
+            .unwrap_err();
+        assert!(err.to_string().contains("mismatch"), "got {err}");
     }
 }

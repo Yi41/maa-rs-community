@@ -49,6 +49,9 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
     let mut last_battle: Option<String> = None;
     let mut last_inspect: Option<String> = None;
     let mut fresh_checkpoint: Option<String> = None;
+    let mut calc_actions = 0u32;
+    let mut calc_seconds = 0u32;
+    let mut calc_spends: BTreeMap<String, u32> = BTreeMap::new();
 
     for s in &plan.steps {
         let Some(c) = spec(&s.task_type) else {
@@ -66,6 +69,33 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                 message: reason.clone(),
             });
             continue;
+        }
+        calc_actions = calc_actions.saturating_add(c.max_actions);
+        calc_seconds = calc_seconds.saturating_add(c.max_seconds);
+        for sp in c.spends {
+            let entry = calc_spends.entry(sp.resource.to_string()).or_insert(0);
+            *entry = entry.saturating_add(sp.amount);
+        }
+        if s.capability != c.capability {
+            violations.push(Issue {
+                step: Some(s.id.clone()),
+                code: "capability_mismatch",
+                message: format!(
+                    "{} must declare capability `{}`, got `{}`",
+                    s.task_type, c.capability, s.capability
+                ),
+            });
+        }
+        let expected_needs_approval = c.default_ask || c.consuming || c.irreversible;
+        if s.needs_approval != expected_needs_approval {
+            violations.push(Issue {
+                step: Some(s.id.clone()),
+                code: "approval_mismatch",
+                message: format!(
+                    "{} must have needs_approval={expected_needs_approval}, got {}",
+                    s.task_type, s.needs_approval
+                ),
+            });
         }
         // What a step declares it spends must be what the catalog says, so a plan cannot
         // understate its cost (1-7 is exactly 6 sanity).
@@ -179,20 +209,34 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                 });
             }
         }
-        if s.needs_approval {
+        if expected_needs_approval || s.needs_approval {
             by_cap
-                .entry(s.capability.clone())
+                .entry(c.capability.to_string())
                 .or_default()
                 .push(s.id.clone());
         }
     }
 
+    if plan.budget.max_actions != calc_actions
+        || plan.budget.max_seconds != calc_seconds
+        || plan.budget.spends != calc_spends
+    {
+        violations.push(Issue {
+            step: None,
+            code: "budget_mismatch",
+            message: format!(
+                "plan budget does not match live steps (expected actions={calc_actions}, seconds={calc_seconds}, spends={calc_spends:?})"
+            ),
+        });
+    }
+
     let floor = i64::from(goal.constraints.sanity_floor);
-    if let (Some(cur), Some(spent)) = (
-        state.int("sanity.current"),
-        plan.budget.spends.get("sanity"),
-    ) {
-        if cur - i64::from(*spent) < floor {
+    let sanity_spent = calc_spends
+        .get("sanity")
+        .copied()
+        .max(plan.budget.spends.get("sanity").copied());
+    if let (Some(cur), Some(spent)) = (state.int("sanity.current"), sanity_spent) {
+        if cur - i64::from(spent) < floor {
             violations.push(Issue {
                 step: None,
                 code: "sanity_floor",
@@ -200,24 +244,26 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
             });
         }
     }
-    if plan.budget.max_actions > goal.constraints.max_actions {
+    let effective_actions = calc_actions.max(plan.budget.max_actions);
+    if effective_actions > goal.constraints.max_actions {
         violations.push(Issue {
             step: None,
             code: "action_budget",
             message: format!(
                 "plan may dispatch up to {} actions, goal allows {}",
-                plan.budget.max_actions, goal.constraints.max_actions
+                effective_actions, goal.constraints.max_actions
             ),
         });
     }
     let max_seconds = goal.constraints.max_minutes.saturating_mul(60);
-    if plan.budget.max_seconds > max_seconds {
+    let effective_seconds = calc_seconds.max(plan.budget.max_seconds);
+    if effective_seconds > max_seconds {
         violations.push(Issue {
             step: None,
             code: "time_budget",
             message: format!(
                 "plan may take up to {} s, goal allows {} s",
-                plan.budget.max_seconds, max_seconds
+                effective_seconds, max_seconds
             ),
         });
     }
@@ -252,7 +298,7 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                 conditions: GrantConditions::default(),
                 reason: format!(
                     "maa-agent plan {} steps {}",
-                    &plan.plan_hash[..12],
+                    plan.plan_hash.chars().take(12).collect::<String>(),
                     steps.join(",")
                 ),
                 ttl_seconds: Some(ttl),
@@ -283,5 +329,85 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
         violations,
         warnings,
         approvals,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::goal::{Constraints, Objective, GOAL_SCHEMA_ID};
+    use crate::plan::plan;
+    use crate::state::{Fact, FactStatus};
+    use chrono::Utc;
+    use serde_json::json;
+
+    fn fight_goal(max_actions: u32) -> GoalSpec {
+        GoalSpec {
+            schema: GOAL_SCHEMA_ID.into(),
+            note: String::new(),
+            objectives: vec![Objective::SpendSanity { max_runs: 1 }],
+            constraints: Constraints {
+                sanity_floor: 0,
+                max_actions,
+                ..Constraints::default()
+            },
+        }
+    }
+
+    fn state_with_sanity(cur: i64) -> AccountState {
+        let mut st = AccountState::empty(Utc::now(), 30);
+        st.facts.insert(
+            "sanity.current".into(),
+            Fact {
+                value: json!(cur),
+                status: FactStatus::Observed,
+                confidence: Some(0.95),
+                source: None,
+            },
+        );
+        st
+    }
+
+    #[test]
+    fn validate_does_not_panic_on_short_or_multibyte_plan_hash() {
+        let g = fight_goal(400);
+        let st = state_with_sanity(50);
+        let mut p = plan(&g, &st);
+        for hash in ["abc", "中文计划哈希测试数据"] {
+            p.plan_hash = hash.into();
+            let v = validate(&g, &st, &p);
+            assert!(!v.approvals.is_empty());
+            assert!(v.approvals[0].grant_request.reason.contains("maa-agent plan"));
+        }
+    }
+
+    #[test]
+    fn validate_recomputes_budget_capability_and_needs_approval_independently() {
+        let g = fight_goal(100);
+        let st = state_with_sanity(50);
+        let mut p = plan(&g, &st);
+        // Tamper with step metadata and top-level budget to try bypassing checks.
+        let fight = p
+            .steps
+            .iter_mut()
+            .find(|s| s.task_type == "FightStart")
+            .unwrap();
+        fight.capability = "task:start".into();
+        fight.needs_approval = false;
+        p.budget.max_actions = 0;
+        p.budget.max_seconds = 0;
+        p.budget.spends.clear();
+
+        let v = validate(&g, &st, &p);
+        assert!(!v.ok);
+        let codes: Vec<&str> = v.violations.iter().map(|i| i.code).collect();
+        assert!(codes.contains(&"capability_mismatch"), "{codes:?}");
+        assert!(codes.contains(&"approval_mismatch"), "{codes:?}");
+        assert!(codes.contains(&"budget_mismatch"), "{codes:?}");
+        assert!(codes.contains(&"action_budget"), "{codes:?}");
+        assert!(
+            v.approvals.iter().any(|a| a.capability == "fight:start"),
+            "catalog-required approval must still be emitted"
+        );
     }
 }

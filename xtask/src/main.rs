@@ -316,27 +316,70 @@ fn cmd_ocr_probe(
     Ok(())
 }
 
+fn check_schemas_dir(
+    dir: &Path,
+    schemas: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    let mut diffs = Vec::new();
+    for (name, value) in schemas {
+        let path = dir.join(name);
+        let expected = format!("{}\n", serde_json::to_string_pretty(value)?);
+        match std::fs::read_to_string(&path) {
+            Ok(actual) if actual.replace("\r\n", "\n") == expected => {}
+            Ok(_) => diffs.push(format!("differs: {name}")),
+            Err(_) => diffs.push(format!("missing: {name}")),
+        }
+    }
+    if dir.is_dir() {
+        let mut extras = Vec::new();
+        for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !schemas.contains_key(&name) {
+                extras.push(format!("stale: {name}"));
+            }
+        }
+        extras.sort();
+        diffs.extend(extras);
+    }
+    if !diffs.is_empty() {
+        bail!(
+            "schemas out of date (run `cargo xtask schemas`):\n{}",
+            diffs.join("\n")
+        );
+    }
+    Ok(())
+}
+
+fn load_optional_lock(explicit: Option<PathBuf>, root: &Path) -> Result<Option<ResourceLock>> {
+    match explicit {
+        Some(path) => {
+            if !path.is_file() {
+                bail!("resource lock file not found: {}", path.display());
+            }
+            Ok(Some(
+                ResourceLock::from_path(&path).map_err(anyhow::Error::msg)?,
+            ))
+        }
+        None => {
+            let default_path = root.join("resource.lock");
+            if default_path.exists() {
+                Ok(Some(
+                    ResourceLock::from_path(&default_path).map_err(anyhow::Error::msg)?,
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 fn cmd_schemas(check: bool) -> Result<()> {
     let root = workspace_root();
     let dir = root.join("schemas");
     let schemas = maa_schema::generate_all();
     if check {
-        let mut diffs = Vec::new();
-        for (name, value) in &schemas {
-            let path = dir.join(name);
-            let expected = format!("{}\n", serde_json::to_string_pretty(value)?);
-            match std::fs::read_to_string(&path) {
-                Ok(actual) if actual.replace("\r\n", "\n") == expected => {}
-                Ok(_) => diffs.push(format!("differs: {name}")),
-                Err(_) => diffs.push(format!("missing: {name}")),
-            }
-        }
-        if !diffs.is_empty() {
-            bail!(
-                "schemas out of date (run `cargo xtask schemas`):\n{}",
-                diffs.join("\n")
-            );
-        }
+        check_schemas_dir(&dir, &schemas)?;
         println!("schemas OK ({} files)", schemas.len());
         return Ok(());
     }
@@ -358,12 +401,7 @@ fn cmd_validate_resource(
 ) -> Result<()> {
     let root = workspace_root();
     let resource = resource.unwrap_or_else(|| root.join("vendor/MaaAssistantArknights/resource"));
-    let lock_path = lock.unwrap_or_else(|| root.join("resource.lock"));
-    let lock = if lock_path.exists() {
-        Some(ResourceLock::from_path(&lock_path).map_err(anyhow::Error::msg)?)
-    } else {
-        None
-    };
+    let lock = load_optional_lock(lock, &root)?;
     let variant = ClientVariant::parse(variant)
         .with_context(|| format!("unknown client variant: {variant}"))?;
     let report = maa_resource::validate(&resource, variant, lock.as_ref());
@@ -495,12 +533,7 @@ fn cmd_m2_coverage(
 ) -> Result<()> {
     let root = workspace_root();
     let resource = resource.unwrap_or_else(|| root.join("vendor/MaaAssistantArknights/resource"));
-    let lock_path = lock.unwrap_or_else(|| root.join("resource.lock"));
-    let lock = if lock_path.exists() {
-        Some(ResourceLock::from_path(&lock_path).map_err(anyhow::Error::msg)?)
-    } else {
-        None
-    };
+    let lock = load_optional_lock(lock, &root)?;
     let variant = ClientVariant::parse(variant)
         .with_context(|| format!("unknown client variant: {variant}"))?;
     let report = m2_coverage::run_for_workspace(&resource, variant, lock.as_ref())?;
@@ -561,12 +594,7 @@ fn cmd_startup_coverage(
 ) -> Result<()> {
     let root = workspace_root();
     let resource = resource.unwrap_or_else(|| root.join("vendor/MaaAssistantArknights/resource"));
-    let lock_path = lock.unwrap_or_else(|| root.join("resource.lock"));
-    let lock = if lock_path.exists() {
-        Some(ResourceLock::from_path(&lock_path).map_err(anyhow::Error::msg)?)
-    } else {
-        None
-    };
+    let lock = load_optional_lock(lock, &root)?;
     let variant = ClientVariant::parse(variant)
         .with_context(|| format!("unknown client variant: {variant}"))?;
     let report = startup_coverage::run_for_workspace(&resource, variant, lock.as_ref())?;
@@ -610,4 +638,40 @@ fn cmd_startup_coverage(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_optional_lock_rejects_missing_explicit_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.lock");
+        let err = load_optional_lock(Some(missing), dir.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("resource lock file not found"),
+            "unexpected error: {err}"
+        );
+        // Omitting --lock when default resource.lock does not exist stays Ok(None).
+        assert!(load_optional_lock(None, dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn check_schemas_dir_rejects_stale_extra_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut schemas = std::collections::BTreeMap::new();
+        schemas.insert("a.schema.json".to_string(), serde_json::json!({"ok": true}));
+        let expected = format!("{}\n", serde_json::to_string_pretty(&schemas["a.schema.json"]).unwrap());
+        std::fs::write(dir.path().join("a.schema.json"), &expected).unwrap();
+
+        check_schemas_dir(dir.path(), &schemas).unwrap();
+
+        std::fs::write(dir.path().join("stale.schema.json"), "{}\n").unwrap();
+        let err = check_schemas_dir(dir.path(), &schemas).unwrap_err();
+        assert!(
+            err.to_string().contains("stale: stale.schema.json"),
+            "expected stale file error, got: {err}"
+        );
+    }
 }

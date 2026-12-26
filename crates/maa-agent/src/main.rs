@@ -14,10 +14,11 @@ use maa_agent::diagnose::{
 use maa_agent::execute::{collect_state, execute, ExecOptions};
 use maa_agent::state::{DEFAULT_MAX_AGE_MINUTES, MAX_AGE_MINUTES_LIMIT};
 
-const MAX_STEP_TIMEOUT_SECS: u64 = 86_400;
 use maa_agent::{grant_drafts, objective_labels, plan, validate, AccountState, GoalSpec};
 use maa_ipc::WsBackend;
 use serde_json::json;
+
+const MAX_STEP_TIMEOUT_SECS: u64 = 86_400;
 
 #[derive(Parser)]
 #[command(

@@ -368,18 +368,16 @@ fn parse_daily_runtime_params(obj: &Map<String, Value>) -> Result<DailyRuntimePa
     let mut infrast_cfg = InfrastDriverConfig::default();
     if let Some(ticks) = infrast_ticks {
         infrast_cfg.max_ticks = ticks;
-    } else if let Some(ticks) = shared_ticks {
-        if infrast_enabled {
-            if ticks > MAX_INFRAST_TICKS_CAP {
-                return Err(invalid_params(
-                    format!(
-                        "max_ticks={ticks} exceeds InfrastShift cap {MAX_INFRAST_TICKS_CAP}; set `fight_max_ticks` and `infrast_max_ticks` separately"
-                    ),
-                    "invalid_max_ticks",
-                ));
-            }
-            infrast_cfg.max_ticks = ticks;
+    } else if let Some(ticks) = shared_ticks.filter(|_| infrast_enabled) {
+        if ticks > MAX_INFRAST_TICKS_CAP {
+            return Err(invalid_params(
+                format!(
+                    "max_ticks={ticks} exceeds InfrastShift cap {MAX_INFRAST_TICKS_CAP}; set `fight_max_ticks` and `infrast_max_ticks` separately"
+                ),
+                "invalid_max_ticks",
+            ));
         }
+        infrast_cfg.max_ticks = ticks;
     }
     if let Some(interval) = poll_interval {
         infrast_cfg.poll_interval = interval;

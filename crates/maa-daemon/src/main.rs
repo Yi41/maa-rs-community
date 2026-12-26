@@ -846,9 +846,11 @@ mod resource_discovery_tests {
     #[test]
     fn f_p2_121_cli_omitted_flags_preserve_config_values() {
         let args = Args::try_parse_from(["maad"]).unwrap();
-        let mut cfg = CoreConfig::default();
+        let mut cfg = CoreConfig {
+            client_variant: "YoStarEN".to_string(),
+            ..CoreConfig::default()
+        };
         cfg.daemon.ws_port = 19001;
-        cfg.client_variant = "YoStarEN".to_string();
 
         let variant = resolve_cli_config(&mut cfg, &args).unwrap();
         assert_eq!(cfg.daemon.ws_port, 19001);
@@ -860,9 +862,11 @@ mod resource_discovery_tests {
     fn f_p2_121_cli_explicit_flags_override_config_values() {
         let args =
             Args::try_parse_from(["maad", "--ws-port", "19002", "--variant", "YoStarJP"]).unwrap();
-        let mut cfg = CoreConfig::default();
+        let mut cfg = CoreConfig {
+            client_variant: "YoStarEN".to_string(),
+            ..CoreConfig::default()
+        };
         cfg.daemon.ws_port = 19001;
-        cfg.client_variant = "YoStarEN".to_string();
 
         let variant = resolve_cli_config(&mut cfg, &args).unwrap();
         assert_eq!(cfg.daemon.ws_port, 19002);

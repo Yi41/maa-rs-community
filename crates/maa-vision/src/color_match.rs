@@ -131,7 +131,7 @@ pub fn morph_close_3x3_replicate(mask: &[u8], width: usize, height: usize) -> Ve
     if total == 0 || mask.len() != total {
         return Vec::new();
     }
-    let mut dilated = vec![0u8; width * height];
+    let mut dilated = vec![0u8; total];
     for y in 0..height {
         let y0 = y.saturating_sub(1);
         let y1 = y;

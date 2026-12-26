@@ -844,9 +844,9 @@ impl CoreService {
                 let matched: Vec<&NodeTrace> = inner
                     .traces
                     .iter()
-                    .filter(|t| task_id.map(|tid| t.task_id == tid).unwrap_or(true))
-                    .filter(|t| node.map(|n| t.node == n).unwrap_or(true))
-                    .filter(|t| since_seq.map(|s| t.seq > s).unwrap_or(true))
+                    .filter(|t| task_id.is_none_or(|tid| t.task_id == tid))
+                    .filter(|t| node.is_none_or(|n| t.node == n))
+                    .filter(|t| since_seq.is_none_or(|s| t.seq > s))
                     .collect();
                 let matched_total = matched.len();
                 let skip = if tail {
@@ -870,9 +870,9 @@ impl CoreService {
                 let rows = run_traces.as_ref().expect("summary implies run_traces");
                 let matched: Vec<&NodeTrace> = rows
                     .iter()
-                    .filter(|t| task_id.map(|tid| t.task_id == tid).unwrap_or(true))
-                    .filter(|t| node.map(|n| t.node == n).unwrap_or(true))
-                    .filter(|t| since_seq.map(|s| t.seq > s).unwrap_or(true))
+                    .filter(|t| task_id.is_none_or(|tid| t.task_id == tid))
+                    .filter(|t| node.is_none_or(|n| t.node == n))
+                    .filter(|t| since_seq.is_none_or(|s| t.seq > s))
                     .collect();
                 let matched_total = matched.len();
                 let skip = if tail {

@@ -173,7 +173,7 @@ fn fatal(msg: &str) -> ! {
 /// on Unix so the secret is never world-readable (no create-then-chmod TOCTOU window).
 fn write_token_file(path: &std::path::Path, token: &str) -> std::io::Result<()> {
     use std::io::Write;
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let tmp_name = format!(

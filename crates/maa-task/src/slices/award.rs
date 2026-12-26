@@ -35,7 +35,7 @@ pub(crate) enum Presence {
 /// Sort observed award tab candidates so confirmed `Presence::Visible` tabs always rank ahead
 /// of non-visible tabs regardless of per-node thresholds, and non-finite scores (`NaN`, `±Inf`)
 /// sort last rather than ahead of finite matches.
-pub(crate) fn award_sort_tabs<'a>(tabs: &mut [(&'a str, &'a str, Observation)]) {
+pub(crate) fn award_sort_tabs(tabs: &mut [(&str, &str, Observation)]) {
     let rank = |o: &Observation| {
         let is_visible = template_presence(o) == Presence::Visible;
         let score = o

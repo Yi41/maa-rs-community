@@ -352,7 +352,7 @@ fn direct_write_needs_both_keys() {
     ok(
         &s,
         "maa_swipe",
-        json!({"x1": 10, "y1": 10, "x2": 300, "y2": 10, "duration_ms": 1}),
+        json!({"x1": 10, "y1": 10, "x2": 300, "y2": 10, "duration_ms": 50}),
     );
     assert_eq!(ctrl.swipes().len(), 1);
     assert_eq!(

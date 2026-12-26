@@ -397,6 +397,9 @@ async fn f_p1_25_and_26_connection_cap_and_worker_panic_returns_500() {
     assert_eq!(body["id"], 7);
     assert_eq!(body["error"]["code"], -32603);
 
+    // Let the 500 response handler finish its bounded error-drain and release its connection permit.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
     // F-P1-25: hold 2 idle connections open to saturate max_concurrent_connections = 2.
     let idle1 = TcpStream::connect(addr).await.unwrap();
     let idle2 = TcpStream::connect(addr).await.unwrap();

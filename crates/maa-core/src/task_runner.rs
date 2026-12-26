@@ -1433,7 +1433,9 @@ mod wave1_runtime_tests {
         });
         let core = CoreService::new_with_controller(cfg, resources, validation, None, Some(ctl));
         core.connect(&json!({})).unwrap();
-        let entry = core.task_append("StartUp", json!({})).unwrap();
+        let entry = core
+            .task_append("StartUp", json!({"start_game_enabled": false}))
+            .unwrap();
         let started = core.task_start().unwrap();
         let run_id = started["run_id"].as_str().unwrap().to_string();
 

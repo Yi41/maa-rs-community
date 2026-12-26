@@ -297,6 +297,23 @@ fn medicine_opt_in_respects_cap_and_disabled_default_stops_cleanly() {
     );
     assert_eq!(m.medicine_used(), 1);
 
+    // Popup has faded back to StageDetail; leave AwaitMedicineConfirm before the next popup frame.
+    assert_eq!(
+        m.step(
+            FightScreen::StageDetail {
+                stage_code: "1-7".to_string(),
+                current_sanity: 13,
+                max_sanity: 135,
+                stage_cost: 6,
+                auto_deploy_enabled: true,
+                start_button_visible: true,
+            },
+            dt,
+        ),
+        StepResult::Continue(FightAction::Wait)
+    );
+    assert_eq!(m.state(), GenericFightState::VerifyStage);
+
     // If a second UseMedicine popup appears, cap is reached -> stop cleanly
     assert_eq!(
         m.step(FightScreen::Popup(FightPopup::UseMedicine), dt),
@@ -507,6 +524,7 @@ fn auto_enable_proxy_fails_closed_after_bounded_retries() {
 #[test]
 fn await_medicine_confirm_lingering_use_medicine_does_not_double_count_or_hit_cap() {
     let mut plan = GenericFightPlan::last_battle(1);
+    plan.allow_medicine = true;
     plan.max_medicine_uses = 1;
     let mut m = GenericFightMachine::new(plan).unwrap();
     let dt = Duration::from_secs(1);
@@ -546,6 +564,7 @@ fn await_medicine_confirm_lingering_use_medicine_does_not_double_count_or_hit_ca
 #[test]
 fn await_medicine_confirm_still_blocks_immediately_on_use_stone_redline() {
     let mut plan = GenericFightPlan::last_battle(1);
+    plan.allow_medicine = true;
     plan.max_medicine_uses = 1;
     let mut m = GenericFightMachine::new(plan).unwrap();
     let dt = Duration::from_secs(1);

@@ -573,9 +573,18 @@ pub async fn serve_http(
                 match accepted {
                     Ok((stream, _peer)) => {
                         let Ok(conn_permit) = conn_slots.clone().try_acquire_owned() else {
-                            let _ = stream.try_write(
-                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            );
+                            tokio::spawn(async move {
+                                let mut stream = stream;
+                                let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                    let _ = stream
+                                        .write_all(
+                                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                    let _ = stream.shutdown().await;
+                                })
+                                .await;
+                            });
                             continue;
                         };
                         let core = core.clone();
@@ -901,9 +910,18 @@ pub async fn serve_jsonrpc_http(
             accepted = listener.accept() => {
                 if let Ok((stream, _peer)) = accepted {
                     let Ok(conn_permit) = conn_slots.clone().try_acquire_owned() else {
-                        let _ = stream.try_write(
-                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
+                        tokio::spawn(async move {
+                            let mut stream = stream;
+                            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.shutdown().await;
+                            })
+                            .await;
+                        });
                         continue;
                     };
                     let token = token.clone();

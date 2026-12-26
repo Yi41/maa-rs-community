@@ -970,6 +970,14 @@ mod mail_reward_tests {
             ])),
             (true, "mail_reward_safe")
         );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["活动奖励 信用点 500"])),
+            (true, "mail_reward_safe")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&lines(&["活动奖励 信用点 500 异铁"])),
+            (false, "mail_reward_unknown")
+        );
     }
 
     #[test]
@@ -1071,10 +1079,7 @@ mod pr4_wave2_regression_tests {
         Frame::new(format!("lb-{outer_w}x{outer_h}"), outer_w, outer_h, rgba)
     }
 
-    fn write_minimal_resource_dir(root: &std::path::Path, tasks_json: &str) {
-        std::fs::create_dir_all(root.join("tasks")).unwrap();
-        std::fs::create_dir_all(root.join("template")).unwrap();
-        std::fs::write(root.join("tasks/fixture.json"), tasks_json).unwrap();
+    fn write_placeholder_png(root: &std::path::Path, file_name: &str) {
         let mut img = image::RgbImage::new(16, 16);
         for (x, y, px) in img.enumerate_pixels_mut() {
             *px = image::Rgb([
@@ -1083,7 +1088,14 @@ mod pr4_wave2_regression_tests {
                 ((x * 11 + y * 3) % 200 + 30) as u8,
             ]);
         }
-        img.save(root.join("template/unused.png")).unwrap();
+        img.save(root.join("template").join(file_name)).unwrap();
+    }
+
+    fn write_minimal_resource_dir(root: &std::path::Path, tasks_json: &str) {
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::create_dir_all(root.join("template")).unwrap();
+        std::fs::write(root.join("tasks/fixture.json"), tasks_json).unwrap();
+        write_placeholder_png(root, "unused.png");
         let ocr = root.join("PaddleOCR");
         std::fs::create_dir_all(ocr.join("det")).unwrap();
         std::fs::create_dir_all(ocr.join("rec")).unwrap();
@@ -1121,6 +1133,13 @@ mod pr4_wave2_regression_tests {
               }
             }"#,
         );
+        for name in [
+            "BattleOfficiallyBegin.png",
+            "EndOfAction.png",
+            "PageLoading-Black.png",
+        ] {
+            write_placeholder_png(dir.path(), name);
+        }
         let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
         let resolver = TaskResolver::new(&res);
 

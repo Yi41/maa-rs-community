@@ -89,7 +89,14 @@ fn is_mail_safe_reward_line(norm: &str) -> bool {
     let trimmed = norm.trim_end_matches(|c: char| {
         c.is_ascii_digit() || matches!(c, 'x' | 'X' | '×' | '*' | '+' | ',' | '个' | '份' | '张')
     });
-    MAIL_SAFE_REWARD_MARKERS.contains(&norm) || MAIL_SAFE_REWARD_MARKERS.contains(&trimmed)
+    if MAIL_SAFE_REWARD_MARKERS.contains(&norm) || MAIL_SAFE_REWARD_MARKERS.contains(&trimmed) {
+        return true;
+    }
+    MAIL_SAFE_CONTEXT_LABELS.iter().any(|label| {
+        trimmed
+            .strip_prefix(label)
+            .is_some_and(|rest| MAIL_SAFE_REWARD_MARKERS.contains(&rest))
+    })
 }
 
 /// Classify visible mail reward text conservatively. Activity mails are not rejected merely

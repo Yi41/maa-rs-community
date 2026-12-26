@@ -288,3 +288,68 @@ fn lint_flags_overclaimed_or_disordered_traces() {
     assert!(codes.contains(&"accepted_but_failed"), "{codes:?}");
     assert!(codes.contains(&"seq_not_increasing"), "{codes:?}");
 }
+
+#[test]
+fn infrast_collect_dispatches_to_slice_not_run_chain() {
+    // F-P1-50: InfrastCollect must dispatch to run_infrast_collect rather than falling back
+    // to run_chain (which would fail with node-not-found on a fixture without a chain node).
+    let dir = tempfile::tempdir().unwrap();
+    let res = resource(dir.path(), STARTUP);
+    let templates = TemplateLibrary::new();
+    let run = replay(
+        &ReplaySpec {
+            resources: &res,
+            templates: &templates,
+            ocr: None,
+            task_type: "InfrastCollect",
+            chain: "InfrastCollect",
+            run_id: "r-infrast-collect",
+            task_id: 1,
+            max_steps: 4,
+        },
+        vec![],
+    );
+    assert_eq!(run.outcome.status, maa_task::RunStatus::Failed);
+    // run_infrast_collect validates the Infrast slice resource contract and fails with
+    // `resource_incomplete` (unlike run_chain which would fail looking up a chain node).
+    assert_eq!(
+        run.outcome.reason.as_deref(),
+        Some("resource_incomplete"),
+        "InfrastCollect must dispatch to run_infrast_collect, got: {:?}",
+        run.outcome
+    );
+}
+
+#[test]
+fn pc_native_task_types_fail_explicitly_instead_of_chain_fallback() {
+    // F-P1-50: PC-native tasks (GenericFight, InfrastShift, DailyRun) must fail explicitly
+    // instead of silently falling back to run_chain.
+    let dir = tempfile::tempdir().unwrap();
+    let res = resource(dir.path(), STARTUP);
+    let templates = TemplateLibrary::new();
+    for ty in ["GenericFight", "InfrastShift", "DailyRun"] {
+        let run = replay(
+            &ReplaySpec {
+                resources: &res,
+                templates: &templates,
+                ocr: None,
+                task_type: ty,
+                chain: ty,
+                run_id: "r-pc-native",
+                task_id: 1,
+                max_steps: 4,
+            },
+            vec![],
+        );
+        assert_eq!(run.outcome.status, maa_task::RunStatus::Failed);
+        assert_eq!(
+            run.outcome.reason.as_deref(),
+            Some(format!("replay_unsupported_task_type:{ty}").as_str())
+        );
+        assert_eq!(
+            run.outcome.error.as_ref().map(|e| e.maa_code),
+            Some(maa_types::error::MaaCode::InvalidParams)
+        );
+        assert!(run.traces.is_empty());
+    }
+}

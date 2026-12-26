@@ -1407,3 +1407,197 @@ fn experimental_stale_epoch_or_unbound_grant_zero_task_writes() {
         );
     }
 }
+
+#[test]
+fn dependency_not_achieved_blocks_downstream_step() {
+    // F-P1-44: If an upstream probe completes without its success reason (Outcome::NotAchieved),
+    // downstream steps depending on it must be skipped instead of running.
+    let (_, _, p, v) = prepare(vec![Objective::CollectInfrast]);
+    let d = MockDaemon::new(Script {
+        outcomes: [
+            // InfrastInspect returns generic "completed" instead of "infrast_inspected" -> NotAchieved.
+            ("InfrastInspect", ("completed", "completed", json!({}))),
+            (
+                "InfrastCollect",
+                ("completed", "infrast_collected", json!({})),
+            ),
+        ]
+        .into(),
+        ..Script::default()
+    });
+    let r = execute(&p, &v, &d, &opts(&p.plan_hash));
+    let inspect = r
+        .steps
+        .iter()
+        .find(|s| s.task_type == "InfrastInspect")
+        .expect("InfrastInspect step");
+    assert_eq!(inspect.outcome, Outcome::NotAchieved);
+    let collect = r
+        .steps
+        .iter()
+        .find(|s| s.task_type == "InfrastCollect")
+        .expect("InfrastCollect step");
+    assert_eq!(collect.outcome, Outcome::Skipped);
+    assert_eq!(collect.reason, "dependency_not_satisfied");
+    assert!(
+        !d.appended().contains(&"InfrastCollect".to_string()),
+        "downstream write step must never run when dependency is NotAchieved"
+    );
+}
+
+struct FailStateAfterMallBuy {
+    calls: Mutex<Vec<(String, Value)>>,
+    runs: Mutex<Vec<(String, String, Value)>>,
+    fail_trace_runs_after_buy: bool,
+    fail_start_for: Option<&'static str>,
+}
+
+impl Backend for FailStateAfterMallBuy {
+    fn call(&self, method: &str, params: Value) -> Result<Value, BackendError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((method.into(), params.clone()));
+        match method {
+            "control.acquire" => Ok(json!({"lease_id": "L-1", "epoch": 1})),
+            "control.status" => Ok(json!({"kill_switch": false})),
+            "control.release" | "task.stop" | "task.remove" => Ok(json!({})),
+            "policy.status" => Ok(json!({"grants": [], "remaining": {}})),
+            "task.append" => {
+                let mut runs = self.runs.lock().unwrap();
+                let ty = params["type"].as_str().unwrap().to_string();
+                let tid = 40 + runs.len() as i64 + 1;
+                let rid = format!("run-{:02}", runs.len() + 1);
+                let obs = match ty.as_str() {
+                    "MallInspect" => json!({"creditBalance": 600, "purchasable": true}),
+                    "MallBuyCredit" => json!({"creditBalance": 550, "purchasable": true}),
+                    _ => json!({}),
+                };
+                runs.push((rid, ty, obs));
+                Ok(json!({"task_id": tid}))
+            }
+            "task.start" => {
+                let runs = self.runs.lock().unwrap();
+                let (rid, ty, _) = runs.last().unwrap();
+                if self.fail_start_for == Some(ty.as_str()) {
+                    return Err(BackendError::policy("device_busy", "start_failed"));
+                }
+                Ok(json!({"run_id": rid}))
+            }
+            "trace.runs" => {
+                let runs = self.runs.lock().unwrap();
+                if self.fail_trace_runs_after_buy
+                    && runs.iter().any(|(_, ty, _)| ty == "MallBuyCredit")
+                {
+                    return Err(BackendError::transport(
+                        "trace.runs failed after MallBuyCredit",
+                    ));
+                }
+                Ok(Value::Array(
+                    runs.iter()
+                        .rev()
+                        .map(|(id, ty, _)| {
+                            let reason = match ty.as_str() {
+                                "StartUp" => "completed",
+                                "MallInspect" => "mall_inspected",
+                                "MallBuyCredit" => "mall_purchased",
+                                _ => "completed",
+                            };
+                            json!({"run_id": id, "task_type": ty, "status": "completed", "reason": reason})
+                        })
+                        .collect(),
+                ))
+            }
+            "trace.query" => {
+                let rid = params["run_id"].as_str().unwrap_or_default();
+                let runs = self.runs.lock().unwrap();
+                let (_, ty, obs) = runs.iter().find(|(id, _, _)| id == rid).unwrap();
+                let reason = match ty.as_str() {
+                    "StartUp" => "completed",
+                    "MallInspect" => "mall_inspected",
+                    "MallBuyCredit" => "mall_purchased",
+                    _ => "completed",
+                };
+                Ok(json!({
+                    "run_summary": {"run_id": rid, "task_type": ty, "status": "completed", "reason": reason},
+                    "traces": [serde_json::to_value(trace(rid, ty, 1, "Inspect", 0, obs.clone())).unwrap()]
+                }))
+            }
+            other => Err(BackendError::transport(format!("unexpected {other}"))),
+        }
+    }
+}
+
+#[test]
+fn mall_buy_credit_outdates_and_checkpoint_reread_failure_stops_next_purchase() {
+    // F-P1-45: MallBuyCredit outdates credit.balance & mall.purchasable; if state re-read fails
+    // after a checkpoint consuming step, old readings are invalidated and the next purchase is blocked.
+    assert_eq!(
+        maa_agent::catalog::outdates("MallBuyCredit"),
+        &["credit.balance", "mall.purchasable"]
+    );
+    let (_, _, p, v) = prepare(vec![Objective::CheckCreditStore { max_purchases: 2 }]);
+    let d = FailStateAfterMallBuy {
+        calls: Mutex::new(Vec::new()),
+        runs: Mutex::new(Vec::new()),
+        fail_trace_runs_after_buy: true,
+        fail_start_for: None,
+    };
+    let r = execute(&p, &v, &d, &opts(&p.plan_hash));
+    let buy_appends = d
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, params)| m == "task.append" && params["type"] == "MallBuyCredit")
+        .count();
+    assert_eq!(
+        buy_appends, 1,
+        "must not execute a second MallBuyCredit when post-checkpoint state re-read fails"
+    );
+    assert!(
+        r.stopped_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("checkpoint_state_reread_failed"),
+        "expected checkpoint_state_reread_failed stop reason, got {:?}",
+        r.stopped_reason
+    );
+    let final_state = r.final_state.as_ref().expect("final_state");
+    assert!(
+        !final_state.get("credit.balance").usable(),
+        "credit.balance must be invalidated after failed re-read"
+    );
+    assert!(
+        !final_state.get("mall.purchasable").usable(),
+        "mall.purchasable must be invalidated after failed re-read"
+    );
+}
+
+#[test]
+fn task_start_failure_removes_orphaned_appended_task() {
+    // F-P1-46: When task.append succeeds with task_id but task.start fails, execute() must
+    // call task.remove with that task_id to avoid leaving an orphan pending task in maad.
+    let (_, _, p, v) = prepare(vec![Objective::InspectInfrast]);
+    let d = FailStateAfterMallBuy {
+        calls: Mutex::new(Vec::new()),
+        runs: Mutex::new(Vec::new()),
+        fail_trace_runs_after_buy: false,
+        fail_start_for: Some("StartUp"),
+    };
+    let r = execute(&p, &v, &d, &opts(&p.plan_hash));
+    assert!(
+        r.stopped_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("device_busy"),
+        "expected device_busy stop reason, got {:?}",
+        r.stopped_reason
+    );
+    let calls = d.calls.lock().unwrap();
+    let remove_call = calls
+        .iter()
+        .find(|(m, _)| m == "task.remove")
+        .expect("task.remove must be called when task.start fails");
+    assert_eq!(remove_call.1["task_id"], json!(41));
+}

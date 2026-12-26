@@ -242,7 +242,7 @@ impl Backend for Daemon {
         Ok(match method {
             "control.acquire" => json!({"lease_id": "L", "epoch": 2}),
             "control.status" => json!({"kill_switch": false}),
-            "control.release" | "task.stop" => json!({}),
+            "control.release" | "task.stop" | "task.remove" => json!({}),
             "task.append" => {
                 let task = params["type"].as_str().unwrap();
                 let id = format!("n{}", history.len());

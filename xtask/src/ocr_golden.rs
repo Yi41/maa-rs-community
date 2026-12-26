@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use maa_resource::{ClientVariant, ResourceSet};
 use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
-use maa_vision::OcrEngine;
+use maa_vision::{OcrEngine, OcrLine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -152,32 +152,8 @@ pub fn verify(root: &Path, golden: Option<&Path>, resource: Option<&Path>) -> Re
     let full = ocr
         .ocr_region(&frame, roi)
         .map_err(|e| anyhow!("OCR region failed: {}", e.message))?;
-    let needle = norm_text(expected_text);
-    let mut best: Option<(String, f64)> = None;
-    for line in &full.lines {
-        let text = norm_text(&line.text);
-        let hit = if full_match {
-            text == needle
-        } else {
-            text.contains(&needle)
-        };
-        if hit && best.as_ref().is_none_or(|(_, score)| line.score > *score) {
-            best = Some((line.text.clone(), line.score));
-        }
-    }
-    let Some((matched_text, score)) = best else {
-        bail!(
-            "OCR golden mismatch: expected {expected_text:?} in region {:?}; got lines {:?}",
-            roi,
-            full.lines
-                .iter()
-                .map(|l| (l.text.clone(), l.score))
-                .collect::<Vec<_>>()
-        );
-    };
-    if score < min_score {
-        bail!("OCR golden score below minimum: {score} < {min_score}");
-    }
+    let (matched_text, score) =
+        select_best_golden_match(&full.lines, expected_text, full_match, min_score, roi)?;
     let passed = true;
     Ok(json!({
         "schema": "maa-rs/ocr-golden-check/1",
@@ -201,6 +177,48 @@ pub fn verify(root: &Path, golden: Option<&Path>, resource: Option<&Path>) -> Re
         "min_score": min_score,
         "elapsed_ms": full.elapsed_ms,
     }))
+}
+
+fn select_best_golden_match(
+    lines: &[OcrLine],
+    expected_text: &str,
+    full_match: bool,
+    min_score: f64,
+    roi: Rect,
+) -> Result<(String, f64)> {
+    if !min_score.is_finite() {
+        bail!("OCR golden min_score is not finite: {min_score}");
+    }
+    let needle = norm_text(expected_text);
+    let mut best: Option<(String, f64)> = None;
+    for line in lines {
+        if !line.score.is_finite() {
+            continue;
+        }
+        let text = norm_text(&line.text);
+        let hit = if full_match {
+            text == needle
+        } else {
+            text.contains(&needle)
+        };
+        if hit && best.as_ref().is_none_or(|(_, score)| line.score > *score) {
+            best = Some((line.text.clone(), line.score));
+        }
+    }
+    let Some((matched_text, score)) = best else {
+        bail!(
+            "OCR golden mismatch: expected {expected_text:?} in region {:?}; got lines {:?}",
+            roi,
+            lines
+                .iter()
+                .map(|l| (l.text.clone(), l.score))
+                .collect::<Vec<_>>()
+        );
+    };
+    if !score.is_finite() || score < min_score {
+        bail!("OCR golden score below minimum: {score} < {min_score}");
+    }
+    Ok((matched_text, score))
 }
 
 pub fn run(
@@ -241,5 +259,46 @@ mod tests {
             report["score"].as_f64().unwrap_or(0.0) >= 0.98,
             "golden score must meet min_score"
         );
+    }
+
+    #[test]
+    fn select_best_golden_match_rejects_non_finite_scores() {
+        // F-P1-52: NaN or infinite OCR confidence scores must never bypass min_score.
+        let roi = Rect::new(0, 0, 100, 40);
+        let mk = |text: &str, score: f64| OcrLine {
+            text: text.to_string(),
+            score,
+            rect: roi,
+        };
+
+        assert!(
+            select_best_golden_match(&[mk("120/135", f64::NAN)], "120/135", true, 0.85, roi)
+                .is_err(),
+            "NaN score must not bypass min_score"
+        );
+        assert!(
+            select_best_golden_match(&[mk("120/135", f64::INFINITY)], "120/135", true, 0.85, roi)
+                .is_err(),
+            "+inf score must not bypass min_score"
+        );
+        assert!(
+            select_best_golden_match(&[mk("120/135", 0.95)], "120/135", true, f64::NAN, roi)
+                .is_err(),
+            "NaN min_score must be rejected"
+        );
+        assert!(
+            select_best_golden_match(&[mk("120/135", 0.70)], "120/135", true, 0.85, roi).is_err(),
+            "score below min_score must fail"
+        );
+        let (matched, score) = select_best_golden_match(
+            &[mk("120/135", f64::NAN), mk("120/135", 0.93)],
+            "120/135",
+            true,
+            0.85,
+            roi,
+        )
+        .expect("finite score after NaN must still match");
+        assert_eq!(matched, "120/135");
+        assert!((score - 0.93).abs() < 1e-12);
     }
 }

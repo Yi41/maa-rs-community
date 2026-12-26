@@ -20,21 +20,32 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Whole-document JSON (pretty `run.json`) is redacted as a value; otherwise line by line.
-fn redact_jsonl(text: &str) -> String {
+/// Redact a whole-document JSON file (pretty `run.json` / `session.json`), falling back to
+/// line-by-line redaction if it does not parse as a single JSON value.
+fn redact_json(text: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(text) {
         return serde_json::to_string_pretty(&maa_types::redact_value(&v)).unwrap_or_default()
             + "\n";
     }
-    text.lines()
+    redact_jsonl(text)
+}
+
+/// Redact a JSONL file strictly line by line (compact single-line JSON per record) so a
+/// single-record `trace.jsonl` / `logs.jsonl` is never expanded into multi-line pretty JSON.
+fn redact_jsonl(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| match serde_json::from_str::<Value>(l) {
             Ok(v) => maa_types::redact_value(&v).to_string(),
             Err(_) => maa_types::redact_text(l),
         })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n"
+        .collect();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        lines.join("\n") + "\n"
+    }
 }
 
 /// Most recent `n` run ids by directory name (run ids embed a millisecond timestamp).
@@ -77,15 +88,22 @@ pub fn build(
             bail!("invalid run id {run}");
         }
         let dir = state.join("runs").join(run);
-        for name in ["run.json", "trace.jsonl"] {
+        for (name, is_jsonl) in [("run.json", false), ("trace.jsonl", true)] {
             match std::fs::read_to_string(dir.join(name)) {
-                Ok(t) => put(format!("runs/{run}/{name}"), redact_jsonl(&t))?,
+                Ok(t) => {
+                    let redacted = if is_jsonl {
+                        redact_jsonl(&t)
+                    } else {
+                        redact_json(&t)
+                    };
+                    put(format!("runs/{run}/{name}"), redacted)?;
+                }
                 Err(_) => missing.push(format!("runs/{run}/{name}")),
             }
         }
     }
     if let Ok(t) = std::fs::read_to_string(state.join("session.json")) {
-        put("session.json".into(), redact_jsonl(&t))?;
+        put("session.json".into(), redact_json(&t))?;
     } else {
         missing.push("session.json".into());
     }
@@ -195,6 +213,73 @@ mod tests {
             &state.path().join("b2")
         )
         .is_err());
+    }
+
+    #[test]
+    fn single_record_jsonl_stays_compact_single_line() {
+        // F-P1-51: A 1-record trace.jsonl or logs.jsonl must stay compact single-line JSONL,
+        // never expanded into multi-line pretty JSON, while run.json remains pretty-printed.
+        let state = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let run = "run-1700000000001-01";
+        let rd = state.path().join("runs").join(run);
+        std::fs::create_dir_all(&rd).unwrap();
+        std::fs::write(
+            rd.join("run.json"),
+            r#"{"run_id":"run-1","token":"secret-run-token"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            rd.join("trace.jsonl"),
+            "{\"seq\":1,\"lease_id\":\"L-single\",\"note\":\"ok\"}\n",
+        )
+        .unwrap();
+        let logs_in = state.path().join("raw-logs.jsonl");
+        std::fs::write(
+            &logs_in,
+            "{\"seq\":1,\"password\":\"p@ss\",\"msg\":\"hi\"}\n",
+        )
+        .unwrap();
+
+        let out = state.path().join("bundle-single");
+        build(
+            state.path(),
+            &[run.to_string()],
+            ws.path(),
+            Some(&logs_in),
+            &out,
+        )
+        .unwrap();
+
+        let trace_out =
+            std::fs::read_to_string(out.join("runs").join(run).join("trace.jsonl")).unwrap();
+        let trace_lines: Vec<&str> = trace_out.lines().collect();
+        assert_eq!(
+            trace_lines.len(),
+            1,
+            "trace.jsonl must stay 1 line, got: {trace_out:?}"
+        );
+        assert!(!trace_out.contains("L-single"));
+        let parsed_trace: Value = serde_json::from_str(trace_lines[0]).unwrap();
+        assert_eq!(parsed_trace["seq"], 1);
+
+        let logs_out = std::fs::read_to_string(out.join("logs.jsonl")).unwrap();
+        let log_lines: Vec<&str> = logs_out.lines().collect();
+        assert_eq!(
+            log_lines.len(),
+            1,
+            "logs.jsonl must stay 1 line, got: {logs_out:?}"
+        );
+        assert!(!logs_out.contains("p@ss"));
+        let parsed_log: Value = serde_json::from_str(log_lines[0]).unwrap();
+        assert_eq!(parsed_log["msg"], "hi");
+
+        let run_out = std::fs::read_to_string(out.join("runs").join(run).join("run.json")).unwrap();
+        assert!(
+            run_out.lines().count() > 1,
+            "run.json should remain pretty-printed"
+        );
+        assert!(!run_out.contains("secret-run-token"));
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {

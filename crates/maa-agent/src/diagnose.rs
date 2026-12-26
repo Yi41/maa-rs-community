@@ -102,11 +102,13 @@ impl RunEvidence {
             }
         }
         match serde_json::from_value(page["run_summary"].clone()) {
-            Ok(s) => self.summary = s,
+            Ok(Some(s)) => self.summary = Some(s),
+            Ok(None) => {}
             Err(_) => self.problem_once("unreadable_run_summary"),
         }
         match serde_json::from_value(page["failure"].clone()) {
-            Ok(f) => self.failure = f,
+            Ok(Some(f)) => self.failure = Some(f),
+            Ok(None) => {}
             Err(_) => self.problem_once("unreadable_failure_report"),
         }
     }

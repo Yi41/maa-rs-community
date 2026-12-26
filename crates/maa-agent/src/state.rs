@@ -193,16 +193,22 @@ fn notification_reading(task_type: &str, reason: &str, t: &NodeTrace) -> Option<
 /// Per fact, when it was last made out of date: the end of the newest run that
 /// [`crate::catalog::outdates`] it, whatever its outcome (a failed run can still have started a
 /// battle or claimed something). An undatable run counts as `now`.
-fn outdated_since(runs: &[RunTraces], now: DateTime<Utc>) -> BTreeMap<&'static str, DateTime<Utc>> {
-    let mut out: BTreeMap<&'static str, DateTime<Utc>> = BTreeMap::new();
+fn outdated_since(
+    runs: &[RunTraces],
+    now: DateTime<Utc>,
+) -> BTreeMap<&'static str, (DateTime<Utc>, String)> {
+    let mut out: BTreeMap<&'static str, (DateTime<Utc>, String)> = BTreeMap::new();
     for r in runs {
         let facts = crate::catalog::outdates(r.summary["task_type"].as_str().unwrap_or_default());
         let rows = r.traces.iter().filter_map(|t| parse_ts(&t.ts)).max();
         let finished = r.summary["finished_at"].as_str().and_then(parse_ts);
         let end = rows.max(finished).unwrap_or(now);
+        let run_id = r.summary["run_id"].as_str().unwrap_or_default().to_string();
         for fact in facts {
-            let since = out.entry(*fact).or_insert(end);
-            *since = end.max(*since);
+            let entry = out.entry(*fact).or_insert_with(|| (end, run_id.clone()));
+            if end > entry.0 {
+                *entry = (end, run_id.clone());
+            }
         }
     }
     out
@@ -346,7 +352,9 @@ impl AccountState {
         let window = Duration::minutes(max_age_minutes);
         let mut state = Self::empty(now, max_age_minutes);
         for (key, value, conf, src, at) in obs {
-            let superseded = outdated.get(key.as_str()).is_some_and(|since| at <= *since);
+            let superseded = outdated.get(key.as_str()).is_some_and(|(since, run_id)| {
+                at <= *since && (run_id.is_empty() || src.run_id != *run_id)
+            });
             let fresh = now - at <= window && !superseded;
             let confirmed = fresh
                 && state.facts.get(&key).is_some_and(|prev| {

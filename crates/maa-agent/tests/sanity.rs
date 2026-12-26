@@ -361,7 +361,7 @@ impl Backend for Daemon {
                 "allow_ai_multi_run": self.allow_ai_multi_run,
             }),
             "policy.status" => self.policy_status.clone(),
-            "control.release" | "task.stop" => json!({}),
+            "control.release" | "task.stop" | "task.remove" => json!({}),
             "task.append" => {
                 let task = params["type"].as_str().unwrap().to_string();
                 let next = self.upcoming.lock().unwrap().remove(0);

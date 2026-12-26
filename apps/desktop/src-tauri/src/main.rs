@@ -86,10 +86,10 @@ async fn rpc_call_proxy(
         return Err("invalid params".into());
     }
     match method.as_str() {
-        "core.status" | "core.probe_surface" | "control.status" | "task.list" | "task.catalog"
-        | "trace.last" | "trace.query" | "trace.runs" | "observe.screenshot" | "config.get"
-        | "log.query" | "policy.status" | "diagnosis.export" | "automation.status"
-        | "control.coop_status"
+        "core.status" | "core.probe_surface" | "core.discover_surfaces" | "core.dump_blackbox"
+        | "control.status" | "task.list" | "task.catalog" | "trace.last" | "trace.query"
+        | "trace.runs" | "observe.screenshot" | "config.get" | "log.query" | "policy.status"
+        | "diagnosis.export" | "automation.status" | "control.coop_status"
         // Kill switch / privilege removal only: no lease required (one-click from the GUI).
         | "control.kill_switch" | "control.coop_revoke" => {}
         "core.screenshot" | "control.release" | "task.start" | "task.pause" | "task.resume"

@@ -357,9 +357,10 @@ pub fn execute(
             continue;
         }
         let dep_ok = step.depends_on.iter().all(|d| {
-            report.steps.iter().any(|r| {
-                &r.step == d && matches!(r.outcome, Outcome::Achieved | Outcome::NotAchieved)
-            })
+            report
+                .steps
+                .iter()
+                .any(|r| &r.step == d && matches!(r.outcome, Outcome::Achieved))
         });
         if !dep_ok {
             report.steps.push(report_only(
@@ -561,8 +562,24 @@ pub fn execute(
             "task.append",
             json!({"type": step.task_type, "params": wire_params}),
         );
-        let started = appended
-            .and_then(|_| session.write(&plan.plan_hash, &step.id, "task.start", json!({})));
+        let started = match appended {
+            Ok(ref v) => {
+                let task_id = v["task_id"].as_i64();
+                let res = session.write(&plan.plan_hash, &step.id, "task.start", json!({}));
+                if res.is_err() {
+                    if let Some(tid) = task_id {
+                        let _ = session.write(
+                            &plan.plan_hash,
+                            &step.id,
+                            "task.remove",
+                            json!({"task_id": tid}),
+                        );
+                    }
+                }
+                res
+            }
+            Err(e) => Err(e),
+        };
         let run_id = match started {
             Ok(v) => v["run_id"].as_str().unwrap_or_default().to_string(),
             Err(e) => {
@@ -587,17 +604,29 @@ pub fn execute(
         }
         let before = state.clone();
         let outdated = crate::catalog::outdates(&step.task_type);
+        let mut checkpoint_reread_failed = false;
         if !outdated.is_empty() {
             // Such a step can have changed the account regardless of its outcome (failed,
             // timeout, stopped/kill switch). Always re-read state; if that fails, make the old
             // readings unusable so the next step cannot rely on them.
             match collect_state(backend, opts.max_age_minutes) {
                 Ok(s) => state = s,
-                Err(_) => invalidate(&mut state, outdated),
+                Err(_) => {
+                    invalidate(&mut state, outdated);
+                    if step.checkpoint {
+                        checkpoint_reread_failed = true;
+                    }
+                }
             }
         } else if step.checkpoint {
-            if let Ok(s) = collect_state(backend, opts.max_age_minutes) {
-                state = s;
+            match collect_state(backend, opts.max_age_minutes) {
+                Ok(s) => state = s,
+                Err(_) => {
+                    if let Some(spec) = crate::catalog::spec(&step.task_type) {
+                        invalidate(&mut state, spec.produces_facts);
+                    }
+                    checkpoint_reread_failed = true;
+                }
             }
         }
         let mut sanity_mismatch = None;
@@ -652,14 +681,23 @@ pub fn execute(
             && !r.resource_verified
             && later_sanity_spend
             && !checkpoint_before_next;
+        let checkpoint_reread_stop = checkpoint_reread_failed
+            && (step.needs_approval
+                || crate::catalog::spec(&step.task_type).is_some_and(|s| s.consuming));
         let stop = matches!(
             r.outcome,
             Outcome::Failed | Outcome::Uncertain | Outcome::Paused
         ) || (step.needs_approval && r.outcome != Outcome::Achieved)
-            || sanity_unverified_before_next;
+            || sanity_unverified_before_next
+            || checkpoint_reread_stop;
         let why = if sanity_unverified_before_next {
             format!(
                 "{} (sanity_unverified: no newer sanity observation; refusing next run)",
+                r.reason
+            )
+        } else if checkpoint_reread_stop {
+            format!(
+                "{} (checkpoint_state_reread_failed: refusing further consuming steps)",
                 r.reason
             )
         } else {

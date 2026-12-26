@@ -363,3 +363,91 @@ fn daemon_runs_are_read_page_by_page() {
     assert_eq!(*daemon.calls.lock().unwrap(), 3);
     assert_eq!(diagnose(&ev), diagnose(&load(STARTUP)));
 }
+
+/// F-P1-43: later pages that omit or return `null` for `run_summary` / `failure`
+/// must not wipe the values already absorbed from earlier pages.
+struct NullTailPagedDaemon {
+    all: Value,
+    calls: Mutex<usize>,
+}
+
+impl Backend for NullTailPagedDaemon {
+    fn call(&self, method: &str, params: Value) -> Result<Value, BackendError> {
+        assert_eq!(method, "trace.query");
+        let call_idx = {
+            let mut c = self.calls.lock().unwrap();
+            *c += 1;
+            *c
+        };
+        let since = params["since_seq"].as_u64().unwrap_or(0);
+        let left: Vec<Value> = self.all["traces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["seq"].as_u64().unwrap() > since)
+            .cloned()
+            .collect();
+        let page: Vec<Value> = left.iter().take(2).cloned().collect();
+        let mut query = json!({"has_more": left.len() > page.len()});
+        if left.len() > page.len() {
+            query["next_since_seq"] = page.last().unwrap()["seq"].clone();
+        }
+        if call_idx == 1 {
+            Ok(json!({
+                "query": query,
+                "run_summary": self.all["run_summary"],
+                "failure": serde_json::to_value(maa_types::trace::FailureReport {
+                    category: "recognition_mismatch".into(),
+                    summary: "template mismatch".into(),
+                    last_successful_node: None,
+                    first_failed_node: Some("StartUp".into()),
+                    evidence: "score=0.1".into(),
+                    roi: None,
+                    score: Some(0.1),
+                    ocr_text: None,
+                    candidates: vec![],
+                    dispatch_status: None,
+                    verification: None,
+                    action_outcome: "none".into(),
+                    device_state: Some("connected".into()),
+                    control_state: Some("ai".into()),
+                    policy_state: Some("ok".into()),
+                    suggested_action: "check template".into(),
+                })
+                .unwrap(),
+                "traces": page
+            }))
+        } else {
+            // Later page explicitly returns null/omitted run_summary and failure.
+            Ok(json!({
+                "query": query,
+                "run_summary": null,
+                "traces": page
+            }))
+        }
+    }
+}
+
+#[test]
+fn paginated_absorb_preserves_summary_and_failure_when_later_page_omits_them() {
+    let text = std::fs::read_to_string(here(STARTUP)).unwrap();
+    let daemon = NullTailPagedDaemon {
+        all: serde_json::from_str(&text).unwrap(),
+        calls: Mutex::new(0),
+    };
+    let ev = RunEvidence::from_daemon(&daemon, "run-1797616431228-01").unwrap();
+    assert!(*daemon.calls.lock().unwrap() >= 2);
+    assert!(
+        ev.summary.is_some(),
+        "run_summary from page 1 must survive null/missing later pages"
+    );
+    assert!(
+        ev.failure.is_some(),
+        "failure report from page 1 must survive null/missing later pages"
+    );
+    assert!(
+        ev.problems.is_empty(),
+        "unexpected problems: {:?}",
+        ev.problems
+    );
+}

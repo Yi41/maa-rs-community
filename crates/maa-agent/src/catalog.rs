@@ -334,6 +334,8 @@ pub fn outdates(task_type: &str) -> &'static [&'static str] {
         &["sanity.current"]
     } else if task_type == "Award" {
         &["award.claimable", "award.section"]
+    } else if task_type == "MallBuyCredit" {
+        &["credit.balance", "mall.purchasable"]
     } else {
         &[]
     }

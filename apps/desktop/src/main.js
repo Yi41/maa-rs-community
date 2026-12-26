@@ -126,6 +126,8 @@ const state = {
   config: null,
   settingsMsg: { kind: "", text: "" },
   automation: null,
+  automationDirty: false,
+  lastPolicyAuditSig: null,
   diagnosisExport: "",
   notifiedRuns: new Set(),
 };
@@ -442,6 +444,12 @@ function updateButtons() {
 }
 
 // ------------------------------------------------------------------ policy / unattended automation
+const AUTO_FORM_IDS = ["auto-reconnect", "auto-notify", "auto-schedule", "auto-webhook", "auto-time", "auto-task"];
+function automationFormFocused() {
+  const activeId = document.activeElement?.id;
+  return !!activeId && AUTO_FORM_IDS.includes(activeId);
+}
+
 function renderPolicy() {
   const p = state.status?.policy;
   if (!p) return;
@@ -454,17 +462,25 @@ function renderPolicy() {
       }).join("")}</ul>`
     : "当前无自动授权。默认：只读/安全任务有界自动；直写、config:write、消耗型动作需要批准。";
   const audit = p.recent_audit || [];
-  $("policy-audit").innerHTML = audit.length
-    ? `<details><summary>最近放行 / 拒绝审计</summary><ul>${audit.slice(0, 8).map((a) => `<li>#${esc(a.id)} ${esc(a.ts)} · ${esc(a.actor)}/${esc(a.capability)} · <b>${esc(a.decision)}</b> · ${esc(a.reason_code)} · 剩余 ${esc(a.remaining?.count ?? "—")}<br><span class="muted">${esc(a.reason)} · run=${esc(a.run_id || "—")} task=${esc(a.task_id ?? "—")} command=${esc(a.command_id || "—")}</span></li>`).join("")}</ul></details>`
-    : "暂无策略审计";
+  const auditTop = audit.slice(0, 8);
+  const auditSig = JSON.stringify(auditTop);
+  if (auditSig !== state.lastPolicyAuditSig) {
+    state.lastPolicyAuditSig = auditSig;
+    const wasOpen = Boolean($("policy-audit").querySelector("details")?.open);
+    $("policy-audit").innerHTML = auditTop.length
+      ? `<details${wasOpen ? " open" : ""}><summary>最近放行 / 拒绝审计</summary><ul>${auditTop.map((a) => `<li>#${esc(a.id)} ${esc(a.ts)} · ${esc(a.actor)}/${esc(a.capability)} · <b>${esc(a.decision)}</b> · ${esc(a.reason_code)} · 剩余 ${esc(a.remaining?.count ?? "—")}<br><span class="muted">${esc(a.reason)} · run=${esc(a.run_id || "—")} task=${esc(a.task_id ?? "—")} command=${esc(a.command_id || "—")}</span></li>`).join("")}</ul></details>`
+      : "暂无策略审计";
+  }
   const a = state.automation;
   if (a) {
-    $("auto-reconnect").checked = !!a.reconnect_enabled;
-    $("auto-notify").checked = !!a.notifications_enabled;
-    $("auto-schedule").checked = (a.schedules || []).some((s) => s.enabled);
-    $("auto-webhook").value = a.webhook_url || "";
-    const s = (a.schedules || [])[0];
-    if (s) { $("auto-time").value = s.time_utc || "08:00"; $("auto-task").value = s.task_type || "StartUp"; }
+    if (!state.automationDirty && !automationFormFocused()) {
+      $("auto-reconnect").checked = !!a.reconnect_enabled;
+      $("auto-notify").checked = !!a.notifications_enabled;
+      $("auto-schedule").checked = (a.schedules || []).some((s) => s.enabled);
+      $("auto-webhook").value = a.webhook_url || "";
+      const s = (a.schedules || [])[0];
+      if (s) { $("auto-time").value = s.time_utc || "08:00"; $("auto-task").value = s.task_type || "StartUp"; }
+    }
     $("automation-status").textContent = `reconnect=${!!a.reconnect_enabled} notify=${!!a.notifications_enabled} schedules=${(a.schedules || []).filter((s) => s.enabled).length} · ${a.last_result || "未执行"}`;
   }
   $("diagnosis-export-result").textContent = state.diagnosisExport;
@@ -506,6 +522,7 @@ async function saveAutomation() {
     if (config.notifications_enabled && "Notification" in window && Notification.permission === "default") await Notification.requestPermission();
     const r = await rpc("automation.configure", { config });
     state.automation = { ...r.config, last_result: r.last_result };
+    state.automationDirty = false;
     toast("自动化配置已保存；执行仍受 Policy/租约/预算限制", "ok");
     await pollCoreNow();
   } catch (e) {
@@ -1306,6 +1323,8 @@ function resetCoreData() {
     config: null,
     diag: null,
     settingsMsg: { kind: "", text: "" },
+    automationDirty: false,
+    lastPolicyAuditSig: null,
   });
   renderTraceViewSelect();
   renderTraces();
@@ -1536,8 +1555,7 @@ async function startDaemon(silent = false) {
   state.startingDaemon = true;
   renderTop();
   try {
-    const d = await invoke("start_daemon", { resourceDir: null });
-    state.daemon = d;
+    await invoke("start_daemon", { resourceDir: null });
     if (!silent) toast("maad 已自动启动并连接", "ok");
     await pollDaemon(true);
     return true;
@@ -1930,6 +1948,12 @@ function bindEvents() {
     try { await rpc("policy.revoke", { grant_id: b.dataset.revoke }); toast("授权已撤销并立即生效", "ok"); await pollCoreNow(); }
     catch (err) { toast(`撤销失败：${errText(err)}`, "err"); }
   });
+  for (const id of AUTO_FORM_IDS) {
+    const el = $(id);
+    if (!el) continue;
+    el.addEventListener("input", () => { state.automationDirty = true; });
+    el.addEventListener("change", () => { state.automationDirty = true; });
+  }
   $("auto-save").addEventListener("click", () => saveAutomation());
   $("btn-export-diagnosis").addEventListener("click", async () => {
     try {

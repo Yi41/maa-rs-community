@@ -18,9 +18,9 @@ use maa_controller::{Controller, SurfaceRef};
 use maa_resource::ResourceSet;
 use maa_task::{
     run_award, run_award_inspect, run_chain, run_fight_inspect, run_fight_start,
-    run_infrast_inspect, run_mail_claim, run_mail_inspect, run_mall_buy_credit, run_mall_inspect,
-    run_recruit_inspect, run_recruit_start, run_sanity_inspect, run_startup, EngineContext,
-    RunOutcome,
+    run_infrast_collect, run_infrast_inspect, run_mail_claim, run_mail_inspect,
+    run_mall_buy_credit, run_mall_inspect, run_recruit_inspect, run_recruit_start,
+    run_sanity_inspect, run_startup, EngineContext, RunOutcome, RunStatus,
 };
 use maa_types::error::{MaaCode, MaaError};
 use maa_types::frame::Frame;
@@ -256,8 +256,26 @@ pub fn replay_with_recorded(
         "MallInspect" => run_mall_inspect(&ctx, &mut |t| traces.push(t)),
         "MallBuyCredit" => run_mall_buy_credit(&ctx, &mut |t| traces.push(t)),
         "InfrastInspect" => run_infrast_inspect(&ctx, &mut |t| traces.push(t)),
+        "InfrastCollect" => run_infrast_collect(&ctx, &mut |t| traces.push(t)),
         "SanityInspect" => run_sanity_inspect(&ctx, &mut |t| traces.push(t)),
         "AwardInspect" => run_award_inspect(&ctx, &mut |t| traces.push(t)),
+        "GenericFight" | "InfrastShift" | "DailyRun" => RunOutcome {
+            status: RunStatus::Failed,
+            last_node: None,
+            steps: 0,
+            traces: 0,
+            error: Some(
+                MaaError::new(
+                    MaaCode::InvalidParams,
+                    format!(
+                        "task type `{}` requires a PC-native driver and is not supported by chain replay",
+                        spec.task_type
+                    ),
+                )
+                .data(),
+            ),
+            reason: Some(format!("replay_unsupported_task_type:{}", spec.task_type)),
+        },
         _ => run_chain(&ctx, spec.chain, &mut |t| traces.push(t)),
     };
     ReplayRun {

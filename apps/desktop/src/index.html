@@ -252,7 +252,7 @@
             <label><input id="auto-notify" type="checkbox"> 完成/失败本地通知</label>
             <label><input id="auto-schedule" type="checkbox"> 每日定时 StartUp/Award</label>
             <label class="field"><span>回环 HTTP Webhook（可选，脱敏）</span><input id="auto-webhook" type="text" placeholder="http://127.0.0.1:8765/hook"></label>
-            <div class="row"><input id="auto-time" type="time" value="08:00"><select id="auto-task"><option>StartUp</option><option>Award</option></select><button id="auto-save">保存配置</button></div>
+            <div class="row"><label class="inline" for="auto-time" title="按 UTC 时间（HH:MM）触发，例如北京时间 08:00 对应 UTC 00:00">UTC 时间</label><input id="auto-time" type="time" value="08:00" title="按 UTC 时间（HH:MM）触发，非本地时区"><select id="auto-task"><option>StartUp</option><option>Award</option></select><button id="auto-save">保存配置</button></div>
             <div id="automation-status" class="hint small">不会自动恢复危险写；仅回环 HTTP Webhook。</div>
           </details>
         </div>

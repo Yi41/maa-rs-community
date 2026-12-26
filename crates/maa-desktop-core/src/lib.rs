@@ -8,7 +8,10 @@
 //! daemon restarts it writes a new `daemon.json` (new port, new token, new pid); the next probe
 //! therefore attaches to the new instance automatically, and an old token is rejected with 401.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -21,8 +24,19 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// Wire protocol version implemented by `maad` (maa-ipc `PROTOCOL_VERSION`).
 pub const PROTOCOL_VERSION: u32 = 1;
-/// Per-request timeout for status probes and proxy calls.
+/// Per-request timeout for fast status probes (`system.ping`, `resource.info`, stream connect).
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(3);
+/// Per-request timeout for proxied RPC calls (connect, probe/bench, screenshot, export).
+pub const PROXY_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+const MAX_AUTOSTART_STDERR_BYTES: u64 = 1024 * 1024;
+const AUTOSTART_LOG_PREFIX: &str = "maa-rs-maad-autostart-";
+static AUTOSTART_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_daemon_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveryFile {
@@ -243,6 +257,23 @@ async fn rpc_call_inner(
     }
 }
 
+/// One-shot JSON-RPC call over loopback WebSocket with an explicit timeout.
+pub async fn rpc_call_with_timeout(
+    url: &str,
+    token: &str,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, RpcCallError> {
+    match tokio::time::timeout(timeout, rpc_call_inner(url, token, method, params)).await {
+        Ok(r) => r,
+        Err(_) => Err(RpcCallError::new(
+            RpcErrorKind::Timeout,
+            format!("request timed out after {}s", timeout.as_secs()),
+        )),
+    }
+}
+
 /// One-shot JSON-RPC call over loopback WebSocket with a 3 s timeout.
 pub async fn rpc_call(
     url: &str,
@@ -250,13 +281,7 @@ pub async fn rpc_call(
     method: &str,
     params: Value,
 ) -> Result<Value, RpcCallError> {
-    match tokio::time::timeout(RPC_TIMEOUT, rpc_call_inner(url, token, method, params)).await {
-        Ok(r) => r,
-        Err(_) => Err(RpcCallError::new(
-            RpcErrorKind::Timeout,
-            format!("request timed out after {}s", RPC_TIMEOUT.as_secs()),
-        )),
-    }
+    rpc_call_with_timeout(url, token, method, params, RPC_TIMEOUT).await
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -377,7 +402,7 @@ pub async fn daemon_status() -> DaemonStatus {
 /// Generic RPC passthrough against the daemon referenced by `path` (reads discovery each call).
 pub async fn rpc_call_proxy_at(path: &Path, method: &str, params: Value) -> Result<Value, String> {
     let disc = DiscoveryFile::read(path)?;
-    rpc_call(&disc.ws_url, &disc.token, method, params)
+    rpc_call_with_timeout(&disc.ws_url, &disc.token, method, params, PROXY_RPC_TIMEOUT)
         .await
         .map_err(|e| e.message)
 }
@@ -542,6 +567,81 @@ pub fn find_maad_binary(
     None
 }
 
+fn ensure_private_runtime_dir() -> PathBuf {
+    let dir = default_runtime_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        if builder.create(&dir).is_ok() {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            return dir;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn cleanup_stale_autostart_logs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(AUTOSTART_LOG_PREFIX) || !name.ends_with(".log") {
+            continue;
+        }
+        let is_old = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > Duration::from_secs(3600));
+        if is_old {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn create_autostart_stderr_log() -> Option<(PathBuf, std::fs::File)> {
+    let dir = ensure_private_runtime_dir();
+    cleanup_stale_autostart_logs(&dir);
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let uniq_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = AUTOSTART_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{AUTOSTART_LOG_PREFIX}{pid}-{uniq_ns}-{seq}.log"));
+        let mut opts = std::fs::OpenOptions::new();
+        // `create_new` (O_CREAT|O_EXCL) refuses symlinks/collisions; `append` ensures truncation
+        // resets file size without leaving sparse holes.
+        opts.create_new(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(file) => return Some((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Spawn `maad` in the background (detached, no console window on Windows) and wait up to
 /// `wait_timeout` for its discovery file and RPC endpoint to come online.
 ///
@@ -551,6 +651,7 @@ pub async fn ensure_daemon_running(
     resource_dir: Option<&Path>,
     wait_timeout: Duration,
 ) -> Result<DaemonStatus, String> {
+    let _guard = ensure_daemon_lock().lock().await;
     let current = daemon_status().await;
     if current.connected {
         return Ok(current);
@@ -571,17 +672,10 @@ pub async fn ensure_daemon_running(
             cmd.arg("--resource").arg(res);
         }
     }
-    let uniq_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let stderr_log_path = std::env::temp_dir().join(format!(
-        "maa-rs-maad-autostart-{}-{uniq_ms}.log",
-        std::process::id()
-    ));
-    let stderr_stdio = std::fs::File::create(&stderr_log_path)
-        .map(std::process::Stdio::from)
-        .unwrap_or_else(|_| std::process::Stdio::null());
+    let (stderr_log_path, stderr_stdio) = match create_autostart_stderr_log() {
+        Some((path, file)) => (Some(path), std::process::Stdio::from(file)),
+        None => (None, std::process::Stdio::null()),
+    };
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(stderr_stdio);
@@ -593,9 +687,16 @@ pub async fn ensure_daemon_running(
         cmd.creation_flags(0x0800_0000);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 {} 失败: {e}", bin.display()))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            drop(cmd);
+            if let Some(path) = &stderr_log_path {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(format!("启动 {} 失败: {e}", bin.display()));
+        }
+    };
 
     let deadline = tokio::time::Instant::now() + wait_timeout;
     let mut last_status = current;
@@ -606,17 +707,41 @@ pub async fn ensure_daemon_running(
             let log_to_clean = stderr_log_path.clone();
             let _ = std::thread::Builder::new()
                 .name("maad-reaper".to_string())
-                .spawn(move || {
-                    let _ = child.wait();
-                    let _ = std::fs::remove_file(&log_to_clean);
+                .spawn(move || loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            if let Some(path) = &log_to_clean {
+                                let _ = std::fs::remove_file(path);
+                            }
+                            break;
+                        }
+                        Ok(None) => {
+                            if let Some(path) = &log_to_clean {
+                                if let Ok(meta) = std::fs::metadata(path) {
+                                    if meta.len() > MAX_AUTOSTART_STDERR_BYTES {
+                                        if let Ok(f) =
+                                            std::fs::OpenOptions::new().write(true).open(path)
+                                        {
+                                            let _ = f.set_len(0);
+                                        }
+                                    }
+                                }
+                            }
+                            std::thread::sleep(Duration::from_secs(30));
+                        }
+                    }
                 });
             return Ok(last_status);
         }
         if let Ok(Some(exit_status)) = child.try_wait() {
-            let suffix = read_stderr_tail(&stderr_log_path, 300)
+            let suffix = stderr_log_path
+                .as_deref()
+                .and_then(|p| read_stderr_tail(p, 300))
                 .map(|s| format!("; stderr: {s}"))
                 .unwrap_or_default();
-            let _ = std::fs::remove_file(&stderr_log_path);
+            if let Some(path) = &stderr_log_path {
+                let _ = std::fs::remove_file(path);
+            }
             return Err(format!(
                 "{} 启动后立即退出（status={exit_status}）{suffix}",
                 bin.display()
@@ -624,7 +749,10 @@ pub async fn ensure_daemon_running(
         }
     }
 
-    let stderr_suffix = read_stderr_tail(&stderr_log_path, 300)
+    let _ = child.kill();
+    let stderr_suffix = stderr_log_path
+        .as_deref()
+        .and_then(|p| read_stderr_tail(p, 300))
         .map(|s| format!("; stderr: {s}"))
         .unwrap_or_default();
     let log_to_clean = stderr_log_path.clone();
@@ -632,7 +760,9 @@ pub async fn ensure_daemon_running(
         .name("maad-reaper".to_string())
         .spawn(move || {
             let _ = child.wait();
-            let _ = std::fs::remove_file(&log_to_clean);
+            if let Some(path) = &log_to_clean {
+                let _ = std::fs::remove_file(path);
+            }
         });
 
     let detail = last_status
@@ -648,7 +778,15 @@ pub async fn ensure_daemon_running(
 }
 
 fn read_stderr_tail(path: &Path, max_chars: usize) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let max_bytes = (max_chars.saturating_mul(4)).clamp(4096, 64 * 1024) as u64;
+    if len > max_bytes {
+        let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let raw = String::from_utf8_lossy(&buf);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -708,5 +846,19 @@ mod auto_launch_tests {
         let _ = std::fs::remove_file(&empty);
         let _ = std::fs::remove_file(&utf8);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn proxy_timeout_exceeds_probe_timeout_and_autostart_log_is_private() {
+        assert!(PROXY_RPC_TIMEOUT > RPC_TIMEOUT);
+        let (path, file) = create_autostart_stderr_log().expect("create autostart stderr log");
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

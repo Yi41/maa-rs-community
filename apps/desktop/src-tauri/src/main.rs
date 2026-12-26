@@ -10,14 +10,75 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::VecDeque;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use maa_desktop_core::{
     daemon_status as core_daemon_status, discovery_path, ensure_daemon_running, follow_events_at,
-    read_discovery_at, rpc_call, rpc_call_proxy_at, DaemonStatus,
+    read_discovery_at, rpc_call, rpc_call_proxy_at, rpc_call_with_timeout, DaemonStatus,
+    DiscoveryFile, PROXY_RPC_TIMEOUT,
 };
 use serde_json::{json, Value};
+
+#[derive(Clone, PartialEq, Eq)]
+struct DaemonIdentity {
+    pid: u32,
+    started_at: String,
+    ws_url: String,
+}
+
+impl DaemonIdentity {
+    fn from_discovery(d: &DiscoveryFile) -> Self {
+        Self {
+            pid: d.pid,
+            started_at: d.started_at.clone(),
+            ws_url: d.ws_url.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedLease {
+    daemon: DaemonIdentity,
+    lease: Value,
+}
+
+fn is_loopback_ws_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("ws://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let port_str = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((h, p)) = after_bracket.split_once("]:") else {
+            return false;
+        };
+        if !h.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()) {
+            return false;
+        }
+        p
+    } else {
+        let Some((h, p)) = authority.rsplit_once(':') else {
+            return false;
+        };
+        let loopback = h.eq_ignore_ascii_case("localhost")
+            || h.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
+        if !loopback {
+            return false;
+        }
+        p
+    };
+    port_str.parse::<u16>().is_ok_and(|port| port > 0)
+}
 
 #[derive(Default)]
 struct StreamState {
@@ -28,7 +89,7 @@ struct StreamState {
 
 #[derive(Clone, Default)]
 struct AppState {
-    lease: Arc<Mutex<Option<Value>>>,
+    lease: Arc<Mutex<Option<CachedLease>>>,
     stream: Arc<Mutex<StreamState>>,
 }
 
@@ -59,7 +120,11 @@ async fn take_control(
     let path = discovery_path();
     let d = read_discovery_at(&path)?;
     let key = read_discovery_at(&path.with_extension("write.json"))?;
-    if key.pid != d.pid || key.ws_url != d.ws_url || !d.ws_url.starts_with("ws://127.0.0.1:") {
+    if key.pid != d.pid
+        || key.started_at != d.started_at
+        || key.ws_url != d.ws_url
+        || !is_loopback_ws_url(&d.ws_url)
+    {
         return Err("daemon identity changed".into());
     }
     let mut params = json!({"owner":"gui","write_key":key.token});
@@ -70,7 +135,10 @@ async fn take_control(
         .await
         .map_err(|e| e.message)?;
     let epoch = lease["epoch"].as_u64().ok_or("invalid lease")?;
-    *state.lease.lock().map_err(|_| "control unavailable")? = Some(lease);
+    *state.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedLease {
+        daemon: DaemonIdentity::from_discovery(&d),
+        lease,
+    });
     Ok(epoch)
 }
 
@@ -85,6 +153,11 @@ async fn rpc_call_proxy(
     if !p.is_object() || p.get("_control").is_some() {
         return Err("invalid params".into());
     }
+    let disc = read_discovery_at(&discovery_path())?;
+    if !is_loopback_ws_url(&disc.ws_url) {
+        return Err("daemon ws_url is not loopback".into());
+    }
+    let current_daemon = DaemonIdentity::from_discovery(&disc);
     match method.as_str() {
         "core.status" | "core.probe_surface" | "core.discover_surfaces" | "core.dump_blackbox"
         | "control.status" | "task.list" | "task.catalog" | "trace.last" | "trace.query"
@@ -96,18 +169,28 @@ async fn rpc_call_proxy(
         | "task.stop" | "task.append" | "task.remove" | "core.connect" | "core.disconnect"
         | "config.patch" | "policy.grant" | "policy.revoke" | "automation.configure"
         | "control.coop_grant" => {
-            let mut lease = state
-                .lease
-                .lock()
-                .map_err(|_| "control unavailable")?
-                .clone()
-                .ok_or("请先获取控制权")?;
+            let mut guard = state.lease.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lease = match guard.as_ref() {
+                Some(cached) if cached.daemon == current_daemon => cached.lease.clone(),
+                Some(_) => {
+                    *guard = None;
+                    return Err("daemon 已重启，请重新获取控制权".into());
+                }
+                None => return Err("请先获取控制权".into()),
+            };
+            drop(guard);
             lease["command_id"] = json!(command_id.ok_or("missing command id")?);
             p["_control"] = lease;
         }
         _ => return Err("method not exposed by desktop".into()),
     }
-    rpc_call_proxy_at(&discovery_path(), &method, p).await
+    let result = rpc_call_with_timeout(&disc.ws_url, &disc.token, &method, p, PROXY_RPC_TIMEOUT)
+        .await
+        .map_err(|e| e.message)?;
+    if method == "control.release" {
+        *state.lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    Ok(result)
 }
 
 /// Drains buffered `event` / `log` notifications pushed by the daemon subscription worker.
@@ -209,4 +292,21 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running maa-desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_ws_url;
+
+    #[test]
+    fn loopback_ws_url_validation_rejects_spoofed_and_non_loopback_hosts() {
+        assert!(is_loopback_ws_url("ws://127.0.0.1:8080/rpc"));
+        assert!(is_loopback_ws_url("ws://[::1]:8080/rpc"));
+        assert!(is_loopback_ws_url("ws://localhost:8080/rpc"));
+        assert!(!is_loopback_ws_url("ws://127.0.0.1:8080@evil.com/rpc"));
+        assert!(!is_loopback_ws_url("ws://127.0.0.1:0/rpc"));
+        assert!(!is_loopback_ws_url("ws://127.0.0.1:8080.evil.com/rpc"));
+        assert!(!is_loopback_ws_url("ws://192.168.1.2:8080/rpc"));
+        assert!(!is_loopback_ws_url("wss://127.0.0.1:8080/rpc"));
+    }
 }

@@ -93,6 +93,8 @@ const state = {
   hiddenTaskIds: new Set(),
   runs: [],
   traces: [],
+  historyTraces: { runId: null, items: [] },
+  traceQueryRequest: 0,
   traceView: "current",
   traceLocked: false,
   followRunId: null,
@@ -112,6 +114,8 @@ const state = {
   lastEvent: null,
   lastPid: null,
   busy: false,
+  pendingOps: new Set(),
+  surfaceHint: "",
   pageError: "",
   stream: { connected: false, last_error: null },
   pollingDaemon: false,
@@ -183,6 +187,18 @@ function arm(action) {
       updateButtons();
     }
   }, ARM_MS + 50);
+}
+async function runExclusiveOp(key, fn) {
+  if (state.pendingOps.has(key)) return false;
+  state.pendingOps.add(key);
+  updateButtons();
+  try {
+    await fn();
+    return true;
+  } finally {
+    state.pendingOps.delete(key);
+    updateButtons();
+  }
 }
 
 // ------------------------------------------------------------------ top / error
@@ -294,8 +310,12 @@ function renderCore() {
       `确认模拟器 / ADB 已恢复后，点击下方「连接」恢复。` +
       (le ? `<div class="small muted" title="${esc(le.message)}">原因：${esc(le.maa_code || "")} ${esc(le.message || "")}</div>` : "");
     $("device-card").open = true;
+  } else if (state.surfaceHint) {
+    hint.hidden = false;
+    hint.textContent = state.surfaceHint;
   } else {
     hint.hidden = true;
+    hint.textContent = "";
   }
 
   const run = state.status?.current_run;
@@ -337,7 +357,7 @@ function renderDirectBanner() {
     if (a.ai_config_patch) parts.push("AI 可修改配置（config.patch）");
     $("direct-text").textContent = parts.join("；") + `。当前控制者：${OWNER_LABELS[a.owner] || a.owner || "无"}。`;
     $("btn-kill-switch").textContent = isArmed("kill") ? "再点一次确认关闭直写" : "关闭直写（kill switch）";
-    $("btn-kill-switch").disabled = state.busy;
+    $("btn-kill-switch").disabled = state.busy || state.pendingOps.has("kill-switch");
   }
   document.body.classList.toggle("direct-on", on);
 }
@@ -403,7 +423,7 @@ function renderAuthority() {
     $("btn-coop-grant").hidden = !showGrant;
     $("btn-coop-revoke").hidden = !coop;
     $("btn-coop-grant").disabled = state.busy;
-    $("btn-coop-revoke").disabled = state.busy;
+    $("btn-coop-revoke").disabled = state.busy || state.pendingOps.has("coop-revoke");
     $("coop-text").textContent = coop
       ? `AI 协作授权：${coop.grantee} 剩余 ${coop.remaining}/${coop.max_actions} 次 · 到期 ${coop.expires_at}`
       : "";
@@ -429,13 +449,18 @@ function updateButtons() {
 
   $("btn-connect").disabled = !daemonOk || busy || ["connected", "connecting", "running", "paused"].includes(st);
   $("btn-disconnect").disabled = !daemonOk || busy || st === "idle" || st === "unknown";
-  if ($("btn-probe")) $("btn-probe").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown" || st === "running" || st === "paused";
-  if ($("btn-bench")) $("btn-bench").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown" || st === "running" || st === "paused";
-  if ($("btn-blackbox")) $("btn-blackbox").disabled = !daemonOk || state.busy || st === "idle" || st === "unknown";
-  if ($("btn-refresh-windows")) $("btn-refresh-windows").disabled = !daemonOk || state.busy;
-  $("btn-add-selected").disabled = !daemonOk || busy || !editable;
+  if ($("btn-probe")) $("btn-probe").disabled = !daemonOk || state.busy || state.pendingOps.has("probe") || st === "idle" || st === "unknown" || st === "running" || st === "paused";
+  if ($("btn-bench")) $("btn-bench").disabled = !daemonOk || state.busy || state.pendingOps.has("bench") || st === "idle" || st === "unknown" || st === "running" || st === "paused";
+  if ($("btn-blackbox")) $("btn-blackbox").disabled = !daemonOk || state.busy || state.pendingOps.has("blackbox") || st === "idle" || st === "unknown";
+  if ($("btn-refresh-windows")) $("btn-refresh-windows").disabled = !daemonOk || state.busy || state.pendingOps.has("refresh-windows");
+  if ($("btn-export-diagnosis")) $("btn-export-diagnosis").disabled = !daemonOk || state.busy || state.pendingOps.has("export-diagnosis");
+  if ($("refresh")) $("refresh").disabled = state.pendingOps.has("refresh");
+  if ($("policy-grant")) $("policy-grant").disabled = !daemonOk || busy || state.pendingOps.has("policy");
+  if ($("policy-deny")) $("policy-deny").disabled = !daemonOk || busy || state.pendingOps.has("policy");
+  if ($("auto-save")) $("auto-save").disabled = !daemonOk || busy || state.pendingOps.has("auto-save");
+  $("btn-add-selected").disabled = !daemonOk || busy || !editable || state.pendingOps.has("add-selected");
   $("btn-refresh-queue").disabled = !daemonOk || state.busy;
-  $("btn-remove-pending").disabled = !daemonOk || busy || !editable || !hasPending;
+  $("btn-remove-pending").disabled = !daemonOk || busy || !editable || !hasPending || state.pendingOps.has("remove-pending");
   $("btn-start").disabled = !daemonOk || busy || st !== "connected" || !hasPending;
   $("btn-pause").disabled = !daemonOk || busy || st !== "running";
   $("btn-resume").disabled = !daemonOk || busy || st !== "paused";
@@ -491,44 +516,72 @@ async function grantPolicy(effect) {
   const scope = $("policy-scope").value;
   const current = state.status?.current_run;
   if (scope === "this_run" && !current) { toast("this_run 需要活动 run", "err"); return; }
+  const count = Number($("policy-count").value);
+  if (!Number.isInteger(count) || count < 1 || count > 100000) {
+    toast("次数预算必须是 1 到 100000 之间的整数", "err");
+    return;
+  }
+  let ttlSeconds = null;
+  if (scope === "time_window") {
+    const ttl = Number($("policy-ttl").value);
+    if (!Number.isInteger(ttl) || ttl < 1 || ttl > 604800) {
+      toast("时间窗口（秒）必须是 1 到 604800 之间的整数", "err");
+      return;
+    }
+    ttlSeconds = ttl;
+  }
   const request = {
     capability: $("policy-capability").value,
     subject: $("policy-subject").value,
     scope,
     effect,
-    budget: { count: Number($("policy-count").value), daily_limit: Number($("policy-count").value), cooldown_ms: 0 },
-    conditions: { allowed_task_types: current?.task_type ? [current.task_type] : [] },
+    budget: { count, daily_limit: count, cooldown_ms: 0 },
+    conditions: { allowed_task_types: scope === "this_run" && current?.task_type ? [current.task_type] : [] },
     reason: effect === "auto_deny" ? "human remembered denial" : "human remembered approval",
-    ttl_seconds: scope === "time_window" ? Number($("policy-ttl").value) : null,
+    ttl_seconds: ttlSeconds,
     run_id: scope === "this_run" ? current?.run_id : null,
   };
-  try {
-    await rpc("policy.grant", request);
-    toast(effect === "auto_deny" ? "已记住拒绝，可立即撤销" : "已按作用域和预算自动放行", "ok");
-    await pollCoreNow();
-  } catch (e) { toast(`授权失败：${errText(e)}`, "err"); }
+  await runExclusiveOp("policy", async () => {
+    try {
+      await rpc("policy.grant", request);
+      toast(effect === "auto_deny" ? "已记住拒绝，可立即撤销" : "已按作用域和预算自动放行", "ok");
+      await pollCoreNow();
+    } catch (e) { toast(`授权失败：${errText(e)}`, "err"); }
+  });
 }
 
 async function saveAutomation() {
   if (!canWrite()) { toast("请先获取 GUI 控制权", "err"); return; }
-  const enabled = $("auto-schedule").checked;
-  const config = {
-    reconnect_enabled: $("auto-reconnect").checked,
-    notifications_enabled: $("auto-notify").checked,
-    webhook_url: $("auto-webhook").value.trim() || null,
-    schedules: [{ enabled, time_utc: $("auto-time").value, task_type: $("auto-task").value }],
-  };
-  try {
-    if (config.notifications_enabled && "Notification" in window && Notification.permission === "default") await Notification.requestPermission();
-    const r = await rpc("automation.configure", { config });
-    state.automation = { ...r.config, last_result: r.last_result };
-    state.automationDirty = false;
-    toast("自动化配置已保存；执行仍受 Policy/租约/预算限制", "ok");
-    await pollCoreNow();
-  } catch (e) {
-    $("policy-panel").open = true;
-    toast(`保存自动化失败：${errText(e)}。若是 policy_approval_required，请先在策略区批准 config:write`, "err");
-  }
+  await runExclusiveOp("auto-save", async () => {
+    const enabled = $("auto-schedule").checked;
+    const prev = state.automation || {};
+    const { last_result: _ignoredLastResult, ...prevConfig } = prev;
+    const prevSchedules = Array.isArray(prev.schedules) ? prev.schedules : [];
+    const firstSchedule = {
+      ...(prevSchedules[0] || { id: "default" }),
+      enabled,
+      time_utc: $("auto-time").value || "08:00",
+      task_type: $("auto-task").value,
+    };
+    const config = {
+      ...prevConfig,
+      reconnect_enabled: $("auto-reconnect").checked,
+      notifications_enabled: $("auto-notify").checked,
+      webhook_url: $("auto-webhook").value.trim() || null,
+      schedules: [firstSchedule, ...prevSchedules.slice(1)],
+    };
+    try {
+      if (config.notifications_enabled && "Notification" in window && Notification.permission === "default") await Notification.requestPermission();
+      const r = await rpc("automation.configure", { config });
+      state.automation = { ...r.config, last_result: r.last_result };
+      state.automationDirty = false;
+      toast("自动化配置已保存；执行仍受 Policy/租约/预算限制", "ok");
+      await pollCoreNow();
+    } catch (e) {
+      $("policy-panel").open = true;
+      toast(`保存自动化失败：${errText(e)}。若是 policy_approval_required，请先在策略区批准 config:write`, "err");
+    }
+  });
 }
 
 // ------------------------------------------------------------------ diagnosis
@@ -694,7 +747,7 @@ function renderSettings() {
     msg.className = "settings-msg";
   }
   const daemonOk = !!state.daemon?.connected;
-  $("btn-config-refresh").disabled = !daemonOk || state.busy;
+  $("btn-config-refresh").disabled = !daemonOk || state.busy || state.pendingOps.has("config-refresh");
   $("btn-config-reset").disabled = !dirty || state.busy;
   const save = $("btn-config-save");
   save.disabled = !daemonOk || state.busy || !canWrite() || !dirty || errs.length > 0;
@@ -893,30 +946,34 @@ async function addSelectedTasks() {
     toast("请先勾选至少一个已实现的任务", "err");
     return;
   }
-  for (const type of selected) {
-    let params = {};
-    try {
-      if (type === "StartUp") params = { start_game_enabled: false };
-      else if (type === "GenericFight") params = buildGenericFightParams(false);
-      else if (type === "DailyRun") params = buildDailyRunParams();
-    } catch (e) {
-      toast(e.message || String(e), "err");
-      break;
+  await runExclusiveOp("add-selected", async () => {
+    for (const type of selected) {
+      let params = {};
+      try {
+        if (type === "StartUp") params = { start_game_enabled: false };
+        else if (type === "GenericFight") params = buildGenericFightParams(false);
+        else if (type === "DailyRun") params = buildDailyRunParams();
+      } catch (e) {
+        toast(e.message || String(e), "err");
+        break;
+      }
+      const ok = await action("task.append", { type, params });
+      if (!ok) break;
     }
-    const ok = await action("task.append", { type, params });
-    if (!ok) break;
-  }
+  });
 }
 
 async function removeAllPending() {
-  const pending = state.tasks.filter((t) => t.state === "pending");
-  let removed = 0;
-  for (const t of pending) {
-    const ok = await action("task.remove", { task_id: t.task_id });
-    if (!ok) break;
-    removed++;
-  }
-  toast(`已移除 ${removed}/${pending.length} 个待执行任务`, removed === pending.length ? "ok" : "err");
+  await runExclusiveOp("remove-pending", async () => {
+    const pending = state.tasks.filter((t) => t.state === "pending");
+    let removed = 0;
+    for (const t of pending) {
+      const ok = await action("task.remove", { task_id: t.task_id });
+      if (!ok) break;
+      removed++;
+    }
+    toast(`已移除 ${removed}/${pending.length} 个待执行任务`, removed === pending.length ? "ok" : "err");
+  });
 }
 
 function renderQueue() {
@@ -945,11 +1002,11 @@ function renderQueue() {
   list.innerHTML = shown
     .map((t) => {
       const params = t.params ? JSON.stringify(t.params) : "{}";
-      const remove = t.state === "pending" ? `<button data-remove="${t.task_id}" ${canEdit ? "" : "disabled"}>移除</button>` : "";
+      const remove = t.state === "pending" ? `<button data-remove="${esc(t.task_id)}" ${canEdit ? "" : "disabled"}>移除</button>` : "";
       const live = curRun && curRun.task_id === t.task_id ? " live" : "";
       return `<li class="queue-item state-${esc(t.state)}${live}">
         <div class="main">
-          <div><b>#${t.task_id} ${esc(t.task_type)}</b> <span class="chip small" title="${esc(t.state)}">${esc(label(t.state))}</span></div>
+          <div><b>#${esc(t.task_id)} ${esc(t.task_type)}</b> <span class="chip small" title="${esc(t.state)}">${esc(label(t.state))}</span></div>
           <div class="meta ellipsis" title="${esc(params)}">${esc(params)}</div>
         </div>${remove}
       </li>`;
@@ -990,14 +1047,31 @@ function renderTraceViewSelect() {
   sel.value = [...sel.options].some((o) => o.value === keep) ? keep : "current";
 }
 
+function findTraceBySeq(seq) {
+  if (seq == null) return null;
+  return (
+    state.traces.find((t) => t.seq === seq) ||
+    state.historyTraces.items.find((t) => t.seq === seq) ||
+    null
+  );
+}
+
 function renderTraceDetail() {
   const el = $("trace-detail");
-  const trace = state.traces.find((t) => t.seq === state.selectedTraceSeq);
+  const trace = findTraceBySeq(state.selectedTraceSeq);
   el.textContent = trace ? JSON.stringify(trace, null, 2) : "点击上方任意一行查看完整 trace";
 }
 
 function visibleTraces() {
   const rid = viewRunId();
+  if (state.traceView !== "current" && state.traceView !== "all" && rid) {
+    const bySeq = new Map();
+    for (const t of state.traces) if (t.run_id === rid) bySeq.set(t.seq, t);
+    if (state.historyTraces.runId === rid) {
+      for (const t of state.historyTraces.items) bySeq.set(t.seq, t);
+    }
+    return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  }
   return state.traces.filter((t) => t.seq > state.traceClearedSeq && (!rid || t.run_id === rid));
 }
 
@@ -1028,16 +1102,16 @@ function renderTraces() {
         else if (outcome === "unmatched") cls.push("unmatched");
         const elapsed = fmtNum(obs.elapsed_ms);
         const ver = s?.verification;
-        return `<tr data-seq="${t.seq}" class="${cls.join(" ")}">
-          <td>${t.seq}</td>
+        return `<tr data-seq="${esc(t.seq)}" class="${cls.join(" ")}">
+          <td>${esc(t.seq)}</td>
           <td title="${esc(t.run_id)}">${esc(shortRun(t.run_id))}</td>
           <td title="${esc(t.node)}">${esc(t.node)}</td>
-          <td>${t.attempt ?? ""}</td>
+          <td>${esc(t.attempt ?? "")}</td>
           <td title="${esc(outcome)}">${esc(label(outcome))}</td>
           <td title="${esc(d.reason_code)}${d.reason ? " · " + esc(d.reason) : ""}">${esc(LABELS[d.reason_code] || d.reason_code || "")}</td>
           <td title="${esc(a ? `${a.kind} ok=${a.ok}${a.error ? " " + a.error : ""}` : "")}">${esc(actionText)}</td>
           <td title="${esc(ver || "")}" class="ver-${esc(ver || "none")}">${ver ? esc(label(ver)) : ""}</td>
-          <td>${elapsed ? `${elapsed} ms` : ""}</td>
+          <td>${elapsed ? `${esc(elapsed)} ms` : ""}</td>
         </tr>`;
       })
       .join("");
@@ -1112,7 +1186,7 @@ function renderEvents() {
   $("event-count").textContent = state.events.length ? `(${rows.length}${rows.length !== state.events.length ? "/" + state.events.length : ""})` : "";
   followScroll(el, () => {
     el.innerHTML = rows.length
-      ? rows.map((ev) => `<div class="stream-line"><span class="ts">${fmtTime(ev.ts)}</span> <span class="kind">#${ev.seq} ${esc(ev.kind)}</span> ${esc(summarizeEvent(ev))}</div>`).join("")
+      ? rows.map((ev) => `<div class="stream-line"><span class="ts">${esc(fmtTime(ev.ts))}</span> <span class="kind">#${esc(ev.seq)} ${esc(ev.kind)}</span> ${esc(summarizeEvent(ev))}</div>`).join("")
       : `<div class="stream-empty">${state.events.length ? "没有匹配的事件" : "等待结构化事件（state.changed / run.finished / node.trace …）"}</div>`;
   });
 }
@@ -1133,7 +1207,7 @@ function renderLogs() {
       ? rows
           .map((rec) => {
             const lvl = String(rec.level || "info").toLowerCase();
-            return `<div class="stream-line level-${esc(lvl)}"><span class="ts">${fmtTime(rec.ts)}</span> #${rec.seq} [${esc(lvl)}] ${esc(rec.target)} ${esc(rec.message)}</div>`;
+            return `<div class="stream-line level-${esc(lvl)}"><span class="ts">${esc(fmtTime(rec.ts))}</span> #${esc(rec.seq)} [${esc(lvl)}] ${esc(rec.target)} ${esc(rec.message)}</div>`;
           })
           .join("")
       : `<div class="stream-empty">${state.logs.length ? "没有匹配的日志（调整搜索或级别）" : "暂无可显示日志"}</div>`;
@@ -1308,6 +1382,9 @@ function resetCoreData() {
     tasks: [],
     runs: [],
     traces: [],
+    historyTraces: { runId: null, items: [] },
+    traceQueryRequest: 0,
+    surfaceHint: "",
     logs: [],
     events: [],
     maxLogSeq: 0,
@@ -1628,18 +1705,19 @@ function bindEvents() {
   }
   const coopRevokeBtn = $("btn-coop-revoke");
   if (coopRevokeBtn) {
-    coopRevokeBtn.addEventListener("click", async () => {
-      try {
-        await rpc("control.coop_revoke", {});
-        toast("已撤销 AI 协作授权", "ok");
-      } catch (e) {
-        toast(`撤销协作授权失败：${errText(e)}`, "err");
-      }
-      await pollCoreNow();
-      updateButtons();
+    coopRevokeBtn.addEventListener("click", () => {
+      void runExclusiveOp("coop-revoke", async () => {
+        try {
+          await rpc("control.coop_revoke", {});
+          toast("已撤销 AI 协作授权", "ok");
+        } catch (e) {
+          toast(`撤销协作授权失败：${errText(e)}`, "err");
+        }
+        await pollCoreNow();
+      });
     });
   }
-  $("btn-kill-switch").addEventListener("click", async () => {
+  $("btn-kill-switch").addEventListener("click", () => {
     // Two clicks, but deliberately no lease: anyone at the keyboard can pull the plug.
     if (!isArmed("kill")) {
       arm("kill");
@@ -1647,14 +1725,15 @@ function bindEvents() {
       return;
     }
     state.armed = null;
-    try {
-      const r = await rpc("control.kill_switch", {});
-      toast(`已关闭直写${r?.run_stopped ? "，已停止 AI 任务" : ""}${r?.ai_lease_revoked ? "，已撤销 AI 租约" : ""}`, "ok");
-    } catch (e) {
-      toast(`kill switch 失败：${errText(e)}`, "err");
-    }
-    await pollCoreNow();
-    updateButtons();
+    void runExclusiveOp("kill-switch", async () => {
+      try {
+        const r = await rpc("control.kill_switch", {});
+        toast(`已关闭直写${r?.run_stopped ? "，已停止 AI 任务" : ""}${r?.ai_lease_revoked ? "，已撤销 AI 租约" : ""}`, "ok");
+      } catch (e) {
+        toast(`kill switch 失败：${errText(e)}`, "err");
+      }
+      await pollCoreNow();
+    });
   });
   $("error-dismiss").addEventListener("click", () => {
     state.pageError = "";
@@ -1663,58 +1742,59 @@ function bindEvents() {
   if ($("btn-start-daemon")) {
     $("btn-start-daemon").addEventListener("click", () => void startDaemon(false));
   }
-  $("refresh").addEventListener("click", async () => {
-    state.pageError = "";
-    await pollDaemon(true);
-    await pollCoreNow();
-    $("refresh").title = `最近刷新 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+  $("refresh").addEventListener("click", () => {
+    void runExclusiveOp("refresh", async () => {
+      state.pageError = "";
+      await pollDaemon(true);
+      await pollCoreNow();
+      $("refresh").title = `最近刷新 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+    });
   });
   if ($("conn-provider")) {
     $("conn-provider").addEventListener("change", () => {
+      state.surfaceHint = "";
       syncProviderFields();
       saveInputs();
+      renderCore();
     });
   }
   if ($("btn-refresh-windows")) {
-    $("btn-refresh-windows").addEventListener("click", async () => {
-      const btn = $("btn-refresh-windows");
-      if (btn.disabled) return;
-      btn.disabled = true;
-      try {
-        const r = await rpc("core.discover_surfaces", { provider: "pc_window" });
-        const targets = Array.isArray(r?.targets) ? r.targets : [];
-        const picker = $("pc-window-picker");
-        const pickerField = $("pc-window-picker-field");
-        if (!picker || !pickerField) return;
-        if (r?.supported === false) {
-          toast("当前 daemon 非 Windows 主机，不支持原生窗口枚举", "warn");
-          pickerField.hidden = true;
-          return;
+    $("btn-refresh-windows").addEventListener("click", () => {
+      if ($("btn-refresh-windows").disabled) return;
+      void runExclusiveOp("refresh-windows", async () => {
+        try {
+          const r = await rpc("core.discover_surfaces", { provider: "pc_window" });
+          const targets = Array.isArray(r?.targets) ? r.targets : [];
+          const picker = $("pc-window-picker");
+          const pickerField = $("pc-window-picker-field");
+          if (!picker || !pickerField) return;
+          if (r?.supported === false) {
+            toast("当前 daemon 非 Windows 主机，不支持原生窗口枚举", "warn");
+            pickerField.hidden = true;
+            return;
+          }
+          if (targets.length === 0) {
+            toast("未发现可见的桌面窗口", "warn");
+            pickerField.hidden = true;
+            return;
+          }
+          picker.innerHTML = "";
+          const ph = document.createElement("option");
+          ph.value = "";
+          ph.textContent = `请选择窗口（共 ${targets.length} 个）…`;
+          picker.appendChild(ph);
+          for (const t of targets) {
+            const opt = document.createElement("option");
+            opt.value = t.address || t.surface_id || "";
+            opt.textContent = `${t.label || t.surface_id} (${opt.value})`;
+            picker.appendChild(opt);
+          }
+          pickerField.hidden = false;
+          toast(`已发现 ${targets.length} 个可见窗口`, "ok");
+        } catch (e) {
+          toast(`枚举窗口失败：${errText(e)}`, "err");
         }
-        if (targets.length === 0) {
-          toast("未发现可见的桌面窗口", "warn");
-          pickerField.hidden = true;
-          return;
-        }
-        picker.innerHTML = "";
-        const ph = document.createElement("option");
-        ph.value = "";
-        ph.textContent = `请选择窗口（共 ${targets.length} 个）…`;
-        picker.appendChild(ph);
-        for (const t of targets) {
-          const opt = document.createElement("option");
-          opt.value = t.address || t.surface_id || "";
-          opt.textContent = `${t.label || t.surface_id} (${opt.value})`;
-          picker.appendChild(opt);
-        }
-        pickerField.hidden = false;
-        toast(`已发现 ${targets.length} 个可见窗口`, "ok");
-      } catch (e) {
-        toast(`枚举窗口失败：${errText(e)}`, "err");
-      } finally {
-        btn.disabled = false;
-        updateButtons();
-      }
+      });
     });
   }
   if ($("pc-window-picker")) {
@@ -1750,102 +1830,86 @@ function bindEvents() {
       };
     }
     action("core.connect", params, async () => {
+      state.surfaceHint = "";
       toast(provider === "pc_window" ? "PC 窗口已连接" : "设备已连接", "ok");
       await pollDaemon(false);
       await loadCoreAll();
       await loadConfig(true);
     });
   });
-  $("btn-disconnect").addEventListener("click", () => action("core.disconnect", {}));
+  $("btn-disconnect").addEventListener("click", () =>
+    action("core.disconnect", {}, () => {
+      state.surfaceHint = "";
+    }),
+  );
   if ($("btn-probe")) {
-    $("btn-probe").addEventListener("click", async () => {
-      const btn = $("btn-probe");
-      if (btn.disabled) return;
-      btn.disabled = true;
-      try {
-        const r = await rpc("core.probe_surface", {});
-        const hint = $("device-hint");
-        const warnings = Array.isArray(r?.warnings) ? r.warnings : [];
-        if (r?.supported === false) {
-          toast(`当前为 ${r.provider || "adb"} 模式，基础连通正常`, "ok");
-          if (hint) {
-            hint.hidden = true;
-            hint.textContent = "";
+    $("btn-probe").addEventListener("click", () => {
+      if ($("btn-probe").disabled) return;
+      void runExclusiveOp("probe", async () => {
+        try {
+          const r = await rpc("core.probe_surface", {});
+          const warnings = Array.isArray(r?.warnings) ? r.warnings : [];
+          if (r?.supported === false) {
+            toast(`当前为 ${r.provider || "adb"} 模式，基础连通正常`, "ok");
+            state.surfaceHint = "";
+            renderCore();
+            return;
           }
-          return;
+          const ms = r?.capture_latency_ms != null ? `${r.capture_latency_ms}ms` : "—";
+          if (warnings.length > 0) {
+            toast(`自检发现 ${warnings.length} 项告警（截屏 ${ms}）`, "warn");
+            state.surfaceHint = warnings.join("；");
+          } else {
+            toast(`PC 窗口自检通过（截屏 ${ms}，无黑屏/UIPI 告警）`, "ok");
+            state.surfaceHint = "";
+          }
+          renderCore();
+        } catch (e) {
+          toast(`自检失败：${errText(e)}`, "err");
         }
-        const ms = r?.capture_latency_ms != null ? `${r.capture_latency_ms}ms` : "—";
-        if (warnings.length > 0) {
-          toast(`自检发现 ${warnings.length} 项告警（截屏 ${ms}）`, "warn");
-          if (hint) {
-            hint.textContent = warnings.join("；");
-            hint.hidden = false;
-          }
-        } else {
-          toast(`PC 窗口自检通过（截屏 ${ms}，无黑屏/UIPI 告警）`, "ok");
-          if (hint) {
-            hint.hidden = true;
-            hint.textContent = "";
-          }
-        }
-      } catch (e) {
-        toast(`自检失败：${errText(e)}`, "err");
-      } finally {
-        btn.disabled = false;
-        updateButtons();
-      }
+      });
     });
   }
   if ($("btn-bench")) {
-    $("btn-bench").addEventListener("click", async () => {
-      const btn = $("btn-bench");
-      if (btn.disabled) return;
-      btn.disabled = true;
-      try {
-        const r = await rpc("core.probe_surface", { bench_frames: 15 });
-        const hint = $("device-hint");
-        const warnings = Array.isArray(r?.warnings) ? r.warnings : [];
-        if (r?.supported === false) {
-          toast(`当前为 ${r.provider || "adb"} 模式，不支持 PC 抓帧测速`, "warn");
-          return;
-        }
-        const b = r?.benchmark;
-        if (b) {
-          const fps = typeof b.effective_fps === "number" ? b.effective_fps.toFixed(1) : "—";
-          const avgDirty = typeof b.avg_dirty_tiles === "number" ? b.avg_dirty_tiles.toFixed(1) : "—";
-          const summary = `抓帧测速（${b.frames_captured}/${b.frames_requested} 帧）：${fps} FPS · p50=${b.latency_ms_p50}ms · p95=${b.latency_ms_p95}ms · max=${b.latency_ms_max}ms · 黑帧=${b.black_frames} · 平均脏块=${avgDirty}/256`;
-          const full = warnings.length ? `${summary}；告警：${warnings.join("；")}` : summary;
-          if (hint) {
-            hint.textContent = full;
-            hint.hidden = false;
+    $("btn-bench").addEventListener("click", () => {
+      if ($("btn-bench").disabled) return;
+      void runExclusiveOp("bench", async () => {
+        try {
+          const r = await rpc("core.probe_surface", { bench_frames: 15 });
+          const warnings = Array.isArray(r?.warnings) ? r.warnings : [];
+          if (r?.supported === false) {
+            toast(`当前为 ${r.provider || "adb"} 模式，不支持 PC 抓帧测速`, "warn");
+            return;
           }
-          toast(summary, b.black_frames > 0 || warnings.length > 0 ? "warn" : "ok");
-        } else {
-          toast("抓帧测速未返回 benchmark 字段（请确认 daemon 已更新到 Wave 4+）", "warn");
+          const b = r?.benchmark;
+          if (b) {
+            const fps = typeof b.effective_fps === "number" ? b.effective_fps.toFixed(1) : "—";
+            const avgDirty = typeof b.avg_dirty_tiles === "number" ? b.avg_dirty_tiles.toFixed(1) : "—";
+            const summary = `抓帧测速（${b.frames_captured}/${b.frames_requested} 帧）：${fps} FPS · p50=${b.latency_ms_p50}ms · p95=${b.latency_ms_p95}ms · max=${b.latency_ms_max}ms · 黑帧=${b.black_frames} · 平均脏块=${avgDirty}/256`;
+            state.surfaceHint = warnings.length ? `${summary}；告警：${warnings.join("；")}` : summary;
+            renderCore();
+            toast(summary, b.black_frames > 0 || warnings.length > 0 ? "warn" : "ok");
+          } else {
+            toast("抓帧测速未返回 benchmark 字段（请确认 daemon 已更新到 Wave 4+）", "warn");
+          }
+        } catch (e) {
+          toast(`抓帧测速失败：${errText(e)}`, "err");
         }
-      } catch (e) {
-        toast(`抓帧测速失败：${errText(e)}`, "err");
-      } finally {
-        btn.disabled = false;
-        updateButtons();
-      }
+      });
     });
   }
   if ($("btn-blackbox")) {
-    $("btn-blackbox").addEventListener("click", async () => {
-      const btn = $("btn-blackbox");
-      if (btn.disabled) return;
-      btn.disabled = true;
-      try {
-        const r = await rpc("core.dump_blackbox", { reason: "desktop_manual" });
-        const count = r?.keyframes_written ?? 0;
-        toast(`已导出黑盒关键帧（${count} 帧）：${r?.manifest_file || "blackbox"}`, "ok");
-      } catch (e) {
-        toast(`黑盒导出失败：${errText(e)}`, "err");
-      } finally {
-        btn.disabled = false;
-        updateButtons();
-      }
+    $("btn-blackbox").addEventListener("click", () => {
+      if ($("btn-blackbox").disabled) return;
+      void runExclusiveOp("blackbox", async () => {
+        try {
+          const r = await rpc("core.dump_blackbox", { reason: "desktop_manual" });
+          const count = r?.keyframes_written ?? 0;
+          toast(`已导出黑盒关键帧（${count} 帧）：${r?.manifest_file || "blackbox"}`, "ok");
+        } catch (e) {
+          toast(`黑盒导出失败：${errText(e)}`, "err");
+        }
+      });
     });
   }
   $("btn-add-selected").addEventListener("click", () => addSelectedTasks());
@@ -1924,15 +1988,17 @@ function bindEvents() {
       renderSettings();
     });
   }
-  $("btn-config-refresh").addEventListener("click", async () => {
-    state.settingsMsg = { kind: "", text: "读取中…" };
-    renderSettings();
-    await loadConfig(true);
-    if (state.settingsMsg.kind !== "err") {
-      const cfg = state.config;
-      state.settingsMsg = { kind: "ok", text: `已读取：log_level=${cfg?.log_level ?? "?"} · keep_frames=${cfg?.trace?.keep_frames ?? "?"}` };
+  $("btn-config-refresh").addEventListener("click", () => {
+    void runExclusiveOp("config-refresh", async () => {
+      state.settingsMsg = { kind: "", text: "读取中…" };
       renderSettings();
-    }
+      await loadConfig(true);
+      if (state.settingsMsg.kind !== "err") {
+        const cfg = state.config;
+        state.settingsMsg = { kind: "ok", text: `已读取：log_level=${cfg?.log_level ?? "?"} · keep_frames=${cfg?.trace?.keep_frames ?? "?"}` };
+        renderSettings();
+      }
+    });
   });
   $("btn-config-reset").addEventListener("click", () => {
     populateConfigForm(state.config);
@@ -1942,11 +2008,16 @@ function bindEvents() {
   $("btn-config-save").addEventListener("click", () => saveConfig());
   $("policy-grant").addEventListener("click", () => grantPolicy("auto_allow"));
   $("policy-deny").addEventListener("click", () => grantPolicy("auto_deny"));
-  $("policy-grants").addEventListener("click", async (e) => {
+  $("policy-grants").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-revoke]");
     if (!b) return;
-    try { await rpc("policy.revoke", { grant_id: b.dataset.revoke }); toast("授权已撤销并立即生效", "ok"); await pollCoreNow(); }
-    catch (err) { toast(`撤销失败：${errText(err)}`, "err"); }
+    const grantId = b.dataset.revoke;
+    void runExclusiveOp(`revoke:${grantId}`, async () => {
+      b.disabled = true;
+      try { await rpc("policy.revoke", { grant_id: grantId }); toast("授权已撤销并立即生效", "ok"); await pollCoreNow(); }
+      catch (err) { toast(`撤销失败：${errText(err)}`, "err"); }
+      finally { b.disabled = false; }
+    });
   });
   for (const id of AUTO_FORM_IDS) {
     const el = $(id);
@@ -1955,14 +2026,16 @@ function bindEvents() {
     el.addEventListener("change", () => { state.automationDirty = true; });
   }
   $("auto-save").addEventListener("click", () => saveAutomation());
-  $("btn-export-diagnosis").addEventListener("click", async () => {
-    try {
-      const runId = state.diag?.run_summary?.run_id || currentRunId();
-      const r = await rpc("diagnosis.export", runId ? { run_id: runId } : {});
-      state.diagnosisExport = `已导出：${r.bundle_dir} · ${r.file_count} 个文件 · 脱敏检查通过`;
-      toast("脱敏诊断包已导出（不含截图像素与凭据）", "ok");
-    } catch (e) { state.diagnosisExport = `导出失败：${errText(e)}`; toast(state.diagnosisExport, "err"); }
-    renderPolicy();
+  $("btn-export-diagnosis").addEventListener("click", () => {
+    void runExclusiveOp("export-diagnosis", async () => {
+      try {
+        const runId = state.diag?.run_summary?.run_id || currentRunId();
+        const r = await rpc("diagnosis.export", runId ? { run_id: runId } : {});
+        state.diagnosisExport = `已导出：${r.bundle_dir} · ${r.file_count} 个文件 · 脱敏检查通过`;
+        toast("脱敏诊断包已导出（不含截图像素与凭据）", "ok");
+      } catch (e) { state.diagnosisExport = `导出失败：${errText(e)}`; toast(state.diagnosisExport, "err"); }
+      renderPolicy();
+    });
   });
 
   $("task-queue").addEventListener("click", (e) => {
@@ -1976,17 +2049,28 @@ function bindEvents() {
     const tr = e.target.closest("tr[data-seq]");
     if (!tr) return;
     state.selectedTraceSeq = Number(tr.dataset.seq);
-    void diagnose(state.traces.find((t) => t.seq === state.selectedTraceSeq)?.run_id);
+    void diagnose(findTraceBySeq(state.selectedTraceSeq)?.run_id);
     renderTraces();
   });
   $("trace-view").addEventListener("change", (e) => {
     state.traceView = e.target.value;
     const rid = viewRunId();
+    const isExplicitRun = state.traceView !== "current" && state.traceView !== "all";
+    if (!isExplicitRun) {
+      state.historyTraces = { runId: null, items: [] };
+    }
     void diagnose(rid || undefined);
     if (rid) {
-      // Backfill a run that scrolled out of the session ring.
+      // Backfill a run that scrolled out of the session ring without letting MAX_TRACES evict it.
+      const ticket = ++state.traceQueryRequest;
       safeRpc("trace.query", { run_id: rid, limit: 300, tail: true }).then((q) => {
-        if (Array.isArray(q?.traces)) ingestTraces(q.traces);
+        if (ticket !== state.traceQueryRequest || !Array.isArray(q?.traces)) return;
+        if (isExplicitRun && state.traceView === rid) {
+          state.historyTraces = { runId: rid, items: q.traces };
+          renderTraces();
+        } else {
+          ingestTraces(q.traces);
+        }
       });
     }
     renderTraces();
@@ -2009,7 +2093,7 @@ function bindEvents() {
   });
   $("copy-trace").addEventListener("click", (e) => {
     e.preventDefault();
-    const t = state.traces.find((x) => x.seq === state.selectedTraceSeq);
+    const t = findTraceBySeq(state.selectedTraceSeq);
     if (t) copyText(JSON.stringify(t, null, 2), " NodeTrace JSON");
   });
   $("diagnosis").addEventListener("click", (e) => {
@@ -2065,6 +2149,7 @@ function bindEvents() {
       renderLogs();
     } else {
       state.events = [];
+      state.seenEvents.clear();
       renderEvents();
     }
   });

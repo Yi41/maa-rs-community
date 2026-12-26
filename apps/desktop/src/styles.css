@@ -44,6 +44,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 html, body {
   height: 100%;
@@ -503,7 +504,7 @@ tbody tr:hover { background: #222a36; }
 tbody tr.selected { background: #223449; box-shadow: inset 2px 0 0 var(--accent); }
 tbody tr.error td { color: #ff9db0; }
 tbody tr.unmatched td { color: #9aa4b4; }
-tbody tr.matched td:nth-child(4) { color: var(--ok); }
+tbody tr.matched td:nth-child(5) { color: var(--ok); }
 tbody tr.live-run td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 tbody tr.selected.live-run td:first-child { box-shadow: inset 3px 0 0 #9cc6ff; }
 .empty-row td {

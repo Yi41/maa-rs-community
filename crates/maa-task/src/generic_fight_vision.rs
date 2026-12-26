@@ -115,7 +115,7 @@ pub fn observe_generic_fight_frame(
 
     // 2. Global dangerous/redline popup watcher (runs before any screen click target is accepted)
     match fight_watch_popups_prepared_cached(ctx, resolver, frame, prep, &mut cache_opt) {
-        FightWatch::Matched(node, obs) => {
+        FightWatch::Matched(node, _obs) => {
             let popup = map_popup_node(&node);
             let mut targets = GenericFightTargets::default();
             if popup == FightPopup::UseMedicine {
@@ -126,8 +126,7 @@ pub fn observe_generic_fight_frame(
                     frame,
                     prep,
                     &mut cache_opt,
-                )
-                .or(obs.result.rect);
+                );
             }
             return GenericFightObservation {
                 screen: FightScreen::Popup(popup),

@@ -170,12 +170,15 @@ fn fight_expected_action(node: &str) -> Option<&'static str> {
         "StartButton1" | "StartButton2" | "CheckLevelUp" | "CloseAnno" | "TerminalDefault"
         | "GoLastBattle" => Some("ClickSelf"),
         "ClickCorner" | "ClickCornerAfterPRTS" => Some("ClickRect"),
+        "PRTS1" | "EndOfAction" | "PrtsStillLoading" => Some("DoNothing"),
         _ => None,
     }
 }
 
 pub(crate) fn fight_input_capability(mode: FightMode, node: &str) -> Option<&'static str> {
-    if mode == FightMode::Start && fight_expected_action(node).is_some() {
+    if mode == FightMode::Start
+        && matches!(fight_expected_action(node), Some("ClickSelf" | "ClickRect"))
+    {
         Some(FIGHT_INPUT_CAPABILITY)
     } else {
         None
@@ -1024,27 +1027,29 @@ pub(crate) fn fight_watch_popups_prepared_cached(
             return FightWatch::Matched((*name).to_string(), obs);
         }
     }
-    if ctx.ocr.is_some() {
-        for name in FIGHT_WATCH_OCR_NODES {
-            let task = match resolver.resolve(name) {
-                Ok(t) => t,
-                Err(e) => {
-                    let msg = format!("watch node `{name}` unavailable: {}", e);
-                    return FightWatch::Fatal(
-                        name.to_string(),
-                        fight_unknown_obs(msg.clone()),
-                        msg,
-                    );
+    for name in FIGHT_WATCH_OCR_NODES {
+        let task = match resolver.resolve(name) {
+            Ok(t) => t,
+            Err(e) => {
+                // Allow minimal template-only test fixtures that omit OCR watch nodes when OCR is absent.
+                if ctx.ocr.is_none() {
+                    continue;
                 }
-            };
-            let (obs, fatal) =
-                fight_observe_prepared_cached(ctx, name, &task, frame, prepared, ocr_cache);
-            if let Some(f) = fatal {
-                return FightWatch::Fatal(name.to_string(), obs, f.message);
+                let msg = format!("watch node `{name}` unavailable: {}", e);
+                return FightWatch::Fatal(name.to_string(), fight_unknown_obs(msg.clone()), msg);
             }
-            if obs.result.matched {
-                return FightWatch::Matched((*name).to_string(), obs);
-            }
+        };
+        if ctx.ocr.is_none() {
+            let msg = format!("watch node `{name}` requires OCR engine, but OCR is unavailable");
+            return FightWatch::Fatal(name.to_string(), fight_unknown_obs(msg.clone()), msg);
+        }
+        let (obs, fatal) =
+            fight_observe_prepared_cached(ctx, name, &task, frame, prepared, ocr_cache);
+        if let Some(f) = fatal {
+            return FightWatch::Fatal(name.to_string(), obs, f.message);
+        }
+        if obs.result.matched {
+            return FightWatch::Matched((*name).to_string(), obs);
         }
     }
     FightWatch::Clear

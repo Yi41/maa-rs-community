@@ -726,7 +726,7 @@ pub fn run_infrast_collect(
         }
         Presence::Visible => {}
     }
-    let frame_size = (frame.width as i32, frame.height as i32);
+    let mut frame_size = (frame.width as i32, frame.height as i32);
     let mut notif_action_obs = notif_obs;
     if let Value::Object(map) = &mut notif_action_obs.params {
         map.insert("collectionStep".to_string(), json!("notification_panel"));
@@ -767,6 +767,7 @@ pub fn run_infrast_collect(
         Ok(f) => f,
         Err(out) => return *out,
     };
+    frame_size = (frame.width as i32, frame.height as i32);
 
     let reward_task =
         match mall_resolve_or_error(ctx, &resolver, &mut sink, chain, "InfrastReward", &frame_id) {
@@ -809,12 +810,7 @@ pub fn run_infrast_collect(
                 &f.reason_code,
             );
         }
-        let confirmed = obs.result.matched
-            && obs.result.ocr.as_ref().is_some_and(|o| {
-                INFRAST_COLLECT_REWARD_MARKERS
-                    .iter()
-                    .any(|m| o.text.contains(m))
-            });
+        let confirmed = infrast_reward_panel_confirmed(&obs);
         if confirmed {
             reward_obs = Some(obs);
             break;
@@ -828,6 +824,7 @@ pub fn run_infrast_collect(
                 Ok(f) => f,
                 Err(out) => return *out,
             };
+            frame_size = (frame.width as i32, frame.height as i32);
         }
     }
     let Some(mut reward_obs) = reward_obs else {
@@ -890,6 +887,7 @@ pub fn run_infrast_collect(
         Ok(f) => f,
         Err(out) => return *out,
     };
+    frame_size = (frame.width as i32, frame.height as i32);
     frame_id = frame.id.clone();
     match infrast_watch_popups(ctx, &resolver, &frame) {
         MallWatch::Matched(node, obs) => {
@@ -953,6 +951,7 @@ pub fn run_infrast_collect(
                 Ok(f) => f,
                 Err(out) => return *out,
             };
+            frame_size = (frame.width as i32, frame.height as i32);
             frame_id = frame.id.clone();
             match infrast_watch_popups(ctx, &resolver, &frame) {
                 MallWatch::Matched(node, obs) => {
@@ -1011,6 +1010,11 @@ pub fn run_infrast_collect(
                     mall_unknown_obs("safe blank-area exit for reward panel".to_string());
                 exit_obs.algorithm = "JustReturn".to_string();
                 exit_obs.result.matched = true;
+                if let Ok(vp) = maa_vision::ViewportTransform::from_frame(&frame) {
+                    if let Value::Object(map) = &mut exit_obs.params {
+                        map.insert("viewport".to_string(), json!(vp.viewport.to_array()));
+                    }
+                }
                 let candidates = mall_candidates("InfrastExitReward", &exit_obs);
                 if let Err(out) = mall_execute_action(
                     ctx,
@@ -1125,6 +1129,38 @@ pub fn run_infrast_collect(
         candidates,
     );
     mall_completed_outcome(&sink, "infrast_collected")
+}
+
+const INFRAST_REWARD_OCR_MIN_SCORE: f64 = 0.6;
+
+/// Confirms the one-click reward panel OCR observation only when both match status and OCR
+/// confidence meet `INFRAST_REWARD_OCR_MIN_SCORE` with finite scores.
+pub(crate) fn infrast_reward_panel_confirmed(obs: &Observation) -> bool {
+    if !obs.result.matched {
+        return false;
+    }
+    if !obs
+        .result
+        .score
+        .is_some_and(|s| s.is_finite() && s >= INFRAST_REWARD_OCR_MIN_SCORE)
+    {
+        return false;
+    }
+    obs.result.ocr.as_ref().is_some_and(|o| {
+        if !o.regions.is_empty() {
+            o.regions.iter().any(|r| {
+                r.score.is_finite()
+                    && r.score >= INFRAST_REWARD_OCR_MIN_SCORE
+                    && INFRAST_COLLECT_REWARD_MARKERS
+                        .iter()
+                        .any(|m| r.text.contains(m))
+            })
+        } else {
+            INFRAST_COLLECT_REWARD_MARKERS
+                .iter()
+                .any(|m| o.text.contains(m))
+        }
+    })
 }
 
 /// Whether the notification icon in the top right corner is visible, with its score. Optional

@@ -96,6 +96,10 @@ pub enum InfrastShiftConfigError {
     InvalidDronePolicy { min_drones: u32, max_spend: u32 },
     #[error("facility_order cannot include Training or Dormitory")]
     InvalidFacilityOrder(FacilityKind),
+    #[error("facility_order contains duplicate facility kind: {0:?}")]
+    DuplicateFacilityOrder(FacilityKind),
+    #[error("invalid base snapshot: {0}")]
+    InvalidSnapshot(String),
 }
 
 /// Configuration for [`plan_infrast_shift`] and [`InfrastShiftMachine`].
@@ -154,9 +158,13 @@ impl InfrastShiftConfig {
         if self.max_actions_per_run == 0 {
             return Err(InfrastShiftConfigError::InvalidMaxActions);
         }
+        let mut seen_kinds = HashSet::with_capacity(self.facility_order.len());
         for &kind in &self.facility_order {
             if !kind.is_work_facility() {
                 return Err(InfrastShiftConfigError::InvalidFacilityOrder(kind));
+            }
+            if !seen_kinds.insert(kind) {
+                return Err(InfrastShiftConfigError::DuplicateFacilityOrder(kind));
             }
         }
         match self.drone_policy {
@@ -277,6 +285,27 @@ pub fn plan_infrast_shift(
 ) -> Result<ShiftPlan, InfrastShiftConfigError> {
     config.validate()?;
 
+    for op in &snapshot.roster {
+        if !op.morale.is_finite() || op.morale < 0.0 || op.morale > MAX_MORALE {
+            return Err(InfrastShiftConfigError::InvalidSnapshot(format!(
+                "operator `{}` has invalid morale {}",
+                op.id, op.morale
+            )));
+        }
+    }
+
+    let mut initial_seen: HashMap<&str, &str> = HashMap::new();
+    for room in &snapshot.rooms {
+        for op in &room.assigned {
+            if let Some(prev_room) = initial_seen.insert(op.as_str(), room.room_id.as_str()) {
+                return Err(InfrastShiftConfigError::InvalidSnapshot(format!(
+                    "operator `{op}` double-booked in `{prev_room}` and `{}`",
+                    room.room_id
+                )));
+            }
+        }
+    }
+
     let roster_map: HashMap<&str, &OperatorState> =
         snapshot.roster.iter().map(|o| (o.id.as_str(), o)).collect();
 
@@ -287,20 +316,26 @@ pub fn plan_infrast_shift(
         .map(|r| (r.room_id.clone(), r.assigned.clone()))
         .collect();
 
-    // Locked operators: Training room occupants + pinned operators staying in place.
+    let managed_facilities: HashSet<FacilityKind> = config.facility_order.iter().copied().collect();
+
+    // Locked operators: Training room occupants, unmanaged work facilities not in
+    // `config.facility_order`, plus pinned operators staying in place.
     let mut locked_operators: HashSet<String> = HashSet::new();
     for room in &snapshot.rooms {
-        if room.kind == FacilityKind::Training {
+        if room.kind == FacilityKind::Training
+            || (room.kind.is_work_facility() && !managed_facilities.contains(&room.kind))
+        {
             for op in &room.assigned {
                 locked_operators.insert(op.clone());
             }
         }
     }
 
-    // Phase 1: Evacuate fatigued operators from work facilities (excluding pinned & Training).
+    // Phase 1: Evacuate fatigued operators from managed work facilities (consistent with
+    // `config.facility_order`, excluding pinned & Training).
     let mut evicted_fatigued: Vec<String> = Vec::new();
     for room in &snapshot.rooms {
-        if !room.kind.is_work_facility() {
+        if !room.kind.is_work_facility() || !managed_facilities.contains(&room.kind) {
             continue;
         }
         let mut kept = Vec::with_capacity(room.assigned.len());
@@ -533,7 +568,8 @@ pub fn plan_infrast_shift(
         rested_in_dorm,
         final_assignments: final_map,
     };
-    debug_assert!(plan.verify_no_double_booking().is_ok());
+    plan.verify_no_double_booking()
+        .map_err(InfrastShiftConfigError::InvalidSnapshot)?;
     Ok(plan)
 }
 

@@ -346,29 +346,56 @@ fn is_ui_chrome_token(norm: &str) -> bool {
     )
 }
 
-/// Extract a room's stationed operators and morale values from OCR lines inside a room panel.
+/// Maximum vertical distance (in 1280x720 baseline pixels) between an operator name and its morale ratio.
+const MAX_MORALE_DY_BASELINE: i32 = 120;
+/// Maximum horizontal distance (in 1280x720 baseline pixels) between an operator name and its morale ratio.
+const MAX_MORALE_DX_BASELINE: i32 = 300;
+
+fn source_rect_to_baseline(vp: &ViewportTransform, src: Rect) -> Rect {
+    let local = Rect::new(src.x - vp.viewport.x, src.y - vp.viewport.y, src.w, src.h);
+    vp.scale.rect_to_normalized(local)
+}
+
+/// Extract a room's stationed operators and morale values from OCR lines inside a room panel
+/// (assuming 1280x720 baseline coordinates).
 ///
-/// Pairs each operator name line with the nearest vertical morale ratio (`"X/24"`). Name lines
-/// without a readable morale ratio are skipped so morale is never fabricated.
+/// Pairs each operator name line with the nearest morale ratio (`"X/24"`) within bounded
+/// vertical and horizontal proximity. Name lines without a readable morale ratio are skipped
+/// so morale is never fabricated.
 pub fn parse_room_snapshot_from_ocr(
     room_id: &str,
     kind: FacilityKind,
     lines: &[OcrLine],
     min_score: f64,
 ) -> (FacilityRoom, Vec<OperatorState>) {
+    parse_room_snapshot_from_ocr_with_viewport(room_id, kind, lines, min_score, None)
+}
+
+/// Extract a room's stationed operators and morale values from OCR lines, normalizing source
+/// frame coordinates into the 1280x720 baseline via `viewport` before pairing names with morale.
+pub fn parse_room_snapshot_from_ocr_with_viewport(
+    room_id: &str,
+    kind: FacilityKind,
+    lines: &[OcrLine],
+    min_score: f64,
+    viewport: Option<&ViewportTransform>,
+) -> (FacilityRoom, Vec<OperatorState>) {
     let mut names: Vec<(String, Rect)> = Vec::new();
     let mut morales: Vec<(f32, Rect)> = Vec::new();
 
     for line in lines {
-        if line.score < min_score {
+        if !line.score.is_finite() || line.score < min_score {
             continue;
         }
         let norm = normalize_ocr_text(&line.text);
         if norm.is_empty() || is_ui_chrome_token(&norm) {
             continue;
         }
+        let base_rect = viewport
+            .map(|vp| source_rect_to_baseline(vp, line.rect))
+            .unwrap_or(line.rect);
         if let Some(m) = parse_morale_ratio(&norm) {
-            morales.push((m, line.rect));
+            morales.push((m, base_rect));
             continue;
         }
         // Ignore pure numeric badges or facility titles.
@@ -381,7 +408,7 @@ pub fn parse_room_snapshot_from_ocr(
         if parse_facility_kind_label(&norm).is_some() {
             continue;
         }
-        names.push((norm, line.rect));
+        names.push((norm, base_rect));
     }
 
     let mut used_morale = vec![false; morales.len()];
@@ -389,26 +416,34 @@ pub fn parse_room_snapshot_from_ocr(
     let mut operators = Vec::new();
 
     for (name, name_rect) in names {
+        let name_cx = name_rect.x + name_rect.w / 2;
         let name_cy = name_rect.y + name_rect.h / 2;
         let best_idx = morales
             .iter()
             .enumerate()
-            .filter(|(idx, _)| !used_morale[*idx])
-            .min_by_key(|(_, (_, m_rect))| {
+            .filter(|(idx, (_, m_rect))| {
+                if used_morale[*idx] {
+                    return false;
+                }
+                let m_cx = m_rect.x + m_rect.w / 2;
                 let m_cy = m_rect.y + m_rect.h / 2;
-                (m_cy - name_cy).abs()
+                (m_cy - name_cy).abs() <= MAX_MORALE_DY_BASELINE
+                    && (m_cx - name_cx).abs() <= MAX_MORALE_DX_BASELINE
+            })
+            .min_by_key(|(_, (_, m_rect))| {
+                let m_cx = m_rect.x + m_rect.w / 2;
+                let m_cy = m_rect.y + m_rect.h / 2;
+                let dx = (m_cx - name_cx) as i64;
+                let dy = (m_cy - name_cy) as i64;
+                dx * dx + dy * dy
             })
             .map(|(idx, _)| idx);
 
         if let Some(idx) = best_idx {
-            let (morale, m_rect) = morales[idx];
-            let m_cy = m_rect.y + m_rect.h / 2;
-            // Require reasonable vertical proximity (within 120px in source coordinates)
-            if (m_cy - name_cy).abs() <= 120 {
-                used_morale[idx] = true;
-                assigned.push(name.clone());
-                operators.push(OperatorState::new(name, morale));
-            }
+            let (morale, _) = morales[idx];
+            used_morale[idx] = true;
+            assigned.push(name.clone());
+            operators.push(OperatorState::new(name, morale));
         }
     }
 
@@ -426,6 +461,27 @@ pub fn parse_room_snapshot_from_ocr(
 ///
 /// Uses exact NFKC-normalized text equality and picks the highest-confidence match so a prefix
 /// name never clicks the wrong alter/variant operator.
+/// Select all remaining target operators visible on the current grid page and remove them
+/// from `remaining`. Enables a single left-to-right scan across pages regardless of how
+/// target order differs from the game's operator grid order.
+pub(crate) fn take_visible_targets_on_page<'a>(
+    remaining: &mut Vec<&'a str>,
+    lines: &[OcrLine],
+    min_score: f64,
+) -> Vec<(&'a str, Rect)> {
+    let mut matched = Vec::new();
+    let mut still_remaining = Vec::with_capacity(remaining.len());
+    for target_op in remaining.drain(..) {
+        if let Some(op_rect) = find_operator_ocr_rect(lines, target_op, min_score) {
+            matched.push((target_op, op_rect));
+        } else {
+            still_remaining.push(target_op);
+        }
+    }
+    *remaining = still_remaining;
+    matched
+}
+
 pub fn find_operator_ocr_rect(
     lines: &[OcrLine],
     target_operator: &str,
@@ -685,7 +741,7 @@ fn return_to_overview(
             return Ok(());
         }
         let vt = ViewportTransform::from_frame(&frame)
-            .map_err(|e| format!("viewport transform error: {e}"))?;
+            .map_err(|e| InfrastLiveError::Failed(format!("viewport transform error: {e}")))?;
         if let Some(back_rect) = vt.baseline_rect_to_source_clamped(
             live_cfg.rois.return_button_rect,
             frame.width as i32,
@@ -806,8 +862,13 @@ pub fn read_live_riic_snapshot(
         let ocr_res = ocr
             .ocr_region(&room_frame, panel_roi)
             .map_err(|e| format!("OCR failed for room `{room_id}`: {e}"))?;
-        let (room, ops) =
-            parse_room_snapshot_from_ocr(room_id, kind, &ocr_res.lines, live_cfg.min_ocr_score);
+        let (room, ops) = parse_room_snapshot_from_ocr_with_viewport(
+            room_id,
+            kind,
+            &ocr_res.lines,
+            live_cfg.min_ocr_score,
+            Some(&room_vt),
+        );
         for op in ops {
             roster_map.insert(op.id.clone(), op);
         }
@@ -926,7 +987,7 @@ pub fn execute_live_shift_op(
             let list_prep = prepare_template_frame(&list_frame).ok();
             check_frame_safe(ctx, &resolver, &list_frame, list_prep.as_ref())?;
             let list_vt = ViewportTransform::from_frame(&list_frame)
-                .map_err(|e| format!("viewport transform error: {e}"))?;
+                .map_err(|e| InfrastLiveError::Failed(format!("viewport transform error: {e}")))?;
             let clear_rect = try_node_rect(
                 ctx,
                 &resolver,
@@ -945,61 +1006,69 @@ pub fn execute_live_shift_op(
             tap_rect_checked(ctx, clear_rect, "InfrastClearButton")?;
             sleep_poll(ctx, live_cfg.poll_interval)?;
 
-            // 4. Select each planned operator via OCR (with bounded horizontal swipes)
-            for target_op in operators {
-                let mut found = false;
-                for swipe_idx in 0..=live_cfg.max_list_swipes {
-                    let frame = ctx
-                        .surface
-                        .capture()
-                        .map_err(|e| format!("operator grid capture failed: {e}"))?;
-                    let p = prepare_template_frame(&frame).ok();
-                    check_frame_safe(ctx, &resolver, &frame, p.as_ref())?;
-                    let vt = ViewportTransform::from_frame(&frame)
-                        .map_err(|e| format!("viewport transform error: {e}"))?;
-                    let grid_roi = vt
-                        .baseline_rect_to_source_clamped(
-                            live_cfg.rois.oper_grid_roi,
-                            frame.width as i32,
-                            frame.height as i32,
-                        )
-                        .ok_or_else(|| "failed to map operator grid ROI".to_string())?;
-                    let ocr_res = ocr
-                        .ocr_region(&frame, grid_roi)
-                        .map_err(|e| format!("operator grid OCR failed: {e}"))?;
-
-                    if let Some(op_rect) =
-                        find_operator_ocr_rect(&ocr_res.lines, target_op, live_cfg.min_ocr_score)
-                    {
-                        tap_rect_checked(ctx, op_rect, target_op)?;
-                        sleep_poll(ctx, live_cfg.poll_interval)?;
-                        found = true;
-                        break;
-                    }
-
-                    if swipe_idx < live_cfg.max_list_swipes {
-                        let (sx, sy) = vt
-                            .baseline_rect_to_source(Rect::new(1120, 360, 1, 1))
-                            .center();
-                        let (ex, ey) = vt
-                            .baseline_rect_to_source(Rect::new(460, 360, 1, 1))
-                            .center();
-                        let swipe_res = ctx.surface.dispatch_swipe((sx, sy), (ex, ey), 350);
-                        if swipe_res.status != InputDispatchStatus::Accepted {
-                            return Err(InfrastLiveError::Failed(format!(
-                                "operator list swipe rejected ({:?}): {}",
-                                swipe_res.status,
-                                swipe_res.detail.unwrap_or_default()
-                            )));
-                        }
-                        sleep_poll(ctx, live_cfg.poll_interval)?;
-                    }
+            // 4. Select all planned operators in a single left-to-right scan across the grid so
+            // target ordering differences against the game's operator list never miss operators
+            // located on earlier pages.
+            let mut remaining: Vec<&str> = operators.iter().map(String::as_str).collect();
+            for swipe_idx in 0..=live_cfg.max_list_swipes {
+                if remaining.is_empty() {
+                    break;
                 }
-                if !found {
-                    return Err(InfrastLiveError::Failed(format!(
-                        "operator `{target_op}` not found in selection grid for `{room_id}`; aborting without confirm"
-                    )));
+                let frame = ctx.surface.capture().map_err(|e| {
+                    InfrastLiveError::Failed(format!("operator grid capture failed: {e}"))
+                })?;
+                let p = prepare_template_frame(&frame).ok();
+                check_frame_safe(ctx, &resolver, &frame, p.as_ref())?;
+                let vt = ViewportTransform::from_frame(&frame).map_err(|e| {
+                    InfrastLiveError::Failed(format!("viewport transform error: {e}"))
+                })?;
+                let grid_roi = vt
+                    .baseline_rect_to_source_clamped(
+                        live_cfg.rois.oper_grid_roi,
+                        frame.width as i32,
+                        frame.height as i32,
+                    )
+                    .ok_or_else(|| {
+                        InfrastLiveError::Failed("failed to map operator grid ROI".to_string())
+                    })?;
+                let ocr_res = ocr.ocr_region(&frame, grid_roi).map_err(|e| {
+                    InfrastLiveError::Failed(format!("operator grid OCR failed: {e}"))
+                })?;
+
+                for (target_op, op_rect) in take_visible_targets_on_page(
+                    &mut remaining,
+                    &ocr_res.lines,
+                    live_cfg.min_ocr_score,
+                ) {
+                    tap_rect_checked(ctx, op_rect, target_op)?;
+                    sleep_poll(ctx, live_cfg.poll_interval)?;
                 }
+                if remaining.is_empty() {
+                    break;
+                }
+
+                if swipe_idx < live_cfg.max_list_swipes {
+                    let (sx, sy) = vt
+                        .baseline_rect_to_source(Rect::new(1120, 360, 1, 1))
+                        .center();
+                    let (ex, ey) = vt
+                        .baseline_rect_to_source(Rect::new(460, 360, 1, 1))
+                        .center();
+                    let swipe_res = ctx.surface.dispatch_swipe((sx, sy), (ex, ey), 350);
+                    if swipe_res.status != InputDispatchStatus::Accepted {
+                        return Err(InfrastLiveError::Failed(format!(
+                            "operator list swipe rejected ({:?}): {}",
+                            swipe_res.status,
+                            swipe_res.detail.unwrap_or_default()
+                        )));
+                    }
+                    sleep_poll(ctx, live_cfg.poll_interval)?;
+                }
+            }
+            if let Some(missing_op) = remaining.first() {
+                return Err(InfrastLiveError::Failed(format!(
+                    "operator `{missing_op}` not found in selection grid for `{room_id}`; aborting without confirm"
+                )));
             }
 
             // 5. Confirm assignment (+ optional dorm conflict confirmation)
@@ -1010,7 +1079,7 @@ pub fn execute_live_shift_op(
             let confirm_prep = prepare_template_frame(&confirm_frame).ok();
             check_frame_safe(ctx, &resolver, &confirm_frame, confirm_prep.as_ref())?;
             let confirm_vt = ViewportTransform::from_frame(&confirm_frame)
-                .map_err(|e| format!("viewport transform error: {e}"))?;
+                .map_err(|e| InfrastLiveError::Failed(format!("viewport transform error: {e}")))?;
             let confirm_rect = confirm_vt
                 .baseline_rect_to_source_clamped(
                     live_cfg.rois.confirm_button_rect,
@@ -1559,5 +1628,95 @@ mod tests {
     fn roi_profile_json_roundtrips_with_defaults() {
         let partial: InfrastRoiProfile = serde_json::from_str("{}").unwrap();
         assert_eq!(partial, InfrastRoiProfile::default());
+    }
+
+    #[test]
+    fn take_visible_targets_on_page_supports_out_of_order_multipage_scan() {
+        let mut remaining = vec!["OpOnPage2", "OpOnPage1"];
+        let page1 = vec![OcrLine {
+            text: "OpOnPage1".to_string(),
+            score: 0.95,
+            rect: Rect::new(420, 200, 90, 28),
+        }];
+        let page2 = vec![OcrLine {
+            text: "OpOnPage2".to_string(),
+            score: 0.94,
+            rect: Rect::new(620, 200, 90, 28),
+        }];
+
+        // Single left-to-right scan picks OpOnPage1 on page 1 even though OpOnPage2 is first in `remaining`.
+        let picked1 = take_visible_targets_on_page(&mut remaining, &page1, 0.5);
+        assert_eq!(picked1, vec![("OpOnPage1", Rect::new(420, 200, 90, 28))]);
+        assert_eq!(remaining, vec!["OpOnPage2"]);
+
+        let picked2 = take_visible_targets_on_page(&mut remaining, &page2, 0.5);
+        assert_eq!(picked2, vec![("OpOnPage2", Rect::new(620, 200, 90, 28))]);
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn parse_room_snapshot_from_ocr_with_viewport_scales_1440p_and_blocks_cross_column_stealing() {
+        // 2560x1440 (2x baseline): source dy = 176px (> 120px raw) corresponds to baseline dy = 88px (<= 120px).
+        let mut rgba = vec![40u8; 2560 * 1440 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let frame_1440p = Frame::new("f-1440p", 2560, 1440, rgba);
+        let vt = ViewportTransform::from_frame(&frame_1440p).expect("viewport 1440p");
+        let lines_1440p = vec![
+            OcrLine {
+                text: "Amiya".to_string(),
+                score: 0.96,
+                rect: Rect::new(1680, 300, 180, 52),
+            },
+            OcrLine {
+                text: "18/24".to_string(),
+                score: 0.95,
+                rect: Rect::new(2100, 480, 120, 44),
+            },
+        ];
+        let (room, ops) = parse_room_snapshot_from_ocr_with_viewport(
+            "trading_1",
+            FacilityKind::Trading,
+            &lines_1440p,
+            0.5,
+            Some(&vt),
+        );
+        assert_eq!(room.assigned, vec!["Amiya"]);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].morale, 18.0);
+
+        // Multi-column horizontal guard at 1280x720: Amiya in left column (x=200) must NOT steal
+        // Kal'tsit's morale in right column (x=1050, dx=850 > 300).
+        let two_col_lines = vec![
+            OcrLine {
+                text: "Amiya".to_string(),
+                score: 0.95,
+                rect: Rect::new(200, 150, 90, 26),
+            },
+            OcrLine {
+                text: "Kal'tsit".to_string(),
+                score: 0.96,
+                rect: Rect::new(840, 155, 100, 26),
+            },
+            OcrLine {
+                text: "12/24".to_string(),
+                score: 0.95,
+                rect: Rect::new(1050, 155, 60, 22),
+            },
+        ];
+        let (room2, ops2) = parse_room_snapshot_from_ocr_with_viewport(
+            "control_1",
+            FacilityKind::ControlCenter,
+            &two_col_lines,
+            0.5,
+            None,
+        );
+        // Amiya has no morale within MAX_MORALE_DX_BASELINE -> unpaired (not added);
+        // Kal'tsit pairs cleanly with 12/24 in the right column.
+        assert_eq!(room2.assigned, vec!["Kal'tsit"]);
+        assert_eq!(ops2.len(), 1);
+        assert_eq!(ops2[0].id, "Kal'tsit");
+        assert_eq!(ops2[0].morale, 12.0);
     }
 }

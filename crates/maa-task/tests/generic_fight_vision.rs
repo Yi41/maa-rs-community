@@ -395,3 +395,52 @@ fn map_popup_node_covers_all_known_and_unknown_nodes() {
     );
     assert_eq!(map_popup_node("SomeFuturePopup"), FightPopup::UnknownPopup);
 }
+
+#[test]
+fn use_medicine_without_medicine_confirm_does_not_fallback_to_use_medicine_rect() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (res, patches) = build_fixture(root);
+
+    // Override UseMedicine in fixture to match `stone.png` in a distinct ROI while MedicineConfirm
+    // continues to reference `unused.png` (unmatched).
+    let tasks_path = root.join("tasks/fixture.json");
+    let raw = std::fs::read_to_string(&tasks_path).unwrap();
+    let updated = raw.replace(
+        r#""UseMedicine": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] }"#,
+        r#""UseMedicine": { "algorithm": "MatchTemplate", "template": "start2.png", "templThreshold": 0.9, "roi": [520, 260, 220, 130] }"#,
+    );
+    assert_ne!(raw, updated);
+    std::fs::write(&tasks_path, updated).unwrap();
+    drop(res);
+    let res = ResourceSet::load(root, ClientVariant::Cn, None).unwrap();
+
+    let resolver = TaskResolver::new(&res);
+    let templates = TemplateLibrary::new();
+    let ctrl = MockController::new(vec![]);
+    let cancel = AtomicBool::new(false);
+    let ctx = EngineContext {
+        run_id: "run-med-no-fallback",
+        task_id: 4,
+        task_type: "GenericFight",
+        resources: &res,
+        surface: SurfaceRef::from_controller(&ctrl),
+        ocr: None,
+        templates: &templates,
+        cancel: &cancel,
+        max_steps: 10,
+        max_wall_ms: 0,
+        boundary: None,
+    };
+
+    let mut frame = blank_1280x720_frame();
+    paste_rgb(&mut frame, Rect::new(560, 290, 96, 48), &patches.start2);
+
+    let obs = observe_generic_fight_frame(&ctx, &resolver, &frame);
+    assert_eq!(obs.screen, FightScreen::Popup(FightPopup::UseMedicine));
+    assert_eq!(obs.matched_node.as_deref(), Some("UseMedicine"));
+    assert!(
+        obs.targets.medicine_confirm.is_none(),
+        "must not fall back to UseMedicine rect when MedicineConfirm is unmatched"
+    );
+}

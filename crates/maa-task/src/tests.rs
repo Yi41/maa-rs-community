@@ -1028,3 +1028,254 @@ mod mail_reward_tests {
         assert!(!is_non_ignorable_sub_outcome(&recoverable));
     }
 }
+
+mod pr4_wave2_regression_tests {
+    use super::*;
+    use crate::slices::fight::{
+        fight_input_capability, fight_validate_exec_node, fight_watch_popups_prepared_cached,
+        FightMode, FightWatch,
+    };
+    use crate::slices::infrast::infrast_reward_panel_confirmed;
+    use crate::slices::mall::{
+        mall_card_rect_to_source, mall_overview_should_scan_candidates, mall_should_block_sold_out,
+    };
+    use maa_controller::{MockController, SurfaceRef};
+    use maa_resource::{ClientVariant, ResourceSet};
+    use maa_types::frame::Frame;
+    use maa_types::geometry::Rect;
+    use maa_types::trace::{Observation, ObserveResult, OcrObservation, OcrRegion};
+    use maa_vision::TemplateLibrary;
+    use std::sync::atomic::AtomicBool;
+
+    fn solid_frame(w: u32, h: u32) -> Frame {
+        let mut rgba = vec![40u8; (w * h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Frame::new(format!("f-{w}x{h}"), w, h, rgba)
+    }
+
+    fn letterboxed_frame(outer_w: u32, outer_h: u32, ox: u32, oy: u32, iw: u32, ih: u32) -> Frame {
+        let mut rgba = vec![0u8; (outer_w * outer_h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        for y in 0..ih {
+            for x in 0..iw {
+                let dst = (((oy + y) * outer_w + (ox + x)) * 4) as usize;
+                rgba[dst] = 75;
+                rgba[dst + 1] = 95;
+                rgba[dst + 2] = 115;
+            }
+        }
+        Frame::new(format!("lb-{outer_w}x{outer_h}"), outer_w, outer_h, rgba)
+    }
+
+    fn write_minimal_resource_dir(root: &std::path::Path, tasks_json: &str) {
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::create_dir_all(root.join("template")).unwrap();
+        std::fs::write(root.join("tasks/fixture.json"), tasks_json).unwrap();
+        let mut img = image::RgbImage::new(16, 16);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([
+                ((x * 13 + y * 7) % 200 + 30) as u8,
+                ((x * 5 + y * 17) % 200 + 30) as u8,
+                ((x * 11 + y * 3) % 200 + 30) as u8,
+            ]);
+        }
+        img.save(root.join("template/unused.png")).unwrap();
+        let ocr = root.join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).unwrap();
+        std::fs::create_dir_all(ocr.join("rec")).unwrap();
+        std::fs::write(ocr.join("det/inference.onnx"), b"fixture-det").unwrap();
+        std::fs::write(ocr.join("det/version.txt"), "fixture_det\n").unwrap();
+        std::fs::write(ocr.join("rec/inference.onnx"), b"fixture-rec").unwrap();
+        std::fs::write(ocr.join("rec/keys.txt"), "a\nb\n").unwrap();
+        std::fs::write(ocr.join("rec/version.txt"), "fixture_rec\n").unwrap();
+        std::fs::write(root.join("ocr_config.json"), "{}\n").unwrap();
+    }
+
+    #[test]
+    fn fight_validate_exec_node_accepts_do_nothing_poll_nodes_and_denies_input_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        write_minimal_resource_dir(
+            dir.path(),
+            r#"{
+              "PRTS1": {
+                "algorithm": "MatchTemplate",
+                "template": "BattleOfficiallyBegin.png",
+                "roi": [1165, 20, 75, 65],
+                "action": "DoNothing"
+              },
+              "EndOfAction": {
+                "algorithm": "MatchTemplate",
+                "template": "EndOfAction.png",
+                "roi": [0, 290, 70, 60],
+                "action": "DoNothing"
+              },
+              "PrtsStillLoading": {
+                "algorithm": "MatchTemplate",
+                "template": "PageLoading-Black.png",
+                "roi": [1155, 0, 125, 100],
+                "action": "DoNothing"
+              }
+            }"#,
+        );
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let resolver = TaskResolver::new(&res);
+
+        for node in ["PRTS1", "EndOfAction", "PrtsStillLoading"] {
+            let mut task = resolver.resolve(node).unwrap();
+            assert!(
+                fight_validate_exec_node(node, &task),
+                "{node} with DoNothing must pass fight_validate_exec_node"
+            );
+            assert_eq!(
+                fight_input_capability(FightMode::Start, node),
+                None,
+                "{node} is DoNothing and must not receive fight:start input capability"
+            );
+            task.action = "ClickSelf".to_string();
+            assert!(
+                !fight_validate_exec_node(node, &task),
+                "{node} with ClickSelf must fail fight_validate_exec_node"
+            );
+        }
+    }
+
+    #[test]
+    fn fight_watch_popups_fails_closed_when_ocr_missing_and_ocr_watch_node_present() {
+        let dir = tempfile::tempdir().unwrap();
+        write_minimal_resource_dir(
+            dir.path(),
+            r#"{
+              "UseMedicine": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99, "roi": [40, 40, 60, 60] },
+              "UseStone": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99, "roi": [40, 40, 60, 60] },
+              "NoStone": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99, "roi": [40, 40, 60, 60] },
+              "MedicineConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99, "roi": [40, 40, 60, 60] },
+              "AbandonAction": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99, "roi": [40, 40, 60, 60] },
+              "PrtsErrorConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99, "roi": [40, 40, 60, 60] },
+              "OfflineConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99, "roi": [40, 40, 60, 60] },
+              "OfflineConfirmAfterBattle": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99, "roi": [40, 40, 60, 60] },
+              "AnnihilationConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99, "roi": [40, 40, 60, 60] },
+              "FightMissionFailed": { "algorithm": "OcrDetect", "text": ["任务失败"], "roi": [36, 226, 482, 269] }
+            }"#,
+        );
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let resolver = TaskResolver::new(&res);
+        let templates = TemplateLibrary::new();
+        let ctrl = MockController::new(vec![]);
+        let cancel = AtomicBool::new(false);
+        let ctx = EngineContext {
+            run_id: "run-ocr-watch-fail-closed",
+            task_id: 1,
+            task_type: "FightStart",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let frame = solid_frame(1280, 720);
+        let mut cache_opt = None;
+        let watch =
+            fight_watch_popups_prepared_cached(&ctx, &resolver, &frame, None, &mut cache_opt);
+        assert!(
+            matches!(watch, FightWatch::Fatal(ref node, _, _) if node == "FightMissionFailed"),
+            "missing OCR with FightMissionFailed defined must fail closed as Fatal"
+        );
+    }
+
+    #[test]
+    fn infrast_reward_panel_confirmed_enforces_finite_ocr_confidence_threshold() {
+        let make_obs = |matched: bool, score: Option<f64>, region_score: f64| Observation {
+            algorithm: "OcrDetect".to_string(),
+            roi: Some(Rect::new(0, 500, 500, 220)),
+            params: serde_json::json!({}),
+            result: ObserveResult {
+                matched,
+                score,
+                threshold: None,
+                rect: Some(Rect::new(50, 600, 120, 32)),
+                ocr: Some(OcrObservation {
+                    text: "可收获".to_string(),
+                    confidence: score,
+                    regions: vec![OcrRegion {
+                        text: "可收获".to_string(),
+                        score: region_score,
+                        rect: Rect::new(50, 600, 120, 32),
+                    }],
+                }),
+                alternatives: vec![],
+                error: None,
+            },
+            elapsed_ms: 1.0,
+        };
+
+        assert!(!infrast_reward_panel_confirmed(&make_obs(
+            true,
+            Some(0.35),
+            0.35
+        )));
+        assert!(!infrast_reward_panel_confirmed(&make_obs(
+            true,
+            Some(f64::NAN),
+            0.90
+        )));
+        assert!(!infrast_reward_panel_confirmed(&make_obs(
+            true,
+            Some(0.85),
+            0.45
+        )));
+        assert!(!infrast_reward_panel_confirmed(&make_obs(
+            false,
+            Some(0.95),
+            0.95
+        )));
+        assert!(infrast_reward_panel_confirmed(&make_obs(
+            true,
+            Some(0.85),
+            0.85
+        )));
+    }
+
+    #[test]
+    fn mall_card_rect_to_source_scales_across_resolutions_and_letterbox() {
+        let card = [26, 174, 240, 210];
+
+        assert_eq!(
+            mall_card_rect_to_source(&solid_frame(1280, 720), card),
+            Rect::new(26, 174, 240, 210)
+        );
+        assert_eq!(
+            mall_card_rect_to_source(&solid_frame(1920, 1080), card),
+            Rect::new(39, 261, 360, 315)
+        );
+        assert_eq!(
+            mall_card_rect_to_source(&solid_frame(2560, 1440), card),
+            Rect::new(52, 348, 480, 420)
+        );
+        // 2560x1080 ultrawide with 320px left/right black bars -> x shifts by +320 on 1.5x viewport.
+        assert_eq!(
+            mall_card_rect_to_source(&letterboxed_frame(2560, 1080, 320, 0, 1920, 1080), card),
+            Rect::new(359, 261, 360, 315)
+        );
+    }
+
+    #[test]
+    fn mall_sold_out_allows_overview_scan_and_blocks_only_on_detail_overlay() {
+        // Overview page with sold-out items present still scans per-slot candidates when credit is sufficient.
+        assert!(mall_overview_should_scan_candidates(true, false));
+        assert!(!mall_overview_should_scan_candidates(true, true));
+        assert!(!mall_overview_should_scan_candidates(false, false));
+
+        // Upfront SoldOut block applies only on detail_overlay, never on overview page.
+        assert!(!mall_should_block_sold_out(false, true));
+        assert!(!mall_should_block_sold_out(false, false));
+        assert!(!mall_should_block_sold_out(true, false));
+        assert!(mall_should_block_sold_out(true, true));
+    }
+}

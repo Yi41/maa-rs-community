@@ -797,11 +797,11 @@ fn clickself_rect_move_adds_scaled_offset_and_clicks_move_rect_center() {
     assert_eq!(out.status, RunStatus::Completed, "reason={:?}", out.reason);
     let clicks = ctrl.clicks();
     assert_eq!(clicks.len(), 1);
-    // clicked rect = matched origin + rectMove offset, size = rectMove size -> center (112.5, 123)
-    assert!((clicks[0].0 - 112.5).abs() < 1e-6, "click={:?}", clicks[0]);
-    assert!((clicks[0].1 - 123.0).abs() < 1e-6, "click={:?}", clicks[0]);
+    // clicked rect = matched rect + rectMove delta [10, 20, 5, 6] => [110, 120, 35, 26], center (127.5, 133.0)
+    assert!((clicks[0].0 - 127.5).abs() < 1e-6, "click={:?}", clicks[0]);
+    assert!((clicks[0].1 - 133.0).abs() < 1e-6, "click={:?}", clicks[0]);
     let params = &traces[0].action.as_ref().unwrap().params;
-    assert_eq!(params["rect"], json!([110, 120, 5, 6]));
+    assert_eq!(params["rect"], json!([110, 120, 35, 26]));
 }
 
 #[test]
@@ -886,4 +886,74 @@ fn normalized_award_order_click_and_missing_target() {
     assert_eq!(out.status, RunStatus::Failed);
     assert_eq!(traces[0].node, "Missing");
     assert_eq!(ctrl.clicks().len(), 1);
+}
+
+#[test]
+fn clickself_rect_move_zero_size_delta_preserves_matched_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let pa = pattern_rgb(30, 20, 93);
+    write_resource(
+        dir.path(),
+        r##"{
+          "ClickMovedZeroSize": {
+            "algorithm": "MatchTemplate", "template": "a.png", "templThreshold": 0.9,
+            "action": "ClickSelf", "rectMove": [10, 20, 0, 0], "next": ["Stop"]
+          }
+        }"##,
+        &[("a.png", 30, 20, &pa)],
+    );
+    let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+    let ra = Rect::new(100, 100, 30, 20);
+    let ctrl = MockController::new(vec![make_frame("f1", 1280, 720, &[(ra, &pa)])]);
+    let (out, traces) = run_with(&res, &ctrl, "ClickMovedZeroSize", 50);
+    assert_eq!(out.status, RunStatus::Completed, "reason={:?}", out.reason);
+    let clicks = ctrl.clicks();
+    assert_eq!(clicks.len(), 1);
+    // [100+10, 100+20, 30+0, 20+0] = [110, 120, 30, 20], center = (125.0, 130.0)
+    assert!((clicks[0].0 - 125.0).abs() < 1e-6, "click={:?}", clicks[0]);
+    assert!((clicks[0].1 - 130.0).abs() < 1e-6, "click={:?}", clicks[0]);
+    let params = &traces[0].action.as_ref().unwrap().params;
+    assert_eq!(params["rect"], json!([110, 120, 30, 20]));
+}
+
+#[test]
+fn match_template_multi_template_fatal_short_circuits_and_clears_matched() {
+    let dir = tempfile::tempdir().unwrap();
+    let pa = pattern_rgb(30, 20, 97);
+    write_resource(
+        dir.path(),
+        r##"{
+          "MultiTplWithCorrupt": {
+            "algorithm": "MatchTemplate",
+            "template": ["a.png", "corrupt.png"],
+            "templThreshold": [0.9, 0.9],
+            "action": "ClickSelf",
+            "next": ["Stop"]
+          }
+        }"##,
+        &[("a.png", 30, 20, &pa)],
+    );
+    // Write invalid PNG bytes so loading `corrupt.png` triggers a fatal template load error.
+    std::fs::write(dir.path().join("template/corrupt.png"), b"not-a-valid-png").unwrap();
+
+    let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+    let ra = Rect::new(100, 100, 30, 20);
+    let ctrl = MockController::new(vec![make_frame("f1", 1280, 720, &[(ra, &pa)])]);
+    let (out, traces) = run_with(&res, &ctrl, "MultiTplWithCorrupt", 50);
+    assert_eq!(
+        out.status,
+        RunStatus::Failed,
+        "expected Failed on corrupt template"
+    );
+    assert!(
+        ctrl.clicks().is_empty(),
+        "fatal observation must never dispatch clicks"
+    );
+    let obs = &traces[0].observation;
+    assert!(
+        !obs.result.matched,
+        "fatal MatchTemplate must clear result.matched even when an earlier template matched"
+    );
+    assert!(obs.result.rect.is_none());
+    assert!(obs.result.error.is_some());
 }

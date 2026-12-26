@@ -355,6 +355,9 @@ fn observe_resolved_with_prepared(
                                                     score: 0.0,
                                                     matched: false,
                                                 });
+                                                result.matched = false;
+                                                best_matched = None;
+                                                best_any = None;
                                                 result.error =
                                                     Some(format!("template load error: {msg}"));
                                                 fatal = Some(FatalObservation {
@@ -362,6 +365,7 @@ fn observe_resolved_with_prepared(
                                                     reason_code: "recognition_error".to_string(),
                                                     message: format!("template load error: {msg}"),
                                                 });
+                                                break;
                                             }
                                             LoadedSlot::Ready(_, thr) => {
                                                 if let Some(m) = match_iter.next() {
@@ -407,6 +411,9 @@ fn observe_resolved_with_prepared(
                                     }
                                 }
                                 Err(e) => {
+                                    result.matched = false;
+                                    best_matched = None;
+                                    best_any = None;
                                     result.error = Some(format!("vision error: {}", e.message));
                                     fatal = Some(FatalObservation {
                                         code: MaaCode::VisionError,
@@ -485,6 +492,9 @@ fn observe_resolved_with_prepared(
                                                 }
                                             }
                                             Err(e) => {
+                                                result.matched = false;
+                                                best_matched = None;
+                                                best_any = None;
                                                 result.error =
                                                     Some(format!("vision error: {}", e.message));
                                                 fatal = Some(FatalObservation {
@@ -492,6 +502,7 @@ fn observe_resolved_with_prepared(
                                                     reason_code: "recognition_error".to_string(),
                                                     message: format!("vision error: {}", e.message),
                                                 });
+                                                break;
                                             }
                                         }
                                     }
@@ -501,6 +512,9 @@ fn observe_resolved_with_prepared(
                                             score: 0.0,
                                             matched: false,
                                         });
+                                        result.matched = false;
+                                        best_matched = None;
+                                        best_any = None;
                                         result.error =
                                             Some(format!("template load error: {}", e.message));
                                         fatal = Some(FatalObservation {
@@ -508,13 +522,19 @@ fn observe_resolved_with_prepared(
                                             reason_code: "recognition_error".to_string(),
                                             message: format!("template load error: {}", e.message),
                                         });
+                                        break;
                                     }
                                 }
                             }
                         }
                     }
                 }
-                if let Some((score, thr, rect, tname)) = best_matched.or(best_any) {
+                if fatal.is_some() {
+                    result.matched = false;
+                    result.score = None;
+                    result.threshold = None;
+                    result.rect = None;
+                } else if let Some((score, thr, rect, tname)) = best_matched.or(best_any) {
                     result.score = Some(score);
                     result.threshold = Some(thr);
                     if rect.w > 0 && rect.h > 0 {
@@ -776,7 +796,12 @@ fn execute_action_resolved(
                 let mv = observation_viewport(observation)
                     .map(|vp| vp.baseline_offset_to_source(Rect::from_array(rm)))
                     .unwrap_or_else(|| Rect::from_array(rm).scale_from_baseline(fw, fh));
-                target = Rect::new(target.x + mv.x, target.y + mv.y, mv.w, mv.h);
+                target = Rect::new(
+                    target.x + mv.x,
+                    target.y + mv.y,
+                    (target.w + mv.w).max(0),
+                    (target.h + mv.h).max(0),
+                );
                 moved = true;
             }
             let (x, y) = target.center();

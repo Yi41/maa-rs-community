@@ -525,8 +525,16 @@ impl GenericFightMachine {
         self.consecutive_tiny_frames = 0;
 
         // 2. Global redline & popup watcher (runs in EVERY state before any click).
+        // While waiting for a confirmed medicine popup to fade out, route lingering
+        // `UseMedicine` frames into `step_await_medicine_confirm` for bounded waiting
+        // instead of re-entering `handle_popup` (which would double-count or trigger
+        // `MedicineCapReached`).
         if let FightScreen::Popup(popup) = screen {
-            return self.handle_popup(state_before, popup);
+            if !(self.state == GenericFightState::AwaitMedicineConfirm
+                && popup == FightPopup::UseMedicine)
+            {
+                return self.handle_popup(state_before, popup);
+            }
         }
 
         // 3. Per-state transitions.

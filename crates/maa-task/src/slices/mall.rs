@@ -687,6 +687,26 @@ fn mall_scan_overview_candidate(
     Ok(None)
 }
 
+/// Maps a 1280x720-baseline commodity card rectangle into source frame pixel coordinates
+/// (accounting for viewport scaling and any letterbox/top-chrome offset).
+pub(crate) fn mall_overview_should_scan_candidates(
+    page_matched: bool,
+    insufficient_credit: bool,
+) -> bool {
+    page_matched && !insufficient_credit
+}
+
+pub(crate) fn mall_should_block_sold_out(detail_overlay: bool, sold_out_matched: bool) -> bool {
+    detail_overlay && sold_out_matched
+}
+
+pub(crate) fn mall_card_rect_to_source(frame: &Frame, card_rect: [i32; 4]) -> Rect {
+    let base = Rect::from_array(card_rect);
+    maa_vision::ViewportTransform::from_frame(frame)
+        .map(|vp| vp.baseline_rect_to_source(base))
+        .unwrap_or_else(|_| base.scale_from_baseline(frame.width as i32, frame.height as i32))
+}
+
 struct MallDetailValidated {
     name: String,
     price: u64,
@@ -1164,7 +1184,7 @@ fn mall_observe_credit_store(
             detail,
         )));
     }
-    let candidate = if page_matched && !sold_out_visible && !insufficient_credit {
+    let candidate = if mall_overview_should_scan_candidates(page_matched, insufficient_credit) {
         match mall_scan_overview_candidate(ctx, resolver, &frame) {
             Ok(c) => c,
             Err(obs) => {
@@ -1191,7 +1211,7 @@ fn mall_observe_credit_store(
     } else {
         candidate
             .as_ref()
-            .is_some_and(|c| balance >= c.price && !sold_out_visible && !insufficient_credit)
+            .is_some_and(|c| balance >= c.price && !insufficient_credit)
     };
     if let Value::Object(map) = &mut balance_obs.params {
         map.insert("page".to_string(), json!("credit_store"));
@@ -1443,7 +1463,7 @@ fn run_mall_buy_body(
         Ok(s) => s,
         Err(out) => return *out,
     };
-    if state.sold_out_obs.result.matched {
+    if mall_should_block_sold_out(state.detail_overlay, state.sold_out_obs.result.matched) {
         return mall_blocked_outcome(
             ctx,
             sink,
@@ -1503,15 +1523,16 @@ fn run_mall_buy_body(
                 ),
             );
         }
+        let card_rect_source = mall_card_rect_to_source(&state.frame, candidate.card_rect);
         let mut card_obs = Observation {
             algorithm: "GridCard".to_string(),
-            roi: Some(Rect::from_array(candidate.card_rect)),
+            roi: Some(card_rect_source),
             params: json!({}),
             result: ObserveResult {
                 matched: true,
                 score: candidate.card_score,
                 threshold: None,
-                rect: Some(Rect::from_array(candidate.card_rect)),
+                rect: Some(card_rect_source),
                 ocr: None,
                 alternatives: vec![],
                 error: None,

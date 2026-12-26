@@ -503,3 +503,66 @@ fn auto_enable_proxy_fails_closed_after_bounded_retries() {
         })
     );
 }
+
+#[test]
+fn await_medicine_confirm_lingering_use_medicine_does_not_double_count_or_hit_cap() {
+    let mut plan = GenericFightPlan::last_battle(1);
+    plan.max_medicine_uses = 1;
+    let mut m = GenericFightMachine::new(plan).unwrap();
+    let dt = Duration::from_secs(1);
+
+    // First UseMedicine frame consumes the 1 allowed medicine use and enters AwaitMedicineConfirm.
+    assert_eq!(
+        m.step(FightScreen::Popup(FightPopup::UseMedicine), dt),
+        StepResult::Continue(FightAction::ConfirmMedicine)
+    );
+    assert_eq!(m.state(), GenericFightState::AwaitMedicineConfirm);
+    assert_eq!(m.medicine_used(), 1);
+
+    // Lingering UseMedicine frame during confirmation must Wait (not re-enter handle_popup
+    // or spuriously block with MedicineCapReached).
+    assert_eq!(
+        m.step(FightScreen::Popup(FightPopup::UseMedicine), dt),
+        StepResult::Continue(FightAction::Wait)
+    );
+    assert_eq!(m.state(), GenericFightState::AwaitMedicineConfirm);
+    assert_eq!(m.medicine_used(), 1);
+
+    // If the popup never dismisses, bounded confirm timeout still fires cleanly.
+    assert_eq!(
+        m.step(
+            FightScreen::Popup(FightPopup::UseMedicine),
+            Duration::from_secs(20),
+        ),
+        StepResult::Done(GenericFightOutcome::Blocked {
+            reason: FightBlockReason::ConfirmTimeout,
+            runs_completed: 0,
+            sanity_spent: 0,
+            medicine_used: 1,
+        })
+    );
+}
+
+#[test]
+fn await_medicine_confirm_still_blocks_immediately_on_use_stone_redline() {
+    let mut plan = GenericFightPlan::last_battle(1);
+    plan.max_medicine_uses = 1;
+    let mut m = GenericFightMachine::new(plan).unwrap();
+    let dt = Duration::from_secs(1);
+
+    assert_eq!(
+        m.step(FightScreen::Popup(FightPopup::UseMedicine), dt),
+        StepResult::Continue(FightAction::ConfirmMedicine)
+    );
+    assert_eq!(m.state(), GenericFightState::AwaitMedicineConfirm);
+
+    assert_eq!(
+        m.step(FightScreen::Popup(FightPopup::UseStone), dt),
+        StepResult::Done(GenericFightOutcome::Blocked {
+            reason: FightBlockReason::RedlineOriginiteBlocked,
+            runs_completed: 0,
+            sanity_spent: 0,
+            medicine_used: 1,
+        })
+    );
+}

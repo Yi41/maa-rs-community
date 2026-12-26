@@ -1,8 +1,8 @@
 use maa_task::infrast_shift::{
     observe_infrast_frame_with_pc_guard, plan_infrast_shift, BaseSnapshot, DronePolicy,
     FacilityKind, FacilityRoom, InfrastBlockReason, InfrastPopup, InfrastScreen,
-    InfrastShiftAction, InfrastShiftConfig, InfrastShiftMachine, InfrastShiftOutcome,
-    InfrastShiftState, InfrastStepResult, OperatorState, ShiftOp,
+    InfrastShiftAction, InfrastShiftConfig, InfrastShiftConfigError, InfrastShiftMachine,
+    InfrastShiftOutcome, InfrastShiftState, InfrastStepResult, OperatorState, ShiftOp,
 };
 use maa_types::frame::Frame;
 
@@ -242,4 +242,153 @@ fn state_machine_fails_closed_on_popup_and_action_cap() {
             ops_executed: 1,
         })
     );
+}
+
+#[test]
+fn plan_infrast_shift_rejects_duplicate_operator_and_nan_morale_without_panicking() {
+    let cfg = InfrastShiftConfig::default();
+
+    // Cross-room duplicate operator must return Err(InvalidSnapshot) instead of panicking.
+    let dup_snapshot = BaseSnapshot {
+        rooms: vec![
+            FacilityRoom {
+                room_id: "trading_1".into(),
+                kind: FacilityKind::Trading,
+                capacity: 3,
+                assigned: vec!["Amiya".into()],
+            },
+            FacilityRoom {
+                room_id: "mfg_1".into(),
+                kind: FacilityKind::Manufacturing,
+                capacity: 3,
+                assigned: vec!["Amiya".into()],
+            },
+        ],
+        roster: vec![OperatorState::new("Amiya", 24.0)],
+        current_drones: 0,
+    };
+    let err = plan_infrast_shift(&dup_snapshot, &cfg).unwrap_err();
+    assert!(
+        matches!(err, InfrastShiftConfigError::InvalidSnapshot(_)),
+        "expected InvalidSnapshot, got {err:?}"
+    );
+
+    // State machine must also fail closed with InvariantViolation rather than panicking.
+    let mut m = InfrastShiftMachine::new(cfg.clone()).unwrap();
+    assert!(matches!(
+        m.step(InfrastScreen::OverviewWithSnapshot(dup_snapshot)),
+        InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+            reason: InfrastBlockReason::InvariantViolation(_),
+            ops_executed: 0,
+        })
+    ));
+
+    // NaN morale in roster must be rejected before planning.
+    let nan_snapshot = BaseSnapshot {
+        rooms: vec![FacilityRoom {
+            room_id: "trading_1".into(),
+            kind: FacilityKind::Trading,
+            capacity: 3,
+            assigned: vec!["Amiya".into()],
+        }],
+        roster: vec![OperatorState {
+            id: "Amiya".into(),
+            morale: f32::NAN,
+            affinities: Default::default(),
+        }],
+        current_drones: 0,
+    };
+    let nan_err = plan_infrast_shift(&nan_snapshot, &cfg).unwrap_err();
+    assert!(
+        matches!(nan_err, InfrastShiftConfigError::InvalidSnapshot(_)),
+        "expected InvalidSnapshot for NaN morale, got {nan_err:?}"
+    );
+}
+
+#[test]
+fn config_validate_rejects_duplicate_facility_order_and_subset_order_keeps_plan_consistent() {
+    let dup_cfg = InfrastShiftConfig {
+        facility_order: vec![FacilityKind::Trading, FacilityKind::Trading],
+        ..Default::default()
+    };
+    assert_eq!(
+        dup_cfg.validate().unwrap_err(),
+        InfrastShiftConfigError::DuplicateFacilityOrder(FacilityKind::Trading)
+    );
+
+    // Subset facility_order: only Trading is managed; PowerPlant has a fatigued operator
+    // that must stay locked and untouched so ops and final_assignments stay 100% consistent.
+    let subset_cfg = InfrastShiftConfig {
+        facility_order: vec![FacilityKind::Trading],
+        morale_threshold: 8.0,
+        ..Default::default()
+    };
+    let snapshot = BaseSnapshot {
+        rooms: vec![
+            FacilityRoom {
+                room_id: "trading_1".into(),
+                kind: FacilityKind::Trading,
+                capacity: 1,
+                assigned: vec!["TiredTrader".into()],
+            },
+            FacilityRoom {
+                room_id: "power_1".into(),
+                kind: FacilityKind::Power,
+                capacity: 1,
+                assigned: vec!["TiredPower".into()],
+            },
+            FacilityRoom {
+                room_id: "dorm_1".into(),
+                kind: FacilityKind::Dormitory,
+                capacity: 5,
+                assigned: vec![],
+            },
+        ],
+        roster: vec![
+            OperatorState::new("TiredTrader", 2.0),
+            OperatorState::new("TiredPower", 2.0),
+            OperatorState::new("FreshTrader", 24.0).with_affinity(FacilityKind::Trading, 100),
+        ],
+        current_drones: 0,
+    };
+
+    let plan = plan_infrast_shift(&snapshot, &subset_cfg).expect("subset plan should succeed");
+    assert!(plan.verify_no_double_booking().is_ok());
+
+    // PowerPlant must not be modified by ops and must retain its original occupant.
+    assert!(
+        plan.ops.iter().all(
+            |op| !matches!(op, ShiftOp::SetRoomOperators { room_id, .. } if room_id == "power_1")
+        ),
+        "unmanaged power_1 must not be evacuated: {:?}",
+        plan.ops
+    );
+    assert_eq!(
+        plan.final_assignments.get("power_1").cloned(),
+        Some(vec!["TiredPower".to_string()])
+    );
+    assert_eq!(
+        plan.final_assignments.get("trading_1").cloned(),
+        Some(vec!["FreshTrader".to_string()])
+    );
+    assert_eq!(
+        plan.final_assignments.get("dorm_1").cloned(),
+        Some(vec!["TiredTrader".to_string()])
+    );
+
+    // Replaying plan.ops onto snapshot must match plan.final_assignments exactly.
+    let mut simulated: std::collections::BTreeMap<String, Vec<String>> = snapshot
+        .rooms
+        .iter()
+        .map(|r| (r.room_id.clone(), r.assigned.clone()))
+        .collect();
+    for op in &plan.ops {
+        if let ShiftOp::SetRoomOperators {
+            room_id, operators, ..
+        } = op
+        {
+            simulated.insert(room_id.clone(), operators.clone());
+        }
+    }
+    assert_eq!(simulated, plan.final_assignments);
 }

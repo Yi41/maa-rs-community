@@ -258,6 +258,15 @@ pub(crate) fn nav_mark_page_obs(obs: &mut Observation, attempts: u32) {
     }
 }
 
+fn lobby_sanity_current_box(slash: Rect, frame_width: i32) -> Option<Rect> {
+    let box_x = (slash.x - slash.w / 8).max(0);
+    let box_w = (slash.w + slash.w / 4).min(frame_width - box_x);
+    let mut box_h = (slash.h * 22 / 10).max(16);
+    let box_y = (slash.y - box_h).max(0);
+    box_h = (slash.y - box_y).min(box_h);
+    (box_w > 0 && box_h > 0).then(|| Rect::new(box_x, box_y, box_w, box_h))
+}
+
 pub(crate) fn sanity_read_and_emit(
     ctx: &EngineContext<'_>,
     sink: &mut TraceSink<'_>,
@@ -269,13 +278,50 @@ pub(crate) fn sanity_read_and_emit(
 ) -> Result<(), Box<RunOutcome>> {
     let (mut obs, fatal) = fight_ocr_read(ctx, &[], sanity_roi, frame);
     sanity_check_fatal(ctx, sink, chain, SANITY_NODE, frame_id, &obs, fatal)?;
-    let regions = obs
+    let mut regions = obs
         .result
         .ocr
         .as_ref()
         .map(|o| o.regions.clone())
         .unwrap_or_default();
-    let (current, max, line) = match sanity_parse_strict(&regions) {
+    let mut parsed = sanity_parse_strict(&regions);
+    if layout == "lobby" && matches!(parsed, Err("missing_current")) {
+        let slash_rect = {
+            let mut slash_lines = regions
+                .iter()
+                .filter(|line| fight_line_score_ok(line) && line.text.trim().starts_with("理智/"));
+            match (slash_lines.next(), slash_lines.next()) {
+                (Some(line), None) => Some(line.rect),
+                _ => None,
+            }
+        };
+        if let (Some(rect), Some(ocr)) = (slash_rect, ctx.ocr) {
+            if let Some(box_rect) = lobby_sanity_current_box(rect, frame.width as i32) {
+                if let Ok(rec) = ocr.recognize_rect(frame, box_rect) {
+                    let text = rec.text.trim().to_string();
+                    if !text.is_empty() {
+                        let region = OcrRegion {
+                            text: text.clone(),
+                            score: rec.score,
+                            rect: rec.rect,
+                        };
+                        regions.push(region.clone());
+                        if let Some(ocr_obs) = obs.result.ocr.as_mut() {
+                            if ocr_obs.text.is_empty() {
+                                ocr_obs.text = text;
+                            } else {
+                                ocr_obs.text.push_str(" | ");
+                                ocr_obs.text.push_str(&text);
+                            }
+                            ocr_obs.regions.push(region);
+                        }
+                        parsed = sanity_parse_strict(&regions);
+                    }
+                }
+            }
+        }
+    }
+    let (current, max, line) = match parsed {
         Ok(v) => v,
         Err(why) => {
             let detail = format!(
@@ -1637,5 +1683,38 @@ pub(crate) fn run_fight_start_body(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lobby_current_box_avoids_plus_icon_and_stays_above_slash_line() {
+        let slash = Rect::new(761, 228, 108, 37);
+        let plus = Rect::new(710, 170, 28, 31);
+        let digit_box = lobby_sanity_current_box(slash, 1270).expect("digit box");
+        assert_eq!(digit_box, Rect::new(748, 147, 135, 81));
+        let overlaps_plus = digit_box.x < plus.x + plus.w
+            && plus.x < digit_box.x + digit_box.w
+            && digit_box.y < plus.y + plus.h
+            && plus.y < digit_box.y + digit_box.h;
+        assert!(!overlaps_plus, "digit box must avoid the + icon");
+
+        let lines = vec![
+            OcrRegion {
+                text: "理智/201".to_string(),
+                score: 0.99,
+                rect: slash,
+            },
+            OcrRegion {
+                text: "89".to_string(),
+                score: 0.95,
+                rect: digit_box,
+            },
+        ];
+        let (current, max, _) = sanity_parse_strict(&lines).expect("strict parse");
+        assert_eq!((current, max), (89, 201));
     }
 }

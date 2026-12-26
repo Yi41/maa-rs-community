@@ -411,7 +411,7 @@ pub(crate) fn fight_ocr_read(
     (observation, fatal)
 }
 
-fn fight_line_score_ok(line: &OcrRegion) -> bool {
+pub(crate) fn fight_line_score_ok(line: &OcrRegion) -> bool {
     line.score.is_finite() && line.score >= FIGHT_OCR_MIN_SCORE
 }
 

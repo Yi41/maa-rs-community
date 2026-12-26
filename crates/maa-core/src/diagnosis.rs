@@ -26,6 +26,16 @@ pub(crate) fn correlate(prev: &NodeTrace, cur: &mut NodeTrace) {
     }
 }
 
+/// Single source of truth for identifying the first failing trace row shared by
+/// `diagnosis::summarize` and `failure::failure_report`.
+pub(crate) fn is_failure_trace(t: &NodeTrace) -> bool {
+    t.decision.outcome == "error"
+        || t.decision.outcome == "blocked_node"
+        || t.decision.reason_code == "blocked_node"
+        || t.action.as_ref().is_some_and(|a| !a.ok)
+        || (t.decision.reason_code == "timeout_no_next_matched" && t.decision.next.is_none())
+}
+
 /// Independent of the requested page, so a limit=1 query still diagnoses the full retained run.
 pub(crate) fn summarize(s: &RunSummary, ring: &VecDeque<NodeTrace>) -> Diagnostic {
     let mut count = 0;
@@ -39,10 +49,7 @@ pub(crate) fn summarize(s: &RunSummary, ring: &VecDeque<NodeTrace>) -> Diagnosti
         if t.decision.outcome == "matched" && t.action.as_ref().is_none_or(|a| a.ok) {
             good = Some(t)
         }
-        if t.decision.outcome == "error"
-            || t.action.as_ref().is_some_and(|a| !a.ok)
-            || (t.decision.reason_code == "timeout_no_next_matched" && t.decision.next.is_none())
-        {
+        if is_failure_trace(t) {
             first.get_or_insert(t);
         }
         if t.stages

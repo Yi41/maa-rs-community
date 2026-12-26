@@ -129,7 +129,7 @@ impl CoreService {
             _ => {
                 return Err(MaaError::new(
                     MaaCode::InvalidParams,
-                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart, RecruitInspect, RecruitStart, MallInspect, MallBuyCredit, InfrastInspect, InfrastCollect, SanityInspect, AwardInspect)"),
+                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart, RecruitInspect, RecruitStart, MallInspect, MallBuyCredit, InfrastInspect, InfrastCollect, SanityInspect, AwardInspect, GenericFight, InfrastShift, DailyRun)"),
                 )
                 .context(json!({"reason_code": "unsupported_capability", "task_type": task_type})));
             }
@@ -326,6 +326,9 @@ impl CoreService {
         let entry;
         let surface;
         let run_id;
+        let trace_file;
+        let summary_file;
+        let summary;
         let control = Arc::new(RunControl::default());
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -357,12 +360,10 @@ impl CoreService {
             entry = inner.queue[idx].clone();
             inner.queue[idx].state = "running".to_string();
             run_id = self.artifacts.new_run_id();
-            let trace_file = self.artifacts.trace_file_path(&run_id);
-            let summary_file = self.artifacts.summary_file_path(&run_id);
-            let _ = std::fs::create_dir_all(trace_file.parent().unwrap());
-            let _ = std::fs::File::create(&trace_file);
+            trace_file = self.artifacts.trace_file_path(&run_id);
+            summary_file = self.artifacts.summary_file_path(&run_id);
             let chain = entry.task_type.clone();
-            let summary = RunSummary {
+            summary = RunSummary {
                 run_id: run_id.clone(),
                 task_id: entry.task_id,
                 task_type: entry.task_type.clone(),
@@ -382,9 +383,7 @@ impl CoreService {
                 trace_file: Some(trace_file.display().to_string()),
                 summary_file: Some(summary_file.display().to_string()),
             };
-            let _ = self.artifacts.write_run_summary(&run_id, &summary);
-            inner.runs.insert(run_id.clone(), summary.clone());
-            inner.run_order.push(run_id.clone());
+            inner.record_run(summary.clone());
             inner.current_run = Some(CurrentRun {
                 run_id: run_id.clone(),
                 task_id: entry.task_id,
@@ -396,6 +395,11 @@ impl CoreService {
             inner.last_error = None;
             inner.state = CoreState::Running;
         }
+        if let Some(parent) = trace_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::File::create(&trace_file);
+        let _ = self.artifacts.write_run_summary(&run_id, &summary);
         self.emit_event(
             EventKind::StateChanged,
             None,
@@ -548,7 +552,7 @@ impl CoreService {
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
         {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(inner.state, CoreState::Running | CoreState::Paused) {
                 return Err(MaaError::new(
                     MaaCode::InvalidState,
@@ -558,12 +562,8 @@ impl CoreService {
                     ),
                 ));
             }
+            inner.queue.retain(|e| e.state != "pending");
         }
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .queue
-            .retain(|e| e.state != "pending");
         if !self.stop_run_and_wait(Duration::from_secs(2)) {
             return Err(MaaError::new(
                 MaaCode::Timeout,
@@ -731,7 +731,25 @@ impl CoreService {
                     &ctx,
                     &mut on_trace,
                 ),
-                _ => maa_task::run_startup(&ctx, &mut on_trace),
+                "StartUp" => maa_task::run_startup(&ctx, &mut on_trace),
+                other => {
+                    let err = MaaError::new(
+                        MaaCode::InvalidParams,
+                        format!("unsupported task type `{other}`"),
+                    )
+                    .context(json!({
+                        "reason_code": "unsupported_capability",
+                        "task_type": other,
+                    }));
+                    RunOutcome {
+                        status: RunStatus::Failed,
+                        last_node: None,
+                        steps: 0,
+                        traces: 0,
+                        error: Some(err.data()),
+                        reason: Some("unsupported_capability".to_string()),
+                    }
+                }
             };
             surface.clear_cancel();
             if entry.task_type == "SanityInspect" && outcome.status == RunStatus::Completed {
@@ -1102,7 +1120,7 @@ impl CoreService {
             let active_surface = inner.active_surface.clone();
             inner.current_run = None;
             inner.run_control = None;
-            inner.runs.insert(run_id.to_string(), summary.clone());
+            inner.record_run(summary.clone());
             (
                 summary,
                 prev_state,
@@ -1511,5 +1529,97 @@ mod wave1_runtime_tests {
         assert_eq!(unique.len(), 4, "command_ids must be distinct: {ids:?}");
         assert_eq!(ctl.taps.load(Ordering::SeqCst), 2);
         assert_eq!(ctl.swipes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn f_p2_100_execute_run_fails_closed_on_unknown_task_type() {
+        let (dir, resources, validation) = test_resources();
+        let mut cfg = CoreConfig::default();
+        cfg.trace.trace_dir = Some(dir.path().join("state").to_string_lossy().into_owned());
+        let ctl = Arc::new(CountingController {
+            connected: AtomicBool::new(false),
+            taps: AtomicUsize::new(0),
+            swipes: AtomicUsize::new(0),
+        });
+        let core = CoreService::new_with_controller(
+            cfg,
+            resources,
+            validation,
+            None,
+            Some(Arc::clone(&ctl) as Arc<dyn Controller>),
+        );
+        core.connect(&json!({})).unwrap();
+        let surface = core
+            .inner
+            .lock()
+            .unwrap()
+            .active_surface
+            .clone()
+            .unwrap();
+        let run_id = "run-unknown-type".to_string();
+        let entry = TaskEntry {
+            task_id: 99,
+            task_type: "NonExistentTask".to_string(),
+            params: json!({}),
+            state: "running".to_string(),
+        };
+        let control = Arc::new(RunControl::default());
+        {
+            let mut inner = core.inner.lock().unwrap();
+            inner.state = CoreState::Running;
+            inner.queue.push(entry.clone());
+            inner.current_run = Some(CurrentRun {
+                run_id: run_id.clone(),
+                task_id: entry.task_id,
+                task_type: entry.task_type.clone(),
+                node: None,
+                paused: false,
+            });
+            inner.run_control = Some(Arc::clone(&control));
+        }
+        let barrier = core.write_executor.stop_generation();
+        Arc::clone(&core).execute_run(
+            entry,
+            surface,
+            run_id.clone(),
+            control,
+            "human".into(),
+            "human".into(),
+            "human".into(),
+            0,
+            barrier,
+        );
+        let summary = core.inner.lock().unwrap().runs.get(&run_id).cloned().unwrap();
+        assert_eq!(summary.status, "failed");
+        assert_eq!(summary.reason.as_deref(), Some("unsupported_capability"));
+        assert_eq!(ctl.taps.load(Ordering::SeqCst), 0);
+        assert_eq!(ctl.swipes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn f_p2_104_validate_task_params_hint_lists_pc_tasks_and_task_stop_preserves_queue_when_idle() {
+        let err = CoreService::validate_task_params("UnknownTaskX", &json!({})).unwrap_err();
+        assert_eq!(err.code, MaaCode::InvalidParams);
+        for name in ["GenericFight", "InfrastShift", "DailyRun"] {
+            assert!(
+                err.message.contains(name),
+                "expected `{name}` in unsupported hint: {}",
+                err.message
+            );
+        }
+
+        let (dir, resources, validation) = test_resources();
+        let mut cfg = CoreConfig::default();
+        cfg.trace.trace_dir = Some(dir.path().join("state").to_string_lossy().into_owned());
+        let core = CoreService::new(cfg, resources, validation, None);
+        let entry = core
+            .task_append("StartUp", json!({"start_game_enabled": false}))
+            .unwrap();
+        let stop_err = core.task_stop().unwrap_err();
+        assert_eq!(stop_err.code, MaaCode::InvalidState);
+        let list = core.task_list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].task_id, entry.task_id);
+        assert_eq!(list[0].state, "pending");
     }
 }

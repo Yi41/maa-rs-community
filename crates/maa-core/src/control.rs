@@ -445,12 +445,13 @@ impl CoreService {
             ));
         }
         let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let command_id = automation_command_id(task_type, &date);
         self.policy.enforce(&PolicyRequest {
             capability: "task:start".into(),
             actor: "automation".into(),
             source: "scheduler".into(),
             task_type: Some(task_type.into()),
-            command_id: Some(format!("automation:{task_type}:{date}")),
+            command_id: Some(command_id.clone()),
             ..PolicyRequest::default()
         })?;
         let new_lease = g.owner.is_empty();
@@ -486,7 +487,7 @@ impl CoreService {
                 lease_holder: g.owner.clone(),
                 lease_id: g.lease.clone(),
                 epoch: g.epoch,
-                command_id: "automation".into(),
+                command_id,
                 capability: "task:start".into(),
                 policy_version: self.policy.version(),
                 coop_grant_id: None,
@@ -1106,4 +1107,30 @@ mod tests {
             "kill_switch_engaged audit must be recorded"
         );
     }
+
+    #[test]
+    fn automation_start_uses_consistent_command_id_for_policy_and_admitted_write() {
+        let (core, _res, _state) = new_core();
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let expected_id = automation_command_id("StartUp", &today);
+        assert_eq!(expected_id, format!("automation:StartUp:{today}"));
+        let cfg = maa_types::automation::AutomationConfig {
+            schedules: vec![maa_types::automation::AutomationSchedule {
+                id: "s1".into(),
+                enabled: true,
+                task_type: "StartUp".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        core.automation().configure(&core, cfg, "human").unwrap();
+        // Without a connected device, policy.enforce succeeds and task_start rolls back cleanly.
+        let err = core.automation_start("StartUp").unwrap_err();
+        assert_eq!(err.code, MaaCode::InvalidState);
+        assert_eq!(core.control_status().unwrap()["owner"], "");
+    }
+}
+
+fn automation_command_id(task_type: &str, date: &str) -> String {
+    format!("automation:{task_type}:{date}")
 }

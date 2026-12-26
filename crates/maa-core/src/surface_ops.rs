@@ -344,9 +344,12 @@ impl CoreService {
             .operation
             .try_lock()
             .map_err(|_| MaaError::new(MaaCode::Busy, "device operation in progress"))?;
-        {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(inner.state, CoreState::Running | CoreState::Paused) {
+        let surface = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(inner.state, CoreState::Running | CoreState::Paused)
+                || inner.current_run.is_some()
+                || inner.run_finish_pending
+            {
                 drop(inner);
                 if !self.stop_run_and_wait(Duration::from_secs(2)) {
                     return Err(MaaError::new(
@@ -354,11 +357,20 @@ impl CoreService {
                         "disconnect refused: stop not confirmed",
                     ));
                 }
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(inner.state, CoreState::Running | CoreState::Paused)
+                    || inner.current_run.is_some()
+                    || inner.run_finish_pending
+                {
+                    return Err(MaaError::new(
+                        MaaCode::Busy,
+                        "disconnect refused: run became active during stop",
+                    ));
+                }
+                inner.active_surface.take()
+            } else {
+                inner.active_surface.take()
             }
-        }
-        let surface = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.active_surface.take()
         };
         if let Some(s) = &surface {
             s.disconnect();
@@ -491,6 +503,8 @@ impl CoreService {
         };
 
         if let Some(n) = bench_frames {
+            // A previous task.stop leaves the cancel flag raised; no run owns the surface here.
+            surface.clear_cancel();
             let mut latencies_ms = Vec::with_capacity(n as usize);
             let mut black_frames = 0u32;
             let mut failed_frames = 0u32;
@@ -1100,5 +1114,146 @@ mod blackbox_hardening_tests {
         assert_eq!(stats["latency_ms"]["mean"], 8.0);
         assert_eq!(stats["effective_fps"], 125.0);
         assert_eq!(stats["avg_dirty_tiles"], 2.0);
+    }
+}
+
+#[cfg(test)]
+mod track_c_surface_ops_tests {
+    use super::*;
+    use maa_controller::Controller;
+    use maa_resource::{ClientVariant, ResourceSet};
+    use maa_types::config::CoreConfig;
+    use maa_types::frame::Frame;
+
+    fn test_resources() -> (
+        tempfile::TempDir,
+        ResourceSet,
+        maa_types::status::ValidationReport,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let res_dir = dir.path().join("resource");
+        std::fs::create_dir_all(res_dir.join("tasks")).unwrap();
+        std::fs::create_dir_all(res_dir.join("template")).unwrap();
+        let img = image::RgbImage::from_raw(4, 4, vec![128u8; 4 * 4 * 3]).unwrap();
+        img.save(res_dir.join("template/a.png")).unwrap();
+        std::fs::write(
+            res_dir.join("tasks/fixture.json"),
+            r#"{"StartUp":{"algorithm":"MatchTemplate","template":"a.png","templThreshold":0.9,"action":"Stop"}}"#,
+        )
+        .unwrap();
+        let ocr = res_dir.join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).unwrap();
+        std::fs::create_dir_all(ocr.join("rec")).unwrap();
+        std::fs::write(ocr.join("det/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("det/version.txt"), "d\n").unwrap();
+        std::fs::write(ocr.join("rec/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("rec/keys.txt"), "a\n").unwrap();
+        std::fs::write(ocr.join("rec/version.txt"), "r\n").unwrap();
+        std::fs::write(res_dir.join("ocr_config.json"), "{}\n").unwrap();
+        let validation = maa_resource::validate(&res_dir, ClientVariant::Cn, None);
+        let resources = ResourceSet::load(&res_dir, ClientVariant::Cn, None).unwrap();
+        (dir, resources, validation)
+    }
+
+    struct CancelAwareController {
+        connected: AtomicBool,
+        cancelled: AtomicBool,
+    }
+
+    impl Controller for CancelAwareController {
+        fn connect(&self) -> Result<(), MaaError> {
+            self.connected.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn disconnect(&self) {
+            self.connected.store(false, Ordering::SeqCst);
+        }
+        fn is_connected(&self) -> bool {
+            self.connected.load(Ordering::SeqCst)
+        }
+        fn cancel_inflight(&self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+        fn clear_cancel(&self) {
+            self.cancelled.store(false, Ordering::SeqCst);
+        }
+        fn capture(&self) -> Result<Frame, MaaError> {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err(MaaError::new(MaaCode::DeviceError, "cancelled"));
+            }
+            Ok(Frame::new("f-probe", 4, 4, vec![200u8; 4 * 4 * 4]))
+        }
+        fn click(&self, _x: f64, _y: f64) -> Result<(), MaaError> {
+            Ok(())
+        }
+        fn swipe(
+            &self,
+            _from: (f64, f64),
+            _to: (f64, f64),
+            _duration_ms: u64,
+        ) -> Result<(), MaaError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn f_p2_097_probe_surface_with_bench_clears_cancel_before_capture() {
+        let (dir, resources, validation) = test_resources();
+        let mut cfg = CoreConfig::default();
+        cfg.trace.trace_dir = Some(dir.path().join("state").to_string_lossy().into_owned());
+        let ctl = Arc::new(CancelAwareController {
+            connected: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        });
+        let core = CoreService::new_with_controller(
+            cfg,
+            resources,
+            validation,
+            None,
+            Some(Arc::clone(&ctl) as Arc<dyn Controller>),
+        );
+        core.connect(&json!({})).unwrap();
+        ctl.cancel_inflight();
+        assert!(ctl.cancelled.load(Ordering::SeqCst));
+
+        let res = core.probe_surface_with_bench(Some(3)).unwrap();
+        assert!(!ctl.cancelled.load(Ordering::SeqCst));
+        assert_eq!(res["benchmark"]["frames_captured"], 3);
+        assert_eq!(res["benchmark"]["frames_failed"], 0);
+    }
+
+    #[test]
+    fn f_p2_098_disconnect_waits_for_run_finish_pending_before_taking_surface() {
+        let (dir, resources, validation) = test_resources();
+        let mut cfg = CoreConfig::default();
+        cfg.trace.trace_dir = Some(dir.path().join("state").to_string_lossy().into_owned());
+        let ctl = Arc::new(CancelAwareController {
+            connected: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        });
+        let core = CoreService::new_with_controller(
+            cfg,
+            resources,
+            validation,
+            None,
+            Some(Arc::clone(&ctl) as Arc<dyn Controller>),
+        );
+        core.connect(&json!({})).unwrap();
+        {
+            let mut inner = core.inner.lock().unwrap();
+            inner.run_finish_pending = true;
+        }
+        let core_bg = Arc::clone(&core);
+        let clearer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let mut inner = core_bg.inner.lock().unwrap();
+            inner.run_finish_pending = false;
+            core_bg.state_cv.notify_all();
+        });
+        let res = core.disconnect().unwrap();
+        clearer.join().unwrap();
+        assert_eq!(res["state"], "idle");
+        assert!(!ctl.is_connected());
+        assert!(core.inner.lock().unwrap().active_surface.is_none());
     }
 }

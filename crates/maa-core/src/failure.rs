@@ -8,7 +8,7 @@ pub fn failure_report(summary: &RunSummary, rows: &VecDeque<NodeTrace>) -> Failu
     let d = diagnosis::summarize(summary, rows);
     let failed = rows
         .iter()
-        .find(|t| t.run_id == summary.run_id && t.decision.outcome != "matched");
+        .find(|t| t.run_id == summary.run_id && diagnosis::is_failure_trace(t));
     let last = rows.iter().rev().find(|t| t.run_id == summary.run_id);
     let reason = summary
         .failed_reason_code
@@ -231,5 +231,39 @@ mod tests {
         assert_eq!(report.category, "permission_or_policy");
         assert!(report.summary.contains("Policy") || report.summary.contains("权限"));
         assert!(!report.suggested_action.is_empty());
+    }
+
+    #[test]
+    fn failure_report_and_diagnosis_share_failure_node_and_detect_blocked_node() {
+        let parsed = fixture();
+        let summary = parsed.run_summary.as_ref().unwrap();
+        let rows: VecDeque<NodeTrace> = parsed.traces.iter().cloned().collect();
+        let diag = diagnosis::summarize(summary, &rows);
+        let report = failure_report(summary, &rows);
+        assert_eq!(diag.first_failed_node.as_deref(), Some("NextNode"));
+        assert_eq!(report.first_failed_node, diag.first_failed_node);
+        assert!(
+            report.score.is_some_and(|s| s > 0.9),
+            "expected NextNode observation score, got {:?}",
+            report.score
+        );
+
+        let mut blocked_rows = rows.clone();
+        blocked_rows[0].decision.outcome = "blocked_node".into();
+        blocked_rows[0].decision.reason_code = "blocked_node".into();
+        blocked_rows[0].decision.reason = "blocked_node: sanity_unreadable".into();
+        let blocked_diag = diagnosis::summarize(summary, &blocked_rows);
+        let blocked_report = failure_report(summary, &blocked_rows);
+        assert_eq!(blocked_diag.first_failed_node.as_deref(), Some("StartAtHome"));
+        assert_eq!(blocked_report.first_failed_node, blocked_diag.first_failed_node);
+        assert_eq!(blocked_report.category, "popup_or_unknown_surface");
+
+        let mut reason_only_rows = rows;
+        reason_only_rows[0].decision.outcome = "unmatched".into();
+        reason_only_rows[0].decision.reason_code = "blocked_node".into();
+        let reason_diag = diagnosis::summarize(summary, &reason_only_rows);
+        let reason_report = failure_report(summary, &reason_only_rows);
+        assert_eq!(reason_diag.first_failed_node.as_deref(), Some("StartAtHome"));
+        assert_eq!(reason_report.first_failed_node, reason_diag.first_failed_node);
     }
 }

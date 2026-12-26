@@ -167,6 +167,7 @@ struct ExecutorInner {
 
 pub struct DeviceWriteExecutor {
     policy: Arc<PolicyStore>,
+    dispatch_lock: Mutex<()>,
     inner: Mutex<ExecutorInner>,
     stop_generation: AtomicU64,
     killed: AtomicBool,
@@ -176,6 +177,7 @@ impl DeviceWriteExecutor {
     pub fn new(policy: Arc<PolicyStore>) -> Self {
         Self {
             policy,
+            dispatch_lock: Mutex::new(()),
             inner: Mutex::new(ExecutorInner::default()),
             stop_generation: AtomicU64::new(1),
             killed: AtomicBool::new(false),
@@ -212,7 +214,7 @@ impl DeviceWriteExecutor {
 
     /// Serialize a non-device write (config patch) with the same per-device queue.
     pub fn with_write_lock<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _dispatch_guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
         f()
     }
 
@@ -236,6 +238,18 @@ impl DeviceWriteExecutor {
         hex::encode(Sha256::digest(payload.to_string().as_bytes()))
     }
 
+    fn push_recent(inner: &mut ExecutorInner, outcome: &WriteOutcome) {
+        inner.recent.push_back(outcome.clone());
+        while inner.recent.len() > MAX_RECENT {
+            inner.recent.pop_front();
+        }
+    }
+
+    fn same_caller(entry: &LedgerEntry, req: &DeviceWriteRequest) -> bool {
+        entry.outcome.actor_kind == req.actor_kind
+            && entry.outcome.lease_holder == req.lease_holder
+    }
+
     fn store_ledger(inner: &mut ExecutorInner, outcome: &WriteOutcome) {
         if inner.ledger.len() >= MAX_LEDGER {
             if let Some(old) = inner.order.pop_front() {
@@ -250,10 +264,7 @@ impl DeviceWriteExecutor {
                 outcome: outcome.clone(),
             },
         );
-        inner.recent.push_back(outcome.clone());
-        while inner.recent.len() > MAX_RECENT {
-            inner.recent.pop_front();
-        }
+        Self::push_recent(inner, outcome);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -291,6 +302,7 @@ impl DeviceWriteExecutor {
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reject(
         &self,
         inner: &mut ExecutorInner,
@@ -299,6 +311,7 @@ impl DeviceWriteExecutor {
         status: InputDispatchStatus,
         reason_code: &str,
         detail: impl Into<String>,
+        policy_version: u64,
     ) -> WriteOutcome {
         inner.rejected_total = inner.rejected_total.saturating_add(1);
         self.finalize(
@@ -311,7 +324,7 @@ impl DeviceWriteExecutor {
             None,
             None,
             None,
-            None,
+            Some(policy_version),
         )
     }
 
@@ -321,85 +334,100 @@ impl DeviceWriteExecutor {
         F: FnOnce(&DeviceWriteAction) -> InputDispatchResult,
     {
         let payload_hash = Self::payload_hash(&req);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _dispatch_guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let policy_version = self.policy.version();
 
-        // 1. command_id ledger: replay same payload returns the stored final outcome; a
-        // different payload under the same id is a conflict and never dispatches.
-        if let Some(entry) = inner.ledger.get(&req.command_id) {
-            if entry.payload_hash == payload_hash {
-                let mut replay = entry.outcome.clone();
-                replay.replayed = true;
-                return replay;
-            }
-            let outcome = WriteOutcome {
-                status: InputDispatchStatus::PermissionDenied,
-                reason_code: "command_id_conflict".into(),
-                detail: Some("command_id was already used with a different payload".into()),
-                command_id: req.command_id.clone(),
-                payload_hash: payload_hash.clone(),
-                actor_kind: req.actor_kind.clone(),
-                lease_holder: req.lease_holder.clone(),
-                epoch: req.epoch,
-                capability: req.capability.clone(),
-                policy_rule_id: None,
-                policy_version: self.policy.version(),
-                used_count: None,
-                remaining: None,
-                replayed: false,
-                coop_grant_id: req.coop_grant_id.clone(),
-            };
-            inner.rejected_total = inner.rejected_total.saturating_add(1);
-            return outcome;
-        }
-
-        // 2. kill switch latch (cleared only by daemon restart).
-        if self.killed.load(Ordering::SeqCst) {
-            return self.reject(
-                &mut inner,
-                &req,
-                &payload_hash,
-                InputDispatchStatus::PermissionDenied,
-                "kill_switch_engaged",
-                "kill switch is latched; device writes are disabled",
-            );
-        }
-
-        // 3. Human active lease: non-human direct writes are rejected immediately, never queued.
-        let human_holder = is_human_actor(&req.lease_holder);
-        let human_actor = is_human_actor(&req.actor_kind);
-        if human_holder && !human_actor && req.coop_grant_id.is_none() {
-            return self.reject(
-                &mut inner,
-                &req,
-                &payload_hash,
-                InputDispatchStatus::PermissionDenied,
-                "ERR_HUMAN_LEASE_ACTIVE",
-                "human holds the active lease; non-human direct write needs a CoopGrant",
-            );
-        }
-
-        // 4. Stop barrier: reject before Dispatched; new runs use a new generation.
-        let start_generation = self.stop_generation.load(Ordering::SeqCst);
-        let cancelled_before = req
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::Acquire));
-        if cancelled_before
-            || req
-                .run_barrier
-                .is_some_and(|barrier| barrier != start_generation)
+        let start_generation;
         {
-            return self.reject(
-                &mut inner,
-                &req,
-                &payload_hash,
-                InputDispatchStatus::Dropped,
-                "stop_barrier",
-                "write arrived after the stop barrier; not dispatched",
-            );
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+
+            // 1. kill switch latch (cleared only by daemon restart) precedes ledger replay.
+            if self.killed.load(Ordering::SeqCst) {
+                return self.reject(
+                    &mut inner,
+                    &req,
+                    &payload_hash,
+                    InputDispatchStatus::PermissionDenied,
+                    "kill_switch_engaged",
+                    "kill switch is latched; device writes are disabled",
+                    policy_version,
+                );
+            }
+
+            // 2. Human active lease: non-human direct writes are rejected before ledger replay.
+            let human_holder = is_human_actor(&req.lease_holder);
+            let human_actor = is_human_actor(&req.actor_kind);
+            if human_holder && !human_actor && req.coop_grant_id.is_none() {
+                return self.reject(
+                    &mut inner,
+                    &req,
+                    &payload_hash,
+                    InputDispatchStatus::PermissionDenied,
+                    "ERR_HUMAN_LEASE_ACTIVE",
+                    "human holds the active lease; non-human direct write needs a CoopGrant",
+                    policy_version,
+                );
+            }
+
+            // 3. command_id ledger: replay requires matching payload and caller identity;
+            // mismatch is recorded in `recent` as `command_id_conflict` without overwriting ledger.
+            if let Some(entry) = inner.ledger.get(&req.command_id) {
+                if entry.payload_hash == payload_hash && Self::same_caller(entry, &req) {
+                    let mut replay = entry.outcome.clone();
+                    replay.replayed = true;
+                    return replay;
+                }
+                let detail = if entry.payload_hash != payload_hash {
+                    "command_id was already used with a different payload"
+                } else {
+                    "command_id was already used by a different caller"
+                };
+                let outcome = WriteOutcome {
+                    status: InputDispatchStatus::PermissionDenied,
+                    reason_code: "command_id_conflict".into(),
+                    detail: Some(detail.into()),
+                    command_id: req.command_id.clone(),
+                    payload_hash: payload_hash.clone(),
+                    actor_kind: req.actor_kind.clone(),
+                    lease_holder: req.lease_holder.clone(),
+                    epoch: req.epoch,
+                    capability: req.capability.clone(),
+                    policy_rule_id: None,
+                    policy_version,
+                    used_count: None,
+                    remaining: None,
+                    replayed: false,
+                    coop_grant_id: req.coop_grant_id.clone(),
+                };
+                inner.rejected_total = inner.rejected_total.saturating_add(1);
+                Self::push_recent(&mut inner, &outcome);
+                return outcome;
+            }
+
+            // 4. Stop barrier: reject before Dispatched; new runs use a new generation.
+            start_generation = self.stop_generation.load(Ordering::SeqCst);
+            let cancelled_before = req
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire));
+            if cancelled_before
+                || req
+                    .run_barrier
+                    .is_some_and(|barrier| barrier != start_generation)
+            {
+                return self.reject(
+                    &mut inner,
+                    &req,
+                    &payload_hash,
+                    InputDispatchStatus::Dropped,
+                    "stop_barrier",
+                    "write arrived after the stop barrier; not dispatched",
+                    policy_version,
+                );
+            }
         }
 
-        // 5. Policy reserve at the linearization point.
+        // 5. Policy reserve at the linearization point (outside `self.inner` lock).
         let (decision, ticket) = match self
             .policy
             .reserve(&req.policy, req.expected_policy_version)
@@ -412,6 +440,8 @@ impl DeviceWriteExecutor {
                     .and_then(Value::as_str)
                     .unwrap_or("policy_denied")
                     .to_string();
+                let pv = self.policy.version();
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 return self.reject(
                     &mut inner,
                     &req,
@@ -419,13 +449,16 @@ impl DeviceWriteExecutor {
                     InputDispatchStatus::PermissionDenied,
                     &reason,
                     e.message,
+                    pv,
                 );
             }
         };
         if !decision.allowed {
             let detail = decision.reason.clone();
+            let pv = self.policy.version();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.rejected_total = inner.rejected_total.saturating_add(1);
-            let outcome = self.finalize(
+            return self.finalize(
                 &mut inner,
                 &req,
                 &payload_hash,
@@ -435,13 +468,16 @@ impl DeviceWriteExecutor {
                 Some(decision.policy_id.clone()),
                 decision.used_count,
                 Some(decision.remaining.clone()),
-                Some(self.policy.version()),
+                Some(pv),
             );
-            return outcome;
         }
 
-        // 6. Dispatched: cross the boundary. Stop/kill atomics may change while dispatch blocks.
-        inner.dispatched_total = inner.dispatched_total.saturating_add(1);
+        // 6. Dispatched: release `self.inner` before blocking device I/O so `snapshot()` /
+        // `in_flight_unknown()` stay responsive; `_dispatch_guard` keeps writes linearized.
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.dispatched_total = inner.dispatched_total.saturating_add(1);
+        }
         let result = dispatch(&req.action);
         let barrier_crossed = self.stop_generation.load(Ordering::SeqCst) != start_generation
             || req
@@ -493,6 +529,8 @@ impl DeviceWriteExecutor {
             }
             None => (decision.used_count, Some(decision.remaining.clone())),
         };
+        let post_policy_version = self.policy.version();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if status == InputDispatchStatus::Unknown {
             inner.in_flight_unknown = inner.in_flight_unknown.saturating_add(1);
         }
@@ -509,11 +547,143 @@ impl DeviceWriteExecutor {
             Some(decision.policy_id.clone()),
             used_count,
             remaining,
-            Some(self.policy.version()),
+            Some(post_policy_version),
         )
     }
 }
 
 pub fn is_human_actor(actor: &str) -> bool {
     matches!(actor, "human" | "human_gui" | "human_cli" | "gui" | "cli")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn make_req(
+        command_id: &str,
+        actor_kind: &str,
+        lease_holder: &str,
+        x: f64,
+    ) -> DeviceWriteRequest {
+        DeviceWriteRequest {
+            actor_kind: actor_kind.into(),
+            lease_holder: lease_holder.into(),
+            epoch: 1,
+            command_id: command_id.into(),
+            capability: "input:tap".into(),
+            action: DeviceWriteAction::Tap { x, y: 50.0 },
+            policy: PolicyRequest {
+                capability: "input:tap".into(),
+                actor: actor_kind.into(),
+                source: "test".into(),
+                command_id: Some(command_id.into()),
+                ..PolicyRequest::default()
+            },
+            expected_policy_version: None,
+            cancel: None,
+            run_barrier: None,
+            coop_grant_id: None,
+        }
+    }
+
+    #[test]
+    fn f_p2_101_snapshot_and_in_flight_unknown_do_not_block_during_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Arc::new(PolicyStore::load(dir.path()));
+        let exec = Arc::new(DeviceWriteExecutor::new(policy));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let exec_bg = Arc::clone(&exec);
+        let handle = std::thread::spawn(move || {
+            exec_bg.execute_input(make_req("cmd-block", "human", "human", 10.0), |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                InputDispatchResult::accepted()
+            })
+        });
+
+        entered_rx.recv().unwrap();
+        // Both read-only methods must complete immediately while dispatch is blocked.
+        assert_eq!(exec.in_flight_unknown(), 0);
+        let snap = exec.snapshot();
+        assert_eq!(snap["dispatched_total"], 1);
+
+        release_tx.send(()).unwrap();
+        let out = handle.join().unwrap();
+        assert_eq!(out.status, InputDispatchStatus::Accepted);
+    }
+
+    #[test]
+    fn f_p2_102_kill_switch_and_human_lease_precede_replay_and_bind_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Arc::new(PolicyStore::load(dir.path()));
+        let exec = DeviceWriteExecutor::new(policy);
+
+        let first = exec.execute_input(make_req("cmd-idemp", "human", "human", 10.0), |_| {
+            InputDispatchResult::accepted()
+        });
+        assert_eq!(first.status, InputDispatchStatus::Accepted);
+        assert!(!first.replayed);
+
+        // Same caller + same payload replays cleanly.
+        let replay = exec.execute_input(make_req("cmd-idemp", "human", "human", 10.0), |_| {
+            panic!("replay must not dispatch")
+        });
+        assert!(replay.replayed);
+        assert_eq!(replay.status, InputDispatchStatus::Accepted);
+
+        // Different caller with same command_id + payload must be rejected as conflict.
+        let other_caller = exec.execute_input(make_req("cmd-idemp", "ai", "ai", 10.0), |_| {
+            panic!("cross-caller replay must not dispatch")
+        });
+        assert_eq!(other_caller.status, InputDispatchStatus::PermissionDenied);
+        assert_eq!(other_caller.reason_code, "command_id_conflict");
+
+        // Human lease blocks non-human caller even on an existing command_id.
+        let lease_blocked =
+            exec.execute_input(make_req("cmd-idemp", "ai", "human", 10.0), |_| {
+                panic!("human lease guard must precede replay")
+            });
+        assert_eq!(lease_blocked.status, InputDispatchStatus::PermissionDenied);
+        assert_eq!(lease_blocked.reason_code, "ERR_HUMAN_LEASE_ACTIVE");
+
+        // Kill switch blocks even the original human caller from replaying.
+        exec.latch_kill();
+        let killed = exec.execute_input(make_req("cmd-idemp", "human", "human", 10.0), |_| {
+            panic!("kill switch must precede replay")
+        });
+        assert_eq!(killed.status, InputDispatchStatus::PermissionDenied);
+        assert_eq!(killed.reason_code, "kill_switch_engaged");
+    }
+
+    #[test]
+    fn f_p2_103_command_id_conflict_is_recorded_in_recent_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Arc::new(PolicyStore::load(dir.path()));
+        let exec = DeviceWriteExecutor::new(policy);
+
+        let first = exec.execute_input(make_req("cmd-dup", "human", "human", 10.0), |_| {
+            InputDispatchResult::accepted()
+        });
+        assert_eq!(first.status, InputDispatchStatus::Accepted);
+
+        let conflict = exec.execute_input(make_req("cmd-dup", "human", "human", 99.0), |_| {
+            panic!("conflict must not dispatch")
+        });
+        assert_eq!(conflict.reason_code, "command_id_conflict");
+
+        let snap = exec.snapshot();
+        let recent = snap["recent"].as_array().unwrap();
+        assert_eq!(recent[0]["reason_code"], "command_id_conflict");
+        assert_eq!(recent[0]["command_id"], "cmd-dup");
+        // Original ledger entry remains intact for valid replay.
+        let replay = exec.execute_input(make_req("cmd-dup", "human", "human", 10.0), |_| {
+            panic!("original ledger entry must remain replayable")
+        });
+        assert!(replay.replayed);
+        assert_eq!(replay.status, InputDispatchStatus::Accepted);
+    }
 }

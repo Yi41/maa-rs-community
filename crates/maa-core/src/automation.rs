@@ -11,9 +11,12 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
-    net::{IpAddr, Shutdown, SocketAddr, TcpStream},
+    net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpStream},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -31,6 +34,7 @@ struct AutomationInner {
 pub struct AutomationStore {
     inner: Mutex<AutomationInner>,
     path: PathBuf,
+    tmp_seq: AtomicU64,
 }
 
 impl AutomationStore {
@@ -48,6 +52,7 @@ impl AutomationStore {
                 ..AutomationInner::default()
             }),
             path,
+            tmp_seq: AtomicU64::new(0),
         }
     }
 
@@ -70,12 +75,8 @@ impl AutomationStore {
                 s.id = format!("schedule-{i}");
             }
         }
-        let old = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .config
-            .clone();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let old = g.config.clone();
         let mut created = Vec::new();
         let result = (|| {
             if config.reconnect_enabled && !old.reconnect_enabled {
@@ -91,6 +92,7 @@ impl AutomationStore {
                     );
                 }
             }
+            self.persist(&config)?;
             Ok::<(), MaaError>(())
         })();
         if let Err(e) = result {
@@ -107,8 +109,6 @@ impl AutomationStore {
                 revoke_source(core, owner, cap);
             }
         }
-        self.persist(&config)?;
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.config = config;
         g.last_result = Some(format!(
             "configured by {owner} at {}",
@@ -132,9 +132,23 @@ impl AutomationStore {
         if let Some(p) = self.path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, &self.path)?;
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("automation.json");
+        let tmp = self
+            .path
+            .with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+        if let Err(e) = std::fs::write(&tmp, text) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -252,6 +266,7 @@ impl CoreService {
         self.automation_release_idle();
 
         let mut notices = Vec::new();
+        let mut exports = Vec::new();
         {
             let mut g = self
                 .automation
@@ -264,7 +279,7 @@ impl CoreService {
                 if terminal && changed {
                     notices.push(run.clone());
                     if run.status == "failed" && cfg.export_on_failure {
-                        let _ = self.export_diagnostic_bundle(Some(&run.run_id), None);
+                        exports.push(run.run_id.clone());
                     }
                 }
                 g.seen_runs.insert(run.run_id.clone(), run.status.clone());
@@ -274,6 +289,9 @@ impl CoreService {
                     g.seen_runs.remove(&k);
                 }
             }
+        }
+        for run_id in exports {
+            let _ = self.export_diagnostic_bundle(Some(&run_id), None);
         }
         if cfg.notifications_enabled {
             for run in notices {
@@ -417,7 +435,7 @@ fn validate_config(cfg: &AutomationConfig) -> Result<(), MaaError> {
         return Err(err("at most 8 schedules"));
     }
     let mut ids = BTreeSet::new();
-    for s in &cfg.schedules {
+    for (i, s) in cfg.schedules.iter().enumerate() {
         if s.enabled && !matches!(s.task_type.as_str(), "StartUp" | "Award") {
             return Err(err("schedule only supports explicit StartUp/Award"));
         }
@@ -432,12 +450,16 @@ fn validate_config(cfg: &AutomationConfig) -> Result<(), MaaError> {
         {
             return Err(err("schedule time must be UTC HH:MM"));
         }
-        if s.id.len() > 64
-            || !s
-                .id
+        let effective_id = if s.id.is_empty() {
+            format!("schedule-{i}")
+        } else {
+            s.id.clone()
+        };
+        if effective_id.len() > 64
+            || !effective_id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            || !ids.insert(s.id.clone())
+            || !ids.insert(effective_id)
         {
             return Err(err("invalid or duplicate schedule id"));
         }
@@ -465,15 +487,34 @@ fn webhook_endpoint(url: &str) -> Result<(SocketAddr, String, String), MaaError>
     let (authority, path) = rest
         .split_once('/')
         .map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
-    let (host, port) = authority
-        .rsplit_once(':')
-        .and_then(|(h, p)| p.parse::<u16>().ok().map(|p| (h, p)))
-        .unwrap_or((authority, 80));
-    let ip = if host.eq_ignore_ascii_case("localhost") {
-        IpAddr::from([127, 0, 0, 1])
+    let (ip, port, host_header) = if let Some(rest) = authority.strip_prefix('[') {
+        let (addr, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| err("invalid IPv6 literal in webhook URL"))?;
+        let port = if tail.is_empty() {
+            80
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| err("invalid port in webhook URL"))?
+        } else {
+            return Err(err("invalid IPv6 literal in webhook URL"));
+        };
+        let v6 = addr
+            .parse::<Ipv6Addr>()
+            .map_err(|_| err("webhook host must be localhost or a literal private IP"))?;
+        (IpAddr::V6(v6), port, format!("[{addr}]"))
     } else {
-        host.parse::<IpAddr>()
-            .map_err(|_| err("webhook host must be localhost or a literal private IP"))?
+        let (host, port) = authority
+            .rsplit_once(':')
+            .and_then(|(h, p)| p.parse::<u16>().ok().map(|p| (h, p)))
+            .unwrap_or((authority, 80));
+        let ip = if host.eq_ignore_ascii_case("localhost") {
+            IpAddr::from([127, 0, 0, 1])
+        } else {
+            host.parse::<IpAddr>()
+                .map_err(|_| err("webhook host must be localhost or a literal private IP"))?
+        };
+        (ip, port, host.to_string())
     };
     let safe = match ip {
         IpAddr::V4(v) => v.is_loopback() || v.is_private(),
@@ -482,7 +523,7 @@ fn webhook_endpoint(url: &str) -> Result<(SocketAddr, String, String), MaaError>
     if !safe {
         return Err(err("webhook target is not loopback/private"));
     }
-    Ok((SocketAddr::new(ip, port), host.to_string(), path))
+    Ok((SocketAddr::new(ip, port), host_header, path))
 }
 
 fn post_webhook(url: &str, body: &Value) -> Result<(), String> {
@@ -545,5 +586,142 @@ mod tests {
         assert_eq!(addr.port(), 18080);
         assert_eq!(host, "127.0.0.1");
         assert_eq!(path, "/hook");
+    }
+
+    #[test]
+    fn webhook_supports_ipv6_literals_and_rejects_public_or_malformed_ipv6() {
+        let (addr, host, path) = webhook_endpoint("http://[::1]:18080/hook").unwrap();
+        assert_eq!(addr.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(addr.port(), 18080);
+        assert_eq!(host, "[::1]");
+        assert_eq!(path, "/hook");
+
+        let (addr2, host2, path2) = webhook_endpoint("http://[fd00::1]/hook").unwrap();
+        assert!(matches!(addr2.ip(), IpAddr::V6(v) if v.is_unique_local()));
+        assert_eq!(addr2.port(), 80);
+        assert_eq!(host2, "[fd00::1]");
+        assert_eq!(path2, "/hook");
+
+        assert!(webhook_endpoint("http://[2001:db8::1]/hook").is_err());
+        assert!(webhook_endpoint("http://[::1]extra/hook").is_err());
+        assert!(webhook_endpoint("http://[::1]:bad/hook").is_err());
+        assert!(webhook_endpoint("http://[::1/hook").is_err());
+        assert!(webhook_endpoint("http://[127.0.0.1]/hook").is_err());
+    }
+
+    #[test]
+    fn validate_config_deduplicates_after_empty_id_defaulting() {
+        let mut cfg = AutomationConfig::default();
+        cfg.schedules.push(AutomationSchedule {
+            id: String::new(),
+            enabled: true,
+            task_type: "StartUp".into(),
+            ..Default::default()
+        });
+        cfg.schedules.push(AutomationSchedule {
+            id: String::new(),
+            enabled: true,
+            task_type: "Award".into(),
+            ..Default::default()
+        });
+        assert!(validate_config(&cfg).is_ok());
+
+        let mut conflict = AutomationConfig::default();
+        conflict.schedules.push(AutomationSchedule {
+            id: "schedule-1".into(),
+            enabled: true,
+            task_type: "StartUp".into(),
+            ..Default::default()
+        });
+        conflict.schedules.push(AutomationSchedule {
+            id: String::new(),
+            enabled: true,
+            task_type: "Award".into(),
+            ..Default::default()
+        });
+        assert!(validate_config(&conflict).is_err());
+    }
+
+    fn new_automation_test_core() -> (Arc<CoreService>, tempfile::TempDir, tempfile::TempDir) {
+        let res_dir = tempfile::tempdir().unwrap();
+        let root = res_dir.path();
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::create_dir_all(root.join("template")).unwrap();
+        std::fs::write(root.join("tasks/tasks.json"), "{}").unwrap();
+        let ocr = root.join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).unwrap();
+        std::fs::create_dir_all(ocr.join("rec")).unwrap();
+        std::fs::write(ocr.join("det/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("det/version.txt"), "d\n").unwrap();
+        std::fs::write(ocr.join("rec/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("rec/keys.txt"), "a\n").unwrap();
+        std::fs::write(ocr.join("rec/version.txt"), "r\n").unwrap();
+        std::fs::write(root.join("ocr_config.json"), "{}\n").unwrap();
+        let report = maa_resource::validate(root, maa_resource::ClientVariant::Cn, None);
+        let set =
+            maa_resource::ResourceSet::load(root, maa_resource::ClientVariant::Cn, None).unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let mut cfg = maa_types::config::CoreConfig::default();
+        cfg.trace.trace_dir = Some(state_dir.path().display().to_string());
+        cfg.ocr.preload = false;
+        let core = CoreService::new(cfg, set, report, None);
+        (core, res_dir, state_dir)
+    }
+
+    #[test]
+    fn configure_rolls_back_grants_when_persist_fails() {
+        let (core, _res, state) = new_automation_test_core();
+        // Replace target path with a directory so atomic rename fails deterministically.
+        std::fs::create_dir_all(state.path().join("automation.json")).unwrap();
+        let cfg = AutomationConfig {
+            reconnect_enabled: true,
+            ..AutomationConfig::default()
+        };
+        assert!(core.automation().configure(&core, cfg, "human").is_err());
+        let active_reconnect = core
+            .policy()
+            .status(16)
+            .grants
+            .into_iter()
+            .any(|g| !g.revoked && g.subject == "automation" && g.capability == "device:reconnect");
+        assert!(
+            !active_reconnect,
+            "newly created grant must be rolled back when persist fails"
+        );
+        assert_eq!(core.automation().status()["config"]["reconnect_enabled"], false);
+    }
+
+    #[test]
+    fn automation_tick_exports_failed_run_outside_automation_lock() {
+        let (core, _res, state) = new_automation_test_core();
+        let cfg = AutomationConfig {
+            export_on_failure: true,
+            ..AutomationConfig::default()
+        };
+        core.automation().configure(&core, cfg, "human").unwrap();
+        // Prime initial tick so `initialized` is true before the new failed run arrives.
+        core.automation_tick();
+        let parsed: maa_types::trace::TraceQueryResult = serde_json::from_str(include_str!(
+            "../../../testdata/fault_runs/startup_fail_trace.json"
+        ))
+        .unwrap();
+        let mut summary = parsed.run_summary.unwrap();
+        summary.run_id = "run-auto-export".into();
+        summary.status = "failed".into();
+        summary.trace_file = None;
+        {
+            let mut inner = core.inner.lock().unwrap();
+            inner.record_run(summary);
+        }
+        core.automation_tick();
+        let diag_dir = state.path().join("diagnostics");
+        let entries: Vec<_> = std::fs::read_dir(&diag_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            !entries.is_empty(),
+            "expected diagnostic bundle exported for failed run"
+        );
     }
 }

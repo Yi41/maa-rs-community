@@ -305,6 +305,96 @@ fn parse_daily_plan(obj: &Map<String, Value>) -> Result<(DailyPlan, Option<Strin
     Ok((plan, checkpoint_id))
 }
 
+struct DailyRuntimeParams {
+    plan: DailyPlan,
+    checkpoint_id: Option<String>,
+    fight_cfg: FightDriverConfig,
+    infrast_cfg: InfrastDriverConfig,
+    infrast_live_cfg: InfrastLiveConfig,
+}
+
+fn parse_daily_ticks_field(
+    obj: &Map<String, Value>,
+    key: &str,
+    cap: usize,
+) -> Result<Option<usize>, MaaError> {
+    let Some(v) = obj.get(key) else {
+        return Ok(None);
+    };
+    let ticks = v
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| (1..=cap).contains(&n))
+        .ok_or_else(|| {
+            invalid_params(
+                format!("{key} must be an integer in 1..={cap}"),
+                "invalid_max_ticks",
+            )
+        })?;
+    Ok(Some(ticks))
+}
+
+fn parse_daily_runtime_params(obj: &Map<String, Value>) -> Result<DailyRuntimeParams, MaaError> {
+    let (plan, checkpoint_id) = parse_daily_plan(obj)?;
+    let infrast_enabled = plan
+        .steps
+        .iter()
+        .any(|s| s.enabled && s.kind == DailyStepKind::InfrastShift);
+
+    let poll_interval = if let Some(v) = obj.get("poll_interval_ms") {
+        let ms = v.as_u64().ok_or_else(|| {
+            invalid_params(
+                "poll_interval_ms must be a non-negative integer",
+                "invalid_params",
+            )
+        })?;
+        Some(Duration::from_millis(ms.min(10_000)))
+    } else {
+        None
+    };
+
+    let shared_ticks = parse_daily_ticks_field(obj, "max_ticks", MAX_FIGHT_TICKS_CAP)?;
+    let fight_ticks = parse_daily_ticks_field(obj, "fight_max_ticks", MAX_FIGHT_TICKS_CAP)?;
+    let infrast_ticks = parse_daily_ticks_field(obj, "infrast_max_ticks", MAX_INFRAST_TICKS_CAP)?;
+
+    let mut fight_cfg = FightDriverConfig::default();
+    if let Some(ticks) = fight_ticks.or(shared_ticks) {
+        fight_cfg.max_ticks = ticks;
+    }
+    if let Some(interval) = poll_interval {
+        fight_cfg.poll_interval = interval;
+    }
+
+    let mut infrast_cfg = InfrastDriverConfig::default();
+    if let Some(ticks) = infrast_ticks {
+        infrast_cfg.max_ticks = ticks;
+    } else if let Some(ticks) = shared_ticks {
+        if infrast_enabled {
+            if ticks > MAX_INFRAST_TICKS_CAP {
+                return Err(invalid_params(
+                    format!(
+                        "max_ticks={ticks} exceeds InfrastShift cap {MAX_INFRAST_TICKS_CAP}; set `fight_max_ticks` and `infrast_max_ticks` separately"
+                    ),
+                    "invalid_max_ticks",
+                ));
+            }
+            infrast_cfg.max_ticks = ticks;
+        }
+    }
+    if let Some(interval) = poll_interval {
+        infrast_cfg.poll_interval = interval;
+    }
+
+    let infrast_live_cfg = parse_infrast_live_config(obj, &infrast_cfg)?;
+    Ok(DailyRuntimeParams {
+        plan,
+        checkpoint_id,
+        fight_cfg,
+        infrast_cfg,
+        infrast_live_cfg,
+    })
+}
+
 /// Validate parameters for PC-first live tasks (`GenericFight`, `InfrastShift`, `DailyRun`).
 pub fn validate_pc_task_params(task_type: &str, obj: &Map<String, Value>) -> Result<(), MaaError> {
     match task_type {
@@ -320,8 +410,7 @@ pub fn validate_pc_task_params(task_type: &str, obj: &Map<String, Value>) -> Res
             Ok(())
         }
         "DailyRun" => {
-            let _ = parse_daily_plan(obj)?;
-            let _ = parse_fight_driver_config(obj)?;
+            let _ = parse_daily_runtime_params(obj)?;
             Ok(())
         }
         _ => Err(invalid_params(
@@ -749,12 +838,14 @@ fn checkpoint_path_for(state_dir: &Path, run_id: &str, explicit_id: Option<&str>
         .join(format!("{stem}.json"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_daily_task(
     ctx: &EngineContext<'_>,
     plan: DailyPlan,
     checkpoint_id: Option<String>,
     fight_driver_cfg: FightDriverConfig,
     infrast_driver_cfg: InfrastDriverConfig,
+    infrast_live_cfg: InfrastLiveConfig,
     state_dir: &Path,
     on_trace: &mut dyn FnMut(NodeTrace),
 ) -> RunOutcome {
@@ -815,19 +906,13 @@ fn run_daily_task(
                         reason: Some("missing fight_plan".to_string()),
                     },
                 },
-                DailyStepKind::InfrastShift => {
-                    let live_cfg = InfrastLiveConfig {
-                        poll_interval: infrast_driver_cfg.poll_interval,
-                        ..InfrastLiveConfig::default()
-                    };
-                    run_infrast_shift_task(
-                        ctx,
-                        infrast_cfg.clone().unwrap_or_default(),
-                        infrast_driver_cfg.clone(),
-                        live_cfg,
-                        on_trace,
-                    )
-                }
+                DailyStepKind::InfrastShift => run_infrast_shift_task(
+                    ctx,
+                    infrast_cfg.clone().unwrap_or_default(),
+                    infrast_driver_cfg.clone(),
+                    infrast_live_cfg.clone(),
+                    on_trace,
+                ),
             };
             map_run_outcome_to_daily_step(step, outcome)
         },
@@ -986,21 +1071,18 @@ pub fn run_pc_task(
                 reason: Some(e.message),
             },
         },
-        "DailyRun" => match (
-            parse_daily_plan(obj),
-            parse_fight_driver_config(obj),
-            parse_infrast_driver_config(obj),
-        ) {
-            (Ok((plan, checkpoint_id)), Ok(fight_cfg), Ok(infrast_cfg)) => run_daily_task(
+        "DailyRun" => match parse_daily_runtime_params(obj) {
+            Ok(parsed) => run_daily_task(
                 ctx,
-                plan,
-                checkpoint_id,
-                fight_cfg,
-                infrast_cfg,
+                parsed.plan,
+                parsed.checkpoint_id,
+                parsed.fight_cfg,
+                parsed.infrast_cfg,
+                parsed.infrast_live_cfg,
                 state_dir,
                 on_trace,
             ),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => RunOutcome {
+            Err(e) => RunOutcome {
                 status: RunStatus::Failed,
                 last_node: Some("DailyRun".to_string()),
                 steps: 0,
@@ -1127,5 +1209,69 @@ mod tests {
             map_run_outcome_to_daily_step(DailyStepKind::GenericFight, wrapped_in_error),
             StepExecutionResult::RedlineBlocked { .. }
         ));
+    }
+
+    #[test]
+    fn f_p2_082_daily_run_validation_matches_runtime_and_resolves_max_ticks_conflict() {
+        let mut plan = DailyPlan {
+            fight_plan: Some(GenericFightPlan::for_stage("1-7", 1)),
+            ..DailyPlan::default()
+        };
+        for step in &mut plan.steps {
+            step.enabled = matches!(
+                step.kind,
+                DailyStepKind::GenericFight | DailyStepKind::InfrastShift
+            );
+        }
+        let plan_json = serde_json::to_value(&plan).unwrap();
+
+        // Shared max_ticks > 2000 with InfrastShift enabled must be rejected consistently at validation.
+        let conflict = json!({
+            "plan": plan_json,
+            "max_ticks": 3000,
+        });
+        let err = validate_pc_task_params("DailyRun", conflict.as_object().unwrap()).unwrap_err();
+        assert_eq!(err.code, MaaCode::InvalidParams);
+
+        // Separate fight_max_ticks and infrast_max_ticks succeed and preserve both limits.
+        let split = json!({
+            "plan": plan_json,
+            "fight_max_ticks": 3000,
+            "infrast_max_ticks": 1200,
+        });
+        assert!(validate_pc_task_params("DailyRun", split.as_object().unwrap()).is_ok());
+        let parsed = parse_daily_runtime_params(split.as_object().unwrap()).unwrap();
+        assert_eq!(parsed.fight_cfg.max_ticks, 3000);
+        assert_eq!(parsed.infrast_cfg.max_ticks, 1200);
+
+        // When InfrastShift is disabled, shared max_ticks=3000 for GenericFight is valid.
+        let mut fight_only_plan = plan;
+        for step in &mut fight_only_plan.steps {
+            step.enabled = step.kind == DailyStepKind::GenericFight;
+        }
+        let fight_only = json!({
+            "plan": serde_json::to_value(&fight_only_plan).unwrap(),
+            "max_ticks": 3000,
+        });
+        assert!(validate_pc_task_params("DailyRun", fight_only.as_object().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn f_p2_083_daily_run_preserves_infrast_layout_rois_and_room_anchors() {
+        let plan = DailyPlan::default();
+        let rois = InfrastRoiProfile::default();
+        let params = json!({
+            "plan": serde_json::to_value(&plan).unwrap(),
+            "layout": "243",
+            "rois": serde_json::to_value(&rois).unwrap(),
+            "room_anchors": {
+                "custom_room": { "x": 100, "y": 200, "w": 80, "h": 40 }
+            }
+        });
+        let obj = params.as_object().unwrap();
+        assert!(validate_pc_task_params("DailyRun", obj).is_ok());
+        let parsed = parse_daily_runtime_params(obj).unwrap();
+        assert!(!parsed.infrast_live_cfg.room_anchors.is_empty());
+        assert!(parsed.infrast_live_cfg.room_anchors.contains_key("custom_room"));
     }
 }

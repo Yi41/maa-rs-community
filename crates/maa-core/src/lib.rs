@@ -63,6 +63,7 @@ use tokio::sync::{broadcast, watch};
 const EVENT_RING: usize = 512;
 const LOG_RING: usize = 512;
 const TRACE_RING: usize = 4096;
+const RUN_RING: usize = 256;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -93,6 +94,35 @@ struct Inner {
     active_surface: Option<Arc<SurfaceSession>>,
     run_control: Option<Arc<RunControl>>,
     run_finish_pending: bool,
+}
+
+impl Inner {
+    pub(crate) fn record_run(&mut self, summary: RunSummary) {
+        self.record_run_with_cap(summary, RUN_RING);
+    }
+
+    fn record_run_with_cap(&mut self, summary: RunSummary, cap: usize) {
+        let run_id = summary.run_id.clone();
+        let is_new = !self.runs.contains_key(&run_id);
+        self.runs.insert(run_id.clone(), summary);
+        if is_new {
+            self.run_order.push(run_id);
+        }
+        self.prune_runs(cap.max(1));
+    }
+
+    fn prune_runs(&mut self, cap: usize) {
+        let active_id = self.current_run.as_ref().map(|c| c.run_id.as_str());
+        let mut idx = 0;
+        while self.run_order.len() > cap && idx < self.run_order.len() {
+            if active_id == Some(self.run_order[idx].as_str()) {
+                idx += 1;
+                continue;
+            }
+            let old_id = self.run_order.remove(idx);
+            self.runs.remove(&old_id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -782,45 +812,83 @@ impl CoreService {
         tail: bool,
     ) -> Result<TraceQueryResult, MaaError> {
         let limit = limit.unwrap_or(200).clamp(1, 2000);
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let summary = if let Some(rid) = run_id {
-            Some(inner.runs.get(rid).cloned().ok_or_else(|| {
-                MaaError::new(MaaCode::NotFound, format!("run not found: {rid}"))
-                    .context(json!({"hint": "omit run_id to query the latest run"}))
-            })?)
-        } else if let Some(tid) = task_id {
-            inner
-                .run_order
-                .iter()
-                .rev()
-                .find_map(|rid| inner.runs.get(rid).filter(|s| s.task_id == tid).cloned())
-        } else {
-            inner
-                .run_order
-                .last()
-                .and_then(|rid| inner.runs.get(rid).cloned())
+        let (summary, device_state, run_traces, direct_page) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let summary = if let Some(rid) = run_id {
+                Some(inner.runs.get(rid).cloned().ok_or_else(|| {
+                    MaaError::new(MaaCode::NotFound, format!("run not found: {rid}"))
+                        .context(json!({"hint": "omit run_id to query the latest run"}))
+                })?)
+            } else if let Some(tid) = task_id {
+                inner
+                    .run_order
+                    .iter()
+                    .rev()
+                    .find_map(|rid| inner.runs.get(rid).filter(|s| s.task_id == tid).cloned())
+            } else {
+                inner
+                    .run_order
+                    .last()
+                    .and_then(|rid| inner.runs.get(rid).cloned())
+            };
+            let device_state = format!("{}/{}", inner.state.as_str(), inner.connection.state);
+            if let Some(s) = summary.as_ref() {
+                let run_traces: VecDeque<NodeTrace> = inner
+                    .traces
+                    .iter()
+                    .filter(|t| t.run_id == s.run_id)
+                    .cloned()
+                    .collect();
+                (summary, device_state, Some(run_traces), None)
+            } else {
+                let matched: Vec<&NodeTrace> = inner
+                    .traces
+                    .iter()
+                    .filter(|t| task_id.map(|tid| t.task_id == tid).unwrap_or(true))
+                    .filter(|t| node.map(|n| t.node == n).unwrap_or(true))
+                    .filter(|t| since_seq.map(|s| t.seq > s).unwrap_or(true))
+                    .collect();
+                let matched_total = matched.len();
+                let skip = if tail {
+                    matched_total.saturating_sub(limit)
+                } else {
+                    0
+                };
+                let traces: Vec<NodeTrace> = matched
+                    .into_iter()
+                    .skip(skip)
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                (summary, device_state, None, Some((matched_total, traces)))
+            }
         };
         let effective_run = summary.as_ref().map(|s| s.run_id.as_str());
-        let matched: Vec<&NodeTrace> = inner
-            .traces
-            .iter()
-            .filter(|t| effective_run.map(|rid| t.run_id == rid).unwrap_or(true))
-            .filter(|t| task_id.map(|tid| t.task_id == tid).unwrap_or(true))
-            .filter(|t| node.map(|n| t.node == n).unwrap_or(true))
-            .filter(|t| since_seq.map(|s| t.seq > s).unwrap_or(true))
-            .collect();
-        let matched_total = matched.len();
-        let skip = if tail {
-            matched_total.saturating_sub(limit)
-        } else {
-            0
+        let (matched_total, traces) = match direct_page {
+            Some(page) => page,
+            None => {
+                let rows = run_traces.as_ref().expect("summary implies run_traces");
+                let matched: Vec<&NodeTrace> = rows
+                    .iter()
+                    .filter(|t| task_id.map(|tid| t.task_id == tid).unwrap_or(true))
+                    .filter(|t| node.map(|n| t.node == n).unwrap_or(true))
+                    .filter(|t| since_seq.map(|s| t.seq > s).unwrap_or(true))
+                    .collect();
+                let matched_total = matched.len();
+                let skip = if tail {
+                    matched_total.saturating_sub(limit)
+                } else {
+                    0
+                };
+                let traces: Vec<NodeTrace> = matched
+                    .into_iter()
+                    .skip(skip)
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                (matched_total, traces)
+            }
         };
-        let traces: Vec<NodeTrace> = matched
-            .into_iter()
-            .skip(skip)
-            .take(limit)
-            .cloned()
-            .collect();
         let has_more = matched_total > traces.len();
         let mut query = serde_json::Map::new();
         if let Some(rid) = run_id {
@@ -850,34 +918,32 @@ impl CoreService {
                 query.insert("next_since_seq".to_string(), json!(last.seq));
             }
         }
-        let failure = summary.as_ref().map(|s| {
-            let mut report = failure::failure_report(s, &inner.traces);
-            report.device_state = Some(format!(
-                "{}/{}",
-                inner.state.as_str(),
-                inner.connection.state
-            ));
-            report.control_state = self.control_status().ok().map(|c| {
-                format!(
-                    "owner={} epoch={} kill_switch={}",
-                    c["owner"].as_str().unwrap_or(""),
-                    c["epoch"].as_u64().unwrap_or(0),
-                    c["kill_switch"].as_bool().unwrap_or(false)
-                )
-            });
-            let policy = self.policy.status(1);
-            report.policy_state = policy
-                .recent_audit
-                .first()
-                .map(|a| format!("{} {} audit#{}", a.decision, a.reason_code, a.id));
-            report
-        });
+        let (diagnostic, failure) = match (summary.as_ref(), run_traces.as_ref()) {
+            (Some(s), Some(rows)) => {
+                let diag = diagnosis::summarize(s, rows);
+                let mut report = failure::failure_report(s, rows);
+                report.device_state = Some(device_state);
+                report.control_state = self.control_status().ok().map(|c| {
+                    format!(
+                        "owner={} epoch={} kill_switch={}",
+                        c["owner"].as_str().unwrap_or(""),
+                        c["epoch"].as_u64().unwrap_or(0),
+                        c["kill_switch"].as_bool().unwrap_or(false)
+                    )
+                });
+                let policy = self.policy.status(1);
+                report.policy_state = policy
+                    .recent_audit
+                    .first()
+                    .map(|a| format!("{} {} audit#{}", a.decision, a.reason_code, a.id));
+                (Some(diag), Some(report))
+            }
+            _ => (None, None),
+        };
         Ok(TraceQueryResult {
             schema_version: 1,
             query: Value::Object(query),
-            diagnostic: summary
-                .as_ref()
-                .map(|s| diagnosis::summarize(s, &inner.traces)),
+            diagnostic,
             failure,
             run_summary: summary,
             traces,
@@ -982,7 +1048,17 @@ impl CoreService {
                         }
                     }
                 }
-                ("connection", Value::Object(_) | Value::Null) => {}
+                ("connection", Value::Object(m)) => {
+                    for sk in m.keys() {
+                        if !matches!(sk.as_str(), "address" | "config") {
+                            return Err(MaaError::new(
+                                MaaCode::InvalidParams,
+                                format!("config field `connection.{sk}` is not patchable"),
+                            ));
+                        }
+                    }
+                }
+                ("connection", Value::Null) => {}
                 ("keep_artifacts", _) => {}
                 (other, _) => {
                     return Err(MaaError::new(
@@ -1012,6 +1088,12 @@ impl CoreService {
             return Err(MaaError::new(
                 MaaCode::InvalidParams,
                 "ocr.max_concurrency must be in 1..=8",
+            ));
+        }
+        if new_cfg.ocr.intra_threads.is_some_and(|t| t == 0 || t > 32) {
+            return Err(MaaError::new(
+                MaaCode::InvalidParams,
+                "ocr.intra_threads must be in 1..=32",
             ));
         }
         if new_cfg.vision.max_concurrency == 0 || new_cfg.vision.max_concurrency > 8 {
@@ -1061,5 +1143,124 @@ fn deep_merge(base: &mut Value, patch: &Value) {
             }
         }
         (b, p) => *b = p.clone(),
+    }
+}
+
+#[cfg(test)]
+mod lib_w1_tests {
+    use super::*;
+
+    fn new_lib_test_core() -> (Arc<CoreService>, tempfile::TempDir, tempfile::TempDir) {
+        let res_dir = tempfile::tempdir().unwrap();
+        let root = res_dir.path();
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::create_dir_all(root.join("template")).unwrap();
+        std::fs::write(root.join("tasks/tasks.json"), "{}").unwrap();
+        let ocr = root.join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).unwrap();
+        std::fs::create_dir_all(ocr.join("rec")).unwrap();
+        std::fs::write(ocr.join("det/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("det/version.txt"), "d\n").unwrap();
+        std::fs::write(ocr.join("rec/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("rec/keys.txt"), "a\n").unwrap();
+        std::fs::write(ocr.join("rec/version.txt"), "r\n").unwrap();
+        std::fs::write(root.join("ocr_config.json"), "{}\n").unwrap();
+        let report = maa_resource::validate(root, maa_resource::ClientVariant::Cn, None);
+        let set =
+            maa_resource::ResourceSet::load(root, maa_resource::ClientVariant::Cn, None).unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let mut cfg = CoreConfig::default();
+        cfg.trace.trace_dir = Some(state_dir.path().display().to_string());
+        cfg.ocr.preload = false;
+        let core = CoreService::new(cfg, set, report, None);
+        (core, res_dir, state_dir)
+    }
+
+    #[test]
+    fn f_p2_079_trace_query_page_releases_inner_lock_before_control_and_policy_status() {
+        let (core, _res, _state) = new_lib_test_core();
+        let parsed: TraceQueryResult = serde_json::from_str(include_str!(
+            "../../../testdata/fault_runs/startup_fail_trace.json"
+        ))
+        .unwrap();
+        let summary = parsed.run_summary.unwrap();
+        let run_id = summary.run_id.clone();
+        {
+            let mut inner = core.inner.lock().unwrap();
+            for row in parsed.traces {
+                inner.traces.push_back(row);
+            }
+            inner.record_run(summary);
+        }
+        // Hold admission lock while querying; trace_query_page must not deadlock or fail.
+        let _adm = core.admission.0.lock().unwrap();
+        let page = core
+            .trace_query_page(Some(&run_id), None, None, None, Some(10), false)
+            .unwrap();
+        assert!(page.diagnostic.is_some());
+        let failure = page.failure.unwrap();
+        assert!(failure.control_state.is_none());
+        assert_eq!(failure.first_failed_node.as_deref(), Some("NextNode"));
+    }
+
+    #[test]
+    fn f_p2_080_inner_record_run_prunes_oldest_without_evicting_active_run() {
+        let (core, _res, _state) = new_lib_test_core();
+        let parsed: TraceQueryResult = serde_json::from_str(include_str!(
+            "../../../testdata/fault_runs/startup_fail_trace.json"
+        ))
+        .unwrap();
+        let base = parsed.run_summary.unwrap();
+        let mut inner = core.inner.lock().unwrap();
+        inner.current_run = Some(CurrentRun {
+            run_id: "run-1".into(),
+            task_id: 1,
+            task_type: "StartUp".into(),
+            node: None,
+            paused: false,
+        });
+        for i in 1..=5 {
+            let mut s = base.clone();
+            s.run_id = format!("run-{i}");
+            inner.record_run_with_cap(s, 3);
+        }
+        assert_eq!(inner.run_order.len(), 3);
+        assert_eq!(inner.runs.len(), 3);
+        assert!(inner.runs.contains_key("run-1"), "active run must be retained");
+        assert!(!inner.runs.contains_key("run-2"));
+        assert!(!inner.runs.contains_key("run-3"));
+        assert!(inner.runs.contains_key("run-4"));
+        assert!(inner.runs.contains_key("run-5"));
+    }
+
+    #[test]
+    fn f_p2_081_config_patch_rejects_adb_path_and_invalid_ocr_intra_threads() {
+        let (core, _res, _state) = new_lib_test_core();
+        let err = core
+            .config_patch(&json!({"connection": {"adb_path": "/tmp/evil-adb"}}))
+            .unwrap_err();
+        assert_eq!(err.code, MaaCode::InvalidParams);
+        assert!(err.message.contains("connection.adb_path"));
+
+        let ok_conn = core
+            .config_patch(&json!({"connection": {"address": "127.0.0.1:5555", "config": "CompatMac"}}))
+            .unwrap();
+        assert_eq!(
+            ok_conn.connection.as_ref().map(|c| c.address.as_str()),
+            Some("127.0.0.1:5555")
+        );
+
+        let zero_err = core
+            .config_patch(&json!({"ocr": {"intra_threads": 0}}))
+            .unwrap_err();
+        assert_eq!(zero_err.code, MaaCode::InvalidParams);
+        let high_err = core
+            .config_patch(&json!({"ocr": {"intra_threads": 64}}))
+            .unwrap_err();
+        assert_eq!(high_err.code, MaaCode::InvalidParams);
+        let ok_threads = core
+            .config_patch(&json!({"ocr": {"intra_threads": 4}}))
+            .unwrap();
+        assert_eq!(ok_threads.ocr.intra_threads, Some(4));
     }
 }

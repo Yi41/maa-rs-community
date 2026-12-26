@@ -166,7 +166,10 @@ pub fn map_surface_point_to_pc(
 pub fn is_frame_all_black(frame: &Frame) -> bool {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
+    let Some(expected) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+        return true;
+    };
+    if w == 0 || h == 0 || frame.rgba.len() < expected {
         return true;
     }
     let step_x = (w / 16).max(1);
@@ -197,7 +200,8 @@ pub fn is_frame_all_black(frame: &Frame) -> bool {
 pub fn detect_content_rect(frame: &Frame) -> Option<Rect> {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
+    let expected = w.checked_mul(h).and_then(|px| px.checked_mul(4))?;
+    if w == 0 || h == 0 || frame.rgba.len() < expected {
         return None;
     }
     let is_lit = |x: usize, y: usize| -> bool {
@@ -585,6 +589,24 @@ impl PcWindowSurface {
             .unwrap_or_else(|e| e.into_inner())
             .unwrap_or((fallback.width, fallback.height))
     }
+
+    fn reset_capture_session_state(&self) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+        *self
+            .last_frame_size
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.last_success.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .last_capture_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .last_black_frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 impl FrameSource for PcWindowSurface {
@@ -689,31 +711,29 @@ impl FrameSource for PcWindowSurface {
     }
 }
 
+fn pc_dispatch_to_legacy(capability: &str, res: InputDispatchResult) -> Result<(), MaaError> {
+    if res.status == crate::surface::InputDispatchStatus::Dropped
+        && res.detail.as_deref() == Some("surface_disconnected")
+    {
+        return Err(
+            MaaError::new(MaaCode::NotConnected, "pc window surface is not connected")
+                .context(serde_json::json!({"reason_code": "surface_disconnected"})),
+        );
+    }
+    res.into_legacy_result(capability)
+}
+
 impl InputSink for PcWindowSurface {
     fn tap(&self, x: f64, y: f64) -> Result<(), MaaError> {
-        let res = self.dispatch_tap(x, y);
-        if res.is_accepted() {
-            Ok(())
-        } else {
-            Err(MaaError::new(
-                MaaCode::InvalidParams,
-                res.detail
-                    .unwrap_or_else(|| format!("pc tap failed: {:?}", res.status)),
-            ))
-        }
+        pc_dispatch_to_legacy("input:tap", self.dispatch_tap(x, y))
     }
 
     fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<(), MaaError> {
-        let res = self.dispatch_swipe(from, to, duration_ms);
-        if res.is_accepted() {
-            Ok(())
-        } else {
-            Err(MaaError::new(
-                MaaCode::InvalidParams,
-                res.detail
-                    .unwrap_or_else(|| format!("pc swipe failed: {:?}", res.status)),
-            ))
-        }
+        pc_dispatch_to_legacy("input:swipe", self.dispatch_swipe(from, to, duration_ms))
+    }
+
+    fn key(&self, key: &str) -> Result<(), MaaError> {
+        pc_dispatch_to_legacy("input:key", self.dispatch_key(key))
     }
 
     fn dispatch_tap(&self, x: f64, y: f64) -> InputDispatchResult {
@@ -868,7 +888,7 @@ impl SurfaceLifecycle for PcWindowSurface {
         );
         self.foreground_fallback.store(false, Ordering::Release);
         self.backend.reset_foreground_fallback();
-        *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.reset_capture_session_state();
         self.reset_click_stall();
         self.connected.store(true, Ordering::Release);
         Ok(())
@@ -879,7 +899,7 @@ impl SurfaceLifecycle for PcWindowSurface {
         self.saw_auto_mode.store(false, Ordering::Release);
         self.foreground_fallback.store(false, Ordering::Release);
         self.backend.reset_foreground_fallback();
-        *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.reset_capture_session_state();
         self.reset_click_stall();
         self.blackbox
             .lock()
@@ -1325,5 +1345,148 @@ mod stall_detector_tests {
         surface.connect().unwrap();
         assert!(!surface.is_foreground_fallback_active());
         assert!(!backend.fallback_notified.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn f_p2_029_black_and_content_rect_avoid_dimension_overflow_panic() {
+        let huge = Frame::new("overflow", u32::MAX, u32::MAX, Vec::new());
+        assert!(is_frame_all_black(&huge));
+        assert_eq!(detect_content_rect(&huge), None);
+    }
+
+    struct ConfigurablePcBackend {
+        client_rect: Mutex<PcClientRect>,
+        capture_result: Mutex<Result<Frame, MaaError>>,
+        tap_result: Mutex<InputDispatchResult>,
+        swipe_result: Mutex<InputDispatchResult>,
+        last_tap_point: Mutex<Option<MappedPcPoint>>,
+    }
+
+    impl PcWindowBackend for ConfigurablePcBackend {
+        fn discover_windows(&self) -> Result<Vec<SurfaceTarget>, MaaError> {
+            Ok(vec![])
+        }
+
+        fn query_metrics(&self, window_id: &str) -> Result<PcWindowMetrics, MaaError> {
+            Ok(PcWindowMetrics {
+                window_id: window_id.to_string(),
+                title: "ConfigGame".to_string(),
+                client_rect: *self.client_rect.lock().unwrap(),
+                window_state: WindowState {
+                    visibility: WindowVisibility::Visible,
+                    focus: WindowFocus::Focused,
+                    minimized: Some(false),
+                },
+                input_mode: PcInputMode::ForegroundOnly,
+                key_input_supported: true,
+            })
+        }
+
+        fn capture_client_rgba(&self, _window_id: &str) -> Result<Frame, MaaError> {
+            self.capture_result.lock().unwrap().clone()
+        }
+
+        fn send_tap(&self, _window_id: &str, point: MappedPcPoint) -> InputDispatchResult {
+            *self.last_tap_point.lock().unwrap() = Some(point);
+            self.tap_result.lock().unwrap().clone()
+        }
+
+        fn send_swipe(
+            &self,
+            _window_id: &str,
+            _from: MappedPcPoint,
+            _to: MappedPcPoint,
+            _duration_ms: u64,
+        ) -> InputDispatchResult {
+            self.swipe_result.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn f_p2_027_disconnect_and_connect_reset_capture_health_and_frame_size() {
+        let black_1080p = Frame::new("blk", 1920, 1080, vec![0u8; 1920 * 1080 * 4]);
+        let backend = Arc::new(ConfigurablePcBackend {
+            client_rect: Mutex::new(PcClientRect::new(0, 0, 1920, 1080, 96)),
+            capture_result: Mutex::new(Ok(black_1080p)),
+            tap_result: Mutex::new(InputDispatchResult::accepted()),
+            swipe_result: Mutex::new(InputDispatchResult::accepted()),
+            last_tap_point: Mutex::new(None),
+        });
+        let surface = PcWindowSurface::new("hwnd:0x77", backend.clone());
+        surface.connect().unwrap();
+
+        // Capture a black 1920x1080 frame, then inject a capture failure -> Degraded.
+        let _ = surface.capture().unwrap();
+        *backend.capture_result.lock().unwrap() =
+            Err(MaaError::new(MaaCode::DeviceError, "capture lost"));
+        assert!(surface.capture().is_err());
+        let degraded = surface.supervise();
+        assert_eq!(degraded.state, SurfaceAvailability::Degraded);
+        assert_eq!(degraded.black_frame, Some(true));
+        assert_eq!(degraded.consecutive_capture_failures, 1);
+        assert_eq!(surface.health().last_frame_width, Some(1920));
+
+        // Window resizes to 1280x720 before reconnect.
+        *backend.client_rect.lock().unwrap() = PcClientRect::new(0, 0, 1280, 720, 96);
+        surface.disconnect();
+        assert_eq!(surface.health().consecutive_failures, 0);
+        assert_eq!(surface.health().last_frame_width, None);
+        assert_eq!(surface.health().last_frame_age_ms, None);
+
+        // Reconnect must start Ready with no stale black_frame / failure / 1920x1080 scaling.
+        surface.connect().unwrap();
+        let fresh = surface.supervise();
+        assert_eq!(fresh.state, SurfaceAvailability::Ready);
+        assert_eq!(fresh.black_frame, None);
+        assert_eq!(fresh.consecutive_capture_failures, 0);
+        assert_eq!(fresh.last_frame_age_ms, None);
+
+        // Tap before first capture must use new 1280x720 client_rect (1:1), not stale 1920x1080.
+        assert!(surface.dispatch_tap(640.0, 360.0).is_accepted());
+        let mapped = backend.last_tap_point.lock().unwrap().unwrap();
+        assert_eq!((mapped.client_x, mapped.client_y), (640, 360));
+    }
+
+    #[test]
+    fn f_p2_028_input_sink_legacy_tap_and_swipe_preserve_status_semantics() {
+        let backend = Arc::new(ConfigurablePcBackend {
+            client_rect: Mutex::new(PcClientRect::new(0, 0, 1280, 720, 96)),
+            capture_result: Mutex::new(Ok(Frame::new(
+                "ok",
+                1280,
+                720,
+                [50, 60, 70, 255].repeat(1280 * 720),
+            ))),
+            tap_result: Mutex::new(InputDispatchResult::unknown("send_input_partial")),
+            swipe_result: Mutex::new(InputDispatchResult::permission_denied("uipi_blocked")),
+            last_tap_point: Mutex::new(None),
+        });
+        let surface = PcWindowSurface::new("hwnd:0x88", backend.clone());
+
+        // Disconnected -> MaaCode::NotConnected
+        let disc_err = surface.tap(100.0, 100.0).unwrap_err();
+        assert_eq!(disc_err.code, MaaCode::NotConnected);
+        assert_eq!(disc_err.context["reason_code"], "surface_disconnected");
+
+        surface.connect().unwrap();
+        // Unknown -> MaaCode::DeviceError + action_outcome_unknown
+        let unk_err = surface.tap(100.0, 100.0).unwrap_err();
+        assert_eq!(unk_err.code, MaaCode::DeviceError);
+        assert_eq!(unk_err.context["reason_code"], "action_outcome_unknown");
+        assert_eq!(
+            InputDispatchResult::from_legacy(Err(unk_err)).status,
+            crate::surface::InputDispatchStatus::Unknown
+        );
+
+        // PermissionDenied -> MaaCode::DeviceError + permission_denied
+        let perm_err = surface
+            .swipe((100.0, 100.0), (200.0, 200.0), 50)
+            .unwrap_err();
+        assert_eq!(perm_err.code, MaaCode::DeviceError);
+        assert_eq!(perm_err.context["reason_code"], "permission_denied");
+        assert_eq!(
+            InputDispatchResult::from_legacy(Err(perm_err)).status,
+            crate::surface::InputDispatchStatus::PermissionDenied
+        );
     }
 }

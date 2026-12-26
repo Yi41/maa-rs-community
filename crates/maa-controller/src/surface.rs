@@ -627,6 +627,21 @@ impl SurfaceSession {
         &self.info.geometry
     }
 
+    /// Current effective surface geometry: prefers live captured frame dimensions reported by
+    /// `FrameSource::health()` (when non-zero) over construction-time `info.geometry` so
+    /// resolution changes do not falsely reject valid input coordinates.
+    pub fn current_geometry(&self) -> SurfaceGeometry {
+        let health = self.frames.health();
+        match (health.last_frame_width, health.last_frame_height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => SurfaceGeometry {
+                width,
+                height,
+                dpi: self.info.geometry.dpi,
+            },
+            _ => self.info.geometry.clone(),
+        }
+    }
+
     pub fn info_json(&self) -> Value {
         serde_json::to_value(&self.info).unwrap_or(Value::Null)
     }
@@ -664,7 +679,8 @@ impl SurfaceSession {
             Ok(v) => v,
             Err(e) => return e,
         };
-        if let Err(reason) = validate_surface_point(x, y, &self.info.geometry) {
+        let geometry = self.current_geometry();
+        if let Err(reason) = validate_surface_point(x, y, &geometry) {
             return InputDispatchResult::dropped(reason);
         }
         input.dispatch_tap(x, y)
@@ -686,10 +702,11 @@ impl SurfaceSession {
             Ok(v) => v,
             Err(e) => return e,
         };
-        if let Err(reason) = validate_surface_point(from.0, from.1, &self.info.geometry) {
+        let geometry = self.current_geometry();
+        if let Err(reason) = validate_surface_point(from.0, from.1, &geometry) {
             return InputDispatchResult::dropped(reason);
         }
-        if let Err(reason) = validate_surface_point(to.0, to.1, &self.info.geometry) {
+        if let Err(reason) = validate_surface_point(to.0, to.1, &geometry) {
             return InputDispatchResult::dropped(reason);
         }
         input.dispatch_swipe(from, to, duration_ms)
@@ -1314,5 +1331,35 @@ mod tests {
         unified.capture().unwrap();
         unified.swipe((0.0, 0.0), (9.0, 9.0), 50).unwrap();
         assert_eq!(unified.supervise().state, SurfaceAvailability::Ready);
+    }
+
+    #[test]
+    fn f_p2_030_surface_session_tracks_dynamic_frame_resolution_for_bounds_validation() {
+        let mock = Arc::new(MockController::new(vec![frame(1920, 1080)]));
+        let session = SurfaceSession::from_controller("mock", None, mock.clone());
+        // Before any capture, static baseline 1280x720 rejects 1600x900.
+        assert_eq!(session.current_geometry(), SurfaceGeometry::new(1280, 720));
+        let before = session.dispatch_tap(1600.0, 900.0);
+        assert_eq!(before.status, InputDispatchStatus::Dropped);
+        assert_eq!(before.detail.as_deref(), Some("point_out_of_bounds"));
+
+        // After capturing a 1920x1080 frame, live geometry expands and accepts 1600x900.
+        let captured = session.capture().unwrap();
+        assert_eq!((captured.width, captured.height), (1920, 1080));
+        assert_eq!(session.current_geometry(), SurfaceGeometry::new(1920, 1080));
+        assert_eq!(
+            session.dispatch_tap(1600.0, 900.0).status,
+            InputDispatchStatus::Accepted
+        );
+        assert_eq!(
+            session
+                .dispatch_swipe((1400.0, 800.0), (1850.0, 1000.0), 80)
+                .status,
+            InputDispatchStatus::Accepted
+        );
+        // Coordinates outside the new 1920x1080 bounds are still rejected.
+        let oob = session.dispatch_tap(1920.0, 500.0);
+        assert_eq!(oob.status, InputDispatchStatus::Dropped);
+        assert_eq!(oob.detail.as_deref(), Some("point_out_of_bounds"));
     }
 }

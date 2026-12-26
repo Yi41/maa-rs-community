@@ -326,10 +326,11 @@ impl AdbController {
         if let Err(e) = self.ensure_touch() {
             return InputDispatchResult::dropped(format!("touch_init_failed_before_write: {e}"));
         }
+        let bounds = self.screen_bounds();
         {
             let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(session) = st.session.as_mut() {
-                match session.tap(cx, cy) {
+                match session.tap(cx, cy, bounds) {
                     Ok(()) => return InputDispatchResult::accepted(),
                     Err(MinitouchWriteError::BeforeWrite(e)) => {
                         st.session.take();
@@ -399,10 +400,11 @@ impl AdbController {
         if let Err(e) = self.ensure_touch() {
             return InputDispatchResult::dropped(format!("touch_init_failed_before_write: {e}"));
         }
+        let bounds = self.screen_bounds();
         {
             let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(session) = st.session.as_mut() {
-                match session.swipe((x1, y1), (x2, y2), duration_ms.max(1)) {
+                match session.swipe((x1, y1), (x2, y2), duration_ms.max(1), bounds, &self.cancel) {
                     Ok(()) => return InputDispatchResult::accepted(),
                     Err(MinitouchWriteError::BeforeWrite(e)) => {
                         st.session.take();
@@ -536,9 +538,19 @@ impl AdbController {
         Self::shared_surface_session(Arc::new(self))
     }
 
+    fn reset_touch_state(&self) {
+        let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+        st.session.take();
+        st.initialized = false;
+        st.backend = TouchBackend::Uninitialized;
+        st.fallback_reason = None;
+        st.abi = None;
+    }
+
     /// Verify that adb can see the configured device (`adb get-state` == `device`).
     pub fn connect(&self) -> Result<(), MaaError> {
         self.cancel.reset();
+        self.reset_touch_state();
         let out = match self.run_adb(&["get-state"], self.config.command_timeout_ms) {
             Ok(out) => out,
             Err(e) => {
@@ -575,10 +587,7 @@ impl AdbController {
     pub fn disconnect(&self) {
         self.connected.store(false, Ordering::SeqCst);
         self.cancel.cancel();
-        let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
-        st.session.take();
-        st.initialized = false;
-        st.backend = TouchBackend::Uninitialized;
+        self.reset_touch_state();
     }
 
     /// Cancels any in-flight adb child process and rejects new calls until reset.
@@ -660,8 +669,10 @@ impl AdbController {
 
     fn screen_bounds(&self) -> (i64, i64) {
         let (w, h) = self
-            .config
-            .expected_size
+            .last_frame_size
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .or(self.config.expected_size)
             .unwrap_or((BASELINE_WIDTH, BASELINE_HEIGHT));
         (w.max(1) as i64, h.max(1) as i64)
     }
@@ -1290,7 +1301,8 @@ impl RawOutput {
 enum ProcError {
     Spawn(String),
     Timeout(u64),
-    Cancelled,
+    CancelledBeforeSpawn,
+    CancelledAfterSpawn,
     Wait(String),
 }
 
@@ -1299,7 +1311,8 @@ impl std::fmt::Display for ProcError {
         match self {
             ProcError::Spawn(e) => write!(f, "spawn failed: {e}"),
             ProcError::Timeout(ms) => write!(f, "adb command timed out after {ms} ms"),
-            ProcError::Cancelled => write!(f, "adb command cancelled"),
+            ProcError::CancelledBeforeSpawn => write!(f, "adb command cancelled before spawn"),
+            ProcError::CancelledAfterSpawn => write!(f, "adb command cancelled"),
             ProcError::Wait(e) => write!(f, "wait failed: {e}"),
         }
     }
@@ -1355,7 +1368,10 @@ fn adb_input_proc_error_result(action: &str, error: ProcError) -> InputDispatchR
         ProcError::Timeout(ms) => {
             InputDispatchResult::unknown(format!("{action}_timeout_after_spawn: {ms}ms"))
         }
-        ProcError::Cancelled => {
+        ProcError::CancelledBeforeSpawn => {
+            InputDispatchResult::dropped(format!("{action}_cancelled_before_spawn"))
+        }
+        ProcError::CancelledAfterSpawn => {
             InputDispatchResult::unknown(format!("{action}_cancelled_after_spawn"))
         }
         ProcError::Wait(e) => {
@@ -1409,7 +1425,7 @@ fn run_process_cancelable(
 ) -> Result<RawOutput, ProcError> {
     if let Some(token) = cancel {
         if token.is_cancelled() {
-            return Err(ProcError::Cancelled);
+            return Err(ProcError::CancelledBeforeSpawn);
         }
     }
     let mut cmd = Command::new(program);
@@ -1491,7 +1507,7 @@ fn run_process_cancelable(
                 }
                 Step::Cancelled => {
                     token.unregister(&slot);
-                    return Err(ProcError::Cancelled);
+                    return Err(ProcError::CancelledAfterSpawn);
                 }
                 Step::Failed(e) => {
                     token.unregister(&slot);
@@ -1573,9 +1589,9 @@ pub(crate) fn parse_minitouch_banner(lines: &[String]) -> Result<MinitouchBanner
             if a <= 0 || b <= 0 || pressure <= 0 {
                 return Err(format!("non-positive banner values in `{line}`"));
             }
-            // Portrait/landscape dimension normalisation (same as upstream MAA):
-            // baseline is landscape 1280x720, so max_x is the larger reported axis.
-            control = Some((a.max(b), a.min(b), pressure));
+            // Preserve raw touch-sensor axis ranges (`max_x`, `max_y`) so coordinate scaling can
+            // rotate landscape/portrait surface coordinates accurately onto portrait touch panels.
+            control = Some((a, b, pressure));
         } else if line.starts_with('$') {
             saw_pressure = true;
         }
@@ -1754,12 +1770,12 @@ impl MinitouchSession {
         }
     }
 
-    fn scale(&self, x: i64, y: i64) -> (i64, i64) {
+    fn scale(&self, x: i64, y: i64, screen_bounds: (i64, i64)) -> (i64, i64) {
         scale_to_minitouch(
             x,
             y,
-            BASELINE_WIDTH as i64,
-            BASELINE_HEIGHT as i64,
+            screen_bounds.0,
+            screen_bounds.1,
             self.max_x,
             self.max_y,
         )
@@ -1784,9 +1800,14 @@ impl MinitouchSession {
         }
     }
 
-    fn tap(&mut self, x: i64, y: i64) -> Result<(), MinitouchWriteError> {
+    fn tap(
+        &mut self,
+        x: i64,
+        y: i64,
+        screen_bounds: (i64, i64),
+    ) -> Result<(), MinitouchWriteError> {
         self.check_alive_before_write()?;
-        let (px, py) = self.scale(x, y);
+        let (px, py) = self.scale(x, y, screen_bounds);
         let pressure = 1_i64;
         let cmd = format!("d 0 {px} {py} {pressure}\nc\nw 12\nu 0\nc\n");
         self.write_cmd(&cmd)
@@ -1797,10 +1818,12 @@ impl MinitouchSession {
         from: (i64, i64),
         to: (i64, i64),
         duration_ms: u64,
+        screen_bounds: (i64, i64),
+        cancel: &CancelToken,
     ) -> Result<(), MinitouchWriteError> {
         self.check_alive_before_write()?;
-        let (x1, y1) = self.scale(from.0, from.1);
-        let (x2, y2) = self.scale(to.0, to.1);
+        let (x1, y1) = self.scale(from.0, from.1, screen_bounds);
+        let (x2, y2) = self.scale(to.0, to.1, screen_bounds);
         let pressure = 1_i64;
         let steps: u64 = 6;
         let wait = (duration_ms / (steps + 1)).max(1);
@@ -1812,7 +1835,28 @@ impl MinitouchSession {
             cmd.push_str(&format!("m 0 {px} {py} {pressure}\nc\nw {wait}\n"));
         }
         cmd.push_str("u 0\nc\n");
-        self.write_cmd(&cmd)
+        self.write_cmd(&cmd)?;
+
+        // Match synchronous `adb shell input swipe` completion semantics by waiting for the
+        // remote minitouch wait steps in short cancel-aware slices.
+        let total_wait = Duration::from_millis(steps.saturating_mul(wait));
+        let deadline = Instant::now() + total_wait;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(MinitouchWriteError::AfterWrite(
+                    "minitouch_swipe_cancelled_after_write".to_string(),
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
+            thread::sleep(slice);
+        }
+        Ok(())
     }
 }
 
@@ -1831,15 +1875,31 @@ pub(crate) fn scale_to_minitouch(
     max_x: i64,
     max_y: i64,
 ) -> (i64, i64) {
-    let sx = if screen_w > 0 {
-        (x as f64 * max_x as f64 / screen_w as f64).round() as i64
-    } else {
-        x
+    let scale_axis = |v: i64, dim: i64, max: i64| -> i64 {
+        if dim > 0 {
+            (v as f64 * max as f64 / dim as f64).round() as i64
+        } else {
+            v
+        }
     };
-    let sy = if screen_h > 0 {
-        (y as f64 * max_y as f64 / screen_h as f64).round() as i64
+    let screen_landscape = screen_w > screen_h;
+    let sensor_portrait = max_x < max_y;
+    let (sx, sy) = if screen_landscape && sensor_portrait {
+        // Standard Android ROTATION_90 landscape screen mapped onto a portrait touch sensor:
+        // screen +X -> sensor +Y, screen +Y -> sensor -X (inverted from max_x).
+        let sx = max_x - scale_axis(y, screen_h, max_x);
+        let sy = scale_axis(x, screen_w, max_y);
+        (sx, sy)
+    } else if !screen_landscape && screen_w < screen_h && max_x > max_y {
+        // Portrait screen mapped onto a landscape touch sensor.
+        let sx = scale_axis(y, screen_h, max_x);
+        let sy = max_y - scale_axis(x, screen_w, max_y);
+        (sx, sy)
     } else {
-        y
+        (
+            scale_axis(x, screen_w, max_x),
+            scale_axis(y, screen_h, max_y),
+        )
     };
     (sx.clamp(0, max_x), sy.clamp(0, max_y))
 }
@@ -1984,14 +2044,28 @@ mod tests {
 
     #[test]
     fn minitouch_banner_parses_landscape_dimensions() {
-        let lines = vec![
+        let portrait_lines = vec![
             "v 1".to_string(),
             "^ 10 720 1280 2048".to_string(),
             "$ 4096".to_string(),
         ];
-        let banner = parse_minitouch_banner(&lines).unwrap();
+        let portrait = parse_minitouch_banner(&portrait_lines).unwrap();
         assert_eq!(
-            banner,
+            portrait,
+            MinitouchBanner {
+                max_x: 720,
+                max_y: 1280,
+                max_pressure: 2048
+            }
+        );
+        let landscape_lines = vec![
+            "v 1".to_string(),
+            "^ 10 1280 720 2048".to_string(),
+            "$ 4096".to_string(),
+        ];
+        let landscape = parse_minitouch_banner(&landscape_lines).unwrap();
+        assert_eq!(
+            landscape,
             MinitouchBanner {
                 max_x: 1280,
                 max_y: 720,
@@ -2090,11 +2164,14 @@ mod tests {
         let started = Instant::now();
         token.cancel();
         let result = handle.join().unwrap();
-        assert!(matches!(result, Err(ProcError::Cancelled)), "{result:?}");
+        assert!(
+            matches!(result, Err(ProcError::CancelledAfterSpawn)),
+            "{result:?}"
+        );
         assert!(started.elapsed() < Duration::from_millis(800));
 
         let blocked = run_process_cancelable(&fast, &[], 1_000, Some(&token));
-        assert!(matches!(blocked, Err(ProcError::Cancelled)));
+        assert!(matches!(blocked, Err(ProcError::CancelledBeforeSpawn)));
         token.reset();
         let ok = run_process_cancelable(&fast, &[], 1_000, Some(&token)).unwrap();
         assert!(ok.success);
@@ -2147,8 +2224,22 @@ mod tests {
         let timeout = adb_input_proc_error_result("adb_input_tap", ProcError::Timeout(1200));
         assert_eq!(timeout.status, InputDispatchStatus::Unknown);
         assert!(timeout.detail.unwrap().contains("timeout_after_spawn"));
-        let cancelled = adb_input_proc_error_result("adb_input_tap", ProcError::Cancelled);
-        assert_eq!(cancelled.status, InputDispatchStatus::Unknown);
+        let cancelled_before =
+            adb_input_proc_error_result("adb_input_tap", ProcError::CancelledBeforeSpawn);
+        assert_eq!(cancelled_before.status, InputDispatchStatus::Dropped);
+        assert!(cancelled_before
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("cancelled_before_spawn"));
+        let cancelled_after =
+            adb_input_proc_error_result("adb_input_tap", ProcError::CancelledAfterSpawn);
+        assert_eq!(cancelled_after.status, InputDispatchStatus::Unknown);
+        assert!(cancelled_after
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("cancelled_after_spawn"));
         let wait_failed = adb_input_proc_error_result(
             "adb_input_tap",
             ProcError::Wait("injected wait failure".into()),
@@ -2417,5 +2508,117 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn f_p2_022_minitouch_scales_non_baseline_surfaces_and_rotates_portrait_sensors() {
+        // Non-1280x720 landscape surface (1920x1080) onto a landscape sensor (1280x720)
+        assert_eq!(
+            scale_to_minitouch(960, 540, 1920, 1080, 1280, 720),
+            (640, 360)
+        );
+        // Landscape surface (1280x720) onto a portrait touch sensor (720x1280)
+        assert_eq!(scale_to_minitouch(0, 0, 1280, 720, 720, 1280), (720, 0));
+        assert_eq!(
+            scale_to_minitouch(640, 360, 1280, 720, 720, 1280),
+            (360, 640)
+        );
+        assert_eq!(
+            scale_to_minitouch(1280, 720, 1280, 720, 720, 1280),
+            (0, 1280)
+        );
+
+        // screen_bounds() tracks live last_frame_size when expected_size is None.
+        let ctl = AdbController::new(AdbConfig::new("adb").with_expected_size(None));
+        assert_eq!(ctl.screen_bounds(), (1280, 720));
+        *ctl.last_frame_size.lock().unwrap() = Some((1920, 1080));
+        assert_eq!(ctl.screen_bounds(), (1920, 1080));
+        assert_eq!(ctl.clamp_point(1600.0, 900.0).unwrap(), (1600, 900));
+    }
+
+    #[test]
+    fn f_p2_023_minitouch_swipe_blocks_for_gesture_duration_and_respects_cancel() {
+        let cancel = CancelToken::default();
+        let mut session = MinitouchSession {
+            child: spawn_sleeper_child(),
+            stdin: Box::new(std::io::sink()),
+            max_x: 1280,
+            max_y: 720,
+            max_pressure: 2048,
+            label: "minitouch",
+        };
+        let started = Instant::now();
+        session
+            .swipe((100, 100), (500, 100), 140, (1280, 720), &cancel)
+            .unwrap();
+        // 6 steps * (140 / 7 = 20ms) = 120ms synchronous wait.
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "minitouch swipe returned too early: {:?}",
+            started.elapsed()
+        );
+
+        // Cancelling mid-wait aborts promptly with AfterWrite (mapped to Unknown).
+        let cancel_arc = Arc::new(CancelToken::default());
+        let cancel_bg = Arc::clone(&cancel_arc);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            cancel_bg.cancel();
+        });
+        let cancel_started = Instant::now();
+        let err = session
+            .swipe((100, 100), (500, 100), 700, (1280, 720), &cancel_arc)
+            .unwrap_err();
+        trigger.join().unwrap();
+        assert!(matches!(err, MinitouchWriteError::AfterWrite(_)));
+        assert!(cancel_started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn f_p2_024_adb_input_cancelled_before_spawn_maps_to_dropped() {
+        use crate::surface::InputDispatchStatus;
+
+        let ctl = AdbController::new(AdbConfig::new("__missing_adb__"));
+        ctl.cancel.cancel();
+        let tap = ctl.adb_input_tap_result(100, 200);
+        assert_eq!(tap.status, InputDispatchStatus::Dropped);
+        assert_eq!(
+            tap.detail.as_deref(),
+            Some("adb_input_tap_cancelled_before_spawn")
+        );
+        let swipe = ctl.adb_input_swipe_result((10, 10), (50, 50), 100);
+        assert_eq!(swipe.status, InputDispatchStatus::Dropped);
+        assert_eq!(
+            swipe.detail.as_deref(),
+            Some("adb_input_swipe_cancelled_before_spawn")
+        );
+    }
+
+    #[test]
+    fn f_p2_025_connect_resets_stale_touch_state_and_fallback() {
+        let ctl = AdbController::new(AdbConfig::new("__missing_adb__"));
+        {
+            let mut st = ctl.touch.lock().unwrap();
+            st.initialized = true;
+            st.backend = TouchBackend::AdbInput;
+            st.fallback_reason = Some("stale_failure".to_string());
+            st.abi = Some("arm64-v8a".to_string());
+            st.session = Some(MinitouchSession {
+                child: spawn_sleeper_child(),
+                stdin: Box::new(std::io::sink()),
+                max_x: 1280,
+                max_y: 720,
+                max_pressure: 2048,
+                label: "minitouch",
+            });
+        }
+        // Even if reconnect fails (missing binary) or succeeds, stale TouchState is cleared.
+        let _ = ctl.connect();
+        assert_eq!(ctl.touch_backend(), TouchBackend::Uninitialized);
+        assert_eq!(ctl.touch_fallback_reason(), None);
+        assert_eq!(ctl.touch_abi(), None);
+        let st = ctl.touch.lock().unwrap();
+        assert!(!st.initialized);
+        assert!(st.session.is_none());
     }
 }

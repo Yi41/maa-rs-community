@@ -274,7 +274,12 @@ pub fn crop_rgba_subrect(frame: Frame, rel_x: u32, rel_y: u32, width: u32, heigh
         let start = ((ry + y) * fw + rx) * 4;
         out.extend_from_slice(&frame.rgba[start..start + row_bytes]);
     }
-    Frame::new(frame.id, width, height, out)
+    Frame {
+        width,
+        height,
+        rgba: out,
+        ..frame
+    }
 }
 
 /// Virtual desktop bounding box (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`,
@@ -592,6 +597,61 @@ impl Win32CaptureStrategy {
     }
 }
 
+/// Returns `true` when a Win32 `HGDIOBJ` return value is either null (`0`) or `HGDI_ERROR`
+/// (`usize::MAX`, i.e. `(HGDIOBJ)(LONG_PTR)-1`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_invalid_gdi_handle_addr(addr: usize) -> bool {
+    addr == 0 || addr == usize::MAX
+}
+
+/// Update cached `(window_id, hwnd)` and reset sticky capture strategy whenever the resolved
+/// target `HWND` changes (including explicit `hwnd:0x...` selectors).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn update_cached_hwnd_and_strategy(
+    cache: &mut Option<(String, usize)>,
+    strategy: &mut Win32CaptureStrategy,
+    window_id: &str,
+    resolved_hwnd: usize,
+) -> bool {
+    let changed = match cache.as_ref() {
+        Some((_, prev_hwnd)) => *prev_hwnd != resolved_hwnd,
+        None => true,
+    };
+    *cache = Some((window_id.to_string(), resolved_hwnd));
+    if changed {
+        *strategy = Win32CaptureStrategy::PrintWindowFirst;
+    }
+    changed
+}
+
+/// Combine move/absolute/virtual-desktop flags with `MOUSEEVENTF_LEFTUP` so Win32 `SendInput`
+/// honors the endpoint `(dx, dy)` instead of silently ignoring coordinates on a bare `LEFTUP`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn combine_absolute_mouse_up_flags(move_flags: u32, left_up_flag: u32) -> u32 {
+    move_flags | left_up_flag
+}
+
+/// Execute drag move steps sequentially, aborting on the first move error while always invoking
+/// `release` so the mouse button is never left stuck down.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn run_drag_steps_with_release<T, FMove, FRelease>(
+    steps: impl IntoIterator<Item = T>,
+    mut send_move: FMove,
+    mut release: FRelease,
+) -> Result<(), String>
+where
+    FMove: FnMut(T) -> Result<(), String>,
+    FRelease: FnMut() -> Result<(), String>,
+{
+    for step in steps {
+        if let Err(move_err) = send_move(step) {
+            let _ = release();
+            return Err(move_err);
+        }
+    }
+    release()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,6 +959,108 @@ mod tests {
         assert!(msg.contains("PostMessageW"));
         assert!(msg.contains("Administrator"));
     }
+
+    #[test]
+    fn f_p2_031_crop_rgba_subrect_preserves_timestamp_and_session_metadata() {
+        let mut f = Frame::new("f-meta", 4, 6, vec![77u8; 4 * 6 * 4])
+            .with_timestamp("2026-12-26T12:00:00Z")
+            .with_frame_index(42)
+            .with_dpi_scale(1.5)
+            .with_health_flags(vec!["hdr".to_string()]);
+        f.timebase = maa_types::frame::FrameTimebase::WallClock;
+        f.media_pts_ns = Some(9_876_543_210);
+
+        let cropped = crop_rgba_subrect(f, 0, 2, 4, 4);
+        assert_eq!((cropped.width, cropped.height), (4, 4));
+        assert_eq!(cropped.id, "f-meta");
+        assert_eq!(cropped.captured_at, "2026-12-26T12:00:00Z");
+        assert_eq!(cropped.frame_index, Some(42));
+        assert_eq!(cropped.dpi_scale, Some(1.5));
+        assert_eq!(cropped.health_flags, vec!["hdr".to_string()]);
+        assert_eq!(cropped.timebase, maa_types::frame::FrameTimebase::WallClock);
+        assert_eq!(cropped.media_pts_ns, Some(9_876_543_210));
+    }
+
+    #[test]
+    fn f_p2_032_gdi_handle_validator_rejects_null_and_hgdi_error() {
+        assert!(is_invalid_gdi_handle_addr(0));
+        assert!(is_invalid_gdi_handle_addr((-1_isize) as usize));
+        assert!(is_invalid_gdi_handle_addr(usize::MAX));
+        assert!(!is_invalid_gdi_handle_addr(0x1234));
+    }
+
+    #[test]
+    fn f_p2_033_hwnd_selector_updates_cache_and_resets_sticky_capture_strategy() {
+        let mut cache: Option<(String, usize)> = None;
+        let mut strategy = Win32CaptureStrategy::DesktopBitBltFirst;
+
+        // First hwnd populates cache and resets strategy to PrintWindowFirst.
+        assert!(update_cached_hwnd_and_strategy(
+            &mut cache,
+            &mut strategy,
+            "hwnd:0x100",
+            0x100
+        ));
+        assert_eq!(cache, Some(("hwnd:0x100".to_string(), 0x100)));
+        assert_eq!(strategy, Win32CaptureStrategy::PrintWindowFirst);
+
+        // Same hwnd keeps learned sticky strategy.
+        strategy = Win32CaptureStrategy::BitBltFirst;
+        assert!(!update_cached_hwnd_and_strategy(
+            &mut cache,
+            &mut strategy,
+            "hwnd:0x100",
+            0x100
+        ));
+        assert_eq!(strategy, Win32CaptureStrategy::BitBltFirst);
+
+        // Switching to another explicit hwnd resets sticky strategy to PrintWindowFirst.
+        assert!(update_cached_hwnd_and_strategy(
+            &mut cache,
+            &mut strategy,
+            "hwnd:0x200",
+            0x200
+        ));
+        assert_eq!(cache, Some(("hwnd:0x200".to_string(), 0x200)));
+        assert_eq!(strategy, Win32CaptureStrategy::PrintWindowFirst);
+    }
+
+    #[test]
+    fn f_p2_034_drag_propagates_move_error_releases_button_and_combines_leftup_flags() {
+        // Mid-drag error stops further moves, still triggers button release, and returns Err.
+        let mut moves = Vec::new();
+        let mut released = false;
+        let err = run_drag_steps_with_release(
+            [1, 2, 3],
+            |step| {
+                moves.push(step);
+                if step == 2 {
+                    Err("mid-drag move failed".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                released = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "mid-drag move failed");
+        assert_eq!(moves, vec![1, 2]);
+        assert!(
+            released,
+            "mouse button must still be released on mid-drag error"
+        );
+
+        // Foreground LEFTUP must retain MOVE|ABSOLUTE|VIRTUALDESK bits so Win32 honors (tx, ty).
+        let move_flags = 0x0001 | 0x8000 | 0x4000;
+        let left_up = 0x0004;
+        let combined = combine_absolute_mouse_up_flags(move_flags, left_up);
+        assert_eq!(combined, move_flags | left_up);
+        assert_ne!(combined & move_flags, 0);
+        assert_ne!(combined & left_up, 0);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1011,6 +1173,17 @@ mod win32_impl {
                     "Win32 CreateCompatibleDC returned null",
                 ));
             }
+            // Wrap `mem_dc` in RAII `Self` immediately so any subsequent error path automatically
+            // releases `bmp` (if created) and `mem_dc` via `Drop`.
+            let mut dib = Self {
+                mem_dc,
+                bmp: null_mut(),
+                old_bmp: null_mut(),
+                bits: null_mut(),
+                width,
+                height,
+                byte_len,
+            };
 
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -1030,27 +1203,27 @@ mod win32_impl {
             };
 
             let mut bits: *mut c_void = null_mut();
-            let bmp =
-                unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
-            if bmp.is_null() || bits.is_null() {
-                unsafe {
-                    DeleteDC(mem_dc);
-                }
+            let bmp = unsafe {
+                CreateDIBSection(dib.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
+            };
+            dib.bmp = bmp;
+            if dib.bmp.is_null() || bits.is_null() {
                 return Err(MaaError::new(
                     MaaCode::DeviceError,
                     "Win32 CreateDIBSection failed",
                 ));
             }
-            let old_bmp = unsafe { SelectObject(mem_dc, bmp as HGDIOBJ) };
-            Ok(Self {
-                mem_dc,
-                bmp,
-                old_bmp,
-                bits,
-                width,
-                height,
-                byte_len,
-            })
+            dib.bits = bits;
+
+            let old_bmp = unsafe { SelectObject(dib.mem_dc, dib.bmp as HGDIOBJ) };
+            if super::is_invalid_gdi_handle_addr(old_bmp as usize) {
+                return Err(MaaError::new(
+                    MaaCode::DeviceError,
+                    "Win32 SelectObject failed for DIB bitmap",
+                ));
+            }
+            dib.old_bmp = old_bmp;
+            Ok(dib)
         }
 
         fn as_slice(&self) -> &[u8] {
@@ -1061,7 +1234,9 @@ mod win32_impl {
     impl Drop for CachedDibBuffer {
         fn drop(&mut self) {
             unsafe {
-                if !self.old_bmp.is_null() {
+                if !super::is_invalid_gdi_handle_addr(self.old_bmp as usize)
+                    && !self.mem_dc.is_null()
+                {
                     SelectObject(self.mem_dc, self.old_bmp);
                 }
                 if !self.bmp.is_null() {
@@ -1408,7 +1583,19 @@ mod win32_impl {
         fn resolve_hwnd_cached(&self, window_id: &str) -> Result<HWND, MaaError> {
             let selector = Win32WindowSelector::parse(window_id)?;
             if let Win32WindowSelector::Hwnd(_) = selector {
-                return resolve_hwnd(window_id);
+                let hwnd = resolve_hwnd(window_id)?;
+                let mut cache = self.hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let mut strat = self
+                    .capture_strategy
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                super::update_cached_hwnd_and_strategy(
+                    &mut cache,
+                    &mut strat,
+                    window_id,
+                    hwnd as usize,
+                );
+                return Ok(hwnd);
             }
             {
                 let guard = self.hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1425,17 +1612,17 @@ mod win32_impl {
             }
             // Cache miss or stale HWND -> self-heal via fresh enumeration and reset sticky capture strategy.
             let hwnd = resolve_hwnd(window_id)?;
-            {
-                let mut guard = self.hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some((window_id.to_string(), hwnd as usize));
-            }
-            {
-                let mut strat = self
-                    .capture_strategy
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *strat = Win32CaptureStrategy::PrintWindowFirst;
-            }
+            let mut cache = self.hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut strat = self
+                .capture_strategy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            super::update_cached_hwnd_and_strategy(
+                &mut cache,
+                &mut strat,
+                window_id,
+                hwnd as usize,
+            );
             Ok(hwnd)
         }
 
@@ -1826,19 +2013,24 @@ mod win32_impl {
                 }) {
                     return InputDispatchResult::permission_denied(msg);
                 }
-                for ((sx, sy), sleep_ms) in interpolate_drag_steps(
+                let steps = interpolate_drag_steps(
                     (from.client_x, from.client_y),
                     (to.client_x, to.client_y),
                     duration_ms,
+                );
+                return match super::run_drag_steps_with_release(
+                    steps,
+                    |((sx, sy), sleep_ms)| {
+                        if sleep_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(sleep_ms));
+                        }
+                        let lp = pack_win32_client_lparam(sx, sy).ok_or_else(|| {
+                            format!("swipe waypoint ({sx}, {sy}) out of Win32 LPARAM range")
+                        })?;
+                        post_msg(target_hwnd, WM_MOUSEMOVE, MK_LBUTTON_WPARAM, lp)
+                    },
+                    || post_msg(target_hwnd, WM_LBUTTONUP, 0, to_lp),
                 ) {
-                    if sleep_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(sleep_ms));
-                    }
-                    if let Some(lp) = pack_win32_client_lparam(sx, sy) {
-                        let _ = post_msg(target_hwnd, WM_MOUSEMOVE, MK_LBUTTON_WPARAM, lp);
-                    }
-                }
-                return match post_msg(target_hwnd, WM_LBUTTONUP, 0, to_lp) {
                     Ok(()) => InputDispatchResult::accepted(),
                     Err(msg) => InputDispatchResult::unknown(msg),
                 };
@@ -1853,9 +2045,11 @@ mod win32_impl {
             else {
                 return InputDispatchResult::dropped("swipe start outside virtual desktop");
             };
-            if normalize_virtual_desktop_point(to.desktop_x, to.desktop_y, bounds).is_none() {
+            let Some((tx, ty)) =
+                normalize_virtual_desktop_point(to.desktop_x, to.desktop_y, bounds)
+            else {
                 return InputDispatchResult::dropped("swipe end outside virtual desktop");
-            }
+            };
             let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
             if let Err(msg) = send_inputs(&[
                 mouse_input(fx, fy, move_flags),
@@ -1863,26 +2057,26 @@ mod win32_impl {
             ]) {
                 return InputDispatchResult::permission_denied(msg);
             }
-
-            for ((sx, sy), sleep_ms) in interpolate_drag_steps(
+            let up_flags = super::combine_absolute_mouse_up_flags(move_flags, MOUSEEVENTF_LEFTUP);
+            let steps = interpolate_drag_steps(
                 (from.desktop_x, from.desktop_y),
                 (to.desktop_x, to.desktop_y),
                 duration_ms,
+            );
+            match super::run_drag_steps_with_release(
+                steps,
+                |((sx, sy), sleep_ms)| {
+                    if sleep_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+                    let (nx, ny) =
+                        normalize_virtual_desktop_point(sx, sy, bounds).ok_or_else(|| {
+                            format!("swipe waypoint ({sx}, {sy}) outside virtual desktop")
+                        })?;
+                    send_inputs(&[mouse_input(nx, ny, move_flags)])
+                },
+                || send_inputs(&[mouse_input(tx, ty, up_flags)]),
             ) {
-                if sleep_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(sleep_ms));
-                }
-                if let Some((nx, ny)) = normalize_virtual_desktop_point(sx, sy, bounds) {
-                    let _ = send_inputs(&[mouse_input(nx, ny, move_flags)]);
-                }
-            }
-
-            let Some((tx, ty)) =
-                normalize_virtual_desktop_point(to.desktop_x, to.desktop_y, bounds)
-            else {
-                return InputDispatchResult::unknown("swipe endpoint lost virtual desktop bounds");
-            };
-            match send_inputs(&[mouse_input(tx, ty, MOUSEEVENTF_LEFTUP)]) {
                 Ok(()) => InputDispatchResult::accepted(),
                 Err(msg) => InputDispatchResult::unknown(msg),
             }

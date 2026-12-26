@@ -155,6 +155,7 @@ pub struct BlackBoxRingBuffer {
     next_seq: u64,
     total_frames_observed: u64,
     last_fp: Option<u64>,
+    last_black: Option<bool>,
     pending_actions: Vec<BlackBoxAction>,
     entries: VecDeque<BlackBoxEntry>,
 }
@@ -173,6 +174,7 @@ impl BlackBoxRingBuffer {
             next_seq: 1,
             total_frames_observed: 0,
             last_fp: None,
+            last_black: None,
             pending_actions: Vec::new(),
             entries: VecDeque::new(),
         }
@@ -186,8 +188,10 @@ impl BlackBoxRingBuffer {
         }
     }
 
-    /// Observe a captured frame. Only stores a downsampled keyframe when the frame fingerprint
-    /// changed, `black_frame` is true, or pending actions were recorded since the last keyframe.
+    /// Observe a captured frame. Stores a downsampled keyframe when the frame fingerprint
+    /// changes, a black-frame state transition occurs (first black frame or recovery from black),
+    /// or pending actions were recorded since the last keyframe. Consecutive all-black frames
+    /// without actions are deduplicated so pre-failure history is preserved.
     pub fn record_frame(
         &mut self,
         frame: &Frame,
@@ -200,10 +204,17 @@ impl BlackBoxRingBuffer {
         self.total_frames_observed = self.total_frames_observed.saturating_add(1);
         let fp_changed = self.last_fp != Some(fingerprint);
         let has_actions = !self.pending_actions.is_empty();
-        if !fp_changed && !has_actions && !black_frame {
+        let black_changed = self.last_black != Some(black_frame);
+        let should_record = if black_frame {
+            black_changed || has_actions
+        } else {
+            fp_changed || has_actions || black_changed
+        };
+        if !should_record {
             return false;
         }
         self.last_fp = Some(fingerprint);
+        self.last_black = Some(black_frame);
 
         let (thumb_w, thumb_h, thumb_rgba) =
             downsample_rgba_thumbnail(frame, BLACKBOX_MAX_THUMB_WIDTH, BLACKBOX_MAX_THUMB_HEIGHT)
@@ -256,6 +267,7 @@ impl BlackBoxRingBuffer {
         self.entries.clear();
         self.pending_actions.clear();
         self.last_fp = None;
+        self.last_black = None;
     }
 
     /// Return metadata snapshots of all currently retained keyframes (oldest to newest).
@@ -414,5 +426,67 @@ mod tests {
         assert_eq!(manifest.entries[0].actions.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn f_p2_026_consecutive_black_frames_are_deduplicated_preserving_pre_failure_history() {
+        let mut bb = BlackBoxRingBuffer::new(4);
+        let f1 = Frame::new("ok-1", 160, 90, [20, 60, 100, 255].repeat(160 * 90));
+        let f2 = Frame::new("ok-2", 160, 90, [80, 120, 160, 255].repeat(160 * 90));
+        let black_a = Frame::new("black-a", 160, 90, [0, 0, 0, 255].repeat(160 * 90));
+        let black_b = Frame::new("black-b", 160, 90, [1, 1, 1, 255].repeat(160 * 90));
+
+        assert!(bb.record_frame(&f1, f1.sample_fingerprint(), false, false, None, None));
+        assert!(bb.record_frame(&f2, f2.sample_fingerprint(), false, false, None, None));
+        // First black frame records the failure transition.
+        assert!(bb.record_frame(
+            &black_a,
+            black_a.sample_fingerprint(),
+            true,
+            false,
+            None,
+            None
+        ));
+        // Subsequent consecutive black frames (identical or dark-noise) must not evict ok-1/ok-2.
+        for _ in 0..10 {
+            assert!(!bb.record_frame(
+                &black_a,
+                black_a.sample_fingerprint(),
+                true,
+                false,
+                None,
+                None
+            ));
+            assert!(!bb.record_frame(
+                &black_b,
+                black_b.sample_fingerprint(),
+                true,
+                false,
+                None,
+                None
+            ));
+        }
+        assert_eq!(bb.len(), 3);
+        let ids: Vec<String> = bb.snapshot_meta().into_iter().map(|m| m.frame_id).collect();
+        assert_eq!(ids, vec!["ok-1", "ok-2", "black-a"]);
+
+        // An action recorded during a black-frame streak is still retained.
+        bb.record_action(BlackBoxAction::Event {
+            code: "black_stall".to_string(),
+            detail: "still black".to_string(),
+        });
+        assert!(bb.record_frame(
+            &black_b,
+            black_b.sample_fingerprint(),
+            true,
+            false,
+            None,
+            None
+        ));
+        assert_eq!(bb.len(), 4);
+
+        // Recovery to a normal frame records immediately.
+        assert!(bb.record_frame(&f2, f2.sample_fingerprint(), false, false, None, None));
+        assert_eq!(bb.snapshot_meta().last().unwrap().frame_id, "ok-2");
     }
 }

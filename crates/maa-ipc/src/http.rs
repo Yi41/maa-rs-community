@@ -33,11 +33,13 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct HttpServerConfig {
     pub max_body_bytes: usize,
     pub max_sse_connections: usize,
+    pub max_concurrent_connections: usize,
     pub rate_limit_max_requests: usize,
     pub rate_limit_window: Duration,
     pub read_timeout: Duration,
@@ -49,6 +51,7 @@ impl Default for HttpServerConfig {
         Self {
             max_body_bytes: MAX_BODY_BYTES,
             max_sse_connections: 16,
+            max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
             rate_limit_max_requests: 120,
             rate_limit_window: Duration::from_secs(10),
             read_timeout: DEFAULT_READ_TIMEOUT,
@@ -215,6 +218,7 @@ pub async fn read_http_request(
     max_body_bytes: usize,
     read_timeout: Duration,
 ) -> Result<ParsedHttpRequest, HttpParseError> {
+    let deadline = tokio::time::Instant::now() + read_timeout;
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
@@ -224,7 +228,7 @@ pub async fn read_http_request(
         if let Some(pos) = find_header_end(&buf) {
             break pos;
         }
-        let n = match tokio::time::timeout(read_timeout, stream.read(&mut tmp)).await {
+        let n = match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
             Ok(Ok(0)) => return Err(HttpParseError::Io),
             Ok(Ok(n)) => n,
             Ok(Err(_)) => return Err(HttpParseError::Io),
@@ -310,7 +314,7 @@ pub async fn read_http_request(
     while body.len() < content_length {
         let remaining = content_length - body.len();
         let to_read = remaining.min(tmp.len());
-        let n = match tokio::time::timeout(read_timeout, stream.read(&mut tmp[..to_read])).await {
+        let n = match tokio::time::timeout_at(deadline, stream.read(&mut tmp[..to_read])).await {
             Ok(Ok(0)) => return Err(HttpParseError::BadRequest("truncated request body")),
             Ok(Ok(n)) => n,
             Ok(Err(_)) => return Err(HttpParseError::Io),
@@ -558,6 +562,7 @@ pub async fn serve_http(
         config.rate_limit_window,
     ));
     let sse_slots = Arc::new(Semaphore::new(config.max_sse_connections));
+    let conn_slots = Arc::new(Semaphore::new(config.max_concurrent_connections.max(1)));
 
     loop {
         tokio::select! {
@@ -567,6 +572,12 @@ pub async fn serve_http(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
+                        let Ok(conn_permit) = conn_slots.clone().try_acquire_owned() else {
+                            let _ = stream.try_write(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            continue;
+                        };
                         let core = core.clone();
                         let token = token.clone();
                         let cfg = config.clone();
@@ -574,6 +585,7 @@ pub async fn serve_http(
                         let sse_slots = sse_slots.clone();
                         let sd = core.shutdown_rx();
                         tokio::spawn(async move {
+                            let _conn_permit = conn_permit;
                             handle_ipc_http_conn(core, stream, token, cfg, limiter, sse_slots, sd).await;
                         });
                     }
@@ -878,6 +890,7 @@ pub async fn serve_jsonrpc_http(
         config.rate_limit_window,
     ));
     let sse_slots = Arc::new(Semaphore::new(config.max_sse_connections));
+    let conn_slots = Arc::new(Semaphore::new(config.max_concurrent_connections.max(1)));
     let health_body = Arc::new(health_body);
 
     loop {
@@ -887,6 +900,12 @@ pub async fn serve_jsonrpc_http(
             }
             accepted = listener.accept() => {
                 if let Ok((stream, _peer)) = accepted {
+                    let Ok(conn_permit) = conn_slots.clone().try_acquire_owned() else {
+                        let _ = stream.try_write(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    };
                     let token = token.clone();
                     let cfg = config.clone();
                     let limiter = limiter.clone();
@@ -895,6 +914,7 @@ pub async fn serve_jsonrpc_http(
                     let handler = handler.clone();
                     let sd = shutdown.clone();
                     tokio::spawn(async move {
+                        let _conn_permit = conn_permit;
                         handle_jsonrpc_http_conn(
                             stream, token, cfg, limiter, sse_slots, health, handler, sd,
                         )
@@ -958,21 +978,38 @@ async fn handle_jsonrpc_http_conn(
                     return;
                 }
             };
-            let reply = tokio::task::spawn_blocking(move || handler(&msg))
-                .await
-                .ok()
-                .flatten();
-            if let Some(body) = reply {
-                let _ = write_json_response(&mut stream, 200, "OK", &[], &body).await;
-            } else {
-                let _ = write_json_response(
-                    &mut stream,
-                    202,
-                    "Accepted",
-                    &[],
-                    &json!({"accepted": true}),
-                )
-                .await;
+            let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
+            match tokio::task::spawn_blocking(move || handler(&msg)).await {
+                Ok(Some(body)) => {
+                    let _ = write_json_response(&mut stream, 200, "OK", &[], &body).await;
+                }
+                Ok(None) => {
+                    let _ = write_json_response(
+                        &mut stream,
+                        202,
+                        "Accepted",
+                        &[],
+                        &json!({"accepted": true}),
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    let _ = write_json_response(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &[],
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32603,
+                                "message": "internal server error: handler panicked"
+                            }
+                        }),
+                    )
+                    .await;
+                }
             }
         }
         ("GET", "/sse") => {

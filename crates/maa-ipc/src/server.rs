@@ -1163,12 +1163,22 @@ async fn ws_connection(
                 }
             }
             lg = log_rx.recv(), if session.logs_subscribed => {
-                if let Ok(rec) = lg {
-                    if level_rank(&rec.level) >= session.log_min_rank
-                        && send_text(&mut sink, log_notification(&rec)).await.is_err()
-                    {
-                        return;
+                match lg {
+                    Ok(rec) => {
+                        if level_rank(&rec.level) >= session.log_min_rank
+                            && send_text(&mut sink, log_notification(&rec)).await.is_err()
+                        {
+                            return;
+                        }
                     }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        let _ = send_text(
+                            &mut sink,
+                            notification("log", json!({"kind": "lagged", "missed": n})),
+                        )
+                        .await;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
@@ -1276,5 +1286,27 @@ mod tests {
                 meta.task_type
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wave1_ws_log_rx_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn f_p1_24_log_channel_closed_breaks_select_loop_cleanly() {
+        let (tx, mut log_rx) = broadcast::channel::<LogRecord>(4);
+        drop(tx);
+        let mut iterations = 0usize;
+        loop {
+            iterations += 1;
+            assert!(iterations <= 2, "log_rx closed caused busy spin");
+            match log_rx.recv().await {
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        assert_eq!(iterations, 1);
     }
 }

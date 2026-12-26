@@ -170,6 +170,7 @@ pub struct CoreService {
     vision: Arc<VisionRuntime>,
     injected_controller: Option<Arc<dyn Controller>>,
     injected_provider: Option<Arc<dyn RuntimeProvider>>,
+    local_cmd_seq: AtomicU64,
 }
 
 fn now_ts() -> String {
@@ -331,6 +332,7 @@ impl CoreService {
             vision,
             injected_controller,
             injected_provider,
+            local_cmd_seq: AtomicU64::new(0),
         });
         let nodes = svc.resources.nodes.len();
         let templates = svc.resources.template_count();
@@ -381,6 +383,11 @@ impl CoreService {
             }
         }
         svc
+    }
+
+    pub(crate) fn next_local_command_id(&self, prefix: &str) -> String {
+        let seq = self.local_cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("{prefix}-{seq}")
     }
 
     pub fn version(&self) -> &'static str {

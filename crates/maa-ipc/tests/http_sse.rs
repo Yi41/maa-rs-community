@@ -322,3 +322,107 @@ async fn http_rate_limit_and_sse_streaming_with_connection_cap() {
     core.request_shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
 }
+
+#[tokio::test]
+async fn f_p1_25_read_http_request_enforces_total_deadline_against_slowloris() {
+    use maa_ipc::http::{read_http_request, HttpParseError};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let client = tokio::spawn(async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        // Trickle 1 byte every 35ms (faster than 120ms per read, slower than 120ms total).
+        for b in b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" {
+            if s.write_all(&[*b]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+    });
+
+    let (mut server_stream, _) = listener.accept().await.unwrap();
+    let started = std::time::Instant::now();
+    let res = read_http_request(&mut server_stream, 1024, Duration::from_millis(120)).await;
+    assert!(
+        matches!(res, Err(HttpParseError::Timeout)),
+        "expected Timeout on slowloris trickle, got {res:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "total deadline exceeded: {:?}",
+        started.elapsed()
+    );
+    let _ = client.await;
+}
+
+#[tokio::test]
+async fn f_p1_25_and_26_connection_cap_and_worker_panic_returns_500() {
+    use maa_ipc::http::{serve_jsonrpc_http, JsonRpcHandler};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = "jsonrpc-cap-secret".to_string();
+    let cfg = HttpServerConfig {
+        max_concurrent_connections: 2,
+        read_timeout: Duration::from_secs(2),
+        ..HttpServerConfig::default()
+    };
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    let handler: JsonRpcHandler = Arc::new(|msg: &Value| {
+        if msg["method"] == "panic_now" {
+            panic!("simulated worker panic");
+        }
+        Some(json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": true}}))
+    });
+    let token_bg = token.clone();
+    let handle = tokio::spawn(async move {
+        let _ =
+            serve_jsonrpc_http(listener, token_bg, cfg, json!({"ok": true}), handler, sd_rx).await;
+    });
+
+    // F-P1-26: worker panic must return HTTP 500 + JSON-RPC -32603, never 202 Accepted.
+    let panic_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "panic_now"
+    }))
+    .unwrap();
+    let panic_req = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{panic_body}",
+        panic_body.len()
+    );
+    let (st, _, body) = raw_http(addr, &panic_req).await;
+    assert_eq!(st, 500);
+    assert_eq!(body["id"], 7);
+    assert_eq!(body["error"]["code"], -32603);
+
+    // F-P1-25: hold 2 idle connections open to saturate max_concurrent_connections = 2.
+    let idle1 = TcpStream::connect(addr).await.unwrap();
+    let idle2 = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(1), third.read_to_end(&mut buf)).await;
+    let resp = String::from_utf8_lossy(&buf);
+    assert!(
+        resp.starts_with("HTTP/1.1 503"),
+        "expected 503 when connection cap saturated, got: {resp:?}"
+    );
+
+    // Release the 2 idle connections; subsequent request must succeed with 200 OK.
+    drop(idle1);
+    drop(idle2);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (st2, _, body2) = raw_http(
+        addr,
+        &format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(st2, 200);
+    assert_eq!(body2["ok"], true);
+
+    let _ = sd_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}

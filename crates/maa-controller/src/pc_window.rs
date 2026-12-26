@@ -310,6 +310,10 @@ pub trait PcWindowBackend: Send + Sync {
     /// and switched to foreground input (`SendInput`).
     fn request_foreground_fallback(&self) {}
 
+    /// Reset any sticky foreground fallback state (called on connect/disconnect so a fresh
+    /// session starts in background mode with no surface/backend state split).
+    fn reset_foreground_fallback(&self) {}
+
     /// Optional OS-level UIPI privilege compatibility check for the target window.
     fn probe_uipi_status(&self, _window_id: &str) -> Option<UipiElevationStatus> {
         None
@@ -863,6 +867,7 @@ impl SurfaceLifecycle for PcWindowSurface {
             Ordering::Release,
         );
         self.foreground_fallback.store(false, Ordering::Release);
+        self.backend.reset_foreground_fallback();
         *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.reset_click_stall();
         self.connected.store(true, Ordering::Release);
@@ -873,6 +878,7 @@ impl SurfaceLifecycle for PcWindowSurface {
         self.connected.store(false, Ordering::Release);
         self.saw_auto_mode.store(false, Ordering::Release);
         self.foreground_fallback.store(false, Ordering::Release);
+        self.backend.reset_foreground_fallback();
         *self.last_frame_fp.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.reset_click_stall();
         self.blackbox
@@ -1198,6 +1204,10 @@ mod stall_detector_tests {
             self.fallback_notified.store(true, Ordering::Release);
         }
 
+        fn reset_foreground_fallback(&self) {
+            self.fallback_notified.store(false, Ordering::Release);
+        }
+
         fn probe_uipi_status(&self, _window_id: &str) -> Option<UipiElevationStatus> {
             Some(self.uipi)
         }
@@ -1276,5 +1286,44 @@ mod stall_detector_tests {
         assert!(dump.keyframes_written >= 1);
         assert!(tmp.join(&dump.manifest_file).is_file());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn f_p1_28_reconnect_and_disconnect_reset_backend_foreground_fallback() {
+        let backend = Arc::new(AutoFallbackMockBackend {
+            focus: Mutex::new(WindowFocus::Unfocused),
+            fallback_notified: AtomicBool::new(false),
+            uipi: UipiElevationStatus::Compatible,
+        });
+        let surface =
+            PcWindowSurface::new("hwnd:0x42", backend.clone()).with_click_stall_threshold(2);
+        surface.connect().unwrap();
+
+        // Trigger AutoFallback hot-switch to foreground.
+        let _ = surface.capture().unwrap();
+        assert!(surface.dispatch_tap(32.0, 32.0).is_accepted());
+        let _ = surface.capture().unwrap();
+        assert!(surface.dispatch_tap(32.0, 32.0).is_accepted());
+        let _ = surface.capture().unwrap();
+        assert!(surface.is_foreground_fallback_active());
+        assert!(backend.fallback_notified.load(Ordering::Acquire));
+
+        // Disconnect must reset both surface and backend fallback flags.
+        surface.disconnect();
+        assert!(!surface.is_foreground_fallback_active());
+        assert!(!backend.fallback_notified.load(Ordering::Acquire));
+
+        // Reconnect after another fallback must also reset backend flag cleanly.
+        surface.connect().unwrap();
+        let _ = surface.capture().unwrap();
+        assert!(surface.dispatch_tap(32.0, 32.0).is_accepted());
+        let _ = surface.capture().unwrap();
+        assert!(surface.dispatch_tap(32.0, 32.0).is_accepted());
+        let _ = surface.capture().unwrap();
+        assert!(backend.fallback_notified.load(Ordering::Acquire));
+
+        surface.connect().unwrap();
+        assert!(!surface.is_foreground_fallback_active());
+        assert!(!backend.fallback_notified.load(Ordering::Acquire));
     }
 }

@@ -425,8 +425,14 @@ async fn main() {
     if args.stdio {
         let key = std::env::var("MAA_RS_WRITE_KEY")
             .unwrap_or_else(|_| hex::encode(rand::random::<[u8; 32]>()));
-        core.enable_control(&key, ai.as_deref())
-            .expect("invalid control configuration");
+        if let Err(e) = core.enable_control(&key, ai.as_deref()) {
+            fail(
+                EXIT_VALIDATION,
+                "ValidationFailed",
+                &format!("invalid control configuration: {e}"),
+                Some(json!({"env": "MAA_RS_WRITE_KEY"})),
+            );
+        }
         apply_ai_policy(&core, &args, ai.as_deref());
         write_session(&core, "start");
         if let Err(e) = maa_ipc::serve_stdio(core.clone()).await {
@@ -564,8 +570,14 @@ async fn main() {
     };
     let mut writer = file.clone();
     writer.token = hex::encode(rand::random::<[u8; 32]>());
-    core.enable_control(&writer.token, ai.as_deref())
-        .expect("invalid control configuration");
+    if let Err(e) = core.enable_control(&writer.token, ai.as_deref()) {
+        fail(
+            EXIT_VALIDATION,
+            "ValidationFailed",
+            &format!("invalid control configuration: {e}"),
+            None,
+        );
+    }
     apply_ai_policy(&core, &args, ai.as_deref());
     if let Err(e) = writer.write(&disc_path.with_extension("write.json")) {
         fail(EXIT_INTERNAL, "Internal", &e, None);
@@ -665,6 +677,34 @@ mod resource_discovery_tests {
         let (from_cli, _) = discover_resource_dir(Some(&cli), None, None, Some(&fake_exe), None);
         assert_eq!(from_cli, cli);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f_p1_23_short_write_key_returns_error_instead_of_panicking() {
+        let dir = std::env::temp_dir().join(format!("maad-key-check-{}", std::process::id()));
+        let res_dir = dir.join("resource");
+        std::fs::create_dir_all(res_dir.join("tasks")).unwrap();
+        std::fs::create_dir_all(res_dir.join("template")).unwrap();
+        let ocr = res_dir.join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).unwrap();
+        std::fs::create_dir_all(ocr.join("rec")).unwrap();
+        std::fs::write(ocr.join("det/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("det/version.txt"), "d\n").unwrap();
+        std::fs::write(ocr.join("rec/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("rec/keys.txt"), "a\n").unwrap();
+        std::fs::write(ocr.join("rec/version.txt"), "r\n").unwrap();
+        std::fs::write(res_dir.join("ocr_config.json"), "{}\n").unwrap();
+        std::fs::write(res_dir.join("tasks/fixture.json"), "{}").unwrap();
+
+        let mut cfg = CoreConfig::default();
+        cfg.trace.trace_dir = Some(dir.join("state").to_string_lossy().into_owned());
+        let validation = maa_resource::validate(&res_dir, ClientVariant::Cn, None);
+        let resources = ResourceSet::load(&res_dir, ClientVariant::Cn, None).unwrap();
+        let core = CoreService::new(cfg, resources, validation, None);
+
+        let err = core.enable_control("too-short", None).unwrap_err();
+        assert!(!err.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

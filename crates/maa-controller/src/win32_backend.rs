@@ -1456,6 +1456,16 @@ mod win32_impl {
             }
         }
 
+        fn ensure_foreground_focus(hwnd: HWND) -> Result<(), InputDispatchResult> {
+            let fg = unsafe { GetForegroundWindow() };
+            if fg != hwnd {
+                return Err(InputDispatchResult::dropped(
+                    "target window is not foreground; refusing SendInput",
+                ));
+            }
+            Ok(())
+        }
+
         /// Check whether the target window is running at a higher UIPI privilege level than this
         /// process, which would silently block `SendInput` and `PostMessageW`.
         pub fn check_uipi_elevation(
@@ -1763,6 +1773,9 @@ mod win32_impl {
                 };
             }
 
+            if let Err(dropped) = Self::ensure_foreground_focus(hwnd) {
+                return dropped;
+            }
             let bounds = virtual_desktop_bounds();
             let Some((nx, ny)) =
                 normalize_virtual_desktop_point(point.desktop_x, point.desktop_y, bounds)
@@ -1831,6 +1844,9 @@ mod win32_impl {
                 };
             }
 
+            if let Err(dropped) = Self::ensure_foreground_focus(hwnd) {
+                return dropped;
+            }
             let bounds = virtual_desktop_bounds();
             let Some((fx, fy)) =
                 normalize_virtual_desktop_point(from.desktop_x, from.desktop_y, bounds)
@@ -1895,6 +1911,9 @@ mod win32_impl {
                 };
             }
 
+            if let Err(dropped) = Self::ensure_foreground_focus(hwnd) {
+                return dropped;
+            }
             let down = INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
@@ -1931,6 +1950,10 @@ mod win32_impl {
 
         fn request_foreground_fallback(&self) {
             self.foreground_fallback.store(true, Ordering::Release);
+        }
+
+        fn reset_foreground_fallback(&self) {
+            self.foreground_fallback.store(false, Ordering::Release);
         }
 
         fn probe_uipi_status(&self, window_id: &str) -> Option<UipiElevationStatus> {

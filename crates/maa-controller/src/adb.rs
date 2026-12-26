@@ -718,16 +718,27 @@ impl AdbController {
     }
 
     /// Initialize touch backend lazily (queries ABI, pushes binaries, falls back to adb input).
+    /// Blocking subprocess I/O runs outside `self.touch` so status/disconnect/cancel never stall,
+    /// and cancellation aborts cleanly without permanently latching a fallback to `adb_input`.
     fn ensure_touch(&self) -> Result<(), MaaError> {
-        let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
-        if st.initialized {
-            return Ok(());
+        {
+            let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+            if st.initialized {
+                return Ok(());
+            }
+            if self.config.touch_mode == TouchMode::AdbInput {
+                st.initialized = true;
+                st.backend = TouchBackend::AdbInput;
+                st.fallback_reason = Some("touch_mode=adb_input".to_string());
+                return Ok(());
+            }
         }
-        st.initialized = true;
-        if self.config.touch_mode == TouchMode::AdbInput {
-            st.backend = TouchBackend::AdbInput;
-            st.fallback_reason = Some("touch_mode=adb_input".to_string());
-            return Ok(());
+
+        if self.cancel.is_cancelled() {
+            return Err(MaaError::new(
+                MaaCode::DeviceError,
+                "touch initialization cancelled",
+            ));
         }
 
         let abi = match self.adb_shell_stdout(
@@ -736,15 +747,25 @@ impl AdbController {
         ) {
             Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
             Ok(_) => {
-                fallback_touch(&mut st, "abi_empty".to_string());
+                let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.initialized {
+                    st.initialized = true;
+                    fallback_touch(&mut st, "abi_empty".to_string());
+                }
                 return Ok(());
             }
+            Err(e) if self.cancel.is_cancelled() => {
+                return Err(MaaError::new(MaaCode::DeviceError, e.message));
+            }
             Err(e) => {
-                fallback_touch(&mut st, format!("abi_query_failed: {}", e.message));
+                let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.initialized {
+                    st.initialized = true;
+                    fallback_touch(&mut st, format!("abi_query_failed: {}", e.message));
+                }
                 return Ok(());
             }
         };
-        st.abi = Some(abi.clone());
 
         let mut reasons: Vec<String> = Vec::new();
         let root = self.config.minitouch_root.clone();
@@ -755,12 +776,22 @@ impl AdbController {
         ) {
             match self.try_start_minitouch(root.as_deref(), &abi) {
                 Ok(session) => {
-                    st.backend = TouchBackend::Minitouch { abi };
-                    st.fallback_reason = None;
-                    st.session = Some(session);
+                    let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.initialized {
+                        st.initialized = true;
+                        st.abi = Some(abi.clone());
+                        st.backend = TouchBackend::Minitouch { abi };
+                        st.fallback_reason = None;
+                        st.session = Some(session);
+                    }
                     return Ok(());
                 }
-                Err(reason) => reasons.push(format!("minitouch: {reason}")),
+                Err(TouchInitError::Cancelled(msg)) => {
+                    return Err(MaaError::new(MaaCode::DeviceError, msg));
+                }
+                Err(TouchInitError::Failed(reason)) => {
+                    reasons.push(format!("minitouch: {reason}"));
+                }
             }
         }
         if matches!(
@@ -769,12 +800,22 @@ impl AdbController {
         ) {
             match self.try_start_maatouch(root.as_deref()) {
                 Ok(session) => {
-                    st.backend = TouchBackend::Maatouch;
-                    st.fallback_reason = None;
-                    st.session = Some(session);
+                    let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.initialized {
+                        st.initialized = true;
+                        st.abi = Some(abi);
+                        st.backend = TouchBackend::Maatouch;
+                        st.fallback_reason = None;
+                        st.session = Some(session);
+                    }
                     return Ok(());
                 }
-                Err(reason) => reasons.push(format!("maatouch: {reason}")),
+                Err(TouchInitError::Cancelled(msg)) => {
+                    return Err(MaaError::new(MaaCode::DeviceError, msg));
+                }
+                Err(TouchInitError::Failed(reason)) => {
+                    reasons.push(format!("maatouch: {reason}"));
+                }
             }
         }
         let reason = if reasons.is_empty() {
@@ -782,37 +823,62 @@ impl AdbController {
         } else {
             reasons.join("; ")
         };
-        fallback_touch(&mut st, reason);
+        let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.initialized {
+            st.initialized = true;
+            st.abi = Some(abi);
+            fallback_touch(&mut st, reason);
+        }
         Ok(())
     }
 
-    fn push_binary(&self, local: &Path, remote: &str) -> Result<(), String> {
+    fn push_binary(&self, local: &Path, remote: &str) -> Result<(), TouchInitError> {
+        if self.cancel.is_cancelled() {
+            return Err(TouchInitError::Cancelled(
+                "push_cancelled_before_spawn".to_string(),
+            ));
+        }
         if !local.is_file() {
-            return Err(format!("binary_not_found: {}", local.display()));
+            return Err(TouchInitError::Failed(format!(
+                "binary_not_found: {}",
+                local.display()
+            )));
         }
         let local_str = local.to_string_lossy().to_string();
         let out = self
             .run_adb(&["push", &local_str, remote], self.config.touch_timeout_ms)
-            .map_err(|e| format!("push_failed: {}", e.message))?;
+            .map_err(|e| {
+                if self.cancel.is_cancelled() {
+                    TouchInitError::Cancelled(format!("push_cancelled: {}", e.message))
+                } else {
+                    TouchInitError::Failed(format!("push_failed: {}", e.message))
+                }
+            })?;
         if !out.success {
-            return Err(format!(
+            return Err(TouchInitError::Failed(format!(
                 "push_failed(exit {:?}): {}",
                 out.code,
                 out.stderr_lossy().trim()
-            ));
+            )));
         }
         let out = self
             .run_adb(
                 &["shell", "chmod", "700", remote],
                 self.config.touch_timeout_ms,
             )
-            .map_err(|e| format!("chmod_failed: {}", e.message))?;
+            .map_err(|e| {
+                if self.cancel.is_cancelled() {
+                    TouchInitError::Cancelled(format!("chmod_cancelled: {}", e.message))
+                } else {
+                    TouchInitError::Failed(format!("chmod_failed: {}", e.message))
+                }
+            })?;
         if !out.success {
-            return Err(format!(
+            return Err(TouchInitError::Failed(format!(
                 "chmod_failed(exit {:?}): {}",
                 out.code,
                 out.stderr_lossy().trim()
-            ));
+            )));
         }
         Ok(())
     }
@@ -821,10 +887,11 @@ impl AdbController {
         &self,
         root: Option<&Path>,
         abi: &str,
-    ) -> Result<MinitouchSession, String> {
-        let root = root.ok_or_else(|| "minitouch_root_not_configured".to_string())?;
+    ) -> Result<MinitouchSession, TouchInitError> {
+        let root = root
+            .ok_or_else(|| TouchInitError::Failed("minitouch_root_not_configured".to_string()))?;
         let rel = minitouch_binary_for_abi(abi)
-            .ok_or_else(|| format!("unsupported_abi:{}", abi.trim()))?;
+            .ok_or_else(|| TouchInitError::Failed(format!("unsupported_abi:{}", abi.trim())))?;
         let local = root.join(rel);
         self.push_binary(&local, REMOTE_MINITOUCH)?;
         let args = build_adb_args(
@@ -836,11 +903,13 @@ impl AdbController {
             &args,
             "minitouch",
             MINITOUCH_BANNER_TIMEOUT_MS,
+            &self.cancel,
         )
     }
 
-    fn try_start_maatouch(&self, root: Option<&Path>) -> Result<MinitouchSession, String> {
-        let root = root.ok_or_else(|| "minitouch_root_not_configured".to_string())?;
+    fn try_start_maatouch(&self, root: Option<&Path>) -> Result<MinitouchSession, TouchInitError> {
+        let root = root
+            .ok_or_else(|| TouchInitError::Failed("minitouch_root_not_configured".to_string()))?;
         let local = root.join("maatouch").join("minitouch");
         self.push_binary(&local, REMOTE_MAATOUCH)?;
         let shell_cmd = format!(
@@ -855,6 +924,7 @@ impl AdbController {
             &args,
             "maatouch",
             MINITOUCH_BANNER_TIMEOUT_MS,
+            &self.cancel,
         )
     }
 
@@ -1550,32 +1620,46 @@ struct MinitouchSession {
     label: &'static str,
 }
 
+#[derive(Debug)]
+enum TouchInitError {
+    Cancelled(String),
+    Failed(String),
+}
+
 impl MinitouchSession {
     fn start(
         program: &Path,
         args: &[OsString],
         label: &'static str,
         timeout_ms: u64,
-    ) -> Result<Self, String> {
+        cancel: &CancelToken,
+    ) -> Result<Self, TouchInitError> {
+        if cancel.is_cancelled() {
+            return Err(TouchInitError::Cancelled(format!(
+                "{label}_cancelled_before_spawn"
+            )));
+        }
         let mut cmd = Command::new(program);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         configure_command(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| format!("spawn_failed: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| TouchInitError::Failed(format!("spawn_failed: {e}")))?;
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| "spawn_failed: no stdin pipe".to_string())?;
+            .ok_or_else(|| TouchInitError::Failed("spawn_failed: no stdin pipe".to_string()))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| "spawn_failed: no stdout pipe".to_string())?;
+            .ok_or_else(|| TouchInitError::Failed("spawn_failed: no stdout pipe".to_string()))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| "spawn_failed: no stderr pipe".to_string())?;
+            .ok_or_else(|| TouchInitError::Failed("spawn_failed: no stderr pipe".to_string()))?;
 
         let (tx, rx) = mpsc::channel::<Result<MinitouchBanner, String>>();
         let err_buf = Arc::new(Mutex::new(String::new()));
@@ -1611,32 +1695,61 @@ impl MinitouchSession {
             }
         });
 
-        match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
-            Ok(Ok(banner)) => Ok(Self {
-                child,
-                stdin: Box::new(stdin),
-                max_x: banner.max_x,
-                max_y: banner.max_y,
-                max_pressure: banner.max_pressure,
-                label,
-            }),
-            Ok(Err(e)) => {
-                let err = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if cancel.is_cancelled() {
                 let _ = child.kill();
                 let _ = child.wait();
-                Err(format!(
-                    "{label}_banner_invalid: {e}; stderr={}",
-                    err.trim()
-                ))
+                return Err(TouchInitError::Cancelled(format!("{label}_cancelled")));
             }
-            Err(_) => {
+            let now = Instant::now();
+            if now >= deadline {
                 let err = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let _ = child.kill();
                 let _ = child.wait();
-                Err(format!(
+                return Err(TouchInitError::Failed(format!(
                     "{label}_banner_timeout after {timeout_ms} ms; stderr={}",
                     err.trim()
-                ))
+                )));
+            }
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(25));
+            match rx.recv_timeout(slice) {
+                Ok(Ok(banner)) => {
+                    if cancel.is_cancelled() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(TouchInitError::Cancelled(format!("{label}_cancelled")));
+                    }
+                    return Ok(Self {
+                        child,
+                        stdin: Box::new(stdin),
+                        max_x: banner.max_x,
+                        max_y: banner.max_y,
+                        max_pressure: banner.max_pressure,
+                        label,
+                    });
+                }
+                Ok(Err(e)) => {
+                    let err = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(TouchInitError::Failed(format!(
+                        "{label}_banner_invalid: {e}; stderr={}",
+                        err.trim()
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let err = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(TouchInitError::Failed(format!(
+                        "{label}_banner_disconnected; stderr={}",
+                        err.trim()
+                    )));
+                }
             }
         }
     }
@@ -2217,5 +2330,92 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("spawn_failed_before_write"));
+    }
+
+    #[test]
+    fn f_p1_27_minitouch_start_aborts_promptly_on_cancel_token() {
+        let cancel = Arc::new(CancelToken::default());
+        let cancel_bg = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_bg.cancel();
+        });
+
+        #[cfg(windows)]
+        let (prog, args): (&Path, Vec<OsString>) = (
+            Path::new("cmd"),
+            vec![
+                OsString::from("/C"),
+                OsString::from("ping -n 6 127.0.0.1 >nul"),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (prog, args): (&Path, Vec<OsString>) = (
+            Path::new("sh"),
+            vec![OsString::from("-c"), OsString::from("sleep 5")],
+        );
+
+        let started = Instant::now();
+        let res = MinitouchSession::start(prog, &args, "minitouch", 5_000, &cancel);
+        trigger.join().unwrap();
+        assert!(
+            matches!(res, Err(TouchInitError::Cancelled(_))),
+            "expected Cancelled error"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "MinitouchSession::start did not abort promptly on cancel: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn f_p1_27_ensure_touch_does_not_hold_touch_lock_or_latch_fallback_on_cancel() {
+        // 1. Pre-cancelled token must abort without latching initialized=true / AdbInput fallback.
+        let ctl = AdbController::new(AdbConfig::new("__missing_adb__"));
+        ctl.cancel.cancel();
+        let err = ctl.ensure_touch().unwrap_err();
+        assert_eq!(err.code, MaaCode::DeviceError);
+        assert!(
+            !ctl.touch.lock().unwrap().initialized,
+            "cancelled ensure_touch must not permanently latch initialized=true"
+        );
+
+        // 2. While ensure_touch runs a slow subprocess, self.touch lock must remain free.
+        #[cfg(not(windows))]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("maa_adb_slow_stub_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let script = dir.join("fake_adb.sh");
+            std::fs::write(&script, "#!/bin/sh\nsleep 2\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+
+            let mut cfg = AdbConfig::new(&script);
+            cfg.touch_timeout_ms = 5_000;
+            let slow_ctl = Arc::new(AdbController::new(cfg));
+            let ctl_bg = Arc::clone(&slow_ctl);
+            let worker = thread::spawn(move || ctl_bg.ensure_touch());
+
+            // Give worker time to enter getprop subprocess.
+            thread::sleep(Duration::from_millis(80));
+            // self.touch must NOT be locked while subprocess I/O is in flight!
+            assert!(
+                slow_ctl.touch.try_lock().is_ok(),
+                "ensure_touch held self.touch mutex during subprocess I/O"
+            );
+            // Cancelling must abort promptly and leave initialized == false.
+            slow_ctl.cancel.cancel();
+            let res = worker.join().unwrap();
+            assert!(res.is_err());
+            assert!(
+                !slow_ctl.touch.lock().unwrap().initialized,
+                "cancelled ensure_touch must not permanently fall back to AdbInput"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

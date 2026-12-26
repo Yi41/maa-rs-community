@@ -811,7 +811,7 @@ impl CoreService {
     pub fn input_tap(&self, x: i64, y: i64) -> Result<Value, MaaError> {
         let ctx = self.local_write_context(
             "input.tap",
-            &format!("local-tap-{}", self.write_in_flight_unknown()),
+            &self.next_local_command_id("local-tap"),
             "input:tap",
             true,
         );
@@ -910,7 +910,7 @@ impl CoreService {
     ) -> Result<Value, MaaError> {
         let ctx = self.local_write_context(
             "input.swipe",
-            &format!("local-swipe-{}", self.write_in_flight_unknown()),
+            &self.next_local_command_id("local-swipe"),
             "input:swipe",
             true,
         );

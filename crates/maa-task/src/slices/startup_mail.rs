@@ -238,10 +238,9 @@ pub(crate) fn filter_mail_frontier(mode: MailMode, names: &[String]) -> MailFron
         }
     }
     if !allowed.is_empty() {
-        return MailFrontier::Evaluate {
-            allowed,
-            watch: dangerous,
-        };
+        let mut watch = dangerous;
+        watch.extend(unknown);
+        return MailFrontier::Evaluate { allowed, watch };
     }
     if dangerous.is_empty() && unknown.is_empty() {
         MailFrontier::CompleteEmpty

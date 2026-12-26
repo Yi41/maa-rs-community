@@ -1674,3 +1674,702 @@ mod w6_track_c_tests {
         assert_eq!(last.decision.reason_code, "mail_reward_ocr_unavailable");
     }
 }
+
+mod w7_p2_slice_tests {
+    use super::*;
+    use crate::slices::award::award_sort_tabs;
+    use crate::slices::fight::sanity_parse_strict;
+    use crate::slices::infrast::{
+        infrast_build_exit_reward_obs, infrast_check_residual_notification,
+        infrast_inspect_click_policy, infrast_validate_exec_node, run_infrast_collect,
+        run_infrast_inspect,
+    };
+    use crate::slices::mall::{mall_credit_tab_should_poll, mall_select_candidate_for_balance};
+    use crate::slices::nav::{
+        fight_detail_should_poll_transition, fight_observe_terminal_entry, RecruitNavPending,
+        NAV_MAX_ATTEMPTS, NAV_TRANSITION_MAX_POLLS,
+    };
+    use crate::slices::recruit::{
+        recruit_frame_size, recruit_nav_should_poll_after_budget, recruit_parse_tags,
+    };
+    use crate::slices::startup_mail::{
+        filter_mail_frontier, mail_classify_reward_lines, MailFrontier, MailMode,
+    };
+    use maa_controller::{MockController, SurfaceRef};
+    use maa_resource::{ClientVariant, ResourceSet};
+    use maa_types::frame::Frame;
+    use maa_types::geometry::Rect;
+    use maa_types::trace::{Observation, ObserveResult, OcrRegion};
+    use maa_vision::TemplateLibrary;
+    use std::sync::atomic::AtomicBool;
+
+    fn solid_frame(w: u32, h: u32) -> Frame {
+        let mut rgba = vec![40u8; (w * h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Frame::new(format!("w7-{w}x{h}"), w, h, rgba)
+    }
+
+    fn letterboxed_frame(outer_w: u32, outer_h: u32, ox: u32, oy: u32, iw: u32, ih: u32) -> Frame {
+        let mut rgba = vec![0u8; (outer_w * outer_h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        for y in 0..ih {
+            for x in 0..iw {
+                let dst = (((oy + y) * outer_w + (ox + x)) * 4) as usize;
+                rgba[dst] = 75;
+                rgba[dst + 1] = 95;
+                rgba[dst + 2] = 115;
+            }
+        }
+        Frame::new(format!("w7-lb-{outer_w}x{outer_h}"), outer_w, outer_h, rgba)
+    }
+
+    fn write_png_at(path: &std::path::Path, w: u32, h: u32, seed: u32) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut img = image::RgbImage::new(w, h);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([
+                ((x * 13 + y * 7 + seed) % 200 + 30) as u8,
+                ((x * 5 + y * 17 + seed * 3) % 200 + 30) as u8,
+                ((x * 11 + y * 3 + seed * 5) % 200 + 30) as u8,
+            ]);
+        }
+        img.save(path).unwrap();
+    }
+
+    fn write_minimal_resource_dir(root: &std::path::Path, tasks_json: &str) {
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::create_dir_all(root.join("template")).unwrap();
+        std::fs::write(root.join("tasks/fixture.json"), tasks_json).unwrap();
+        write_png_at(&root.join("template/unused.png"), 16, 16, 1);
+        let ocr = root.join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).unwrap();
+        std::fs::create_dir_all(ocr.join("rec")).unwrap();
+        std::fs::write(ocr.join("det/inference.onnx"), b"fixture-det").unwrap();
+        std::fs::write(ocr.join("det/version.txt"), "fixture_det\n").unwrap();
+        std::fs::write(ocr.join("rec/inference.onnx"), b"fixture-rec").unwrap();
+        std::fs::write(ocr.join("rec/keys.txt"), "a\nb\n").unwrap();
+        std::fs::write(ocr.join("rec/version.txt"), "fixture_rec\n").unwrap();
+        std::fs::write(root.join("ocr_config.json"), "{}\n").unwrap();
+    }
+
+    fn make_infrast_fixture_dir(root: &std::path::Path) {
+        let tasks_json = r#"{
+          "InfrastEnteredFlag": { "algorithm": "MatchTemplate", "template": "InfrastOverview.png", "templThreshold": 0.99 },
+          "InfrastControl": { "algorithm": "MatchTemplate", "template": "ControlCenter.png" },
+          "InfrastControlMini": { "algorithm": "MatchTemplate", "template": "ControlCenterMini.png" },
+          "InfrastDorm": { "algorithm": "MatchTemplate", "template": "Dorm.png" },
+          "InfrastDormMini": { "algorithm": "MatchTemplate", "template": "DormMini.png" },
+          "InfrastOffice": { "algorithm": "MatchTemplate", "template": "Office.png" },
+          "InfrastOfficeMini": { "algorithm": "MatchTemplate", "template": "OfficeMini.png" },
+          "InfrastReception": { "algorithm": "MatchTemplate", "template": "Reception.png" },
+          "InfrastReceptionMini": { "algorithm": "MatchTemplate", "template": "ReceptionMini.png" },
+          "InfrastTraining": { "algorithm": "MatchTemplate", "template": "Training.png" },
+          "InfrastTrainingMini": { "algorithm": "MatchTemplate", "template": "TrainingMini.png" },
+          "InfrastRecycle": { "algorithm": "MatchTemplate", "template": "Recycle.png" },
+          "InfrastRecycleMini": { "algorithm": "MatchTemplate", "template": "RecycleMini.png" },
+          "InfrastProcessing": { "algorithm": "MatchTemplate", "template": "InfrastProcessing.png" },
+          "InfrastProcessingMini": { "algorithm": "MatchTemplate", "template": "InfrastProcessingMini.png" },
+          "OfflineConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99 },
+          "PrtsErrorConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99 },
+          "UseStone": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99 },
+          "NoStone": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99 },
+          "MedicineConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99 },
+          "GachaConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99 },
+          "RecruitNowConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99 },
+          "RecruitRefreshConfirm": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.99 },
+          "TerminalDefault": { "algorithm": "MatchTemplate", "template": "Default/Terminal.png", "action": "ClickSelf", "roi": [844, 58, 268, 272] },
+          "InfrastDefault": { "algorithm": "MatchTemplate", "template": "Default/EnterInfrast.png", "action": "ClickSelf", "roi": [930, 540, 230, 180] },
+          "InfrastNotification": { "algorithm": "MatchTemplate", "template": "InfrastNotification.png", "action": "ClickSelf" },
+          "InfrastReward": { "algorithm": "OcrDetect", "text": ["可收获", "订单交付", "员信赖", "材料产出"], "action": "ClickSelf" },
+          "InfrastRewardRecycleProduct": { "algorithm": "MatchTemplate", "template": "ItemObtainedIcon.png", "specificRect": [100, 100, 50, 50] },
+          "InfrastExitReward": { "algorithm": "JustReturn", "action": "ClickRect", "specificRect": [250, 100, 50, 50] }
+        }"#;
+        write_minimal_resource_dir(root, tasks_json);
+        for tpl in [
+            "InfrastOverview.png",
+            "ControlCenter.png",
+            "ControlCenterMini.png",
+            "Dorm.png",
+            "DormMini.png",
+            "Office.png",
+            "OfficeMini.png",
+            "Reception.png",
+            "ReceptionMini.png",
+            "Training.png",
+            "TrainingMini.png",
+            "Recycle.png",
+            "RecycleMini.png",
+            "InfrastProcessing.png",
+            "InfrastProcessingMini.png",
+            "InfrastNotification.png",
+            "ItemObtainedIcon.png",
+        ] {
+            write_png_at(&root.join("template").join(tpl), 16, 16, 7);
+        }
+    }
+
+    fn make_tpl_obs(matched: bool, score: Option<f64>, threshold: Option<f64>) -> Observation {
+        Observation {
+            algorithm: "MatchTemplate".to_string(),
+            roi: None,
+            params: serde_json::json!({}),
+            result: ObserveResult {
+                matched,
+                score,
+                threshold,
+                rect: None,
+                ocr: None,
+                alternatives: vec![],
+                error: None,
+            },
+            elapsed_ms: 1.0,
+        }
+    }
+
+    // F-P2-052
+    #[test]
+    fn f_p2_052_award_sort_tabs_prefers_visible_over_higher_unmatched_or_nan() {
+        let mut tabs = vec![
+            (
+                "WeeklyTask",
+                "other",
+                make_tpl_obs(false, Some(0.88), Some(0.90)),
+            ),
+            (
+                "AwardFinished",
+                "weekly",
+                make_tpl_obs(true, Some(0.82), Some(0.75)),
+            ),
+        ];
+        award_sort_tabs(&mut tabs);
+        assert_eq!(tabs[0].0, "AwardFinished");
+
+        let mut nan_tabs = vec![
+            (
+                "WeeklyTask",
+                "other",
+                make_tpl_obs(false, Some(f64::NAN), Some(0.80)),
+            ),
+            (
+                "AwardFinished",
+                "weekly",
+                make_tpl_obs(true, Some(0.85), Some(0.80)),
+            ),
+        ];
+        award_sort_tabs(&mut nan_tabs);
+        assert_eq!(nan_tabs[0].0, "AwardFinished");
+
+        let mut both_non_visible = vec![
+            (
+                "WeeklyTask",
+                "other",
+                make_tpl_obs(false, Some(f64::NAN), Some(0.80)),
+            ),
+            (
+                "AwardFinished",
+                "weekly",
+                make_tpl_obs(false, Some(0.42), Some(0.80)),
+            ),
+        ];
+        award_sort_tabs(&mut both_non_visible);
+        assert_eq!(both_non_visible[0].0, "AwardFinished");
+    }
+
+    // F-P2-053
+    #[test]
+    fn f_p2_053_infrast_inspect_click_policy_reflects_navigation_attempts() {
+        assert_eq!(
+            infrast_inspect_click_policy(0),
+            (true, "read_only_zero_clicks")
+        );
+        assert_eq!(
+            infrast_inspect_click_policy(1),
+            (false, "read_only_lobby_navigation_only")
+        );
+        assert_eq!(
+            infrast_inspect_click_policy(3),
+            (false, "read_only_lobby_navigation_only")
+        );
+    }
+
+    // F-P2-054
+    #[test]
+    fn f_p2_054_infrast_inspect_and_collect_surface_lobby_probe_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        // Deliberately omit UiTheme/Default/Terminal.png so nav_probe_lobby returns LobbyProbe::Fatal.
+        make_infrast_fixture_dir(dir.path());
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let templates = TemplateLibrary::new();
+        let cancel = AtomicBool::new(false);
+
+        let ctrl_inspect = MockController::new(vec![solid_frame(1280, 720)]);
+        let ctx_inspect = EngineContext {
+            run_id: "w7-f-p2-054-inspect",
+            task_id: 1,
+            task_type: "InfrastInspect",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl_inspect),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let out_inspect = run_infrast_inspect(&ctx_inspect, &mut |_| {});
+        assert_eq!(out_inspect.status, RunStatus::Failed);
+        assert_eq!(out_inspect.reason.as_deref(), Some("lobby_probe_failed"));
+
+        let ctrl_collect = MockController::new(vec![solid_frame(1280, 720)]);
+        let ctx_collect = EngineContext {
+            run_id: "w7-f-p2-054-collect",
+            task_id: 2,
+            task_type: "InfrastCollect",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl_collect),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let out_collect = run_infrast_collect(&ctx_collect, &mut |_| {});
+        assert_eq!(out_collect.status, RunStatus::Failed);
+        assert_eq!(out_collect.reason.as_deref(), Some("lobby_probe_failed"));
+    }
+
+    // F-P2-055
+    #[test]
+    fn f_p2_055_sanity_parse_strict_scales_vertical_tolerance_on_hidpi() {
+        // 1440p/4K-like line height 48px -> vert_tol = max(8, 48/3) = 16px.
+        // Overlap is 148 - 136 = 12px (> old hardcoded 8px, <= 16px).
+        let hidpi_lines = vec![
+            OcrRegion {
+                text: "172".to_string(),
+                score: 0.96,
+                rect: Rect::new(100, 100, 90, 48),
+            },
+            OcrRegion {
+                text: "理智/201".to_string(),
+                score: 0.95,
+                rect: Rect::new(90, 136, 180, 48),
+            },
+        ];
+        let parsed =
+            sanity_parse_strict(&hidpi_lines).expect("12px overlap at 48px line height must pass");
+        assert_eq!((parsed.0, parsed.1), (172, 201));
+
+        // Excessive overlap (20px > 16px) still fails closed.
+        let too_low = vec![
+            OcrRegion {
+                text: "172".to_string(),
+                score: 0.96,
+                rect: Rect::new(100, 108, 90, 48),
+            },
+            OcrRegion {
+                text: "理智/201".to_string(),
+                score: 0.95,
+                rect: Rect::new(90, 136, 180, 48),
+            },
+        ];
+        assert_eq!(sanity_parse_strict(&too_low).err(), Some("missing_current"));
+    }
+
+    // F-P2-056
+    #[test]
+    fn f_p2_056_infrast_inspect_and_collect_honor_cancel_token() {
+        let dir = tempfile::tempdir().unwrap();
+        make_infrast_fixture_dir(dir.path());
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let templates = TemplateLibrary::new();
+        let cancel = AtomicBool::new(true);
+
+        let ctrl1 = MockController::new(vec![solid_frame(1280, 720)]);
+        let ctx1 = EngineContext {
+            run_id: "w7-f-p2-056-inspect",
+            task_id: 1,
+            task_type: "InfrastInspect",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl1),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let out1 = run_infrast_inspect(&ctx1, &mut |_| {});
+        assert_eq!(out1.status, RunStatus::Cancelled);
+        assert_eq!(out1.reason.as_deref(), Some("cancelled"));
+
+        let ctrl2 = MockController::new(vec![solid_frame(1280, 720)]);
+        let ctx2 = EngineContext {
+            run_id: "w7-f-p2-056-collect",
+            task_id: 2,
+            task_type: "InfrastCollect",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl2),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let out2 = run_infrast_collect(&ctx2, &mut |_| {});
+        assert_eq!(out2.status, RunStatus::Cancelled);
+        assert_eq!(out2.reason.as_deref(), Some("cancelled"));
+    }
+
+    // F-P2-057
+    #[test]
+    fn f_p2_057_infrast_validate_exec_node_rejects_empty_danger_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        write_minimal_resource_dir(
+            dir.path(),
+            r#"{
+              "OfflineConfirm": { "algorithm": "MatchTemplate", "template": "unused.png" },
+              "UseStone": { "algorithm": "MatchTemplate" }
+            }"#,
+        );
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let resolver = TaskResolver::new(&res);
+
+        let valid = resolver.resolve("OfflineConfirm").unwrap();
+        assert!(infrast_validate_exec_node("OfflineConfirm", &valid));
+
+        let mut empty_tpl = resolver.resolve("UseStone").unwrap();
+        empty_tpl.templates.clear();
+        for danger in [
+            "OfflineConfirm",
+            "PrtsErrorConfirm",
+            "UseStone",
+            "NoStone",
+            "MedicineConfirm",
+            "GachaConfirm",
+            "RecruitNowConfirm",
+            "RecruitRefreshConfirm",
+        ] {
+            assert!(
+                !infrast_validate_exec_node(danger, &empty_tpl),
+                "{danger} with empty templates must be rejected"
+            );
+        }
+        empty_tpl.templates = vec!["   ".to_string()];
+        assert!(!infrast_validate_exec_node("UseStone", &empty_tpl));
+        assert!(!infrast_validate_exec_node("UnknownNode", &valid));
+    }
+
+    // F-P2-058
+    #[test]
+    fn f_p2_058_mall_select_candidate_skips_unaffordable_earlier_slot() {
+        let slots = vec![("家具零件", 45u64), ("赤金", 20u64)];
+        assert_eq!(
+            mall_select_candidate_for_balance(slots.clone(), 25),
+            Some(("赤金", 20))
+        );
+        assert_eq!(
+            mall_select_candidate_for_balance(slots, 10),
+            Some(("家具零件", 45))
+        );
+        assert_eq!(
+            mall_select_candidate_for_balance(vec![("超价", 999u64), ("零价", 0u64)], 100),
+            None
+        );
+    }
+
+    // F-P2-059
+    #[test]
+    fn f_p2_059_mall_credit_tab_polls_during_switch_delay() {
+        assert!(mall_credit_tab_should_poll(false, false, 1, 0));
+        assert!(mall_credit_tab_should_poll(
+            false,
+            false,
+            1,
+            NAV_TRANSITION_MAX_POLLS - 1
+        ));
+        assert!(!mall_credit_tab_should_poll(
+            false,
+            false,
+            1,
+            NAV_TRANSITION_MAX_POLLS
+        ));
+        assert!(!mall_credit_tab_should_poll(false, true, 1, 0));
+        assert!(!mall_credit_tab_should_poll(true, false, 1, 0));
+        assert!(!mall_credit_tab_should_poll(false, false, 0, 0));
+    }
+
+    // F-P2-060
+    #[test]
+    fn f_p2_060_infrast_residual_notification_propagates_resolve_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // Deliberately omit InfrastNotification node so resolution fails.
+        write_minimal_resource_dir(dir.path(), r#"{}"#);
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let resolver = TaskResolver::new(&res);
+        let templates = TemplateLibrary::new();
+        let ctrl = MockController::new(vec![]);
+        let cancel = AtomicBool::new(false);
+        let ctx = EngineContext {
+            run_id: "w7-f-p2-060",
+            task_id: 1,
+            task_type: "InfrastCollect",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let frame = solid_frame(1280, 720);
+        let mut traces = Vec::new();
+        let mut on_trace = |t: NodeTrace| traces.push(t);
+        let mut sink = TraceSink::new(&mut on_trace);
+        let err = infrast_check_residual_notification(
+            &ctx,
+            &resolver,
+            &mut sink,
+            "InfrastCollect",
+            &frame,
+            "f-tail",
+        )
+        .expect_err("missing InfrastNotification must propagate Err instead of swallowing");
+        assert_eq!(err.status, RunStatus::Failed);
+        assert_eq!(err.reason.as_deref(), Some("resource_incomplete"));
+    }
+
+    // F-P2-061
+    #[test]
+    fn f_p2_061_infrast_exit_reward_obs_sets_viewport_object_and_clears_error() {
+        let frame = letterboxed_frame(2560, 1080, 320, 0, 1920, 1080);
+        let obs = infrast_build_exit_reward_obs(&frame);
+        assert_eq!(obs.algorithm, "JustReturn");
+        assert!(obs.result.matched);
+        assert!(obs.result.error.is_none());
+        assert_eq!(
+            obs.params.get("viewport"),
+            Some(&serde_json::json!([320, 0, 1920, 1080]))
+        );
+    }
+
+    // F-P2-062
+    #[test]
+    fn f_p2_062_fight_detail_polls_transition_only_after_nav_click() {
+        assert!(!fight_detail_should_poll_transition(false, 0));
+        assert!(fight_detail_should_poll_transition(true, 0));
+        assert!(fight_detail_should_poll_transition(
+            true,
+            NAV_TRANSITION_MAX_POLLS - 1
+        ));
+        assert!(!fight_detail_should_poll_transition(
+            true,
+            NAV_TRANSITION_MAX_POLLS
+        ));
+    }
+
+    // F-P2-063
+    #[test]
+    fn f_p2_063_fight_observe_terminal_entry_preserves_primary_hit_when_secondary_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_minimal_resource_dir(dir.path(), r#"{}"#);
+        let tpl_path = dir.path().join("template/UiTheme/Default/Terminal.png");
+        write_png_at(&tpl_path, 32, 32, 11);
+        // Deliberately do NOT create Terminal-90.png so the secondary template is missing.
+        let tpl_img = image::open(&tpl_path).unwrap().to_rgb8();
+
+        // Stamp the exact 32x32 template inside Terminal ROI [844, 58, 268, 272] on 1280x720.
+        let mut frame = solid_frame(1280, 720);
+        for (tx, ty, px) in tpl_img.enumerate_pixels() {
+            let fx = 900 + tx;
+            let fy = 120 + ty;
+            let dst = ((fy * 1280 + fx) * 4) as usize;
+            frame.rgba[dst] = px[0];
+            frame.rgba[dst + 1] = px[1];
+            frame.rgba[dst + 2] = px[2];
+            frame.rgba[dst + 3] = 255;
+        }
+
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let templates = TemplateLibrary::new();
+        let ctrl = MockController::new(vec![]);
+        let cancel = AtomicBool::new(false);
+        let ctx = EngineContext {
+            run_id: "w7-f-p2-063",
+            task_id: 1,
+            task_type: "FightStart",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let (obs, fatal) = fight_observe_terminal_entry(&ctx, &frame);
+        assert!(
+            fatal.is_none(),
+            "secondary missing must not fail primary hit"
+        );
+        assert!(
+            obs.result.matched,
+            "primary Terminal.png hit must be preserved"
+        );
+        assert!(obs.result.error.is_none());
+        assert_eq!(
+            obs.params.get("bestTemplate"),
+            Some(&serde_json::json!("UiTheme/Default/Terminal.png"))
+        );
+    }
+
+    // F-P2-064
+    #[test]
+    fn f_p2_064_sleep_interruptible_preserves_cancelled_vs_stopped_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        write_minimal_resource_dir(dir.path(), r#"{}"#);
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let templates = TemplateLibrary::new();
+        let ctrl = MockController::new(vec![]);
+        let cancel = AtomicBool::new(true);
+        let ctx_cancel = EngineContext {
+            run_id: "w7-f-p2-064-cancel",
+            task_id: 1,
+            task_type: "FightStart",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        assert_eq!(sleep_interruptible(&ctx_cancel, 50), Err("cancelled"));
+
+        let cancel_false = AtomicBool::new(false);
+        let stop_boundary = || BoundaryAction::Stop;
+        let ctx_stop = EngineContext {
+            run_id: "w7-f-p2-064-stop",
+            task_id: 2,
+            task_type: "FightStart",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel_false,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: Some(&stop_boundary),
+        };
+        assert_eq!(sleep_interruptible(&ctx_stop, 50), Err("stopped"));
+    }
+
+    // F-P2-065
+    #[test]
+    fn f_p2_065_recruit_frame_size_tracks_confirm_frame_dimensions() {
+        let start_frame = solid_frame(1280, 720);
+        let confirm_frame = solid_frame(1920, 1080);
+        assert_eq!(recruit_frame_size(&start_frame), (1280, 720));
+        assert_eq!(recruit_frame_size(&confirm_frame), (1920, 1080));
+        assert_ne!(
+            recruit_frame_size(&start_frame),
+            recruit_frame_size(&confirm_frame)
+        );
+    }
+
+    // F-P2-066
+    #[test]
+    fn f_p2_066_recruit_rare_review_tags_include_shift_and_specialist() {
+        let shift_tags: Vec<String> = ["位移", "近卫干员", "先锋干员", "输出", "近战位"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let shift_res = recruit_parse_tags(&shift_tags).unwrap();
+        assert!(shift_res.manual_review_required);
+        assert_eq!(shift_res.rare, vec!["位移"]);
+        assert!(shift_res.recommended.is_empty());
+
+        let spec_tags: Vec<String> = ["特种干员", "近卫干员", "先锋干员", "输出", "近战位"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let spec_res = recruit_parse_tags(&spec_tags).unwrap();
+        assert!(spec_res.manual_review_required);
+        assert_eq!(spec_res.rare, vec!["特种干员"]);
+        assert!(spec_res.recommended.is_empty());
+    }
+
+    // F-P2-067
+    #[test]
+    fn f_p2_067_recruit_nav_polls_transition_after_final_attempt() {
+        assert!(recruit_nav_should_poll_after_budget(
+            true,
+            NAV_MAX_ATTEMPTS,
+            RecruitNavPending::OverviewToTags,
+            0
+        ));
+        assert!(recruit_nav_should_poll_after_budget(
+            true,
+            NAV_MAX_ATTEMPTS,
+            RecruitNavPending::LobbyToOverview,
+            NAV_TRANSITION_MAX_POLLS - 1
+        ));
+        assert!(!recruit_nav_should_poll_after_budget(
+            true,
+            NAV_MAX_ATTEMPTS,
+            RecruitNavPending::OverviewToTags,
+            NAV_TRANSITION_MAX_POLLS
+        ));
+        assert!(!recruit_nav_should_poll_after_budget(
+            true,
+            NAV_MAX_ATTEMPTS,
+            RecruitNavPending::None,
+            0
+        ));
+        assert!(!recruit_nav_should_poll_after_budget(
+            false,
+            NAV_MAX_ATTEMPTS,
+            RecruitNavPending::OverviewToTags,
+            0
+        ));
+    }
+
+    // F-P2-068
+    #[test]
+    fn f_p2_068_filter_mail_frontier_watches_unknown_and_preserves_prefix_whitelist() {
+        let names = vec![
+            "Mail".to_string(),
+            "OfflineConfirm".to_string(),
+            "CloseTaskMail".to_string(),
+            "UnexpectedCustomPopup".to_string(),
+        ];
+        match filter_mail_frontier(MailMode::Inspect, &names) {
+            MailFrontier::Evaluate { allowed, watch } => {
+                assert_eq!(allowed, vec!["Mail"]);
+                assert_eq!(
+                    watch,
+                    vec!["OfflineConfirm", "CloseTaskMail", "UnexpectedCustomPopup"]
+                );
+            }
+            _ => panic!("expected Evaluate frontier with unknown nodes watched"),
+        }
+        // Preserve 81a383b per-line whitelist & strict `活动奖励 信用点 500` prefix compatibility.
+        assert_eq!(
+            mail_classify_reward_lines(&["活动奖励 信用点 500".to_string()]),
+            (true, "mail_reward_safe")
+        );
+        assert_eq!(
+            mail_classify_reward_lines(&["活动奖励".to_string(), "未知礼盒".to_string()]),
+            (false, "mail_reward_unknown")
+        );
+    }
+}

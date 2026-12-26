@@ -602,6 +602,7 @@ fn mall_scan_overview_candidate(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
     frame: &Frame,
+    balance: u64,
 ) -> Result<Option<MallProductCandidate>, Observation> {
     let ocr_base = resolver
         .resolve("CreditShop-CreditOcr")
@@ -615,6 +616,7 @@ fn mall_scan_overview_candidate(
         } else {
             None
         };
+    let mut unaffordable_fallback: Option<MallProductCandidate> = None;
     for &y in &MALL_CARD_ROWS {
         for &x in &MALL_CARD_COLS {
             let name_roi = [x + 8, y + 8, 220, 30];
@@ -676,15 +678,43 @@ fn mall_scan_overview_candidate(
             if sold_out_obs.result.matched {
                 continue;
             }
-            return Ok(Some(MallProductCandidate {
+            let candidate = MallProductCandidate {
                 name,
                 price,
                 card_rect: card,
                 card_score: name_obs.result.score,
-            }));
+            };
+            if price <= balance {
+                return Ok(Some(candidate));
+            }
+            if unaffordable_fallback.is_none() {
+                unaffordable_fallback = Some(candidate);
+            }
         }
     }
-    Ok(None)
+    Ok(unaffordable_fallback)
+}
+
+/// Selects the first affordable candidate (`price <= balance`) in scan order, falling back to
+/// the first unaffordable candidate only when none can be bought with the current balance.
+#[cfg(test)]
+pub(crate) fn mall_select_candidate_for_balance<T>(
+    candidates: impl IntoIterator<Item = (T, u64)>,
+    balance: u64,
+) -> Option<(T, u64)> {
+    let mut fallback: Option<(T, u64)> = None;
+    for (item, price) in candidates {
+        if price == 0 || price > MALL_MAX_UNIT_PRICE {
+            continue;
+        }
+        if price <= balance {
+            return Some((item, price));
+        }
+        if fallback.is_none() {
+            fallback = Some((item, price));
+        }
+    }
+    fallback
 }
 
 /// Maps a 1280x720-baseline commodity card rectangle into source frame pixel coordinates
@@ -1185,7 +1215,7 @@ fn mall_observe_credit_store(
         )));
     }
     let candidate = if mall_overview_should_scan_candidates(page_matched, insufficient_credit) {
-        match mall_scan_overview_candidate(ctx, resolver, &frame) {
+        match mall_scan_overview_candidate(ctx, resolver, &frame, balance) {
             Ok(c) => c,
             Err(obs) => {
                 return Err(Box::new(mall_blocked_outcome(
@@ -1281,6 +1311,18 @@ fn mall_observe_credit_store(
     })
 }
 
+pub(crate) fn mall_credit_tab_should_poll(
+    balance_observe_fatal: bool,
+    balance_ready: bool,
+    credit_tab_clicks: u32,
+    transition_polls: u32,
+) -> bool {
+    !balance_observe_fatal
+        && !balance_ready
+        && credit_tab_clicks >= 1
+        && transition_polls < NAV_TRANSITION_MAX_POLLS
+}
+
 fn mall_navigate_to_credit_store(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
@@ -1322,11 +1364,23 @@ fn mall_navigate_to_credit_store(
                     balance_ready = mall_parse_credit(&text).is_some();
                 }
             }
-            if balance_observe_fatal
-                || balance_ready
-                || credit_tab_clicks >= 1
-                || attempts >= NAV_MAX_ATTEMPTS
-            {
+            if balance_observe_fatal || balance_ready {
+                break;
+            }
+            if mall_credit_tab_should_poll(
+                balance_observe_fatal,
+                balance_ready,
+                credit_tab_clicks,
+                transition_polls,
+            ) {
+                transition_polls += 1;
+                if let Err(reason) = sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS) {
+                    return Err(Box::new(mall_cancel_outcome(sink, reason)));
+                }
+                frame = mall_capture_frame(ctx, sink, chain, "CreditStoreOcr")?;
+                continue;
+            }
+            if credit_tab_clicks >= 1 || attempts >= NAV_MAX_ATTEMPTS {
                 break;
             }
             if let Value::Object(map) = &mut page_obs.params {

@@ -32,6 +32,26 @@ pub(crate) enum Presence {
     Uncertain,
 }
 
+/// Sort observed award tab candidates so confirmed `Presence::Visible` tabs always rank ahead
+/// of non-visible tabs regardless of per-node thresholds, and non-finite scores (`NaN`, `±Inf`)
+/// sort last rather than ahead of finite matches.
+pub(crate) fn award_sort_tabs<'a>(tabs: &mut [(&'a str, &'a str, Observation)]) {
+    let rank = |o: &Observation| {
+        let is_visible = template_presence(o) == Presence::Visible;
+        let score = o
+            .result
+            .score
+            .filter(|s| s.is_finite())
+            .unwrap_or(f64::NEG_INFINITY);
+        (is_visible, score)
+    };
+    tabs.sort_by(|a, b| {
+        let (av, ascore) = rank(&a.2);
+        let (bv, bscore) = rank(&b.2);
+        bv.cmp(&av).then_with(|| bscore.total_cmp(&ascore))
+    });
+}
+
 pub(crate) fn template_presence(obs: &Observation) -> Presence {
     let r = &obs.result;
     let (Some(score), Some(threshold)) = (r.score, r.threshold) else {
@@ -245,12 +265,8 @@ fn award_inspect_frame(
         .iter()
         .filter(|(_, _, o)| template_presence(o) == Presence::Visible)
         .count();
-    // Best score first; a missing score sorts last.
-    tabs.sort_by(|a, b| {
-        let score = |o: &Observation| o.result.score.unwrap_or(f64::NEG_INFINITY);
-        score(&b.2).total_cmp(&score(&a.2))
-    });
-    let (page_node, open_tab, page_obs) = tabs.swap_remove(0);
+    award_sort_tabs(&mut tabs);
+    let (page_node, open_tab, page_obs) = tabs.remove(0);
     if visible == 0 || template_presence(&page_obs) != Presence::Visible {
         let detail = format!(
             "unknown_surface: AwardInspect reads only an open mission page; {}",

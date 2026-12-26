@@ -80,6 +80,8 @@ const RECRUIT_RARE_REVIEW_TAGS: &[&str] = &[
     "元素",
     "支援机械",
     "新手",
+    "位移",
+    "特种干员",
 ];
 const RECRUIT_RECOMMEND_PRIORITY: &[&str] = &[
     "支援",
@@ -667,6 +669,22 @@ fn run_recruit_slice(
     }
 }
 
+pub(crate) fn recruit_frame_size(frame: &Frame) -> (i32, i32) {
+    (frame.width as i32, frame.height as i32)
+}
+
+pub(crate) fn recruit_nav_should_poll_after_budget(
+    allow_nav: bool,
+    attempts: u32,
+    pending_nav: RecruitNavPending,
+    transition_polls: u32,
+) -> bool {
+    allow_nav
+        && attempts >= NAV_MAX_ATTEMPTS
+        && pending_nav != RecruitNavPending::None
+        && transition_polls < NAV_TRANSITION_MAX_POLLS
+}
+
 fn recruit_observe_flag_and_page(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
@@ -760,6 +778,15 @@ fn recruit_observe_flag_and_page(
                 candidates,
             );
             return Ok((frame, frame_id));
+        }
+        if recruit_nav_should_poll_after_budget(allow_nav, attempts, pending_nav, transition_polls)
+        {
+            transition_polls += 1;
+            if let Err(reason) = sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS) {
+                return Err(Box::new(recruit_cancel_outcome(sink, reason)));
+            }
+            frame = recruit_capture_frame(ctx, sink, chain, "FromRecruitTagsPage")?;
+            continue;
         }
         if !allow_nav || attempts >= NAV_MAX_ATTEMPTS {
             let detail = if attempts > 0 {
@@ -1460,6 +1487,7 @@ fn run_recruit_start_body(
             Err(out) => return *out,
         };
         let confirm_frame_id = confirm_frame.id.clone();
+        let confirm_frame_size = recruit_frame_size(&confirm_frame);
         match recruit_watch_popups(ctx, resolver, &confirm_frame) {
             RecruitWatch::Matched(node, obs) => {
                 let detail = if matches!(node.as_str(), "RecruitNowConfirm" | "RecruitNow") {
@@ -1517,7 +1545,7 @@ fn run_recruit_start_body(
                 &confirm_frame_id,
                 confirm_obs,
                 &confirm_task,
-                frame_size,
+                confirm_frame_size,
                 RECRUIT_INPUT_CAPABILITY,
                 format!("recruit_started: single slot confirmed ({confirm_summary})"),
                 None,

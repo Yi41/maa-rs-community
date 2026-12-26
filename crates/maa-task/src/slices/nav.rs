@@ -415,7 +415,7 @@ enum FightNavProbe {
 /// The upstream `Default/Terminal.png` basename is ambiguous in the merged resource tree
 /// (`QuickSwitch/Terminal.png` also matches), so the bounded navigation probe resolves the
 /// UI-theme template explicitly while preserving the same node contract (ROI + maskRange).
-fn fight_observe_terminal_entry(
+pub(crate) fn fight_observe_terminal_entry(
     ctx: &EngineContext<'_>,
     frame: &Frame,
 ) -> (Observation, Option<FatalObservation>) {
@@ -477,7 +477,19 @@ fn fight_observe_terminal_entry(
             "UiTheme/Default/Terminal.png",
             "UiTheme/Default/Terminal-90.png",
         ] {
-            let path = ctx.resources.root.join("template").join(rel);
+            let paths = ctx.resources.resolve_template_paths(rel);
+            let Some(path) = paths.into_iter().find(|p| p.ends_with(rel)) else {
+                if best_matched.is_none() {
+                    let msg = format!("template `{rel}` not found for `TerminalDefault`");
+                    result.error = Some(msg.clone());
+                    fatal = Some(FatalObservation {
+                        code: MaaCode::ResourceError,
+                        reason_code: "resource_incomplete".to_string(),
+                        message: msg,
+                    });
+                }
+                continue;
+            };
             let key = path.to_string_lossy().to_string();
             match ctx.templates.get_or_load(&key, &path) {
                 Ok(tpl) => {
@@ -509,24 +521,28 @@ fn fight_observe_terminal_entry(
                             }
                         }
                         Err(e) => {
-                            let msg = format!("vision error: {}", e.message);
-                            result.error = Some(msg.clone());
-                            fatal = Some(FatalObservation {
-                                code: MaaCode::VisionError,
-                                reason_code: "recognition_error".to_string(),
-                                message: msg,
-                            });
+                            if best_matched.is_none() {
+                                let msg = format!("vision error: {}", e.message);
+                                result.error = Some(msg.clone());
+                                fatal = Some(FatalObservation {
+                                    code: MaaCode::VisionError,
+                                    reason_code: "recognition_error".to_string(),
+                                    message: msg,
+                                });
+                            }
                         }
                     }
                 }
                 Err(e) => {
-                    let msg = format!("template load error: {}", e.message);
-                    result.error = Some(msg.clone());
-                    fatal = Some(FatalObservation {
-                        code: MaaCode::VisionError,
-                        reason_code: "recognition_error".to_string(),
-                        message: msg,
-                    });
+                    if best_matched.is_none() {
+                        let msg = format!("template load error: {}", e.message);
+                        result.error = Some(msg.clone());
+                        fatal = Some(FatalObservation {
+                            code: MaaCode::VisionError,
+                            reason_code: "recognition_error".to_string(),
+                            message: msg,
+                        });
+                    }
                 }
             }
         }
@@ -535,6 +551,8 @@ fn fight_observe_terminal_entry(
         result.matched = true;
         result.score = Some(score);
         result.rect = Some(rect);
+        result.error = None;
+        fatal = None;
         params.insert("bestTemplate".to_string(), json!(name));
     } else if let Some((score, rect)) = best_any {
         result.score = Some(score);
@@ -657,8 +675,8 @@ fn fight_nav_execute(
         }),
     );
     exec?;
-    if sleep_interruptible(ctx, FIGHT_NAV_SETTLE_MS).is_err() {
-        return Err(Box::new(fight_cancel_outcome(sink, "stopped")));
+    if let Err(reason) = sleep_interruptible(ctx, FIGHT_NAV_SETTLE_MS) {
+        return Err(Box::new(fight_cancel_outcome(sink, reason)));
     }
     Ok(())
 }
@@ -722,6 +740,13 @@ fn fight_guard_last_battle_stage(
     Ok(())
 }
 
+pub(crate) fn fight_detail_should_poll_transition(
+    has_nav_attempt: bool,
+    transition_polls: u32,
+) -> bool {
+    has_nav_attempt && transition_polls < NAV_TRANSITION_MAX_POLLS
+}
+
 pub(crate) fn run_fight_start_body(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
@@ -738,6 +763,7 @@ pub(crate) fn run_fight_start_body(
     let mut click_corner_count: u32 = 0;
     let mut runs_dispatched: u32 = 0;
     let mut nav_attempts: HashMap<String, u32> = HashMap::new();
+    let mut nav_transition_polls: u32 = 0;
 
     loop {
         if let Some(reason) = check_boundary_and_cancel(ctx) {
@@ -841,6 +867,7 @@ pub(crate) fn run_fight_start_body(
                             ) {
                                 return *out;
                             }
+                            nav_transition_polls = 0;
                             continue;
                         }
                         FightNavProbe::Failed(obs, detail) => {
@@ -871,6 +898,7 @@ pub(crate) fn run_fight_start_body(
                             ) {
                                 return *out;
                             }
+                            nav_transition_polls = 0;
                             continue;
                         }
                         FightNavProbe::Failed(obs, detail) => {
@@ -906,6 +934,7 @@ pub(crate) fn run_fight_start_body(
                             ) {
                                 return *out;
                             }
+                            nav_transition_polls = 0;
                             continue;
                         }
                         FightNavProbe::Failed(obs, detail) => {
@@ -920,6 +949,16 @@ pub(crate) fn run_fight_start_body(
                             );
                         }
                         FightNavProbe::NotMatched => {}
+                    }
+                    if fight_detail_should_poll_transition(
+                        !nav_attempts.is_empty(),
+                        nav_transition_polls,
+                    ) {
+                        nav_transition_polls += 1;
+                        if let Err(reason) = sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS) {
+                            return fight_cancel_outcome(sink, reason);
+                        }
+                        continue;
                     }
                     let detail = format!(
                         "unknown_surface: expected level detail StartButton1 or a known safe navigation surface; {}; {}",
@@ -1112,8 +1151,7 @@ pub(crate) fn run_fight_start_body(
                         // and StartButton2 before using any coordinates from the old frame.
                         if task.pre_delay > 0 {
                             if let Err(reason) = sleep_interruptible(ctx, task.pre_delay) {
-                                let _ = reason;
-                                return fight_cancel_outcome(sink, "stopped");
+                                return fight_cancel_outcome(sink, reason);
                             }
                         }
                         start2_pre_delay_elapsed = true;
@@ -1171,8 +1209,7 @@ pub(crate) fn run_fight_start_body(
                         );
                     }
                     if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
-                        let _ = reason;
-                        return fight_cancel_outcome(sink, "stopped");
+                        return fight_cancel_outcome(sink, reason);
                     }
                 }
             }
@@ -1252,8 +1289,7 @@ pub(crate) fn run_fight_start_body(
                         );
                     }
                     if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
-                        let _ = reason;
-                        return fight_cancel_outcome(sink, "stopped");
+                        return fight_cancel_outcome(sink, reason);
                     }
                 }
             }
@@ -1336,8 +1372,7 @@ pub(crate) fn run_fight_start_body(
                 // ClickCornerAfterPRTS. Poll until EndOfAction is positively observed or the
                 // single-battle timeout blocks with zero clicks.
                 if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
-                    let _ = reason;
-                    return fight_cancel_outcome(sink, "stopped");
+                    return fight_cancel_outcome(sink, reason);
                 }
             }
             FightStage::ReturnToDetail => {
@@ -1504,8 +1539,7 @@ pub(crate) fn run_fight_start_body(
                         return *out;
                     }
                     if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
-                        let _ = reason;
-                        return fight_cancel_outcome(sink, "stopped");
+                        return fight_cancel_outcome(sink, reason);
                     }
                     continue;
                 }
@@ -1566,8 +1600,7 @@ pub(crate) fn run_fight_start_body(
                         );
                     }
                     if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
-                        let _ = reason;
-                        return fight_cancel_outcome(sink, "stopped");
+                        return fight_cancel_outcome(sink, reason);
                     }
                     continue;
                 }
@@ -1678,8 +1711,7 @@ pub(crate) fn run_fight_start_body(
                     return *out;
                 }
                 if let Err(reason) = sleep_interruptible(ctx, FIGHT_POLL_MS) {
-                    let _ = reason;
-                    return fight_cancel_outcome(sink, "stopped");
+                    return fight_cancel_outcome(sink, reason);
                 }
             }
         }

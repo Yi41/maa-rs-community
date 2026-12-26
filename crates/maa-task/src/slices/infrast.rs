@@ -4,7 +4,7 @@ use super::mall::*;
 use super::nav::*;
 use crate::*;
 
-fn infrast_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
+pub(crate) fn infrast_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
     match node {
         "InfrastEnteredFlag" => {
             task.algorithm == "MatchTemplate"
@@ -63,7 +63,12 @@ fn infrast_validate_exec_node(node: &str, task: &ResolvedTask) -> bool {
                     .iter()
                     .any(|t| t == "InfrastProcessingMini.png")
         }
-        _ => task.algorithm == "MatchTemplate",
+        node if INFRASTRUCT_DANGER_NODES.contains(&node) => {
+            task.algorithm == "MatchTemplate"
+                && !task.templates.is_empty()
+                && task.templates.iter().all(|t| !t.trim().is_empty())
+        }
+        _ => false,
     }
 }
 
@@ -216,6 +221,9 @@ pub fn run_infrast_inspect(
     let mut frame_id;
     let mut page_obs;
     loop {
+        if let Some(reason) = check_boundary_and_cancel(ctx) {
+            return mall_cancel_outcome(&sink, reason);
+        }
         frame_id = frame.id.clone();
         match infrast_watch_popups(ctx, &resolver, &frame) {
             MallWatch::Matched(node, obs) => {
@@ -272,7 +280,21 @@ pub fn run_infrast_inspect(
                 }
                 let (mut entry_obs, entry_fatal) =
                     nav_observe_node(ctx, &resolver, NAV_INFRAST_LOBBY_NODE, &frame);
-                if entry_fatal.is_some() || !entry_obs.result.matched {
+                if let Some(f) = entry_fatal {
+                    return mall_error_outcome(
+                        ctx,
+                        &mut sink,
+                        chain,
+                        NAV_INFRAST_LOBBY_NODE,
+                        &frame_id,
+                        entry_obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    );
+                }
+                if !entry_obs.result.matched {
                     page_obs = current_obs;
                     break;
                 }
@@ -304,8 +326,8 @@ pub fn run_infrast_inspect(
                     return *out;
                 }
                 attempts += 1;
-                if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
-                    return mall_cancel_outcome(&sink, "stopped");
+                if let Err(reason) = sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS) {
+                    return mall_cancel_outcome(&sink, reason);
                 }
                 frame = match mall_capture_frame(ctx, &mut sink, chain, page_node) {
                     Ok(f) => f,
@@ -315,8 +337,8 @@ pub fn run_infrast_inspect(
             LobbyProbe::NotLobby => {
                 if attempts > 0 && transition_polls < NAV_TRANSITION_MAX_POLLS {
                     transition_polls += 1;
-                    if sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS).is_err() {
-                        return mall_cancel_outcome(&sink, "stopped");
+                    if let Err(reason) = sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS) {
+                        return mall_cancel_outcome(&sink, reason);
                     }
                     frame = match mall_capture_frame(ctx, &mut sink, chain, page_node) {
                         Ok(f) => f,
@@ -327,9 +349,19 @@ pub fn run_infrast_inspect(
                 page_obs = current_obs;
                 break;
             }
-            LobbyProbe::Fatal { .. } => {
-                page_obs = current_obs;
-                break;
+            LobbyProbe::Fatal { detail } => {
+                return mall_error_outcome(
+                    ctx,
+                    &mut sink,
+                    chain,
+                    "LobbyProbe",
+                    &frame_id,
+                    current_obs,
+                    "lobby_probe_failed",
+                    detail,
+                    MaaCode::VisionError,
+                    "lobby_probe_failed",
+                );
             }
         }
     }
@@ -401,8 +433,10 @@ pub fn run_infrast_inspect(
     }
     let (notification, notification_score) = infrast_notification(ctx, &resolver, &frame);
     let detected_json = json!(detected);
-    let summary =
-        format!("roomsDetected={detected:?} zeroClicks=true operators=unsupported_feature");
+    let (zero_clicks, click_policy) = infrast_inspect_click_policy(attempts);
+    let summary = format!(
+        "roomsDetected={detected:?} zeroClicks={zero_clicks} operators=unsupported_feature"
+    );
     if let Value::Object(map) = &mut page_obs.params {
         map.insert("page".to_string(), json!("infrast_overview"));
         map.insert("rooms".to_string(), Value::Object(rooms));
@@ -418,10 +452,8 @@ pub fn run_infrast_inspect(
             "multiInstanceDetection".to_string(),
             json!("unsupported_feature"),
         );
-        map.insert(
-            "zeroClickPolicy".to_string(),
-            json!("read_only_zero_clicks"),
-        );
+        map.insert("zeroClicks".to_string(), json!(zero_clicks));
+        map.insert("zeroClickPolicy".to_string(), json!(click_policy));
         map.insert(
             "hardRedlinePolicy".to_string(),
             json!("offline/prts_error/stone/sanity/gacha/recruit_popup fail_closed"),
@@ -510,6 +542,9 @@ fn infrast_collect_enter_overview(
     let mut attempts: u32 = 0;
     let mut transition_polls: u32 = 0;
     loop {
+        if let Some(reason) = check_boundary_and_cancel(ctx) {
+            return Err(Box::new(mall_cancel_outcome(sink, reason)));
+        }
         let frame_id = frame.id.clone();
         match infrast_watch_popups(ctx, resolver, &frame) {
             MallWatch::Matched(node, obs) => {
@@ -562,7 +597,21 @@ fn infrast_collect_enter_overview(
                 }
                 let (mut entry_obs, entry_fatal) =
                     nav_observe_node(ctx, resolver, NAV_INFRAST_LOBBY_NODE, &frame);
-                if entry_fatal.is_some() || !entry_obs.result.matched {
+                if let Some(f) = entry_fatal {
+                    return Err(Box::new(mall_error_outcome(
+                        ctx,
+                        sink,
+                        chain,
+                        NAV_INFRAST_LOBBY_NODE,
+                        &frame_id,
+                        entry_obs,
+                        &f.reason_code,
+                        f.message,
+                        f.code,
+                        &f.reason_code,
+                    )));
+                }
+                if !entry_obs.result.matched {
                     return Ok((frame, page_obs));
                 }
                 let Ok(entry_task) = resolver.resolve(NAV_INFRAST_LOBBY_NODE) else {
@@ -590,23 +639,36 @@ fn infrast_collect_enter_overview(
                     candidates,
                 )?;
                 attempts += 1;
-                if sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS).is_err() {
-                    return Err(Box::new(mall_cancel_outcome(sink, "stopped")));
+                if let Err(reason) = sleep_interruptible(ctx, NAV_POST_CLICK_SETTLE_MS) {
+                    return Err(Box::new(mall_cancel_outcome(sink, reason)));
                 }
                 frame = mall_capture_frame(ctx, sink, chain, "InfrastEnteredFlag")?;
             }
             LobbyProbe::NotLobby => {
                 if attempts > 0 && transition_polls < NAV_TRANSITION_MAX_POLLS {
                     transition_polls += 1;
-                    if sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS).is_err() {
-                        return Err(Box::new(mall_cancel_outcome(sink, "stopped")));
+                    if let Err(reason) = sleep_interruptible(ctx, NAV_TRANSITION_POLL_MS) {
+                        return Err(Box::new(mall_cancel_outcome(sink, reason)));
                     }
                     frame = mall_capture_frame(ctx, sink, chain, "InfrastEnteredFlag")?;
                     continue;
                 }
                 return Ok((frame, page_obs));
             }
-            LobbyProbe::Fatal { .. } => return Ok((frame, page_obs)),
+            LobbyProbe::Fatal { detail } => {
+                return Err(Box::new(mall_error_outcome(
+                    ctx,
+                    sink,
+                    chain,
+                    "LobbyProbe",
+                    &frame_id,
+                    page_obs,
+                    "lobby_probe_failed",
+                    detail,
+                    MaaCode::VisionError,
+                    "lobby_probe_failed",
+                )));
+            }
         }
     }
 }
@@ -777,6 +839,9 @@ pub fn run_infrast_collect(
     let mut reward_obs: Option<Observation> = None;
     let mut last_obs: Option<Observation> = None;
     for poll in 0..4 {
+        if let Some(reason) = check_boundary_and_cancel(ctx) {
+            return mall_cancel_outcome(&sink, reason);
+        }
         frame_id = frame.id.clone();
         match infrast_watch_popups(ctx, &resolver, &frame) {
             MallWatch::Matched(node, obs) => {
@@ -1006,15 +1071,7 @@ pub fn run_infrast_collect(
             .matched;
         if still_reward {
             if let Ok(exit_task) = resolver.resolve("InfrastExitReward") {
-                let mut exit_obs =
-                    mall_unknown_obs("safe blank-area exit for reward panel".to_string());
-                exit_obs.algorithm = "JustReturn".to_string();
-                exit_obs.result.matched = true;
-                if let Ok(vp) = maa_vision::ViewportTransform::from_frame(&frame) {
-                    if let Value::Object(map) = &mut exit_obs.params {
-                        map.insert("viewport".to_string(), json!(vp.viewport.to_array()));
-                    }
-                }
+                let exit_obs = infrast_build_exit_reward_obs(&frame);
                 let candidates = mall_candidates("InfrastExitReward", &exit_obs);
                 if let Err(out) = mall_execute_action(
                     ctx,
@@ -1034,8 +1091,8 @@ pub fn run_infrast_collect(
                 ) {
                     return *out;
                 }
-                if sleep_interruptible(ctx, 600).is_err() {
-                    return mall_cancel_outcome(&sink, "stopped");
+                if let Err(reason) = sleep_interruptible(ctx, 600) {
+                    return mall_cancel_outcome(&sink, reason);
                 }
                 frame = match mall_capture_frame(ctx, &mut sink, chain, "InfrastEnteredFlag") {
                     Ok(f) => f,
@@ -1072,19 +1129,11 @@ pub fn run_infrast_collect(
             "infrast_collect_unverified: overview not observed after one collect dispatch; no retry".to_string(),
         );
     }
-    let residual_notification = match mall_resolve_or_error(
-        ctx,
-        &resolver,
-        &mut sink,
-        chain,
-        "InfrastNotification",
-        &frame_id,
+    let residual_notification = match infrast_check_residual_notification(
+        ctx, &resolver, &mut sink, chain, &frame, &frame_id,
     ) {
-        Ok(task) => {
-            let (obs, fatal) = mall_observe(ctx, "InfrastNotification", &task, &frame);
-            fatal.is_some() || template_presence(&obs) != Presence::Absent
-        }
-        Err(_) => true,
+        Ok(present) => present,
+        Err(out) => return *out,
     };
     if let Value::Object(map) = &mut final_obs.params {
         map.insert(
@@ -1129,6 +1178,59 @@ pub fn run_infrast_collect(
         candidates,
     );
     mall_completed_outcome(&sink, "infrast_collected")
+}
+
+/// Checks residual `InfrastNotification` after a collection attempt, propagating resource
+/// resolution and fatal observation errors instead of swallowing them.
+pub(crate) fn infrast_check_residual_notification(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    sink: &mut TraceSink<'_>,
+    chain: &str,
+    frame: &Frame,
+    frame_id: &str,
+) -> Result<bool, Box<RunOutcome>> {
+    let task = mall_resolve_or_error(ctx, resolver, sink, chain, "InfrastNotification", frame_id)?;
+    let (obs, fatal) = mall_observe(ctx, "InfrastNotification", &task, frame);
+    if let Some(f) = fatal {
+        return Err(Box::new(mall_error_outcome(
+            ctx,
+            sink,
+            chain,
+            "InfrastNotification",
+            frame_id,
+            obs,
+            &f.reason_code,
+            f.message,
+            f.code,
+            &f.reason_code,
+        )));
+    }
+    Ok(template_presence(&obs) != Presence::Absent)
+}
+
+pub(crate) fn infrast_inspect_click_policy(nav_attempts: u32) -> (bool, &'static str) {
+    if nav_attempts == 0 {
+        (true, "read_only_zero_clicks")
+    } else {
+        (false, "read_only_lobby_navigation_only")
+    }
+}
+
+/// Constructs the `JustReturn` observation for `InfrastExitReward` with an initialized JSON
+/// object `params` carrying the active frame's `viewport` transform so `ClickRect` maps
+/// accurately across resolutions and letterboxed viewports.
+pub(crate) fn infrast_build_exit_reward_obs(frame: &Frame) -> Observation {
+    let mut exit_obs = mall_unknown_obs("safe blank-area exit for reward panel".to_string());
+    exit_obs.algorithm = "JustReturn".to_string();
+    exit_obs.result.matched = true;
+    exit_obs.result.error = None;
+    let mut map = serde_json::Map::new();
+    if let Ok(vp) = maa_vision::ViewportTransform::from_frame(frame) {
+        map.insert("viewport".to_string(), json!(vp.viewport.to_array()));
+    }
+    exit_obs.params = Value::Object(map);
+    exit_obs
 }
 
 const INFRAST_REWARD_OCR_MIN_SCORE: f64 = 0.6;

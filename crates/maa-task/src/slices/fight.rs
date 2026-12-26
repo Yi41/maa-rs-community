@@ -1449,7 +1449,9 @@ pub(crate) fn sanity_parse_strict(
                 }
                 let overlap = std::cmp::min(cand.rect.x + cand.rect.w, line.rect.x + line.rect.w)
                     - std::cmp::max(cand.rect.x, line.rect.x);
-                let above = cand.rect.y < slash_y && cand.rect.y + cand.rect.h <= slash_y + 8;
+                let vert_tol = std::cmp::max(8, std::cmp::max(line.rect.h, cand.rect.h) / 3);
+                let above = cand.rect.y < slash_y
+                    && cand.rect.y.saturating_add(cand.rect.h) <= slash_y.saturating_add(vert_tol);
                 if overlap > 0 && above {
                     if !fight_line_score_ok(cand) {
                         return Err("low_confidence");

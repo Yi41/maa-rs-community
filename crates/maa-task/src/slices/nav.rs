@@ -77,7 +77,7 @@ pub(crate) fn nav_probe_lobby(ctx: &EngineContext<'_>, frame: &Frame) -> LobbyPr
         ctx,
         NAV_INFRAST_LOBBY_NODE,
         LOBBY_INFRAST_TEMPLATE,
-        LOBBY_INFRAST_ROI,
+        LOBBY_INFRAST_MATCH_ROI,
         frame,
         FIGHT_OCR_MIN_SCORE,
     );
@@ -164,7 +164,7 @@ pub(crate) fn nav_observe_node(
         )),
         NAV_INFRAST_LOBBY_NODE => Some((
             LOBBY_INFRAST_TEMPLATE,
-            LOBBY_INFRAST_ROI,
+            LOBBY_INFRAST_MATCH_ROI,
             FIGHT_OCR_MIN_SCORE,
         )),
         NAV_RECRUIT_ENTRY_NODE => Some((

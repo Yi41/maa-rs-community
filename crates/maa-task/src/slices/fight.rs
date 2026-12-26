@@ -47,6 +47,9 @@ pub(crate) const FIGHT_SANITY_ROI: [i32; 4] = [1080, 15, 190, 55];
 const LOBBY_SANITY_ROI: [i32; 4] = [700, 125, 200, 150];
 pub(crate) const LOBBY_TERMINAL_ROI: [i32; 4] = [844, 58, 268, 272];
 pub(crate) const LOBBY_INFRAST_ROI: [i32; 4] = [930, 540, 230, 180];
+/// Runtime matching ROI for the native PC 16:9 client: widen the left margin by 40px
+/// so `EnterInfrast.png` is not clipped.
+pub(crate) const LOBBY_INFRAST_MATCH_ROI: [i32; 4] = [890, 540, 270, 180];
 pub(crate) const LOBBY_TERMINAL_TEMPLATE: &str = "UiTheme/Default/Terminal.png";
 pub(crate) const LOBBY_INFRAST_TEMPLATE: &str = "UiTheme/Default/EnterInfrast.png";
 pub(crate) const FIGHT_SANITY_COST_ROI: [i32; 4] = [1180, 675, 95, 42];
@@ -1668,7 +1671,7 @@ fn sanity_inspect_frame(
         ctx,
         "InfrastDefault",
         LOBBY_INFRAST_TEMPLATE,
-        LOBBY_INFRAST_ROI,
+        LOBBY_INFRAST_MATCH_ROI,
         frame,
         FIGHT_OCR_MIN_SCORE,
     );

@@ -513,7 +513,7 @@ pub fn uipi_mismatch_message(mode: crate::pc_window::PcInputMode) -> String {
 
 /// Adaptive per-window GDI capture strategy with sticky preference.
 ///
-/// Starts at `PrintWindowFirst` (`PW_RENDERFULLCONTENT`, works on occluded/background windows).
+/// Starts at `PrintWindowFirst` (`PW_CLIENTONLY | PW_RENDERFULLCONTENT`, works on occluded/background windows without capturing non-client OS titlebars).
 /// When a window consistently returns blank/failed `PrintWindow` frames while `BitBlt` succeeds
 /// with non-black pixels, switches to `BitBltFirst` so subsequent frames skip the wasted
 /// `PrintWindow` + black-frame scan. Automatically falls back and re-probes on any black frame.
@@ -960,8 +960,12 @@ mod win32_impl {
         InputDispatchResult, SurfaceTarget, WindowFocus, WindowState, WindowVisibility,
     };
 
+    /// `PW_CLIENTONLY` (Win32 `WinUser.h`): copy only the client area (excludes OS titlebar & borders).
+    const PW_CLIENTONLY: u32 = 0x0000_0001;
     /// `PW_RENDERFULLCONTENT` (Windows 8.1+): asks DWM to render hardware-accelerated content.
     const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+    /// Combined flags for client-sized DIB capture so non-client OS chrome never shifts or clips frames.
+    const PW_CLIENT_FULL_CONTENT: u32 = PW_CLIENTONLY | PW_RENDERFULLCONTENT;
 
     struct WindowDcGuard {
         hwnd: HWND,
@@ -1574,7 +1578,7 @@ mod win32_impl {
 
             let run_print =
                 |dib: &CachedDibBuffer| -> Result<(bool, bool, Option<Frame>), MaaError> {
-                    let ok = unsafe { PrintWindow(hwnd, dib.mem_dc, PW_RENDERFULLCONTENT) } != 0;
+                    let ok = unsafe { PrintWindow(hwnd, dib.mem_dc, PW_CLIENT_FULL_CONTENT) } != 0;
                     if !ok {
                         return Ok((false, true, None));
                     }

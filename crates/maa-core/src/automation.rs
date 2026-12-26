@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
-    net::{IpAddr, Shutdown, TcpStream},
+    net::{IpAddr, Shutdown, SocketAddr, TcpStream},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -448,10 +448,15 @@ fn validate_config(cfg: &AutomationConfig) -> Result<(), MaaError> {
     Ok(())
 }
 
-fn webhook_endpoint(url: &str) -> Result<(String, u16, String), MaaError> {
-    if url.len() > 256 || url.contains('@') || url.contains('?') || url.contains('#') {
+fn webhook_endpoint(url: &str) -> Result<(SocketAddr, String, String), MaaError> {
+    if url.len() > 256
+        || url.contains('@')
+        || url.contains('?')
+        || url.contains('#')
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(err(
-            "webhook URL must not contain credentials/query/fragment",
+            "webhook URL must not contain credentials/query/fragment/control characters",
         ));
     }
     let rest = url
@@ -477,13 +482,15 @@ fn webhook_endpoint(url: &str) -> Result<(String, u16, String), MaaError> {
     if !safe {
         return Err(err("webhook target is not loopback/private"));
     }
-    Ok((host.to_string(), port, path.to_string()))
+    Ok((SocketAddr::new(ip, port), host.to_string(), path))
 }
 
 fn post_webhook(url: &str, body: &Value) -> Result<(), String> {
-    let (host, port, path) = webhook_endpoint(url).map_err(|e| e.message)?;
+    let (addr, host, path) = webhook_endpoint(url).map_err(|e| e.message)?;
+    let port = addr.port();
     let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-    let mut stream = TcpStream::connect((host.as_str(), port)).map_err(|e| e.to_string())?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
     write!(stream, "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).map_err(|e| e.to_string())?;
@@ -525,5 +532,18 @@ mod tests {
         assert!(webhook_endpoint("https://127.0.0.1/hook").is_err());
         assert!(webhook_endpoint("http://8.8.8.8/hook").is_err());
         assert!(webhook_endpoint("http://user:pass@127.0.0.1/hook").is_err());
+    }
+
+    #[test]
+    fn webhook_rejects_crlf_and_control_characters() {
+        assert!(webhook_endpoint("http://127.0.0.1:18080/hook\r\nX-Injected: 1").is_err());
+        assert!(webhook_endpoint("http://127.0.0.1:18080/hook\nEvil: 1").is_err());
+        assert!(webhook_endpoint("http://127.0.0.1:18080/hook HTTP/1.1").is_err());
+        assert!(webhook_endpoint("http://127.0.0.1:18080/hook\tbad").is_err());
+        assert!(webhook_endpoint("http://127.0.0.1:18080/hook\0bad").is_err());
+        let (addr, host, path) = webhook_endpoint("http://127.0.0.1:18080/hook").unwrap();
+        assert_eq!(addr.port(), 18080);
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(path, "/hook");
     }
 }

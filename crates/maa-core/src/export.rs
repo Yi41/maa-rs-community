@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -32,12 +32,7 @@ impl CoreService {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "clock")?
             .as_millis();
-        let parent = out
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.state_dir().join("diagnostics"));
-        if parent.exists() && !parent.is_dir() {
-            return Err("diagnostic_output_not_directory");
-        }
+        let (canon_base, parent) = resolve_diagnostic_parent(&self.state_dir(), out)?;
         let safe_run: String = selected
             .run_id
             .chars()
@@ -53,6 +48,10 @@ impl CoreService {
             }
         ));
         fs::create_dir_all(&dir).map_err(|_| "diagnostic_output_unwritable")?;
+        let canon_dir = fs::canonicalize(&dir).map_err(|_| "diagnostic_output_unwritable")?;
+        if !canon_dir.starts_with(&canon_base) {
+            return Err("diagnostic_output_outside_state_dir");
+        }
         let mut files = Vec::new();
         let write_json =
             |name: &str, value: &Value, files: &mut Vec<PathBuf>| -> Result<(), &'static str> {
@@ -169,6 +168,61 @@ impl CoreService {
     }
 }
 
+fn resolve_diagnostic_parent(
+    state_dir: &Path,
+    out: Option<&str>,
+) -> Result<(PathBuf, PathBuf), &'static str> {
+    let base_root = state_dir.join("diagnostics");
+    fs::create_dir_all(&base_root).map_err(|_| "diagnostic_output_unwritable")?;
+    let canon_base = fs::canonicalize(&base_root).map_err(|_| "diagnostic_output_unwritable")?;
+    let Some(raw) = out else {
+        return Ok((canon_base.clone(), canon_base));
+    };
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("diagnostic_output_outside_state_dir");
+    }
+    let req = Path::new(raw);
+    if req.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("diagnostic_output_outside_state_dir");
+    }
+    if req.is_relative()
+        && req
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err("diagnostic_output_outside_state_dir");
+    }
+    let candidate = if req.is_absolute() {
+        req.to_path_buf()
+    } else {
+        canon_base.join(req)
+    };
+    if candidate.exists() && !candidate.is_dir() {
+        return Err("diagnostic_output_not_directory");
+    }
+    let mut existing = candidate.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err("diagnostic_output_outside_state_dir");
+        };
+        tail.push(name.to_os_string());
+        existing = existing
+            .parent()
+            .ok_or("diagnostic_output_outside_state_dir")?;
+    }
+    let canon_anc =
+        fs::canonicalize(existing).map_err(|_| "diagnostic_output_outside_state_dir")?;
+    if !canon_anc.starts_with(&canon_base) {
+        return Err("diagnostic_output_outside_state_dir");
+    }
+    let mut parent = canon_anc;
+    for part in tail.into_iter().rev() {
+        parent.push(part);
+    }
+    Ok((canon_base, parent))
+}
+
 fn write_file(
     dir: &Path,
     name: &str,
@@ -182,4 +236,51 @@ fn write_file(
     fs::write(&path, bytes).map_err(|_| "diagnostic_output_unwritable")?;
     files.push(path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_diagnostic_parent_confines_output_to_state_diagnostics_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_new = outside.path().join("should-not-be-created");
+
+        assert_eq!(
+            resolve_diagnostic_parent(state.path(), Some(&outside.path().display().to_string())),
+            Err("diagnostic_output_outside_state_dir")
+        );
+        assert_eq!(
+            resolve_diagnostic_parent(state.path(), Some(&outside_new.display().to_string())),
+            Err("diagnostic_output_outside_state_dir")
+        );
+        assert!(!outside_new.exists());
+        assert_eq!(
+            resolve_diagnostic_parent(state.path(), Some("../escape")),
+            Err("diagnostic_output_outside_state_dir")
+        );
+        assert_eq!(
+            resolve_diagnostic_parent(state.path(), Some("sub/../../escape")),
+            Err("diagnostic_output_outside_state_dir")
+        );
+        assert_eq!(
+            resolve_diagnostic_parent(state.path(), Some("")),
+            Err("diagnostic_output_outside_state_dir")
+        );
+
+        let (base, default_parent) = resolve_diagnostic_parent(state.path(), None).unwrap();
+        assert_eq!(default_parent, base);
+
+        let (base2, rel_parent) =
+            resolve_diagnostic_parent(state.path(), Some("nested/sub")).unwrap();
+        assert!(rel_parent.starts_with(&base2));
+
+        let inside_abs = base2.join("abs-sub");
+        let (base3, abs_parent) =
+            resolve_diagnostic_parent(state.path(), Some(&inside_abs.display().to_string()))
+                .unwrap();
+        assert!(abs_parent.starts_with(&base3));
+    }
 }

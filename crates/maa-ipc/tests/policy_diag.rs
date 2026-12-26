@@ -660,19 +660,24 @@ fn trace_failure_summary_and_redacted_diagnostic_bundle() {
     let trace_file = q["run_summary"]["trace_file"].as_str().unwrap().to_string();
     let before = std::fs::read(&trace_file).unwrap();
 
-    let out = tempfile::tempdir().unwrap();
+    let out_dir = core.state_dir().join("diagnostics").join("test-export");
+    std::fs::create_dir_all(&out_dir).unwrap();
     let exported = read(
         &core,
         &mut sess,
         "diagnosis.export",
-        json!({"run_id": run_id, "out": out.path().display().to_string()}),
+        json!({"run_id": run_id, "out": out_dir.display().to_string()}),
     )
     .unwrap();
     assert_eq!(exported["redacted"], true);
     assert_eq!(exported["screenshot_pixels_included"], false);
     assert!(exported["file_count"].as_u64().unwrap() >= 8);
     let dir = PathBuf::from(exported["bundle_dir"].as_str().unwrap());
-    assert!(dir.starts_with(out.path()), "{}", dir.display());
+    assert!(
+        dir.starts_with(std::fs::canonicalize(&out_dir).unwrap()),
+        "{}",
+        dir.display()
+    );
     for name in [
         "status.json",
         "trace.query.json",
@@ -721,6 +726,19 @@ fn trace_failure_summary_and_redacted_diagnostic_bundle() {
     }
     // The source trace file is never rewritten by export.
     assert_eq!(before, std::fs::read(&trace_file).unwrap());
+
+    // Export outside state_dir/diagnostics is rejected without creating directories.
+    let outside = tempfile::tempdir().unwrap();
+    let outside_target = outside.path().join("escape");
+    let err_out = read(
+        &core,
+        &mut sess,
+        "diagnosis.export",
+        json!({"run_id": run_id, "out": outside_target.display().to_string()}),
+    )
+    .unwrap_err();
+    assert_eq!(err_out["message"], "diagnostic_output_outside_state_dir");
+    assert!(!outside_target.exists());
 
     // Export for a missing run is a structured error, not an empty bundle.
     let err = read(

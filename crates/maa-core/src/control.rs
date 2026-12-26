@@ -106,10 +106,17 @@ impl CoreService {
         if g.key.is_some() || !(32..=128).contains(&key.len()) {
             return Err("invalid_control_key");
         }
+        let ai_digest = match ai {
+            Some(v) => {
+                if !(32..=128).contains(&v.len()) || v == key {
+                    return Err("invalid_control_key");
+                }
+                Some(digest(v))
+            }
+            None => None,
+        };
         g.key = Some(digest(key));
-        g.ai = ai
-            .filter(|v| (32..=128).contains(&v.len()) && *v != key)
-            .map(digest);
+        g.ai = ai_digest;
         Ok(())
     }
 
@@ -226,12 +233,13 @@ impl CoreService {
         if let Some(surface) = surface {
             surface.cancel_inflight();
         }
-        let mut g = self.admission.0.lock().map_err(|_| "closed")?;
+        let mut g = self.admission.0.lock().unwrap_or_else(|e| e.into_inner());
         let already = g.killed;
         g.killed = true;
         self.coop.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let ai_held = matches!(g.owner.as_str(), "ai" | "automation");
         let mut run_stopped = false;
+        let mut stop_err: Option<&'static str> = None;
         if ai_held {
             if self
                 .inner
@@ -240,8 +248,10 @@ impl CoreService {
                 .current_run
                 .is_some()
             {
-                self.task_stop().map_err(|_| "stop_not_confirmed")?;
-                run_stopped = true;
+                match self.task_stop() {
+                    Ok(_) => run_stopped = true,
+                    Err(_) => stop_err = Some("stop_not_confirmed"),
+                }
             }
             self.inner
                 .lock()
@@ -270,8 +280,16 @@ impl CoreService {
             "warn",
             "maa-core",
             "kill switch engaged: direct input disabled, AI writes revoked",
-            json!({"ai_lease_revoked": ai_held, "run_stopped": run_stopped, "already": already}),
+            json!({
+                "ai_lease_revoked": ai_held,
+                "run_stopped": run_stopped,
+                "already": already,
+                "stop_error": stop_err,
+            }),
         );
+        if let Some(err) = stop_err {
+            return Err(err);
+        }
         Ok(json!({
             "kill_switch": true,
             "direct_input": false,
@@ -504,7 +522,6 @@ impl CoreService {
             g.owner.clear();
             g.lease.clear();
             g.cache.clear();
-            g.closed = false;
             self.coop.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
@@ -932,5 +949,161 @@ impl CoreService {
         g.cache
             .insert(id.to_string(), (fingerprint, result.clone()));
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maa_resource::ClientVariant;
+    use maa_resource::ResourceSet;
+    use maa_types::config::CoreConfig;
+    use maa_types::policy::{GrantRequest, GrantScope, PolicyBudget};
+    use maa_types::status::CurrentRun;
+    use std::sync::Arc;
+
+    const HUMAN_KEY: &str = "human-test-key-0123456789abcdef0123456789";
+    const AI_KEY: &str = "ai-test-key-fedcba9876543210fedcba98765432";
+
+    fn new_core() -> (Arc<CoreService>, tempfile::TempDir, tempfile::TempDir) {
+        let res_dir = tempfile::tempdir().unwrap();
+        let root = res_dir.path();
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::create_dir_all(root.join("template")).unwrap();
+        std::fs::write(root.join("tasks/tasks.json"), "{}").unwrap();
+        let ocr = root.join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).unwrap();
+        std::fs::create_dir_all(ocr.join("rec")).unwrap();
+        std::fs::write(ocr.join("det/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("det/version.txt"), "d\n").unwrap();
+        std::fs::write(ocr.join("rec/inference.onnx"), b"x").unwrap();
+        std::fs::write(ocr.join("rec/keys.txt"), "a\n").unwrap();
+        std::fs::write(ocr.join("rec/version.txt"), "r\n").unwrap();
+        std::fs::write(root.join("ocr_config.json"), "{}\n").unwrap();
+        let report = maa_resource::validate(root, ClientVariant::Cn, None);
+        let set = ResourceSet::load(root, ClientVariant::Cn, None).unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let mut cfg = CoreConfig::default();
+        cfg.trace.trace_dir = Some(state_dir.path().display().to_string());
+        cfg.ocr.preload = false;
+        let core = CoreService::new(cfg, set, report, None);
+        (core, res_dir, state_dir)
+    }
+
+    #[test]
+    fn enable_control_rejects_invalid_or_duplicate_ai_key_atomically() {
+        let (core, _res, _state) = new_core();
+        assert_eq!(
+            core.enable_control(HUMAN_KEY, Some("too-short")),
+            Err("invalid_control_key")
+        );
+        assert_eq!(
+            core.enable_control(HUMAN_KEY, Some(HUMAN_KEY)),
+            Err("invalid_control_key")
+        );
+        // Earlier rejections must not have partially committed g.key.
+        assert_eq!(core.enable_control(HUMAN_KEY, Some(AI_KEY)), Ok(()));
+        assert_eq!(core.control_status().unwrap()["ai_write_enabled"], true);
+    }
+
+    #[test]
+    fn automation_release_idle_preserves_closed_monotonicity() {
+        let (core, _res, _state) = new_core();
+        {
+            let mut g = core.admission.0.lock().unwrap();
+            g.owner = "automation".into();
+            g.lease = "auto-lease".into();
+            g.closed = true;
+        }
+        core.automation_release_idle();
+        let g = core.admission.0.lock().unwrap();
+        assert!(g.owner.is_empty());
+        assert!(g.lease.is_empty());
+        assert!(
+            g.closed,
+            "closed must remain monotonic after daemon.shutdown"
+        );
+    }
+
+    #[test]
+    fn kill_switch_recovers_from_poisoned_admission_lock() {
+        let (core, _res, _state) = new_core();
+        core.enable_control(HUMAN_KEY, Some(AI_KEY)).unwrap();
+        let c2 = Arc::clone(&core);
+        let _ = std::thread::spawn(move || {
+            let _guard = c2.admission.0.lock().unwrap();
+            panic!("simulated writer panic holding admission lock");
+        })
+        .join();
+        assert!(core.admission.0.is_poisoned());
+        let res = core
+            .kill_switch()
+            .expect("kill_switch must recover poisoned lock");
+        assert_eq!(res["kill_switch"], true);
+        let g = core.admission.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(g.killed);
+    }
+
+    #[test]
+    fn kill_switch_completes_cleanup_and_audit_even_when_task_stop_fails() {
+        let (core, _res, _state) = new_core();
+        core.enable_control(HUMAN_KEY, Some(AI_KEY)).unwrap();
+        core.acquire(
+            &json!({"owner": "ai", "write_key": AI_KEY}),
+            "lease-ai-1".into(),
+        )
+        .unwrap();
+        core.task_append("Award", json!({})).unwrap();
+        assert_eq!(core.task_list().len(), 1);
+        // Issue an AI policy grant that must be revoked on kill_switch.
+        core.policy()
+            .grant(
+                GrantRequest {
+                    capability: "award:inspect".into(),
+                    subject: "ai".into(),
+                    scope: GrantScope::Session,
+                    budget: PolicyBudget {
+                        count: Some(2),
+                        ..PolicyBudget::default()
+                    },
+                    ..GrantRequest::default()
+                },
+                "human",
+                None,
+            )
+            .unwrap();
+        // Force current_run = Some(...) while state stays Idle so task_stop() fails deterministically.
+        {
+            let mut inner = core.inner.lock().unwrap();
+            inner.current_run = Some(CurrentRun {
+                run_id: "run-stuck".into(),
+                task_id: 1,
+                task_type: "Award".into(),
+                node: None,
+                paused: false,
+            });
+        }
+        let err = core.kill_switch().unwrap_err();
+        assert_eq!(err, "stop_not_confirmed");
+        // Despite stop error, pending queue, AI lease, AI policy grants, and audit must all be finalized.
+        assert!(
+            core.task_list().iter().all(|e| e.state != "pending"),
+            "pending tasks must be cleared"
+        );
+        let status = core.control_status().unwrap();
+        assert_eq!(status["kill_switch"], true);
+        assert_eq!(status["owner"], "");
+        let policy_status = core.policy().status(32);
+        assert!(
+            policy_status.grants.iter().all(|g| g.revoked),
+            "AI grants must be revoked"
+        );
+        assert!(
+            policy_status
+                .recent_audit
+                .iter()
+                .any(|a| a.reason_code == "kill_switch_engaged"),
+            "kill_switch_engaged audit must be recorded"
+        );
     }
 }

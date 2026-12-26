@@ -174,7 +174,13 @@ struct DailyLedger {
 }
 
 impl DailyLedger {
-    fn normalize(&mut self, day: &str) {
+    /// Advance the ledger to `day` (UTC `YYYY-MM-DD`). Monotonic: if `day` is older than the
+    /// ledger's current day (for example an in-flight Day-1 reservation settling after UTC
+    /// midnight), returns `false` without rewinding or clearing the newer day's ledger.
+    fn normalize(&mut self, day: &str) -> bool {
+        if !self.day.is_empty() && day < self.day.as_str() {
+            return false;
+        }
         if self.day != day {
             self.day = day.to_string();
             self.recruit_permit_runs.clear();
@@ -185,6 +191,7 @@ impl DailyLedger {
             self.mall_run_states.clear();
             self.mall_rolled_back_commands.clear();
         }
+        true
     }
 }
 
@@ -685,6 +692,16 @@ impl PolicyStore {
                 "an ai-lease-bound consuming grant requires subject=ai",
             ));
         }
+        if ai_run_scoped
+            && request.scope != GrantScope::Once
+            && request.budget.count.is_none()
+            && (request.budget.daily_limit.is_some() || request.budget.cost_units.is_some())
+        {
+            return Err(policy_error(
+                "invalid_budget",
+                "ai consuming grant must explicitly set budget.count (1..=5)",
+            ));
+        }
         let ai_count = request.budget.count.unwrap_or(1);
         if ai_run_scoped && ai_count != 1 {
             if ai_count > 5 {
@@ -821,6 +838,9 @@ impl PolicyStore {
         if request.scope == GrantScope::Once {
             budget.count = Some(1);
         }
+        if ai_run_scoped && budget.count.is_none() {
+            budget.count = Some(1);
+        }
         if budget.count.is_none() && budget.daily_limit.is_none() && budget.cost_units.is_none() {
             budget.count = Some(1);
         }
@@ -872,10 +892,15 @@ impl PolicyStore {
         if let Some(binding) = consuming_binding {
             inner.grant_bindings.insert(grant.id.clone(), binding);
         }
+        let should_persist = grant.scope == GrantScope::Persistent;
         inner.policy_version = inner.policy_version.saturating_add(1);
-        inner.persist_revision = inner.persist_revision.saturating_add(1);
+        if should_persist {
+            inner.persist_revision = inner.persist_revision.saturating_add(1);
+        }
         drop(inner);
-        self.persist()?;
+        if should_persist {
+            self.persist()?;
+        }
         Ok(grant)
     }
 
@@ -889,10 +914,13 @@ impl PolicyStore {
         inner.grants[idx].revoked = true;
         inner.grant_bindings.remove(id);
         inner.run_authorizations.remove(id);
-        inner.policy_version = inner.policy_version.saturating_add(1);
-        inner.persist_revision = inner.persist_revision.saturating_add(1);
-        let policy_version = inner.policy_version;
         let grant = inner.grants[idx].clone();
+        let should_persist = grant.scope == GrantScope::Persistent;
+        inner.policy_version = inner.policy_version.saturating_add(1);
+        if should_persist {
+            inner.persist_revision = inner.persist_revision.saturating_add(1);
+        }
+        let policy_version = inner.policy_version;
         inner.next_audit += 1;
         let audit_id = inner.next_audit;
         inner.audits.push_back(PolicyAudit {
@@ -922,7 +950,9 @@ impl PolicyStore {
         });
         trim_audit(&mut inner);
         drop(inner);
-        self.persist()?;
+        if should_persist {
+            self.persist()?;
+        }
         Ok(
             json!({"grant_id": id, "revoked": true, "effective_immediately": true, "audit_id": audit_id}),
         )
@@ -1662,16 +1692,17 @@ impl PolicyStore {
             let res = inner.reservations.remove(&ticket)?;
             let mut daily_persist = false;
             if res.capability == "recruit:start" {
-                inner.daily_ledger.normalize(&res.day);
-                if let Some(rid) = res.run_id.as_deref() {
-                    if !inner
-                        .daily_ledger
-                        .recruit_permit_runs
-                        .iter()
-                        .any(|r| r == rid)
-                    {
-                        inner.daily_ledger.recruit_permit_runs.push(rid.to_string());
-                        daily_persist = true;
+                if inner.daily_ledger.normalize(&res.day) {
+                    if let Some(rid) = res.run_id.as_deref() {
+                        if !inner
+                            .daily_ledger
+                            .recruit_permit_runs
+                            .iter()
+                            .any(|r| r == rid)
+                        {
+                            inner.daily_ledger.recruit_permit_runs.push(rid.to_string());
+                            daily_persist = true;
+                        }
                     }
                 }
             } else if res.capability == "fight:start" {
@@ -1700,8 +1731,8 @@ impl PolicyStore {
                         }
                     }
                 }
-            } else if res.capability == "mall:buy_credit" {
-                inner.daily_ledger.normalize(&res.day);
+            } else if res.capability == "mall:buy_credit" && inner.daily_ledger.normalize(&res.day)
+            {
                 let cost = if res.mall_cost > 0 {
                     res.mall_cost
                 } else {
@@ -1824,9 +1855,8 @@ impl PolicyStore {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let res = inner.reservations.remove(&ticket)?;
         let mut ledger_changed = false;
-        if res.capability == "mall:buy_credit" {
+        if res.capability == "mall:buy_credit" && inner.daily_ledger.normalize(&res.day) {
             if let Some(cmd) = res.mall_pending_key.as_deref() {
-                inner.daily_ledger.normalize(&res.day);
                 let cost = if res.mall_cost > 0 {
                     res.mall_cost
                 } else {
@@ -1946,6 +1976,12 @@ impl PolicyStore {
         let mut state = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (grants, revision, ledger, fight_start_runs) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.daily_ledger_untrusted || inner.fight_start_state_untrusted {
+                return Err(policy_error(
+                    "policy_state_untrusted",
+                    "refusing to overwrite corrupt policy.json while persisted state is untrusted",
+                ));
+            }
             let grants: Vec<_> = inner
                 .grants
                 .iter()

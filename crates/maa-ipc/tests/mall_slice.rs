@@ -189,18 +189,19 @@ fn assert_redacted_bundle(
     run_id: &str,
     q: &Value,
 ) {
-    let out = tempfile::tempdir().unwrap();
+    let out_dir = core.state_dir().join("diagnostics").join("test-export");
+    std::fs::create_dir_all(&out_dir).unwrap();
     let exported = read(
         core,
         sess,
         "diagnosis.export",
-        json!({"run_id": run_id, "out": out.path().display().to_string()}),
+        json!({"run_id": run_id, "out": out_dir.display().to_string()}),
     )
     .unwrap();
     assert_eq!(exported["redacted"], true);
     assert_eq!(exported["screenshot_pixels_included"], false);
     let dir = PathBuf::from(exported["bundle_dir"].as_str().unwrap());
-    assert!(dir.starts_with(out.path()));
+    assert!(dir.starts_with(std::fs::canonicalize(&out_dir).unwrap()));
     let mut all_text = String::new();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let p = entry.unwrap().path();

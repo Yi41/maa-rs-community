@@ -664,7 +664,8 @@ fn is_hard_redline_outcome(outcome: &RunOutcome) -> bool {
         .and_then(|e| e.context.get("reason_code"))
         .and_then(|v| v.as_str())
         .is_some_and(|rc| {
-            rc.contains("redline")
+            rc == "ERR_POLICY_DENY_HARD_REDLINE"
+                || rc.to_ascii_lowercase().contains("redline")
                 || rc == "dangerous_popup"
                 || rc == "blocked_dangerous"
                 || rc == "policy_denied"
@@ -672,8 +673,16 @@ fn is_hard_redline_outcome(outcome: &RunOutcome) -> bool {
     {
         return true;
     }
+    if outcome
+        .error
+        .as_ref()
+        .is_some_and(|e| e.message.contains("ERR_POLICY_DENY_HARD_REDLINE"))
+    {
+        return true;
+    }
     outcome.reason.as_deref().is_some_and(|r| {
-        r.contains("hard_redline_")
+        r.contains("ERR_POLICY_DENY_HARD_REDLINE")
+            || r.contains("hard_redline_")
             || r.contains("mail_reward_redline")
             || r.contains("RedlineOriginiteBlocked")
     })
@@ -1078,6 +1087,28 @@ mod tests {
         assert!(matches!(
             map_run_outcome_to_daily_step(DailyStepKind::Award, award_timeout),
             StepExecutionResult::TransientFailure { .. }
+        ));
+    }
+
+    #[test]
+    fn daily_step_mapper_recognizes_uppercase_err_policy_deny_hard_redline() {
+        let policy_hard_redline = failed_outcome(
+            MaaCode::DeviceError,
+            "ERR_POLICY_DENY_HARD_REDLINE",
+            "hard redline: consuming action cannot be auto-allowed",
+        );
+        assert!(matches!(
+            map_run_outcome_to_daily_step(DailyStepKind::GenericFight, policy_hard_redline),
+            StepExecutionResult::RedlineBlocked { .. }
+        ));
+        let wrapped_in_error = failed_outcome(
+            MaaCode::DeviceError,
+            "input_rejected",
+            "input rejected for Click (Denied): ERR_POLICY_DENY_HARD_REDLINE",
+        );
+        assert!(matches!(
+            map_run_outcome_to_daily_step(DailyStepKind::GenericFight, wrapped_in_error),
+            StepExecutionResult::RedlineBlocked { .. }
         ));
     }
 }

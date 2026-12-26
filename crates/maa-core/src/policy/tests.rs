@@ -1393,3 +1393,222 @@ fn multi_run_fight_grant_requires_flag_metadata_and_dedupes_by_grant_run() {
         .unwrap();
     assert!(row.revoked);
 }
+
+#[test]
+fn persist_refuses_to_overwrite_corrupt_policy_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.json");
+    let corrupt_bytes = b"{ corrupt json";
+    std::fs::write(&policy_path, corrupt_bytes).unwrap();
+
+    let p = PolicyStore::load(dir.path(), true);
+    // Attempting a Persistent grant must fail with policy_state_untrusted and never overwrite disk.
+    let err = p
+        .grant(
+            GrantRequest {
+                capability: "award:inspect".into(),
+                subject: "human".into(),
+                scope: GrantScope::Persistent,
+                budget: PolicyBudget {
+                    count: Some(1),
+                    ..PolicyBudget::default()
+                },
+                ..GrantRequest::default()
+            },
+            "human",
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err.context["reason_code"], "policy_state_untrusted");
+    assert_eq!(std::fs::read(&policy_path).unwrap(), corrupt_bytes);
+
+    // Even after calling kill_switch, disk stays untouched.
+    p.on_kill_switch();
+    assert_eq!(std::fs::read(&policy_path).unwrap(), corrupt_bytes);
+
+    // Reloading after restart must still fail closed on consuming reservations.
+    let reloaded = PolicyStore::load(dir.path(), true);
+    let _g = reloaded
+        .grant_bound(
+            GrantRequest {
+                capability: "mall:buy_credit".into(),
+                subject: "human".into(),
+                scope: GrantScope::Session,
+                budget: PolicyBudget {
+                    count: Some(1),
+                    ..PolicyBudget::default()
+                },
+                ..GrantRequest::default()
+            },
+            "human",
+            None,
+            Some(GrantLeaseBinding {
+                lease_holder: "human".into(),
+                epoch: 1,
+            }),
+        )
+        .unwrap();
+    let (dec, ticket) = reloaded
+        .reserve(
+            &PolicyRequest {
+                capability: "mall:buy_credit".into(),
+                actor: "human".into(),
+                source: "task_engine".into(),
+                run_id: Some("r1".into()),
+                task_id: Some(1),
+                task_type: Some("MallBuyCredit".into()),
+                command_id: Some("c1".into()),
+                cost_units: 10.0,
+                resource_kind: Some("credit_points".into()),
+                mall_product: Some("聚酸酯".into()),
+                mall_currency: Some("CreditPoint".into()),
+                lease_holder: Some("human".into()),
+                epoch: Some(1),
+                ..PolicyRequest::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!dec.allowed);
+    assert_eq!(dec.reason_code, "mall_state_untrusted");
+    assert!(ticket.is_none());
+}
+
+#[test]
+fn ai_consuming_grant_cannot_bypass_count_cap_with_daily_limit_or_cost_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = PolicyStore::load(dir.path(), true);
+    let binding = GrantLeaseBinding {
+        lease_holder: "ai".into(),
+        epoch: 3,
+    };
+    let req_daily = GrantRequest {
+        capability: "fight:start".into(),
+        subject: "ai".into(),
+        scope: GrantScope::Session,
+        budget: PolicyBudget {
+            count: None,
+            daily_limit: Some(50),
+            cost_units: None,
+            ..PolicyBudget::default()
+        },
+        ..GrantRequest::default()
+    };
+    let err = p
+        .grant_bound(req_daily, "human", None, Some(binding.clone()))
+        .unwrap_err();
+    assert_eq!(err.context["reason_code"], "invalid_budget");
+
+    let req_cost = GrantRequest {
+        capability: "fight:start".into(),
+        subject: "ai".into(),
+        scope: GrantScope::TimeWindow,
+        ttl_seconds: Some(300),
+        budget: PolicyBudget {
+            count: None,
+            daily_limit: None,
+            cost_units: Some(100.0),
+            ..PolicyBudget::default()
+        },
+        ..GrantRequest::default()
+    };
+    let err = p
+        .grant_bound(req_cost, "human", None, Some(binding.clone()))
+        .unwrap_err();
+    assert_eq!(err.context["reason_code"], "invalid_budget");
+
+    // Once scope still normalizes budget.count to Some(1).
+    let once_grant = p
+        .grant_bound(
+            GrantRequest {
+                capability: "fight:start".into(),
+                subject: "ai".into(),
+                scope: GrantScope::Once,
+                budget: PolicyBudget::default(),
+                plan_id: Some("plan-once".into()),
+                plan_hash: Some("hash-once".into()),
+                stage: Some("1-7".into()),
+                sanity_cost: Some(6),
+                sanity_floor: Some(20),
+                ..GrantRequest::default()
+            },
+            "human",
+            None,
+            Some(binding),
+        )
+        .unwrap();
+    assert_eq!(once_grant.budget.count, Some(1));
+}
+
+#[test]
+fn stale_day_reservation_commit_and_rollback_do_not_wipe_newer_daily_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = PolicyStore::load(dir.path(), true);
+    let binding = GrantLeaseBinding {
+        lease_holder: "human".into(),
+        epoch: 1,
+    };
+    p.grant_bound(
+        GrantRequest {
+            capability: "mall:buy_credit".into(),
+            subject: "human".into(),
+            scope: GrantScope::Session,
+            budget: PolicyBudget {
+                count: Some(5),
+                ..PolicyBudget::default()
+            },
+            ..GrantRequest::default()
+        },
+        "human",
+        None,
+        Some(binding),
+    )
+    .unwrap();
+
+    let day1 = DateTime::parse_from_rfc3339("2026-12-25T23:59:50Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let day2 = DateTime::parse_from_rfc3339("2026-12-26T00:00:10Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mall_req = |run_id: &str, cmd_id: &str, price: u64| PolicyRequest {
+        capability: "mall:buy_credit".into(),
+        actor: "human".into(),
+        source: "task_engine".into(),
+        run_id: Some(run_id.into()),
+        task_id: Some(1),
+        task_type: Some("MallBuyCredit".into()),
+        command_id: Some(cmd_id.into()),
+        cost_units: price as f64,
+        resource_kind: Some("credit_points".into()),
+        mall_product: Some("聚酸酯".into()),
+        mall_currency: Some("CreditPoint".into()),
+        lease_holder: Some("human".into()),
+        epoch: Some(1),
+        ..PolicyRequest::default()
+    };
+
+    // Reserve two Day-1 purchases before UTC midnight.
+    let (d1a, t1a) = p
+        .reserve_at(&mall_req("r-d1-a", "c-d1-a", 30), None, day1)
+        .unwrap();
+    assert!(d1a.allowed);
+    let (d1b, t1b) = p
+        .reserve_at(&mall_req("r-d1-b", "c-d1-b", 20), None, day1)
+        .unwrap();
+    assert!(d1b.allowed);
+
+    // Cross UTC midnight and complete a Day-2 purchase of 40 credits.
+    let (d2, t2) = p
+        .reserve_at(&mall_req("r-d2", "c-d2", 40), None, day2)
+        .unwrap();
+    assert!(d2.allowed);
+    assert!(p.commit(t2.unwrap()).is_some());
+    assert_eq!(p.mall_daily_ledger_snapshot(), ("2026-12-26".into(), 40, 0));
+
+    // Late Day-1 commit and rollback must not rewind the date or clear Day-2 spend.
+    assert!(p.commit(t1a.unwrap()).is_some());
+    assert_eq!(p.mall_daily_ledger_snapshot(), ("2026-12-26".into(), 40, 0));
+    assert!(p.rollback(t1b.unwrap()));
+    assert_eq!(p.mall_daily_ledger_snapshot(), ("2026-12-26".into(), 40, 0));
+}

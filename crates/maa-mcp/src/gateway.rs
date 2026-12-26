@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 
 use crate::audit::Audit;
-use crate::policy::{tools, Policy, ToolClass, ToolDef, CONSUMING_TASK_TYPES};
+use crate::policy::{is_consuming_task_type, tools, Policy, ToolClass, ToolDef};
 use crate::{Backend, BackendError};
 
 /// Daemon refusals after which the cached lease must not be reused.
@@ -144,7 +144,7 @@ impl Gateway {
                 };
                 if tool.method == "task.append" && !self.policy.allow_consuming {
                     let ty = args.get("type").and_then(Value::as_str).unwrap_or("");
-                    if CONSUMING_TASK_TYPES.contains(&ty) {
+                    if is_consuming_task_type(ty) {
                         return Err(BackendError::policy(
                             "consuming_action_disabled",
                             format!("task type `{ty}` consumes resources or is irreversible; not allowed without --allow-consuming"),

@@ -550,3 +550,42 @@ fn backend_error_json_redacts_bearer_text() {
     let j = e.to_json().to_string();
     assert!(!j.contains("deadbeefdeadbeefdeadbeefdeadbeef"), "{j}");
 }
+
+#[test]
+fn consuming_gate_blocks_generic_fight_daily_run_and_unknown_types_fail_closed() {
+    let (core, _ctrl, _t) = connected(false, false);
+    let s = gateway(&core, write_policy(), Some(AI_KEY));
+    init(&s);
+    for ty in ["GenericFight", "DailyRun", "UnknownFutureConsumingTask"] {
+        assert!(
+            maa_mcp::policy::is_consuming_task_type(ty),
+            "{ty} must be treated as consuming/fail-closed"
+        );
+        assert_eq!(
+            reason(&s, "maa_task_append", json!({"type": ty})),
+            "consuming_action_disabled",
+            "{ty}"
+        );
+    }
+    assert!(
+        !maa_mcp::policy::is_consuming_task_type("SanityInspect")
+            && !maa_mcp::policy::is_consuming_task_type("InfrastShift")
+            && !maa_mcp::policy::is_consuming_task_type("Award")
+    );
+    assert!(core.task_list().is_empty());
+}
+
+#[test]
+fn diagnosis_export_mcp_tool_rejects_arbitrary_out_parameter() {
+    let (core, _ctrl, _t) = connected(false, false);
+    let s = gateway(&core, Policy::default(), None);
+    init(&s);
+    assert_eq!(
+        reason(
+            &s,
+            "maa_diagnosis_export",
+            json!({"run_id": "r1", "out": "/tmp/evil-out"})
+        ),
+        "invalid_arguments"
+    );
+}

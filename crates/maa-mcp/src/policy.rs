@@ -23,7 +23,22 @@ pub const CONSUMING_TASK_TYPES: &[&str] = &[
     "FightStart",
     "RecruitStart",
     "MallBuyCredit",
+    "GenericFight",
+    "DailyRun",
 ];
+
+/// Returns `true` if `task_type` consumes in-game resources, is irreversible, or is unknown
+/// (fail-closed). Consults `maa_types::task::task_policy_metadata` as the authoritative catalog,
+/// alongside legacy aggregate names in [`CONSUMING_TASK_TYPES`].
+pub fn is_consuming_task_type(task_type: &str) -> bool {
+    if CONSUMING_TASK_TYPES.contains(&task_type) {
+        return true;
+    }
+    match maa_types::task::task_policy_metadata(task_type) {
+        Some(meta) => meta.consuming || meta.irreversible,
+        None => true,
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Policy {
@@ -139,8 +154,8 @@ pub fn tools() -> Vec<ToolDef> {
         description: "Read-only default-off ADB recovery, notification and StartUp/Award schedule configuration.",
         schema: empty() },
     ToolDef { name: "maa_diagnosis_export", method: "diagnosis.export", class: ToolClass::Read,
-        description: "Export a redacted screenshot-free diagnostic bundle and return its local path; no credentials or pixels.",
-        schema: json!({"type":"object","properties":{"run_id":{"type":"string"},"out":{"type":"string"}},"additionalProperties":false}) },
+        description: "Export a redacted screenshot-free diagnostic bundle into the daemon diagnostics directory and return its local path; no credentials or pixels.",
+        schema: json!({"type":"object","properties":{"run_id":{"type":"string"}},"additionalProperties":false}) },
     ToolDef { name: "maa_task_catalog", method: "task.catalog", class: ToolClass::Read,
         description: "Supported task types (StartUp, Award) and their parameter schemas.", schema: empty() },
     ToolDef { name: "maa_trace_runs", method: "trace.runs", class: ToolClass::Read,

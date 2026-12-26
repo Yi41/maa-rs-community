@@ -13,9 +13,12 @@
 //!   already-`Completed` and `AmbiguousUnknown` steps and runs only remaining pending work.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CHECKPOINT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use serde::{Deserialize, Serialize};
 
@@ -261,8 +264,9 @@ impl DailyCheckpoint {
             .find_map(|(&kind, &status)| (status == StepStatus::RedlineBlocked).then_some(kind))
     }
 
-    /// Atomically persist the checkpoint to `path` (write sibling temp file + `sync_all` + rename)
-    /// so a crash or power loss mid-write never corrupts an existing checkpoint.
+    /// Atomically persist the checkpoint to `path` (write unique sibling temp file + `sync_all` +
+    /// atomic replace) so a crash, concurrent writer, or Windows overwrite never leaves a missing
+    /// or corrupted checkpoint.
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -272,45 +276,28 @@ impl DailyCheckpoint {
         }
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("serialize daily checkpoint: {e}"))?;
-        let mut tmp_name = path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_else(|| std::ffi::OsString::from("daily_checkpoint.json"));
-        tmp_name.push(format!(".tmp.{}", std::process::id()));
-        let tmp_path: PathBuf = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
-            _ => PathBuf::from(tmp_name),
-        };
-        {
-            let mut file = File::create(&tmp_path)
-                .map_err(|e| format!("create temp checkpoint {}: {e}", tmp_path.display()))?;
-            file.write_all(&bytes)
-                .map_err(|e| format!("write temp checkpoint {}: {e}", tmp_path.display()))?;
-            file.sync_all()
-                .map_err(|e| format!("sync temp checkpoint {}: {e}", tmp_path.display()))?;
+
+        let (mut file, tmp_path) = create_unique_temp_checkpoint(path)?;
+        let write_res = file
+            .write_all(&bytes)
+            .map_err(|e| format!("write temp checkpoint {}: {e}", tmp_path.display()))
+            .and_then(|()| {
+                file.sync_all()
+                    .map_err(|e| format!("sync temp checkpoint {}: {e}", tmp_path.display()))
+            });
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            #[cfg(windows)]
-            {
-                let _ = fs::remove_file(path);
-                if let Err(retry_err) = fs::rename(&tmp_path, path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(format!(
-                        "rename temp checkpoint {} -> {}: {retry_err} (initial: {err})",
-                        tmp_path.display(),
-                        path.display()
-                    ));
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "rename temp checkpoint {} -> {}: {err}",
-                    tmp_path.display(),
-                    path.display()
-                ));
-            }
+
+        if let Err(err) = replace_file_atomic(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "rename temp checkpoint {} -> {}: {err}",
+                tmp_path.display(),
+                path.display()
+            ));
         }
         Ok(())
     }
@@ -603,4 +590,123 @@ where
 
     checkpoint.save_atomic(checkpoint_path)?;
     Ok(outcome)
+}
+
+fn unique_temp_checkpoint_path(path: &Path) -> PathBuf {
+    let seq = CHECKPOINT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("daily_checkpoint.json"));
+    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+fn create_unique_temp_checkpoint(path: &Path) -> Result<(fs::File, PathBuf), String> {
+    for _ in 0..64 {
+        let tmp_path = unique_temp_checkpoint_path(path);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "create temp checkpoint {}: {e}",
+                    tmp_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "exhausted unique temp checkpoint names for {}",
+        path.display()
+    ))
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src_wide: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_wide: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: Both pointers refer to valid null-terminated UTF-16 buffers that outlive the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(src, dst)
+}
+
+#[cfg(test)]
+mod atomic_save_tests {
+    use super::*;
+
+    #[test]
+    fn unique_temp_checkpoint_paths_never_collide_in_same_process() {
+        let base = Path::new("checkpoint.json");
+        let p1 = unique_temp_checkpoint_path(base);
+        let p2 = unique_temp_checkpoint_path(base);
+        assert_ne!(p1, p2);
+    }
+
+    #[test]
+    fn save_atomic_overwrites_cleanly_without_leftover_temps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ckpt_path = dir.path().join("daily.json");
+
+        let mut ckpt1 = DailyCheckpoint::new("run-1");
+        ckpt1
+            .statuses
+            .insert(DailyStepKind::StartUp, StepStatus::Completed);
+        ckpt1.save_atomic(&ckpt_path).expect("first save");
+
+        let mut ckpt2 = DailyCheckpoint::new("run-2");
+        ckpt2
+            .statuses
+            .insert(DailyStepKind::Award, StepStatus::Completed);
+        ckpt2.save_atomic(&ckpt_path).expect("overwrite save");
+
+        let loaded = DailyCheckpoint::load_from_path(&ckpt_path).expect("reload");
+        assert_eq!(loaded.run_id, "run-2");
+        assert_eq!(
+            loaded.status_of(DailyStepKind::Award),
+            StepStatus::Completed
+        );
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "no leftover temp files expected");
+    }
 }

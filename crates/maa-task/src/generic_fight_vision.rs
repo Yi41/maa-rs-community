@@ -12,7 +12,9 @@ use maa_vision::{
     prepare_template_frame, PreparedTemplateFrame, MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH,
 };
 
-use crate::generic_fight::{FightPopup, FightScreen};
+use maa_types::trace::OcrRegion;
+
+use crate::generic_fight::{normalize_stage_code, validate_stage_code, FightPopup, FightScreen};
 use crate::{
     fight_observe_prepared_cached, fight_ocr_read, fight_parse_cost, fight_parse_sanity_pair,
     fight_roi_from_array, fight_watch_popups_prepared_cached, EngineContext, FightWatch,
@@ -234,8 +236,7 @@ pub fn observe_generic_fight_frame(
                 obs.result
                     .ocr
                     .as_ref()
-                    .and_then(|o| o.regions.first())
-                    .map(|r| r.text.clone())
+                    .map(|o| extract_stage_code_from_ocr_regions(&o.regions))
                     .unwrap_or_default()
             } else {
                 String::new()
@@ -339,5 +340,100 @@ pub fn observe_generic_fight_frame(
         },
         targets: GenericFightTargets::default(),
         matched_node: None,
+    }
+}
+
+const STAGE_HEADER_PREFIXES: &[&str] = &["OPERATION", "PERATION", "ERATION", "RATION", "ATION"];
+
+/// Extract a stage code from multi-box OCR output on `FIGHT_STAGE_TITLE_ROI`.
+///
+/// Prefers an individual region (or prefix-stripped region) that validates as a stage code,
+/// and falls back to joining all non-empty regions so split headers like `["OPERATION", "1-7"]`
+/// or `["CE-", "6"]` still match via [`crate::generic_fight::stage_text_matches`].
+pub(crate) fn extract_stage_code_from_ocr_regions(regions: &[OcrRegion]) -> String {
+    let mut best_valid: Option<(f64, String)> = None;
+    for region in regions {
+        let trimmed = region.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let score = if region.score.is_finite() {
+            region.score
+        } else {
+            0.0
+        };
+        if validate_stage_code(trimmed).is_ok() {
+            if best_valid.as_ref().is_none_or(|(s, _)| score > *s) {
+                best_valid = Some((score, trimmed.to_string()));
+            }
+            continue;
+        }
+        let norm = normalize_stage_code(trimmed);
+        for prefix in STAGE_HEADER_PREFIXES {
+            if let Some(rest) = norm.strip_prefix(prefix) {
+                if validate_stage_code(rest).is_ok()
+                    && best_valid.as_ref().is_none_or(|(s, _)| score > *s)
+                {
+                    best_valid = Some((score, rest.to_string()));
+                }
+            }
+        }
+    }
+    if let Some((_, code)) = best_valid {
+        return code;
+    }
+
+    let mut ordered: Vec<&OcrRegion> = regions
+        .iter()
+        .filter(|r| !r.text.trim().is_empty())
+        .collect();
+    ordered.sort_by_key(|r| (r.rect.y, r.rect.x));
+    ordered
+        .into_iter()
+        .map(|r| r.text.trim())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod stage_title_ocr_tests {
+    use super::*;
+    use crate::generic_fight::stage_text_matches;
+
+    fn mk_region(text: &str, x: i32, y: i32, score: f64) -> OcrRegion {
+        OcrRegion {
+            text: text.to_string(),
+            score,
+            rect: Rect::new(x, y, 80, 24),
+        }
+    }
+
+    #[test]
+    fn extract_stage_code_handles_multiline_and_split_boxes() {
+        let multiline = vec![
+            mk_region("OPERATION", 10, 10, 0.99),
+            mk_region("1-7", 10, 40, 0.95),
+        ];
+        let code = extract_stage_code_from_ocr_regions(&multiline);
+        assert_eq!(code, "1-7");
+        assert!(stage_text_matches(&code, "1-7"));
+
+        let prefixed = vec![
+            mk_region("EPISODE 01", 10, 10, 0.99),
+            mk_region("OPERATION PR-A-2", 10, 40, 0.93),
+        ];
+        let code2 = extract_stage_code_from_ocr_regions(&prefixed);
+        assert_eq!(code2, "PR-A-2");
+        assert!(stage_text_matches(&code2, "PR-A-2"));
+
+        let split = vec![
+            mk_region("OPERATION", 10, 10, 0.99),
+            mk_region("CE-", 10, 40, 0.91),
+            mk_region("6", 60, 40, 0.90),
+        ];
+        let code3 = extract_stage_code_from_ocr_regions(&split);
+        assert!(stage_text_matches(&code3, "CE-6"), "got `{code3}`");
+
+        assert_eq!(extract_stage_code_from_ocr_regions(&[]), "");
     }
 }

@@ -463,6 +463,19 @@ impl<'a> TaskResolver<'a> {
                     reduce_other_times: lists.4,
                 });
             }
+            // Explicit `"baseTask": "#none"` or `""` explicitly disables `@` template inheritance.
+            if obj.contains_key("baseTask") {
+                let lists = raw_lists_for(&obj, None, "");
+                return Some(RawTask {
+                    derived: DerivedType::Raw,
+                    json: obj,
+                    next: lists.0,
+                    sub: lists.1,
+                    exceeded_next: lists.2,
+                    on_error_next: lists.3,
+                    reduce_other_times: lists.4,
+                });
+            }
             // Explicit task with `@` template suffix may inherit from an explicit base task.
             let mut template_base: Option<(String, RawTask)> = None;
             let mut pos = name.find('@');
@@ -592,6 +605,11 @@ impl<'a> TaskResolver<'a> {
                 }
                 if !allow_duplicate && seen.contains(&key) {
                     continue;
+                }
+                if out.len() >= MAX_EXPANDED_TASK_LIST {
+                    return Err(format!(
+                        "expanded task list exceeded maximum length ({MAX_EXPANDED_TASK_LIST})"
+                    ));
                 }
                 seen.insert(key);
                 out.push(sym);
@@ -1059,6 +1077,9 @@ fn lex_expr(expr: &str) -> Result<Vec<Sym>, String> {
     Ok(out)
 }
 
+/// Hard ceiling on total symbols produced by task-list expression expansion (`+`, `*`, `@`).
+const MAX_EXPANDED_TASK_LIST: usize = 10_000;
+
 struct Decoder<'a, 'r> {
     tokens: Vec<Sym>,
     pos: usize,
@@ -1087,6 +1108,11 @@ impl<'a, 'r> Decoder<'a, 'r> {
             let op = self.next();
             let y = self.decode_multasks()?;
             if op == Sym::Add {
+                if x.len().saturating_add(y.len()) > MAX_EXPANDED_TASK_LIST {
+                    return Err(format!(
+                        "expanded task list length exceeded limit ({MAX_EXPANDED_TASK_LIST})"
+                    ));
+                }
                 x.extend(y);
             } else {
                 if y.contains(&Sym::SharpSelf) {
@@ -1128,11 +1154,22 @@ impl<'a, 'r> Decoder<'a, 'r> {
             if times == 1 {
                 continue;
             }
-            if times > 10_000 {
+            let times_usize = usize::try_from(times)
+                .map_err(|_| format!("multiplication count {times} is too large"))?;
+            if times_usize > MAX_EXPANDED_TASK_LIST {
                 return Err(format!("multiplication count {times} is too large"));
             }
+            let total_len = x
+                .len()
+                .checked_mul(times_usize)
+                .ok_or_else(|| format!("expanded task list length overflow for `* {times}`"))?;
+            if total_len > MAX_EXPANDED_TASK_LIST {
+                return Err(format!(
+                    "expanded task list length {total_len} exceeds limit ({MAX_EXPANDED_TASK_LIST})"
+                ));
+            }
             let original = x.clone();
-            for _ in 0..(times - 1) {
+            for _ in 0..(times_usize - 1) {
                 x.extend(original.iter().cloned());
             }
         }
@@ -1144,11 +1181,25 @@ impl<'a, 'r> Decoder<'a, 'r> {
         while self.peek() == &Sym::At {
             self.next();
             let y = self.decode_parens()?;
+            let min_product = x
+                .len()
+                .checked_mul(y.len())
+                .ok_or_else(|| "cartesian product `@` length overflow".to_string())?;
+            if min_product > MAX_EXPANDED_TASK_LIST {
+                return Err(format!(
+                    "cartesian product `@` length {min_product} exceeds limit ({MAX_EXPANDED_TASK_LIST})"
+                ));
+            }
             let x_copy = x;
-            x = Vec::new();
+            x = Vec::with_capacity(min_product);
             for sx in &x_copy {
                 for sy in &y {
                     let expanded = self.append_prefix(sy, sx)?;
+                    if x.len().saturating_add(expanded.len()) > MAX_EXPANDED_TASK_LIST {
+                        return Err(format!(
+                            "expanded task list length exceeded limit ({MAX_EXPANDED_TASK_LIST})"
+                        ));
+                    }
                     x.extend(expanded);
                 }
             }
@@ -1288,5 +1339,106 @@ impl NormalizedTaskIr {
     }
     pub fn candidates(&self) -> &[(String, ResolvedTask)] {
         &self.candidates
+    }
+}
+
+#[cfg(test)]
+mod w6_resolve_tests {
+    use super::*;
+    use maa_resource::ClientVariant;
+
+    fn load_resource_with_tasks(tasks: serde_json::Value) -> (tempfile::TempDir, ResourceSet) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("tasks")).expect("tasks dir");
+        std::fs::write(
+            dir.path().join("tasks/tasks.json"),
+            serde_json::to_string(&tasks).unwrap(),
+        )
+        .expect("write tasks");
+        let ocr = dir.path().join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).expect("det");
+        std::fs::create_dir_all(ocr.join("rec")).expect("rec");
+        std::fs::write(ocr.join("det/inference.onnx"), b"det").expect("det");
+        std::fs::write(ocr.join("det/version.txt"), "v1\n").expect("detv");
+        std::fs::write(ocr.join("rec/inference.onnx"), b"rec").expect("rec");
+        std::fs::write(ocr.join("rec/keys.txt"), "a\n").expect("keys");
+        std::fs::write(ocr.join("rec/version.txt"), "v1\n").expect("recv");
+        std::fs::write(dir.path().join("ocr_config.json"), "{}\n").expect("ocrcfg");
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).expect("load");
+        (dir, res)
+    }
+
+    #[test]
+    fn chained_mul_and_cartesian_at_enforce_total_expansion_limit() {
+        let (_dir, res) = load_resource_with_tasks(serde_json::json!({
+            "ChainedMul": {
+                "algorithm": "JustReturn",
+                "sub": ["A * 200 * 200"]
+            },
+            "CartesianAt": {
+                "algorithm": "JustReturn",
+                "sub": ["(A + B) * 100 @ (C + D) * 100"]
+            },
+            "BoundedOk": {
+                "algorithm": "JustReturn",
+                "sub": ["(A + B) * 3 @ (C + D)"]
+            }
+        }));
+        let resolver = TaskResolver::new(&res);
+
+        let err_mul = resolver
+            .resolve("ChainedMul")
+            .expect_err("chained multiplication exceeding limit must fail");
+        assert!(err_mul.contains("exceeds limit"), "got: {err_mul}");
+
+        let err_at = resolver
+            .resolve("CartesianAt")
+            .expect_err("cartesian product exceeding limit must fail");
+        assert!(err_at.contains("exceeds limit"), "got: {err_at}");
+
+        let ok = resolver.resolve("BoundedOk").expect("small expression ok");
+        assert_eq!(ok.sub.len(), 12);
+    }
+
+    #[test]
+    fn explicit_at_node_with_base_task_none_or_empty_blocks_template_inheritance() {
+        let (_dir, res) = load_resource_with_tasks(serde_json::json!({
+            "Base": {
+                "algorithm": "OcrDetect",
+                "action": "ClickSelf",
+                "next": ["StepFromBase"],
+                "sub": ["SubFromBase"]
+            },
+            "Prefix@Base": {
+                "baseTask": "#none",
+                "algorithm": "JustReturn"
+            },
+            "PrefixEmpty@Base": {
+                "baseTask": "",
+                "algorithm": "JustReturn"
+            },
+            "PrefixInherited@Base": {}
+        }));
+        let resolver = TaskResolver::new(&res);
+
+        let none_node = resolver.resolve("Prefix@Base").expect("resolve #none");
+        assert!(
+            none_node.next.is_empty(),
+            "baseTask=#none must block @ template next inheritance, got {:?}",
+            none_node.next
+        );
+        assert!(none_node.sub.is_empty());
+        assert_eq!(none_node.action, "DoNothing");
+
+        let empty_node = resolver.resolve("PrefixEmpty@Base").expect("resolve empty");
+        assert!(empty_node.next.is_empty());
+        assert!(empty_node.sub.is_empty());
+        assert_eq!(empty_node.action, "DoNothing");
+
+        let inherited = resolver
+            .resolve("PrefixInherited@Base")
+            .expect("resolve inherited");
+        assert_eq!(inherited.next, vec!["PrefixInherited@StepFromBase"]);
+        assert_eq!(inherited.action, "ClickSelf");
     }
 }

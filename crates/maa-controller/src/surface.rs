@@ -410,6 +410,19 @@ pub trait InputSink: Send + Sync {
     ) -> InputDispatchResult {
         self.dispatch_swipe(from, to, duration_ms)
     }
+
+    /// Capability-scoped swipe with daemon-internal evidence proof. Legacy surfaces ignore the
+    /// proof and delegate to the capability-scoped path.
+    fn dispatch_swipe_authorized(
+        &self,
+        capability: &str,
+        _authorization: &WriteAuthorization,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        self.dispatch_swipe_with_capability(capability, from, to, duration_ms)
+    }
 }
 
 /// Validate coordinates in the surface pixel layer: finite and inside `[0, width) × [0, height)`.
@@ -981,6 +994,22 @@ impl<'a> SurfaceRef<'a> {
         match self {
             Self::Surface(s) => s.dispatch_tap_authorized(capability, authorization, x, y),
             Self::Controller(c) => InputDispatchResult::from_legacy(c.click(x, y)),
+        }
+    }
+
+    pub fn dispatch_swipe_authorized(
+        &self,
+        capability: &str,
+        authorization: &WriteAuthorization,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        match self {
+            Self::Surface(s) => {
+                s.dispatch_swipe_authorized(capability, authorization, from, to, duration_ms)
+            }
+            Self::Controller(c) => InputDispatchResult::from_legacy(c.swipe(from, to, duration_ms)),
         }
     }
 

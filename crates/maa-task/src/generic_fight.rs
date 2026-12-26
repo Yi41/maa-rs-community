@@ -36,6 +36,8 @@ pub const GENERIC_FIGHT_DEFAULT_MAX_TINY_FRAMES: u32 = 10;
 pub const GENERIC_FIGHT_MAX_NAV_CLICKS: u32 = 6;
 /// Maximum bounded PRTS auto-deploy toggle attempts on a stage before failing closed.
 pub const GENERIC_FIGHT_MAX_PROXY_TOGGLE_ATTEMPTS: u32 = 2;
+/// Bounded ring-window cap on per-tick audit steps retained in [`GenericFightMachine::steps`].
+pub const GENERIC_FIGHT_MAX_STEP_HISTORY: usize = 2048;
 
 fn default_true() -> bool {
     true
@@ -440,6 +442,7 @@ pub struct GenericFightMachine {
     proxy_toggle_attempts: u32,
     phase_elapsed: Duration,
     steps: Vec<GenericFightStep>,
+    steps_dropped: usize,
 }
 
 impl GenericFightMachine {
@@ -458,6 +461,7 @@ impl GenericFightMachine {
             proxy_toggle_attempts: 0,
             phase_elapsed: Duration::ZERO,
             steps: Vec::new(),
+            steps_dropped: 0,
         })
     }
 
@@ -479,6 +483,10 @@ impl GenericFightMachine {
 
     pub fn steps(&self) -> &[GenericFightStep] {
         &self.steps
+    }
+
+    pub fn steps_dropped(&self) -> usize {
+        self.steps_dropped
     }
 
     /// Advance the state machine by one frame observation and elapsed time since the previous tick.
@@ -1048,6 +1056,22 @@ impl GenericFightMachine {
                 // Re-evaluate the returned StageDetail immediately on this tick.
                 self.step_verify_stage(state_before, screen)
             }
+            FightScreen::Unknown { detail } => {
+                if self.phase_elapsed >= self.plan.settle_timeout {
+                    return self.block(
+                        state_before,
+                        FightBlockReason::SettleTimeout,
+                        format!("settle_timeout_transition: {detail}"),
+                    );
+                }
+                self.record_step(
+                    state_before,
+                    self.state,
+                    FightAction::Wait,
+                    format!("wait_settle_return_transition: {detail}"),
+                );
+                StepResult::Continue(FightAction::Wait)
+            }
             other => self.block(
                 state_before,
                 FightBlockReason::UnexpectedScreen {
@@ -1098,6 +1122,11 @@ impl GenericFightMachine {
         action: FightAction,
         note: String,
     ) {
+        if self.steps.len() >= GENERIC_FIGHT_MAX_STEP_HISTORY {
+            let overflow = self.steps.len() + 1 - GENERIC_FIGHT_MAX_STEP_HISTORY;
+            self.steps.drain(..overflow);
+            self.steps_dropped = self.steps_dropped.saturating_add(overflow);
+        }
         self.steps.push(GenericFightStep {
             tick: self.tick,
             state_before,
@@ -1108,5 +1137,137 @@ impl GenericFightMachine {
             medicine_used: self.medicine_used,
             note,
         });
+    }
+}
+
+#[cfg(test)]
+mod w6_regression_tests {
+    use super::*;
+
+    fn stage_detail(sanity: u64) -> FightScreen {
+        FightScreen::StageDetail {
+            stage_code: "1-7".to_string(),
+            current_sanity: sanity,
+            max_sanity: 135,
+            stage_cost: 6,
+            auto_deploy_enabled: true,
+            start_button_visible: true,
+        }
+    }
+
+    #[test]
+    fn settle_result_tolerates_transient_unknown_frames_and_credits_run() {
+        let mut plan = GenericFightPlan::for_stage("1-7", 1);
+        plan.settle_timeout = Duration::from_secs(10);
+        let mut m = GenericFightMachine::new(plan).expect("valid plan");
+
+        assert_eq!(
+            m.step(stage_detail(60), Duration::from_secs(1)),
+            StepResult::Continue(FightAction::ClickStart1)
+        );
+        assert_eq!(
+            m.step(
+                FightScreen::SquadConfirm {
+                    start_button2_visible: true
+                },
+                Duration::from_secs(1),
+            ),
+            StepResult::Continue(FightAction::ClickStart2)
+        );
+        assert_eq!(
+            m.step(FightScreen::ResultSettlement, Duration::from_secs(1)),
+            StepResult::Continue(FightAction::ClickSettleCorner)
+        );
+        // Transient black/loading transition frames while returning to StageDetail.
+        for _ in 0..3 {
+            assert_eq!(
+                m.step(
+                    FightScreen::Unknown {
+                        detail: "fade_loading".to_string()
+                    },
+                    Duration::from_secs(1),
+                ),
+                StepResult::Continue(FightAction::Wait)
+            );
+        }
+        assert_eq!(
+            m.step(stage_detail(54), Duration::from_secs(1)),
+            StepResult::Done(GenericFightOutcome::Completed {
+                reason: FightStopReason::MaxRunsReached,
+                runs_completed: 1,
+                sanity_spent: 6,
+                medicine_used: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn settle_result_times_out_on_sustained_unknown_frames() {
+        let mut plan = GenericFightPlan::for_stage("1-7", 1);
+        plan.settle_timeout = Duration::from_secs(3);
+        let mut m = GenericFightMachine::new(plan).expect("valid plan");
+
+        let _ = m.step(stage_detail(60), Duration::from_secs(1));
+        let _ = m.step(
+            FightScreen::SquadConfirm {
+                start_button2_visible: true,
+            },
+            Duration::from_secs(1),
+        );
+        let _ = m.step(FightScreen::ResultSettlement, Duration::from_secs(1));
+        assert_eq!(
+            m.step(
+                FightScreen::Unknown {
+                    detail: "stuck".to_string()
+                },
+                Duration::from_secs(2),
+            ),
+            StepResult::Continue(FightAction::Wait)
+        );
+        assert_eq!(
+            m.step(
+                FightScreen::Unknown {
+                    detail: "stuck".to_string()
+                },
+                Duration::from_secs(2),
+            ),
+            StepResult::Done(GenericFightOutcome::Blocked {
+                reason: FightBlockReason::SettleTimeout,
+                runs_completed: 0,
+                sanity_spent: 0,
+                medicine_used: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn step_history_is_bounded_during_long_runs() {
+        let mut plan = GenericFightPlan::for_stage("1-7", 1);
+        plan.battle_timeout = Duration::from_secs(10_000);
+        let mut m = GenericFightMachine::new(plan).expect("valid plan");
+
+        let _ = m.step(stage_detail(60), Duration::from_secs(1));
+        let _ = m.step(
+            FightScreen::SquadConfirm {
+                start_button2_visible: true,
+            },
+            Duration::from_secs(1),
+        );
+        let extra = 50usize;
+        for _ in 0..(GENERIC_FIGHT_MAX_STEP_HISTORY + extra) {
+            assert_eq!(
+                m.step(
+                    FightScreen::InBattle { loading: false },
+                    Duration::from_secs(1)
+                ),
+                StepResult::Continue(FightAction::Wait)
+            );
+        }
+        assert_eq!(m.steps().len(), GENERIC_FIGHT_MAX_STEP_HISTORY);
+        assert_eq!(m.steps_dropped(), extra + 2);
+        assert_eq!(
+            m.steps().last().map(|s| s.tick),
+            Some((GENERIC_FIGHT_MAX_STEP_HISTORY + extra + 2) as u32)
+        );
     }
 }

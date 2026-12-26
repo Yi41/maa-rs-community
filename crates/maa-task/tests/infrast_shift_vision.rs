@@ -366,12 +366,14 @@ fn ultrawide_2560x1080_overview_maps_facility_targets_and_drives_shift_to_comple
     // Confirm subsequent ticks at 1600x900 until Completed
     let frame_900p = resize_frame(&base, 1600, 900).unwrap();
     let mut safety_iters = 0;
-    while let InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(_)) = step {
+    while let InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(op)) = step {
         safety_iters += 1;
         assert!(safety_iters <= 10, "unexpected loop");
         let next_obs = observe_infrast_frame(&ctx, &resolver, &frame_900p);
         assert_eq!(next_obs.screen, InfrastScreen::OverviewReady);
-        step = machine.step(next_obs.screen);
+        step = machine.step(InfrastScreen::OpApplied {
+            room_id: op.room_id().to_string(),
+        });
     }
 
     assert_eq!(

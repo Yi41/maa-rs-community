@@ -1298,3 +1298,379 @@ mod pr4_wave2_regression_tests {
         assert!(mall_should_block_sold_out(true, true));
     }
 }
+
+#[cfg(test)]
+mod w6_track_c_tests {
+    use super::*;
+    use maa_controller::{
+        FightStartPhase, InputDispatchResult, InputDispatchStatus, InputSink, Supervisor,
+        SupervisorReport, SurfaceRef, WriteAuthorization,
+    };
+    use maa_resource::{ClientVariant, ResourceSet};
+    use maa_types::error::MaaError;
+    use maa_types::frame::Frame;
+    use maa_types::geometry::Rect;
+    use maa_types::trace::{Observation, ObserveResult};
+    use maa_vision::{OcrFullResult, OcrLine, TemplateLibrary};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    fn build_min_resources(tasks: serde_json::Value) -> (tempfile::TempDir, ResourceSet) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("tasks")).expect("tasks");
+        std::fs::create_dir_all(dir.path().join("image")).expect("image");
+        std::fs::write(
+            dir.path().join("tasks/tasks.json"),
+            serde_json::to_string(&tasks).unwrap(),
+        )
+        .expect("write tasks");
+        let ocr = dir.path().join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).expect("det");
+        std::fs::create_dir_all(ocr.join("rec")).expect("rec");
+        std::fs::write(ocr.join("det/inference.onnx"), b"det").expect("det");
+        std::fs::write(ocr.join("det/version.txt"), "v1\n").expect("detv");
+        std::fs::write(ocr.join("rec/inference.onnx"), b"rec").expect("rec");
+        std::fs::write(ocr.join("rec/keys.txt"), "a\n").expect("keys");
+        std::fs::write(ocr.join("rec/version.txt"), "v1\n").expect("recv");
+        std::fs::write(dir.path().join("ocr_config.json"), "{}\n").expect("ocrcfg");
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).expect("load");
+        (dir, res)
+    }
+
+    #[test]
+    fn unmatched_reason_classifies_frame_too_small_separately_from_template_not_found() {
+        let obs_small = Observation {
+            algorithm: "MatchTemplate".to_string(),
+            roi: None,
+            params: Value::Null,
+            result: ObserveResult {
+                matched: false,
+                score: Some(0.0),
+                threshold: Some(0.8),
+                rect: None,
+                ocr: None,
+                alternatives: vec![],
+                error: Some("frame_too_small: 16x16 below 64x64 minimum".to_string()),
+            },
+            elapsed_ms: 0.0,
+        };
+        let (code, _) = unmatched_reason(&obs_small);
+        assert_eq!(code, "frame_too_small");
+
+        let obs_missing = Observation {
+            algorithm: "MatchTemplate".to_string(),
+            roi: None,
+            params: Value::Null,
+            result: ObserveResult {
+                matched: false,
+                score: None,
+                threshold: Some(0.8),
+                rect: None,
+                ocr: None,
+                alternatives: vec![],
+                error: Some("missing template foo.png".to_string()),
+            },
+            elapsed_ms: 0.0,
+        };
+        let (code2, _) = unmatched_reason(&obs_missing);
+        assert_eq!(code2, "template_not_found");
+    }
+
+    #[test]
+    fn execute_action_resolved_swipe_forwards_input_authorization() {
+        struct AuthSwipeSurface {
+            auth_calls: Mutex<Vec<String>>,
+        }
+        impl maa_controller::FrameSource for AuthSwipeSurface {
+            fn capture(&self) -> Result<Frame, MaaError> {
+                Ok(Frame::new("f", 1280, 720, vec![128; 1280 * 720 * 4]))
+            }
+        }
+        impl InputSink for AuthSwipeSurface {
+            fn tap(&self, _x: f64, _y: f64) -> Result<(), MaaError> {
+                Ok(())
+            }
+            fn swipe(&self, _: (f64, f64), _: (f64, f64), _: u64) -> Result<(), MaaError> {
+                Ok(())
+            }
+            fn key(&self, _key: &str) -> Result<(), MaaError> {
+                Ok(())
+            }
+            fn dispatch_swipe_authorized(
+                &self,
+                capability: &str,
+                authorization: &WriteAuthorization,
+                _from: (f64, f64),
+                _to: (f64, f64),
+                _duration_ms: u64,
+            ) -> InputDispatchResult {
+                self.auth_calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("{capability}:{authorization:?}"));
+                InputDispatchResult {
+                    status: InputDispatchStatus::Accepted,
+                    detail: None,
+                }
+            }
+        }
+        impl Supervisor for AuthSwipeSurface {
+            fn supervise(&self) -> SupervisorReport {
+                let mut report = SupervisorReport::disconnected();
+                report.connected = true;
+                report
+            }
+        }
+
+        let (_dir, res) = build_min_resources(serde_json::json!({
+            "SwipeNode": {
+                "algorithm": "JustReturn",
+                "action": "Swipe",
+                "specificRect": [100, 200, 10, 10],
+                "rectMove": [400, 200, 10, 10],
+                "specialParams": [250]
+            }
+        }));
+        let task = resolve_task(&res, "SwipeNode").expect("resolve swipe");
+        let surface = AuthSwipeSurface {
+            auth_calls: Mutex::new(Vec::new()),
+        };
+        let templates = TemplateLibrary::new();
+        let cancel = AtomicBool::new(false);
+        let ctx = EngineContext {
+            run_id: "auth-swipe",
+            task_id: 1,
+            task_type: "Test",
+            resources: &res,
+            surface: SurfaceRef::from_surface(&surface),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let obs = Observation {
+            algorithm: "JustReturn".to_string(),
+            roi: None,
+            params: Value::Null,
+            result: ObserveResult {
+                matched: true,
+                score: Some(1.0),
+                threshold: None,
+                rect: None,
+                ocr: None,
+                alternatives: vec![],
+                error: None,
+            },
+            elapsed_ms: 0.0,
+        };
+        let auth = WriteAuthorization::FightStart {
+            phase: FightStartPhase::Start,
+            sanity_current: Some(120),
+        };
+        let out = execute_action_resolved(
+            &ctx,
+            &task,
+            &obs,
+            (1280, 720),
+            Some("fight:run"),
+            Some(&auth),
+        );
+        assert!(out.record.ok);
+        assert_eq!(
+            *surface.auth_calls.lock().unwrap(),
+            vec![format!("fight:run:{auth:?}")]
+        );
+    }
+
+    #[test]
+    fn mail_watch_tasks_fail_closed_on_missing_node_or_missing_template() {
+        use maa_controller::Controller;
+
+        struct StaticCtrl;
+        impl Controller for StaticCtrl {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn capture(&self) -> Result<Frame, MaaError> {
+                Ok(Frame::new("f", 1280, 720, vec![128; 1280 * 720 * 4]))
+            }
+            fn click(&self, _: f64, _: f64) -> Result<(), MaaError> {
+                Ok(())
+            }
+            fn swipe(&self, _: (f64, f64), _: (f64, f64), _: u64) -> Result<(), MaaError> {
+                Ok(())
+            }
+        }
+
+        // Case 1: Dangerous watch node (`OfflineConfirm`) is listed in next but undefined in tasks.json
+        let (_dir1, res1) = build_min_resources(serde_json::json!({
+            "MailBegin": {
+                "algorithm": "JustReturn",
+                "action": "DoNothing",
+                "next": ["Mail", "OfflineConfirm"]
+            },
+            "Mail": {
+                "algorithm": "JustReturn",
+                "action": "DoNothing"
+            }
+        }));
+        let templates = TemplateLibrary::new();
+        let ctrl = StaticCtrl;
+        let cancel = AtomicBool::new(false);
+        let ctx1 = EngineContext {
+            run_id: "mail-watch-missing",
+            task_id: 1,
+            task_type: "MailInspect",
+            resources: &res1,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let mut traces1 = Vec::new();
+        let out1 = run_mail_inspect(&ctx1, &mut |t| traces1.push(t));
+        assert_eq!(out1.status, RunStatus::Failed);
+        assert_eq!(out1.reason.as_deref(), Some("blocked_node"));
+
+        // Case 2: Dangerous watch node (`OfflineConfirm`) resolves but its template PNG is missing
+        let (_dir2, res2) = build_min_resources(serde_json::json!({
+            "MailBegin": {
+                "algorithm": "JustReturn",
+                "action": "DoNothing",
+                "next": ["Mail", "OfflineConfirm"]
+            },
+            "Mail": {
+                "algorithm": "JustReturn",
+                "action": "DoNothing"
+            },
+            "OfflineConfirm": {
+                "algorithm": "MatchTemplate",
+                "template": "missing_popup.png",
+                "action": "Stop"
+            }
+        }));
+        let ctx2 = EngineContext {
+            run_id: "mail-watch-unreadable",
+            task_id: 2,
+            task_type: "MailInspect",
+            resources: &res2,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let mut traces2 = Vec::new();
+        let out2 = run_mail_inspect(&ctx2, &mut |t| traces2.push(t));
+        assert_eq!(out2.status, RunStatus::Failed);
+        assert_eq!(out2.reason.as_deref(), Some("blocked_node"));
+    }
+
+    #[test]
+    fn mail_reward_ocr_guard_uses_viewport_reuses_cache_and_emits_error_outcome() {
+        use crate::process_runner::{mail_reward_guard_cached_ocr, mail_reward_guard_roi};
+        use maa_controller::Controller;
+        use std::collections::HashMap;
+
+        // 1) 1280x800 (16:10) frame with black letterbox bars top/bottom (y=0..40, y=760..800).
+        let (w, h) = (1280u32, 800u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 40..760 {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                rgba[idx] = 100;
+                rgba[idx + 1] = 110;
+                rgba[idx + 2] = 120;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let lb_frame = Frame::new("lb", w, h, rgba);
+        let guard_roi = mail_reward_guard_roi(None, &lb_frame);
+        assert_eq!(guard_roi, Rect::new(0, 40, 1280, 720));
+
+        // 2) Per-frame `ocr_cache` populates on miss and reuses on hit without re-invoking OCR.
+        let mut cache = HashMap::new();
+        let calls = AtomicUsize::new(0);
+        let (first, _) = mail_reward_guard_cached_ocr(&mut cache, guard_roi, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(OcrFullResult {
+                lines: vec![OcrLine {
+                    text: "源石".to_string(),
+                    score: 0.99,
+                    rect: Rect::new(100, 100, 60, 24),
+                }],
+                elapsed_ms: 1,
+            })
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(first, CachedOcr::Ok(_)));
+        let (second, elapsed2) = mail_reward_guard_cached_ocr(&mut cache, guard_roi, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(MaaError::new(
+                maa_types::error::MaaCode::OcrError,
+                "should not be called on cache hit",
+            ))
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(elapsed2, std::time::Duration::ZERO);
+        assert!(matches!(second, CachedOcr::Ok(_)));
+
+        // 3) End-to-end `run_mail_claim` denial sets `Decision.outcome = "error"` and `reason_code`.
+        struct StaticCtrl;
+        impl Controller for StaticCtrl {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn capture(&self) -> Result<Frame, MaaError> {
+                Ok(Frame::new("f", 1280, 720, vec![128; 1280 * 720 * 4]))
+            }
+            fn click(&self, _: f64, _: f64) -> Result<(), MaaError> {
+                Ok(())
+            }
+            fn swipe(&self, _: (f64, f64), _: (f64, f64), _: u64) -> Result<(), MaaError> {
+                Ok(())
+            }
+        }
+        let (_dir, res) = build_min_resources(serde_json::json!({
+            "MailBegin": {
+                "algorithm": "JustReturn",
+                "action": "DoNothing",
+                "next": ["ReceiveMail"]
+            },
+            "ReceiveMail": {
+                "algorithm": "JustReturn",
+                "action": "DoNothing"
+            }
+        }));
+        let ctrl = StaticCtrl;
+        let templates = TemplateLibrary::new();
+        let cancel = AtomicBool::new(false);
+        let ctx = EngineContext {
+            run_id: "mail-ocr-denied-outcome",
+            task_id: 3,
+            task_type: "MailClaim",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let mut traces = Vec::new();
+        let out = run_mail_claim(&ctx, &mut |t| traces.push(t));
+        assert_eq!(out.status, RunStatus::Failed);
+        assert_eq!(out.reason.as_deref(), Some("mail_reward_ocr_unavailable"));
+        let last = traces.last().expect("at least one trace");
+        assert_eq!(last.decision.outcome, "error");
+        assert_eq!(last.decision.reason_code, "mail_reward_ocr_unavailable");
+    }
+}

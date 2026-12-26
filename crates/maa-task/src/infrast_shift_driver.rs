@@ -90,6 +90,15 @@ pub enum InfrastDriverStop {
     MaxTicksExceeded { max_ticks: usize },
 }
 
+/// Outcome recorded on an [`InfrastDriverAuditEntry`] after executing an [`InfrastShiftAction::ExecuteOp`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InfrastOpAuditStatus {
+    Succeeded,
+    Cancelled,
+    RedlineBlocked { node: String, detail: String },
+    Failed(String),
+}
+
 /// Structured per-tick audit entry for replay inspection and diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InfrastDriverAuditEntry {
@@ -98,6 +107,7 @@ pub struct InfrastDriverAuditEntry {
     pub frame_size: (u32, u32),
     pub matched_node: Option<String>,
     pub action: Option<InfrastShiftAction>,
+    pub op_status: Option<InfrastOpAuditStatus>,
 }
 
 /// Full execution report returned by [`run_infrast_shift_live`].
@@ -135,6 +145,7 @@ where
     let mut cache = TileWaitCache::new();
     let mut last_wait_key: Option<(u32, u32, u64)> = None;
     let mut unchanged_wait_streak = 0u32;
+    let mut last_applied_room: Option<String> = None;
 
     for tick in 1..=max_ticks {
         if ctx.cancel.load(Ordering::SeqCst) {
@@ -188,6 +199,7 @@ where
                         frame_size,
                         matched_node,
                         action: None,
+                        op_status: None,
                     });
                     let stop = match err {
                         InfrastLiveError::Cancelled => InfrastDriverStop::Cancelled,
@@ -206,6 +218,14 @@ where
                     });
                 }
             }
+        } else if machine.state() == InfrastShiftState::ExecutingOps
+            && matches!(obs.screen, InfrastScreen::OverviewReady)
+        {
+            if let Some(room_id) = last_applied_room.take() {
+                InfrastScreen::OpApplied { room_id }
+            } else {
+                obs.screen
+            }
         } else {
             obs.screen
         };
@@ -218,6 +238,7 @@ where
                     frame_size,
                     matched_node,
                     action: None,
+                    op_status: None,
                 });
                 return Ok(InfrastDriverReport {
                     stop: InfrastDriverStop::Outcome(outcome),
@@ -239,6 +260,7 @@ where
                     frame_size,
                     matched_node,
                     action: Some(InfrastShiftAction::Wait),
+                    op_status: None,
                 });
                 let delay = adaptive_poll_delay(driver_cfg.poll_interval, unchanged_wait_streak);
                 if !crate::generic_fight_driver::sleep_cancellable(ctx.cancel, delay) {
@@ -263,30 +285,54 @@ where
                     });
                 }
 
-                audit.push(InfrastDriverAuditEntry {
-                    tick,
-                    frame_id,
-                    frame_size,
-                    matched_node,
-                    action: Some(InfrastShiftAction::ExecuteOp(op.clone())),
-                });
-
-                if let Err(err) = op_executor(ctx, &targets, &op) {
-                    let stop = match err {
-                        InfrastLiveError::Cancelled => InfrastDriverStop::Cancelled,
-                        InfrastLiveError::RedlineBlocked { node, detail } => {
-                            InfrastDriverStop::RedlineBlocked { node, detail }
-                        }
-                        InfrastLiveError::Failed(detail) => {
-                            InfrastDriverStop::ExecutorFailed { op, detail }
-                        }
-                    };
-                    return Ok(InfrastDriverReport {
-                        stop,
-                        ticks: tick,
-                        ops_dispatched,
-                        audit,
-                    });
+                match op_executor(ctx, &targets, &op) {
+                    Ok(()) => {
+                        last_applied_room = Some(op.room_id().to_string());
+                        audit.push(InfrastDriverAuditEntry {
+                            tick,
+                            frame_id,
+                            frame_size,
+                            matched_node,
+                            action: Some(InfrastShiftAction::ExecuteOp(op)),
+                            op_status: Some(InfrastOpAuditStatus::Succeeded),
+                        });
+                    }
+                    Err(err) => {
+                        let (audit_status, stop) = match err {
+                            InfrastLiveError::Cancelled => (
+                                InfrastOpAuditStatus::Cancelled,
+                                InfrastDriverStop::Cancelled,
+                            ),
+                            InfrastLiveError::RedlineBlocked { node, detail } => (
+                                InfrastOpAuditStatus::RedlineBlocked {
+                                    node: node.clone(),
+                                    detail: detail.clone(),
+                                },
+                                InfrastDriverStop::RedlineBlocked { node, detail },
+                            ),
+                            InfrastLiveError::Failed(detail) => (
+                                InfrastOpAuditStatus::Failed(detail.clone()),
+                                InfrastDriverStop::ExecutorFailed {
+                                    op: op.clone(),
+                                    detail,
+                                },
+                            ),
+                        };
+                        audit.push(InfrastDriverAuditEntry {
+                            tick,
+                            frame_id,
+                            frame_size,
+                            matched_node,
+                            action: Some(InfrastShiftAction::ExecuteOp(op)),
+                            op_status: Some(audit_status),
+                        });
+                        return Ok(InfrastDriverReport {
+                            stop,
+                            ticks: tick,
+                            ops_dispatched,
+                            audit,
+                        });
+                    }
                 }
 
                 ops_dispatched += 1;
@@ -338,5 +384,35 @@ mod cache_guard_tests {
         assert!(!is_cacheable_infrast_wait_screen(&InfrastScreen::Popup(
             InfrastPopup::OriginitePrompt
         )));
+    }
+
+    #[test]
+    fn audit_entry_distinguishes_execute_op_success_and_failure() {
+        let op = ShiftOp::SetRoomOperators {
+            room_id: "dorm_1".to_string(),
+            kind: crate::infrast_shift::FacilityKind::Dormitory,
+            operators: vec!["Amiya".to_string()],
+        };
+        let ok_entry = InfrastDriverAuditEntry {
+            tick: 1,
+            frame_id: "f1".to_string(),
+            frame_size: (1280, 720),
+            matched_node: Some("InfrastEnteredFlag".to_string()),
+            action: Some(InfrastShiftAction::ExecuteOp(op.clone())),
+            op_status: Some(InfrastOpAuditStatus::Succeeded),
+        };
+        let fail_entry = InfrastDriverAuditEntry {
+            tick: 2,
+            frame_id: "f2".to_string(),
+            frame_size: (1280, 720),
+            matched_node: Some("InfrastEnteredFlag".to_string()),
+            action: Some(InfrastShiftAction::ExecuteOp(op)),
+            op_status: Some(InfrastOpAuditStatus::Failed("tap rejected".to_string())),
+        };
+        assert_eq!(ok_entry.op_status, Some(InfrastOpAuditStatus::Succeeded));
+        assert!(matches!(
+            fail_entry.op_status,
+            Some(InfrastOpAuditStatus::Failed(_))
+        ));
     }
 }

@@ -176,23 +176,26 @@ fn state_machine_executes_shift_with_pc_tiny_frame_pause_and_completes() {
         InfrastScreen::OverviewWithSnapshot(snapshot)
     });
     let first_action = m.step(snap_screen);
-    match first_action {
-        InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(ShiftOp::SetRoomOperators {
-            room_id,
-            kind,
-            ..
-        })) => {
-            assert_eq!(room_id, "dorm_1");
-            assert_eq!(kind, FacilityKind::Dormitory);
-        }
-        other => panic!("expected dorm_1 shift op first, got {:?}", other),
-    }
+    let mut last_room_id =
+        match first_action {
+            InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(
+                ShiftOp::SetRoomOperators { room_id, kind, .. },
+            )) => {
+                assert_eq!(room_id, "dorm_1");
+                assert_eq!(kind, FacilityKind::Dormitory);
+                room_id
+            }
+            other => panic!("expected dorm_1 shift op first, got {:?}", other),
+        };
 
-    // 3. Drive remaining ops to completion
+    // 3. Drive remaining ops to completion using explicit OpApplied { room_id } confirmations
     let mut executed = 0usize;
     loop {
-        match m.step(InfrastScreen::OverviewReady) {
-            InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(_)) => {
+        match m.step(InfrastScreen::OpApplied {
+            room_id: last_room_id.clone(),
+        }) {
+            InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(op)) => {
+                last_room_id = op.room_id().to_string();
                 executed += 1;
             }
             InfrastStepResult::Done(InfrastShiftOutcome::Completed {
@@ -231,12 +234,14 @@ fn state_machine_fails_closed_on_popup_and_action_cap() {
         ..Default::default()
     };
     let mut m_cap = InfrastShiftMachine::new(cfg).expect("valid");
-    assert!(matches!(
-        m_cap.step(InfrastScreen::OverviewWithSnapshot(snapshot)),
-        InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(_))
-    ));
+    let first_room = match m_cap.step(InfrastScreen::OverviewWithSnapshot(snapshot)) {
+        InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(op)) => op.room_id().to_string(),
+        other => panic!("expected first ExecuteOp, got {:?}", other),
+    };
     assert_eq!(
-        m_cap.step(InfrastScreen::OverviewReady),
+        m_cap.step(InfrastScreen::OpApplied {
+            room_id: first_room,
+        }),
         InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
             reason: InfrastBlockReason::ActionCapExceeded { max_actions: 1 },
             ops_executed: 1,

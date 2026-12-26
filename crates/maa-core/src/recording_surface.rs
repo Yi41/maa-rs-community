@@ -384,6 +384,24 @@ impl InputSink for RecordingSurface {
             self.inner.dispatch_swipe(from, to, duration_ms)
         })
     }
+
+    fn dispatch_swipe_authorized(
+        &self,
+        capability: &str,
+        authorization: &maa_controller::WriteAuthorization,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> InputDispatchResult {
+        let action = DeviceWriteAction::Swipe {
+            from: [from.0, from.1],
+            to: [to.0, to.1],
+            duration_ms,
+        };
+        self.execute_input(capability, action, Some(authorization), |_| {
+            self.inner.dispatch_swipe(from, to, duration_ms)
+        })
+    }
 }
 
 impl Supervisor for RecordingSurface {

@@ -22,8 +22,14 @@ pub const MAX_MORALE: f32 = 24.0;
 pub const MAX_DRONES: u32 = 200;
 /// Default max consecutive tiny/minimized PC frames before failing closed.
 pub const INFRAST_SHIFT_DEFAULT_MAX_TINY_FRAMES: u32 = 10;
+/// Default max consecutive transient `InfrastScreen::Unknown` frames before failing closed.
+pub const INFRAST_SHIFT_DEFAULT_MAX_UNKNOWN_FRAMES: u32 = 5;
 /// Default hard action ceiling per shift run to prevent runaway UI loops.
 pub const INFRAST_SHIFT_DEFAULT_MAX_ACTIONS: usize = 64;
+
+fn default_max_unknown_frames() -> u32 {
+    INFRAST_SHIFT_DEFAULT_MAX_UNKNOWN_FRAMES
+}
 
 /// RIIC base facility category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -121,6 +127,9 @@ pub struct InfrastShiftConfig {
     pub max_actions_per_run: usize,
     /// Max consecutive minimized/tiny PC frames before failing closed.
     pub max_tiny_frames: u32,
+    /// Max consecutive transient `InfrastScreen::Unknown` frames before failing closed.
+    #[serde(default = "default_max_unknown_frames")]
+    pub max_unknown_frames: u32,
 }
 
 impl Default for InfrastShiftConfig {
@@ -134,6 +143,7 @@ impl Default for InfrastShiftConfig {
             exclude_operators: HashSet::new(),
             max_actions_per_run: INFRAST_SHIFT_DEFAULT_MAX_ACTIONS,
             max_tiny_frames: INFRAST_SHIFT_DEFAULT_MAX_TINY_FRAMES,
+            max_unknown_frames: INFRAST_SHIFT_DEFAULT_MAX_UNKNOWN_FRAMES,
         }
     }
 }
@@ -250,6 +260,15 @@ pub enum ShiftOp {
         kind: FacilityKind,
         amount: u32,
     },
+}
+
+impl ShiftOp {
+    /// Target room identifier for this shift operation.
+    pub fn room_id(&self) -> &str {
+        match self {
+            Self::SetRoomOperators { room_id, .. } | Self::SpendDrones { room_id, .. } => room_id,
+        }
+    }
 }
 
 /// Deterministic shift plan with structural invariant checks.
@@ -674,9 +693,11 @@ pub struct InfrastShiftMachine {
     state: InfrastShiftState,
     plan: Option<ShiftPlan>,
     next_op_index: usize,
+    awaiting_op_room: Option<String>,
     ops_executed: usize,
     actions_dispatched: usize,
     consecutive_tiny_frames: u32,
+    consecutive_unknown_frames: u32,
 }
 
 impl InfrastShiftMachine {
@@ -687,9 +708,11 @@ impl InfrastShiftMachine {
             state: InfrastShiftState::ScanBase,
             plan: None,
             next_op_index: 0,
+            awaiting_op_room: None,
             ops_executed: 0,
             actions_dispatched: 0,
             consecutive_tiny_frames: 0,
+            consecutive_unknown_frames: 0,
         })
     }
 
@@ -742,6 +765,27 @@ impl InfrastShiftMachine {
             });
         }
 
+        // 3. Bounded transient `Unknown` transition tolerance (e.g. room fade/loading frames).
+        if let InfrastScreen::Unknown { detail } = screen {
+            self.consecutive_unknown_frames += 1;
+            if self.consecutive_unknown_frames <= self.config.max_unknown_frames {
+                return InfrastStepResult::Continue(InfrastShiftAction::Wait);
+            }
+            let state = self.state;
+            self.state = InfrastShiftState::Blocked;
+            return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                reason: InfrastBlockReason::UnexpectedScreen {
+                    state,
+                    detail: format!(
+                        "transient unknown screen limit ({}) exceeded: {detail}",
+                        self.config.max_unknown_frames
+                    ),
+                },
+                ops_executed: self.ops_executed,
+            });
+        }
+        self.consecutive_unknown_frames = 0;
+
         match self.state {
             InfrastShiftState::ScanBase => match screen {
                 InfrastScreen::OverviewWithSnapshot(snapshot) => {
@@ -789,9 +833,45 @@ impl InfrastShiftMachine {
                 }
             },
             InfrastShiftState::ExecutingOps => match screen {
-                InfrastScreen::OpApplied { .. } | InfrastScreen::OverviewReady => {
+                InfrastScreen::OpApplied { room_id } => {
+                    let Some(expected_room) = self.awaiting_op_room.as_deref() else {
+                        self.state = InfrastShiftState::Blocked;
+                        return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                            reason: InfrastBlockReason::InvariantViolation(format!(
+                                "received OpApplied for `{room_id}` with no in-flight operation"
+                            )),
+                            ops_executed: self.ops_executed,
+                        });
+                    };
+                    if room_id != expected_room {
+                        let detail = format!(
+                            "OpApplied room_id `{room_id}` does not match expected in-flight room `{expected_room}`"
+                        );
+                        self.state = InfrastShiftState::Blocked;
+                        return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                            reason: InfrastBlockReason::InvariantViolation(detail),
+                            ops_executed: self.ops_executed,
+                        });
+                    }
+                    self.awaiting_op_room = None;
                     self.ops_executed += 1;
                     self.next_op_index += 1;
+                    self.dispatch_next_op()
+                }
+                InfrastScreen::OverviewReady => {
+                    if let Some(expected_room) = self.awaiting_op_room.as_deref() {
+                        let detail = format!(
+                            "received OverviewReady without OpApplied confirmation for in-flight room `{expected_room}`"
+                        );
+                        self.state = InfrastShiftState::Blocked;
+                        return InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                            reason: InfrastBlockReason::UnexpectedScreen {
+                                state: InfrastShiftState::ExecutingOps,
+                                detail,
+                            },
+                            ops_executed: self.ops_executed,
+                        });
+                    }
                     self.dispatch_next_op()
                 }
                 other => {
@@ -841,7 +921,124 @@ impl InfrastShiftMachine {
         }
 
         let op = plan.ops[self.next_op_index].clone();
+        self.awaiting_op_room = Some(op.room_id().to_string());
         self.actions_dispatched += 1;
         InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(op))
+    }
+}
+
+#[cfg(test)]
+mod w6_state_machine_tests {
+    use super::*;
+
+    fn minimal_snapshot() -> BaseSnapshot {
+        BaseSnapshot {
+            rooms: vec![
+                FacilityRoom {
+                    room_id: "control_1".to_string(),
+                    kind: FacilityKind::ControlCenter,
+                    capacity: 1,
+                    assigned: vec!["tired_op".to_string()],
+                },
+                FacilityRoom {
+                    room_id: "dorm_1".to_string(),
+                    kind: FacilityKind::Dormitory,
+                    capacity: 1,
+                    assigned: vec![],
+                },
+            ],
+            roster: vec![
+                OperatorState::new("tired_op", 2.0),
+                OperatorState::new("fresh_op", 24.0).with_affinity(FacilityKind::ControlCenter, 10),
+            ],
+            current_drones: 0,
+        }
+    }
+
+    #[test]
+    fn transient_unknown_frames_wait_up_to_cap_then_fail_closed() {
+        let cfg = InfrastShiftConfig {
+            max_unknown_frames: 2,
+            ..Default::default()
+        };
+        let mut m = InfrastShiftMachine::new(cfg).expect("valid config");
+
+        assert_eq!(
+            m.step(InfrastScreen::Unknown {
+                detail: "loading_1".to_string()
+            }),
+            InfrastStepResult::Continue(InfrastShiftAction::Wait)
+        );
+        assert_eq!(
+            m.step(InfrastScreen::Unknown {
+                detail: "loading_2".to_string()
+            }),
+            InfrastStepResult::Continue(InfrastShiftAction::Wait)
+        );
+        // Valid snapshot resets unknown streak and dispatches first op.
+        let first = m.step(InfrastScreen::OverviewWithSnapshot(minimal_snapshot()));
+        let first_room = match first {
+            InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(op)) => {
+                op.room_id().to_string()
+            }
+            other => panic!("expected ExecuteOp, got {other:?}"),
+        };
+        assert_eq!(first_room, "dorm_1");
+
+        // Exceeding cap in ExecutingOps fails closed.
+        for i in 0..2 {
+            assert_eq!(
+                m.step(InfrastScreen::Unknown {
+                    detail: format!("fade_{i}")
+                }),
+                InfrastStepResult::Continue(InfrastShiftAction::Wait)
+            );
+        }
+        assert!(matches!(
+            m.step(InfrastScreen::Unknown {
+                detail: "stuck".to_string()
+            }),
+            InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                reason: InfrastBlockReason::UnexpectedScreen {
+                    state: InfrastShiftState::ExecutingOps,
+                    ..
+                },
+                ops_executed: 0,
+            })
+        ));
+    }
+
+    #[test]
+    fn executing_ops_validates_op_applied_room_id_and_rejects_unconfirmed_overview_ready() {
+        // 1. Mismatched room_id in OpApplied fails closed with InvariantViolation.
+        let mut m1 = InfrastShiftMachine::new(InfrastShiftConfig::default()).expect("valid");
+        let first = m1.step(InfrastScreen::OverviewWithSnapshot(minimal_snapshot()));
+        assert!(matches!(
+            first,
+            InfrastStepResult::Continue(InfrastShiftAction::ExecuteOp(_))
+        ));
+        assert!(matches!(
+            m1.step(InfrastScreen::OpApplied {
+                room_id: "wrong_room".to_string()
+            }),
+            InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                reason: InfrastBlockReason::InvariantViolation(_),
+                ops_executed: 0,
+            })
+        ));
+
+        // 2. Unconfirmed OverviewReady during ExecutingOps does NOT advance ops_executed.
+        let mut m2 = InfrastShiftMachine::new(InfrastShiftConfig::default()).expect("valid");
+        let _ = m2.step(InfrastScreen::OverviewWithSnapshot(minimal_snapshot()));
+        assert!(matches!(
+            m2.step(InfrastScreen::OverviewReady),
+            InfrastStepResult::Done(InfrastShiftOutcome::Blocked {
+                reason: InfrastBlockReason::UnexpectedScreen {
+                    state: InfrastShiftState::ExecutingOps,
+                    ..
+                },
+                ops_executed: 0,
+            })
+        ));
     }
 }

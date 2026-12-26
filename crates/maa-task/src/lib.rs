@@ -873,11 +873,14 @@ fn execute_action_resolved(
                     "frame": [fw, fh],
                 });
                 rec.point = Some([from.0, from.1]);
-                let result = match input_capability {
-                    Some(cap) => ctx
+                let result = match (input_capability, input_authorization) {
+                    (Some(cap), Some(auth)) => ctx
+                        .surface
+                        .dispatch_swipe_authorized(cap, auth, from, to, duration),
+                    (Some(cap), None) => ctx
                         .surface
                         .dispatch_swipe_with_capability(cap, from, to, duration),
-                    None => ctx.surface.dispatch_swipe(from, to, duration),
+                    (None, _) => ctx.surface.dispatch_swipe(from, to, duration),
                 };
                 apply_dispatch(&mut rec, &mut failure, result);
             } else {
@@ -1123,6 +1126,9 @@ fn ocr_text_matches(actual_line: &str, expected: &str, full_match: bool) -> bool
 
 fn unmatched_reason(obs: &Observation) -> (String, String) {
     if let Some(err) = &obs.result.error {
+        if err.starts_with("frame_too_small") {
+            return ("frame_too_small".to_string(), err.clone());
+        }
         if obs.algorithm == "MatchTemplate" {
             return (
                 "template_not_found".to_string(),

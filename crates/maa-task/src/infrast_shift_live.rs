@@ -326,7 +326,7 @@ pub fn estimate_mood_bar_morale(
 }
 
 fn is_ui_chrome_token(norm: &str) -> bool {
-    matches!(
+    if matches!(
         norm,
         "进驻信息"
             | "进驻总览"
@@ -338,11 +338,12 @@ fn is_ui_chrome_token(norm: &str) -> bool {
             | "确认"
             | "无人机"
             | "设施"
-            | "Morale"
-            | "Working"
-            | "Resting"
-            | "Clear"
-            | "Confirm"
+    ) {
+        return true;
+    }
+    matches!(
+        norm.to_ascii_lowercase().as_str(),
+        "morale" | "working" | "resting" | "clear" | "confirm"
     )
 }
 
@@ -651,6 +652,37 @@ fn tap_rect_checked(
     Ok(())
 }
 
+fn swipe_baseline_checked(
+    ctx: &EngineContext<'_>,
+    vt: &ViewportTransform,
+    frame: &Frame,
+    start_baseline: Rect,
+    end_baseline: Rect,
+    duration_ms: u64,
+    label: &str,
+) -> Result<(), InfrastLiveError> {
+    if ctx.cancel.load(Ordering::SeqCst) {
+        return Err(InfrastLiveError::Cancelled);
+    }
+    let start_rect = vt
+        .baseline_rect_to_source_clamped(start_baseline, frame.width as i32, frame.height as i32)
+        .ok_or_else(|| InfrastLiveError::Failed(format!("failed to clamp `{label}` start rect")))?;
+    let end_rect = vt
+        .baseline_rect_to_source_clamped(end_baseline, frame.width as i32, frame.height as i32)
+        .ok_or_else(|| InfrastLiveError::Failed(format!("failed to clamp `{label}` end rect")))?;
+    let swipe_res = ctx
+        .surface
+        .dispatch_swipe(start_rect.center(), end_rect.center(), duration_ms);
+    if swipe_res.status != InputDispatchStatus::Accepted {
+        return Err(InfrastLiveError::Failed(format!(
+            "{label} swipe rejected ({:?}): {}",
+            swipe_res.status,
+            swipe_res.detail.unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
 fn sleep_poll(ctx: &EngineContext<'_>, interval: Duration) -> Result<(), InfrastLiveError> {
     if crate::generic_fight_driver::sleep_cancellable(ctx.cancel, interval) {
         Ok(())
@@ -720,7 +752,7 @@ fn return_to_overview(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
     live_cfg: &InfrastLiveConfig,
-) -> Result<(), InfrastLiveError> {
+) -> Result<Frame, InfrastLiveError> {
     let max_polls = live_cfg.max_step_polls.max(1);
     for _ in 0..max_polls {
         let frame = ctx
@@ -738,7 +770,7 @@ fn return_to_overview(
         )
         .is_some()
         {
-            return Ok(());
+            return Ok(frame);
         }
         let vt = ViewportTransform::from_frame(&frame)
             .map_err(|e| InfrastLiveError::Failed(format!("viewport transform error: {e}")))?;
@@ -754,6 +786,21 @@ fn return_to_overview(
     Err(InfrastLiveError::Failed(
         "timed out returning to RIIC overview".to_string(),
     ))
+}
+
+fn parse_drone_count_strict(
+    lines: &[maa_vision::OcrLine],
+    min_ocr_score: f64,
+) -> Result<u32, InfrastLiveError> {
+    lines
+        .iter()
+        .filter(|l| l.score.is_finite() && l.score >= min_ocr_score)
+        .find_map(|l| parse_drone_count(&l.text))
+        .ok_or_else(|| {
+            InfrastLiveError::Failed(
+                "unable to parse RIIC drone count from overview OCR; failing closed".to_string(),
+            )
+        })
 }
 
 /// Read a live [`BaseSnapshot`] from a confirmed RIIC overview screen via OCR and multi-resolution
@@ -776,29 +823,28 @@ pub fn read_live_riic_snapshot(
     })?;
     let resolver = TaskResolver::new(ctx.resources);
 
-    let overview_frame = ctx
+    let mut overview_frame = ctx
         .surface
         .capture()
         .map_err(|e| format!("overview capture failed: {e}"))?;
-    let prepared = prepare_template_frame(&overview_frame).ok();
-    check_frame_safe(ctx, &resolver, &overview_frame, prepared.as_ref())?;
+    {
+        let initial_prep = prepare_template_frame(&overview_frame).ok();
+        check_frame_safe(ctx, &resolver, &overview_frame, initial_prep.as_ref())?;
+    }
 
     let vt = ViewportTransform::from_frame(&overview_frame)
         .map_err(|e| format!("viewport transform failed: {e}"))?;
-    let current_drones = vt
+    let drone_roi = vt
         .baseline_rect_to_source_clamped(
             live_cfg.rois.drone_roi,
             overview_frame.width as i32,
             overview_frame.height as i32,
         )
-        .and_then(|roi| ocr.ocr_region(&overview_frame, roi).ok())
-        .and_then(|res| {
-            res.lines
-                .iter()
-                .filter(|l| l.score >= live_cfg.min_ocr_score)
-                .find_map(|l| parse_drone_count(&l.text))
-        })
-        .unwrap_or(0);
+        .ok_or_else(|| InfrastLiveError::Failed("failed to map RIIC drone ROI".to_string()))?;
+    let drone_ocr = ocr
+        .ocr_region(&overview_frame, drone_roi)
+        .map_err(|e| InfrastLiveError::Failed(format!("RIIC drone OCR failed: {e}")))?;
+    let current_drones = parse_drone_count_strict(&drone_ocr.lines, live_cfg.min_ocr_score)?;
 
     let scan_targets: Vec<(FacilityKind, String)> = if !live_cfg.room_anchors.is_empty() {
         let mut entries: Vec<(FacilityKind, String)> = live_cfg
@@ -823,58 +869,112 @@ pub fn read_live_riic_snapshot(
     let mut rooms = Vec::new();
     let mut roster_map: HashMap<String, OperatorState> = HashMap::new();
 
+    let max_room_polls = live_cfg.max_step_polls.max(1);
     for (kind, room_id) in &scan_targets {
         let kind = *kind;
         let room_id = room_id.as_str();
-        let Some(anchor) = resolve_room_anchor(
-            ctx,
-            &resolver,
-            &overview_frame,
-            prepared.as_ref(),
-            targets,
-            live_cfg,
-            room_id,
-            kind,
-        ) else {
+        let anchor = {
+            let overview_prep = prepare_template_frame(&overview_frame).ok();
+            resolve_room_anchor(
+                ctx,
+                &resolver,
+                &overview_frame,
+                overview_prep.as_ref(),
+                targets,
+                live_cfg,
+                room_id,
+                kind,
+            )
+        };
+        let Some(anchor) = anchor else {
             continue;
         };
 
         tap_rect_checked(ctx, anchor, room_id)?;
         sleep_poll(ctx, live_cfg.poll_interval)?;
 
-        let room_frame = ctx
-            .surface
-            .capture()
-            .map_err(|e| format!("room `{room_id}` capture failed: {e}"))?;
-        let room_prep = prepare_template_frame(&room_frame).ok();
-        check_frame_safe(ctx, &resolver, &room_frame, room_prep.as_ref())?;
+        // Poll until the room panel finishes transitioning out of the overview screen
+        // and yields readable panel content (bounded by `max_step_polls`).
+        let mut parsed_room: Option<(FacilityRoom, Vec<OperatorState>)> = None;
+        for poll_idx in 0..max_room_polls {
+            let room_frame = ctx
+                .surface
+                .capture()
+                .map_err(|e| format!("room `{room_id}` capture failed: {e}"))?;
+            let room_prep = prepare_template_frame(&room_frame).ok();
+            check_frame_safe(ctx, &resolver, &room_frame, room_prep.as_ref())?;
 
-        let room_vt = ViewportTransform::from_frame(&room_frame)
-            .map_err(|e| format!("room `{room_id}` viewport transform failed: {e}"))?;
-        let panel_roi = room_vt
-            .baseline_rect_to_source_clamped(
-                live_cfg.rois.stationed_panel_roi,
-                room_frame.width as i32,
-                room_frame.height as i32,
+            let is_last_poll = poll_idx + 1 >= max_room_polls;
+            let room_panel_visible = try_node_rect(
+                ctx,
+                &resolver,
+                "InfrastStationedInfo",
+                &room_frame,
+                room_prep.as_ref(),
             )
-            .ok_or_else(|| format!("failed to map stationed panel ROI for `{room_id}`"))?;
+            .is_some()
+                || try_node_rect(
+                    ctx,
+                    &resolver,
+                    "InfrastEnterOperList",
+                    &room_frame,
+                    room_prep.as_ref(),
+                )
+                .is_some();
+            let still_on_overview = !room_panel_visible
+                && try_node_rect(
+                    ctx,
+                    &resolver,
+                    "InfrastEnteredFlag",
+                    &room_frame,
+                    room_prep.as_ref(),
+                )
+                .is_some();
+            if still_on_overview && !is_last_poll {
+                sleep_poll(ctx, live_cfg.poll_interval)?;
+                continue;
+            }
 
-        let ocr_res = ocr
-            .ocr_region(&room_frame, panel_roi)
-            .map_err(|e| format!("OCR failed for room `{room_id}`: {e}"))?;
-        let (room, ops) = parse_room_snapshot_from_ocr_with_viewport(
-            room_id,
-            kind,
-            &ocr_res.lines,
-            live_cfg.min_ocr_score,
-            Some(&room_vt),
-        );
+            let room_vt = ViewportTransform::from_frame(&room_frame)
+                .map_err(|e| format!("room `{room_id}` viewport transform failed: {e}"))?;
+            let panel_roi = room_vt
+                .baseline_rect_to_source_clamped(
+                    live_cfg.rois.stationed_panel_roi,
+                    room_frame.width as i32,
+                    room_frame.height as i32,
+                )
+                .ok_or_else(|| format!("failed to map stationed panel ROI for `{room_id}`"))?;
+
+            let ocr_res = ocr
+                .ocr_region(&room_frame, panel_roi)
+                .map_err(|e| format!("OCR failed for room `{room_id}`: {e}"))?;
+            if ocr_res.lines.is_empty() && !room_panel_visible && !is_last_poll {
+                sleep_poll(ctx, live_cfg.poll_interval)?;
+                continue;
+            }
+            parsed_room = Some(parse_room_snapshot_from_ocr_with_viewport(
+                room_id,
+                kind,
+                &ocr_res.lines,
+                live_cfg.min_ocr_score,
+                Some(&room_vt),
+            ));
+            break;
+        }
+
+        let (room, ops) = parsed_room.ok_or_else(|| {
+            InfrastLiveError::Failed(format!(
+                "timed out waiting for room `{room_id}` panel to become ready"
+            ))
+        })?;
         for op in ops {
             roster_map.insert(op.id.clone(), op);
         }
         rooms.push(room);
 
-        return_to_overview(ctx, &resolver, live_cfg)?;
+        // Refresh `overview_frame` from the confirmed return-to-overview capture so
+        // subsequent rooms never reuse a stale overview frame.
+        overview_frame = return_to_overview(ctx, &resolver, live_cfg)?;
     }
 
     if rooms.is_empty() || roster_map.is_empty() {
@@ -1048,20 +1148,15 @@ pub fn execute_live_shift_op(
                 }
 
                 if swipe_idx < live_cfg.max_list_swipes {
-                    let (sx, sy) = vt
-                        .baseline_rect_to_source(Rect::new(1120, 360, 1, 1))
-                        .center();
-                    let (ex, ey) = vt
-                        .baseline_rect_to_source(Rect::new(460, 360, 1, 1))
-                        .center();
-                    let swipe_res = ctx.surface.dispatch_swipe((sx, sy), (ex, ey), 350);
-                    if swipe_res.status != InputDispatchStatus::Accepted {
-                        return Err(InfrastLiveError::Failed(format!(
-                            "operator list swipe rejected ({:?}): {}",
-                            swipe_res.status,
-                            swipe_res.detail.unwrap_or_default()
-                        )));
-                    }
+                    swipe_baseline_checked(
+                        ctx,
+                        &vt,
+                        &frame,
+                        Rect::new(1120, 360, 1, 1),
+                        Rect::new(460, 360, 1, 1),
+                        350,
+                        "operator list",
+                    )?;
                     sleep_poll(ctx, live_cfg.poll_interval)?;
                 }
             }
@@ -1109,7 +1204,7 @@ pub fn execute_live_shift_op(
                 }
             }
 
-            return_to_overview(ctx, &resolver, live_cfg)
+            return_to_overview(ctx, &resolver, live_cfg).map(|_| ())
         }
         ShiftOp::SpendDrones {
             room_id,
@@ -1239,7 +1334,7 @@ pub fn execute_live_shift_op(
             tap_rect_checked(ctx, confirm_rect, "DroneConfirm")?;
             sleep_poll(ctx, live_cfg.poll_interval)?;
 
-            return_to_overview(ctx, &resolver, live_cfg)
+            return_to_overview(ctx, &resolver, live_cfg).map(|_| ())
         }
     }
 }
@@ -1718,5 +1813,249 @@ mod tests {
         assert_eq!(ops2.len(), 1);
         assert_eq!(ops2[0].id, "Kal'tsit");
         assert_eq!(ops2[0].morale, 12.0);
+    }
+
+    #[test]
+    fn is_ui_chrome_token_filters_english_labels_case_insensitively() {
+        for label in [
+            "Morale",
+            "MORALE",
+            "morale",
+            "Working",
+            "WORKING",
+            "Resting",
+            "RESTING",
+            "Clear",
+            "CLEAR",
+            "Confirm",
+            "CONFIRM",
+            "进驻信息",
+        ] {
+            assert!(
+                is_ui_chrome_token(label),
+                "expected `{label}` to be filtered as UI chrome"
+            );
+        }
+        assert!(!is_ui_chrome_token("Amiya"));
+        assert!(!is_ui_chrome_token("SilverAsh"));
+    }
+
+    #[test]
+    fn swipe_baseline_checked_clamps_to_frame_and_honors_cancel() {
+        use maa_controller::{Controller, SurfaceRef};
+        use maa_resource::{ClientVariant, ResourceSet};
+        use maa_types::error::MaaError;
+        use maa_vision::TemplateLibrary;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        struct RecordingCtrl {
+            #[allow(clippy::type_complexity)]
+            swipes: Mutex<Vec<((f64, f64), (f64, f64), u64)>>,
+        }
+        impl Controller for RecordingCtrl {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn capture(&self) -> Result<Frame, MaaError> {
+                Ok(Frame::new("f", 1280, 720, vec![128; 1280 * 720 * 4]))
+            }
+            fn click(&self, _x: f64, _y: f64) -> Result<(), MaaError> {
+                Ok(())
+            }
+            fn swipe(
+                &self,
+                from: (f64, f64),
+                to: (f64, f64),
+                duration_ms: u64,
+            ) -> Result<(), MaaError> {
+                self.swipes.lock().unwrap().push((from, to, duration_ms));
+                Ok(())
+            }
+        }
+
+        let ctrl = RecordingCtrl {
+            swipes: Mutex::new(Vec::new()),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _ = std::fs::create_dir_all(dir.path().join("tasks"));
+        std::fs::write(dir.path().join("tasks/tasks.json"), "{}").expect("tasks");
+        let ocr = dir.path().join("PaddleOCR");
+        let _ = std::fs::create_dir_all(ocr.join("det"));
+        let _ = std::fs::create_dir_all(ocr.join("rec"));
+        std::fs::write(ocr.join("det/inference.onnx"), b"det").expect("det");
+        std::fs::write(ocr.join("det/version.txt"), "v1\n").expect("detv");
+        std::fs::write(ocr.join("rec/inference.onnx"), b"rec").expect("rec");
+        std::fs::write(ocr.join("rec/keys.txt"), "a\n").expect("keys");
+        std::fs::write(ocr.join("rec/version.txt"), "v1\n").expect("recv");
+        std::fs::write(dir.path().join("ocr_config.json"), "{}\n").expect("ocrcfg");
+        let resources =
+            ResourceSet::load(dir.path(), ClientVariant::Cn, None).expect("load resources");
+        let templates = TemplateLibrary::new();
+        let cancel = AtomicBool::new(false);
+        let ctx = EngineContext {
+            run_id: "swipe-test",
+            task_id: 1,
+            task_type: "InfrastShift",
+            resources: &resources,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+
+        let frame = Frame::new("f", 1280, 720, vec![128; 1280 * 720 * 4]);
+        let vt = ViewportTransform::from_frame(&frame).expect("vt");
+        swipe_baseline_checked(
+            &ctx,
+            &vt,
+            &frame,
+            Rect::new(1120, 360, 1, 1),
+            Rect::new(460, 360, 1, 1),
+            350,
+            "operator list",
+        )
+        .expect("clamped swipe succeeds");
+        let recorded = ctrl.swipes.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let (from, to, dur) = recorded[0];
+        assert!(from.0 >= 0.0 && from.0 < 1280.0 && from.1 >= 0.0 && from.1 < 720.0);
+        assert!(to.0 >= 0.0 && to.0 < 1280.0 && to.1 >= 0.0 && to.1 < 720.0);
+        assert_eq!(dur, 350);
+        drop(recorded);
+
+        // Cancelled context must fail with Cancelled without dispatching swipe.
+        cancel.store(true, Ordering::SeqCst);
+        let err = swipe_baseline_checked(
+            &ctx,
+            &vt,
+            &frame,
+            Rect::new(1120, 360, 1, 1),
+            Rect::new(460, 360, 1, 1),
+            350,
+            "operator list",
+        )
+        .expect_err("cancelled swipe must abort");
+        assert_eq!(err, InfrastLiveError::Cancelled);
+        assert_eq!(ctrl.swipes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn drone_ocr_fails_closed_when_unreadable_and_return_to_overview_refreshes_frame() {
+        use maa_controller::{Controller, SurfaceRef};
+        use maa_resource::{ClientVariant, ResourceSet};
+        use maa_types::error::MaaError;
+        use maa_vision::{OcrLine, TemplateLibrary};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1) Drone OCR strict parser must fail closed on empty/low-confidence/unparseable OCR
+        // rather than silently defaulting to 0.
+        assert!(matches!(
+            parse_drone_count_strict(&[], 0.5),
+            Err(InfrastLiveError::Failed(_))
+        ));
+        let low_conf = vec![OcrLine {
+            text: "180/200".to_string(),
+            score: 0.2,
+            rect: Rect::new(0, 0, 40, 20),
+        }];
+        assert!(matches!(
+            parse_drone_count_strict(&low_conf, 0.5),
+            Err(InfrastLiveError::Failed(_))
+        ));
+        let ok_lines = vec![OcrLine {
+            text: "185/200".to_string(),
+            score: 0.92,
+            rect: Rect::new(0, 0, 40, 20),
+        }];
+        assert_eq!(parse_drone_count_strict(&ok_lines, 0.5).unwrap(), 185);
+
+        // 2) `return_to_overview` returns the freshly captured overview `Frame` so subsequent
+        // room template fallbacks do not reuse stale overview frames.
+        struct FreshOverviewCtrl {
+            seq: AtomicUsize,
+        }
+        impl Controller for FreshOverviewCtrl {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn capture(&self) -> Result<Frame, MaaError> {
+                let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(Frame::new(
+                    format!("fresh-overview-{n}"),
+                    1280,
+                    720,
+                    vec![128; 1280 * 720 * 4],
+                ))
+            }
+            fn click(&self, _x: f64, _y: f64) -> Result<(), MaaError> {
+                Ok(())
+            }
+            fn swipe(&self, _: (f64, f64), _: (f64, f64), _: u64) -> Result<(), MaaError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("tasks")).expect("tasks dir");
+        std::fs::create_dir_all(dir.path().join("image")).expect("image dir");
+        let mut watch_patch = image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 255]));
+        watch_patch.put_pixel(0, 0, image::Rgba([250, 240, 230, 255]));
+        watch_patch
+            .save(dir.path().join("image/watch_dummy.png"))
+            .expect("save watch png");
+        let tasks_json = serde_json::json!({
+            "OfflineConfirm": {"algorithm": "MatchTemplate", "template": "watch_dummy.png", "templThreshold": 0.99},
+            "OfflineConfirmAfterBattle": {"algorithm": "MatchTemplate", "template": "watch_dummy.png", "templThreshold": 0.99},
+            "UseStone": {"algorithm": "MatchTemplate", "template": "watch_dummy.png", "templThreshold": 0.99},
+            "StoneConfirm": {"algorithm": "MatchTemplate", "template": "watch_dummy.png", "templThreshold": 0.99},
+            "AbandonAction": {"algorithm": "MatchTemplate", "template": "watch_dummy.png", "templThreshold": 0.99},
+            "InfrastEnteredFlag": {"algorithm": "JustReturn", "action": "DoNothing"}
+        });
+        std::fs::write(
+            dir.path().join("tasks/tasks.json"),
+            serde_json::to_string(&tasks_json).unwrap(),
+        )
+        .expect("write tasks");
+        let ocr_dir = dir.path().join("PaddleOCR");
+        std::fs::create_dir_all(ocr_dir.join("det")).expect("det");
+        std::fs::create_dir_all(ocr_dir.join("rec")).expect("rec");
+        std::fs::write(ocr_dir.join("det/inference.onnx"), b"det").expect("det");
+        std::fs::write(ocr_dir.join("det/version.txt"), "v1\n").expect("detv");
+        std::fs::write(ocr_dir.join("rec/inference.onnx"), b"rec").expect("rec");
+        std::fs::write(ocr_dir.join("rec/keys.txt"), "a\n").expect("keys");
+        std::fs::write(ocr_dir.join("rec/version.txt"), "v1\n").expect("recv");
+        std::fs::write(dir.path().join("ocr_config.json"), "{}\n").expect("ocrcfg");
+
+        let resources =
+            ResourceSet::load(dir.path(), ClientVariant::Cn, None).expect("load resources");
+        let resolver = TaskResolver::new(&resources);
+        let templates = TemplateLibrary::new();
+        let ctrl = FreshOverviewCtrl {
+            seq: AtomicUsize::new(0),
+        };
+        let cancel = AtomicBool::new(false);
+        let ctx = EngineContext {
+            run_id: "overview-refresh",
+            task_id: 1,
+            task_type: "InfrastShift",
+            resources: &resources,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let live_cfg = InfrastLiveConfig {
+            poll_interval: Duration::ZERO,
+            ..Default::default()
+        };
+        let fresh = return_to_overview(&ctx, &resolver, &live_cfg).expect("fresh overview frame");
+        assert_eq!(fresh.id, "fresh-overview-1");
     }
 }

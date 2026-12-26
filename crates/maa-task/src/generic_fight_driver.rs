@@ -209,6 +209,28 @@ pub(crate) fn adaptive_poll_delay(base: Duration, unchanged_streak: u32) -> Dura
     base.saturating_mul(2).min(cap)
 }
 
+/// Scale `tick_dt` proportionally when `adaptive_poll_delay` stretched the previous sleep
+/// beyond `poll_interval`, keeping battle/confirm/settle timeout accounting aligned with
+/// actual poll cadence while preserving exact deterministic `tick_dt` when `poll_interval == 0`.
+pub(crate) fn effective_tick_dt(
+    tick_dt: Duration,
+    poll_interval: Duration,
+    prev_sleep: Option<Duration>,
+) -> Duration {
+    let Some(delay) = prev_sleep else {
+        return tick_dt;
+    };
+    let base_ns = poll_interval.as_nanos();
+    let delay_ns = delay.as_nanos();
+    if base_ns == 0 || delay_ns == base_ns {
+        return tick_dt;
+    }
+    let scaled_ns = tick_dt.as_nanos().saturating_mul(delay_ns) / base_ns;
+    let secs = (scaled_ns / 1_000_000_000).min(u64::MAX as u128) as u64;
+    let subsec_nanos = (scaled_ns % 1_000_000_000) as u32;
+    Duration::new(secs, subsec_nanos)
+}
+
 fn is_cacheable_wait_screen(screen: &FightScreen) -> bool {
     matches!(
         screen,
@@ -262,6 +284,7 @@ where
     let mut clicks_dispatched = 0usize;
     let mut last_wait_key: Option<(u32, u32, u64)> = None;
     let mut unchanged_wait_streak = 0u32;
+    let mut prev_sleep: Option<Duration> = None;
 
     for tick in 1..=max_ticks {
         if ctx.cancel.load(Ordering::SeqCst) {
@@ -291,7 +314,8 @@ where
         let obs = observe(ctx, &resolver, &frame);
         let matched_node = obs.matched_node.clone();
 
-        match machine.step(obs.screen, driver_cfg.tick_dt) {
+        let step_dt = effective_tick_dt(driver_cfg.tick_dt, driver_cfg.poll_interval, prev_sleep);
+        match machine.step(obs.screen, step_dt) {
             StepResult::Done(outcome) => {
                 audit.push(FightDriverAuditEntry {
                     tick,
@@ -326,6 +350,7 @@ where
                     dispatch_status: None,
                 });
                 let delay = adaptive_poll_delay(driver_cfg.poll_interval, unchanged_wait_streak);
+                prev_sleep = Some(delay);
                 if !sleep_cancellable(ctx.cancel, delay) {
                     return Ok(FightDriverReport {
                         stop: FightDriverStop::Cancelled,
@@ -392,6 +417,7 @@ where
                 }
 
                 clicks_dispatched += 1;
+                prev_sleep = Some(driver_cfg.poll_interval);
                 if !sleep_cancellable(ctx.cancel, driver_cfg.poll_interval) {
                     return Ok(FightDriverReport {
                         stop: FightDriverStop::Cancelled,
@@ -427,6 +453,26 @@ mod adaptive_poll_tests {
         assert_eq!(adaptive_poll_delay(large, 5), Duration::from_secs(2));
         let huge = Duration::from_secs(3);
         assert_eq!(adaptive_poll_delay(huge, 5), huge);
+    }
+
+    #[test]
+    fn effective_tick_dt_scales_with_adaptive_backoff_and_preserves_zero_poll_mode() {
+        let tick_dt = Duration::from_secs(1);
+        let poll = Duration::from_millis(500);
+        // Zero poll interval (deterministic tests) always preserves tick_dt.
+        assert_eq!(
+            effective_tick_dt(tick_dt, Duration::ZERO, Some(Duration::from_secs(2))),
+            tick_dt
+        );
+        // First tick (no prior sleep) preserves tick_dt.
+        assert_eq!(effective_tick_dt(tick_dt, poll, None), tick_dt);
+        // Unrelaxed poll preserves tick_dt.
+        assert_eq!(effective_tick_dt(tick_dt, poll, Some(poll)), tick_dt);
+        // 2x adaptive backoff scales tick_dt by 2x so timeout accounting stays accurate.
+        assert_eq!(
+            effective_tick_dt(tick_dt, poll, Some(Duration::from_secs(1))),
+            Duration::from_secs(2)
+        );
     }
 }
 

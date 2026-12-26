@@ -214,19 +214,26 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
             } else {
                 (to_recognize.clone(), Vec::new())
             };
-            // Watch-listed dangerous template nodes are observed only (never dispatched) so an
-            // unexpected popup is rejected immediately with `blocked_node`.
-            let watch_tasks: Vec<(String, ResolvedTask)> = if mail_mode.is_some() {
-                watch_names
-                    .iter()
-                    .filter_map(|name| {
-                        let task = self.resolver.resolve(name).ok()?;
-                        (task.algorithm == "MatchTemplate").then(|| (name.clone(), task))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // Watch-listed dangerous popup nodes are observed only (never dispatched) so an
+            // unexpected popup — or any failure to resolve a required watch node — fails closed
+            // immediately with `blocked_node`.
+            let mut watch_tasks: Vec<(String, ResolvedTask)> = Vec::new();
+            if mail_mode.is_some() {
+                for name in &watch_names {
+                    let task = match self.resolver.resolve(name) {
+                        Ok(task) => task,
+                        Err(e) => {
+                            let reason = format!(
+                                "blocked_node: failed to resolve dangerous watch node `{name}`: {e}"
+                            );
+                            return self.blocked_node_outcome(name, "", None, reason);
+                        }
+                    };
+                    if task.algorithm == "MatchTemplate" || task.algorithm == "OcrDetect" {
+                        watch_tasks.push((name.clone(), task));
+                    }
+                }
+            }
 
             // Compile the complete frontier before capture or dispatch, preserving first-hit order.
             let ir = match NormalizedTaskIr::compile(self.resolver, &frontier_names) {
@@ -451,7 +458,20 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                             &mut watch_cache,
                             prepared_frame.as_ref(),
                         );
-                        if fatal.is_none() && obs.result.matched {
+                        if let Some(fe) = fatal {
+                            let reason = format!(
+                                "blocked_node: dangerous watch node `{wname}` vision check failed ({}): {}",
+                                fe.reason_code, fe.message
+                            );
+                            return self.blocked_node_outcome(wname, &frame_id, Some(obs), reason);
+                        }
+                        if let Some(err) = obs.result.error.clone() {
+                            let reason = format!(
+                                "blocked_node: dangerous watch node `{wname}` observation unavailable: {err}"
+                            );
+                            return self.blocked_node_outcome(wname, &frame_id, Some(obs), reason);
+                        }
+                        if obs.result.matched {
                             let reason = format!(
                                 "blocked_node: deny-listed node `{wname}` matched (score={:?}); no action dispatched",
                                 obs.result.score
@@ -604,25 +624,25 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                             let guard = match self.ctx.ocr {
                                 None => Err("mail_reward_ocr_unavailable"),
                                 Some(ocr) => {
-                                    let full = Rect {
-                                        x: 0,
-                                        y: 0,
-                                        w: frame.width as i32,
-                                        h: frame.height as i32,
-                                    };
-                                    let started = Instant::now();
-                                    let result = match ocr.ocr_region(&frame, full) {
-                                        Ok(found) => Ok(found
+                                    let guard_roi =
+                                        mail_reward_guard_roi(prepared_frame.as_ref(), &frame);
+                                    let (cached_ocr, elapsed) = mail_reward_guard_cached_ocr(
+                                        &mut ocr_cache,
+                                        guard_roi,
+                                        || ocr.ocr_region(&frame, guard_roi),
+                                    );
+                                    let result = match cached_ocr {
+                                        CachedOcr::Ok(found) => Ok(found
                                             .lines
                                             .into_iter()
                                             .map(|l| l.text)
                                             .collect::<Vec<_>>()),
-                                        Err(e) => {
-                                            ocr_error = Some(e.message.clone());
-                                            Err(e.message)
+                                        CachedOcr::Err { message, .. } => {
+                                            ocr_error = Some(message.clone());
+                                            Err(message)
                                         }
                                     };
-                                    mail_reward_ocr_guard(result, started.elapsed())
+                                    mail_reward_ocr_guard(result, elapsed)
                                 }
                             };
                             if let Err(reason_code) = guard {
@@ -646,7 +666,7 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
                                     ),
                                 };
                                 let decision = Decision {
-                                    outcome: "blocked_node".to_string(),
+                                    outcome: "error".to_string(),
                                     reason_code: reason_code.to_string(),
                                     reason: detail.clone(),
                                     next: None,
@@ -924,4 +944,43 @@ impl<'a, 'b, 't> ProcessRunner<'a, 'b, 't> {
             }
         }
     }
+}
+
+pub(crate) fn mail_reward_guard_roi(
+    prepared_frame: Option<&maa_vision::PreparedTemplateFrame>,
+    frame: &Frame,
+) -> Rect {
+    prepared_frame
+        .map(|p| p.transform().viewport)
+        .or_else(|| {
+            ViewportTransform::from_frame(frame)
+                .ok()
+                .map(|vt| vt.viewport)
+        })
+        .unwrap_or_else(|| Rect::full(frame.width as i32, frame.height as i32))
+}
+
+pub(crate) fn mail_reward_guard_cached_ocr<F>(
+    ocr_cache: &mut HashMap<(i32, i32, i32, i32), CachedOcr>,
+    guard_roi: Rect,
+    run_ocr: F,
+) -> (CachedOcr, Duration)
+where
+    F: FnOnce() -> Result<maa_vision::OcrFullResult, MaaError>,
+{
+    let cache_key = (guard_roi.x, guard_roi.y, guard_roi.w, guard_roi.h);
+    if let Some(hit) = ocr_cache.get(&cache_key) {
+        return (hit.clone(), Duration::ZERO);
+    }
+    let started = Instant::now();
+    let entry = match run_ocr() {
+        Ok(found) => CachedOcr::Ok(found),
+        Err(e) => CachedOcr::Err {
+            code: MaaCode::OcrError,
+            message: e.message,
+        },
+    };
+    let elapsed = started.elapsed();
+    ocr_cache.insert(cache_key, entry.clone());
+    (entry, elapsed)
 }

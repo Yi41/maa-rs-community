@@ -272,14 +272,98 @@ function renderTop() {
 }
 
 // ------------------------------------------------------------------ core / run area
-function lastActionOf(run) {
-  // Latest trace of the given run that dispatched something.
-  for (let i = state.traces.length - 1; i >= 0; i--) {
-    const t = state.traces[i];
-    if (run && t.run_id !== run) continue;
-    if (t.stages && t.stages.dispatch_status && t.stages.dispatch_status !== "not_sent") return t;
+function resolveLastAction(targetRunId) {
+  const bySeq = new Map();
+  for (const t of state.traces) bySeq.set(t.seq, t);
+  if (targetRunId && state.historyTraces.runId === targetRunId) {
+    for (const t of state.historyTraces.items) bySeq.set(t.seq, t);
+  }
+  const pool = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  let act = null;
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const t = pool[i];
+    if (targetRunId && t.run_id !== targetRunId) continue;
+    if (t.stages?.dispatch_status && t.stages.dispatch_status !== "not_sent") {
+      act = t;
+      break;
+    }
+  }
+  if (act) {
+    const s = act.stages;
+    let verification = s.verification;
+    let postFrameId = s.post_frame_id || null;
+    const after = pool.find(
+      (row) => row.run_id === act.run_id && row.stages?.follows_dispatch === act.seq,
+    );
+    if (after) {
+      if (!postFrameId && after.frame_id) postFrameId = after.frame_id;
+      if (after.stages?.verifies_seq === act.seq) verification = "verified";
+    }
+    const diagAction = state.diag?.diagnostic?.last_device_action;
+    if (
+      diagAction &&
+      state.diag?.run_summary?.run_id === act.run_id &&
+      state.diag.diagnostic.last_device_node === act.node &&
+      diagAction.pre_frame_id === s.pre_frame_id
+    ) {
+      if (diagAction.verification != null) verification = diagAction.verification;
+      if (diagAction.post_frame_id) postFrameId = diagAction.post_frame_id;
+    }
+    return {
+      seq: act.seq,
+      node: act.node,
+      kind: act.action?.kind || null,
+      dispatchStatus: s.dispatch_status,
+      verification,
+      preFrameId: s.pre_frame_id || null,
+      postFrameId,
+    };
+  }
+  const diagAction = state.diag?.diagnostic?.last_device_action;
+  if (targetRunId && state.diag?.run_summary?.run_id === targetRunId && diagAction) {
+    return {
+      seq: null,
+      node: state.diag.diagnostic.last_device_node || "?",
+      kind: null,
+      dispatchStatus: diagAction.dispatch_status,
+      verification: diagAction.verification,
+      preFrameId: diagAction.pre_frame_id || null,
+      postFrameId: diagAction.post_frame_id || null,
+    };
   }
   return null;
+}
+
+function renderLastAction() {
+  const la = $("last-action");
+  if (!la) return;
+  const targetRunId = state.status?.current_run?.run_id || viewRunId();
+  const info = resolveLastAction(targetRunId);
+  if (!info) {
+    la.textContent = "—";
+    la.title = "";
+    return;
+  }
+  const mainText = info.kind
+    ? `${info.node} · ${ACTION_LABELS[info.kind] || info.kind}`
+    : `${info.node}`;
+  const verCls =
+    info.verification === "verified"
+      ? "ok"
+      : info.verification === "failed"
+        ? "err"
+        : "warn";
+  la.innerHTML =
+    `<span class="last-action-main ellipsis" title="${esc(mainText)}">${esc(mainText)}</span>` +
+    `<span class="last-action-badges">${chip(info.dispatchStatus, "small")}${chip(info.verification, `small ${verCls}`)}</span>`;
+  const parts = [];
+  if (info.seq != null) parts.push(`seq ${info.seq}`);
+  parts.push(`dispatch_status=${info.dispatchStatus}`);
+  parts.push(`verification=${info.verification}`);
+  if (info.preFrameId || info.postFrameId) {
+    parts.push(`${info.preFrameId || "?"} → ${info.postFrameId || "?"}`);
+  }
+  la.title = parts.join(" · ");
 }
 
 function renderCore() {
@@ -324,17 +408,7 @@ function renderCore() {
   $("current-node").textContent = run ? `${run.paused ? "⏸ " : ""}${run.node || "…"}` : "—";
   $("current-node").title = $("current-node").textContent;
 
-  const act = lastActionOf(run?.run_id || state.followRunId);
-  const la = $("last-action");
-  if (act) {
-    const s = act.stages;
-    const v = s.verification;
-    la.innerHTML = `${esc(act.node)} · ${esc(ACTION_LABELS[act.action?.kind] || act.action?.kind || "?")} ${chip(s.dispatch_status)} ${chip(v, v === "verified" ? "ok" : v === "failed" ? "err" : "warn")}`;
-    la.title = `seq ${act.seq} · dispatch_status=${s.dispatch_status} · verification=${v}`;
-  } else {
-    la.textContent = "—";
-    la.title = "";
-  }
+  renderLastAction();
   $("last-event").textContent = state.lastEvent ? `#${state.lastEvent.seq} ${state.lastEvent.kind}` : "—";
 
   renderPolicy();
@@ -493,7 +567,7 @@ function renderPolicy() {
     state.lastPolicyAuditSig = auditSig;
     const wasOpen = Boolean($("policy-audit").querySelector("details")?.open);
     $("policy-audit").innerHTML = auditTop.length
-      ? `<details${wasOpen ? " open" : ""}><summary>最近放行 / 拒绝审计</summary><ul>${auditTop.map((a) => `<li>#${esc(a.id)} ${esc(a.ts)} · ${esc(a.actor)}/${esc(a.capability)} · <b>${esc(a.decision)}</b> · ${esc(a.reason_code)} · 剩余 ${esc(a.remaining?.count ?? "—")}<br><span class="muted">${esc(a.reason)} · run=${esc(a.run_id || "—")} task=${esc(a.task_id ?? "—")} command=${esc(a.command_id || "—")}</span></li>`).join("")}</ul></details>`
+      ? `<details${wasOpen ? " open" : ""}><summary>最近放行 / 拒绝审计</summary><ul>${auditTop.map((a) => `<li>#${esc(a.id)} ${esc(a.ts)} · ${esc(a.actor)}/${esc(a.capability)} · <b>${esc(a.decision)}</b> · ${esc(a.reason_code)} · 剩余 ${esc(a.remaining?.count ?? "—")}<br><span class="muted">${esc(a.reason)} · run=${esc(a.run_id || "—")} task=${esc(a.task_id ?? "—")} <span class="audit-cmd">command=${esc(a.command_id || "—")}</span></span></li>`).join("")}</ul></details>`
       : "暂无策略审计";
   }
   const a = state.automation;
@@ -605,6 +679,7 @@ function renderDiagnosis() {
   const d = result?.diagnostic;
   if (!d) {
     el.innerHTML = `<span class="muted">${result ? "暂无运行诊断" : "诊断读取失败，检查 daemon 连接"}</span>`;
+    renderLastAction();
     return;
   }
   const rs = result.run_summary || {};
@@ -627,7 +702,7 @@ function renderDiagnosis() {
   if (ev) lines.push(`<div class="diag-line"><span class="k">证据</span><span class="v" title="${esc(ev)}">${esc(ev)}</span></div>`);
   if (a) {
     lines.push(
-      `<div class="diag-line"><span class="k">动作</span><span class="v">${esc(d.last_device_node || "?")} · 下发 ${chip(a.dispatch_status)} · 验证 ${chip(a.verification, a.verification === "verified" ? "ok" : "warn")} · 帧 ${esc(a.pre_frame_id || "?")} → ${esc(a.post_frame_id || "?")} · ${esc(fmtNum(a.dispatch_ms))} ms${a.failure_reason ? ` · <span title="${esc(a.failure_reason)}">${esc(a.failure_reason)}</span>` : ""}</span></div>`,
+      `<div class="diag-line"><span class="k">动作</span><span class="v">${esc(d.last_device_node || "?")} · 下发 ${chip(a.dispatch_status)} · 验证 ${chip(a.verification, a.verification === "verified" ? "ok" : a.verification === "failed" ? "err" : "warn")} · 帧 ${esc(a.pre_frame_id || "?")} → ${esc(a.post_frame_id || "?")} · ${esc(fmtNum(a.dispatch_ms))} ms${a.failure_reason ? ` · <span title="${esc(a.failure_reason)}">${esc(a.failure_reason)}</span>` : ""}</span></div>`,
     );
   }
   lines.push(`<div class="diag-line"><span class="k">建议</span><span class="v" title="${esc(d.recovery)}">${esc(RECOVERY_LABELS[d.recovery] || d.recovery)}</span></div>`);
@@ -646,6 +721,7 @@ function renderDiagnosis() {
     `<button class="link" data-copy="diag-text">复制原文</button><button class="link" data-copy="diag-json">复制 JSON</button></div>` +
     lines.join("") +
     candHtml;
+  renderLastAction();
 }
 
 function renderFailureSummary(f) {
@@ -2068,12 +2144,15 @@ function bindEvents() {
         if (isExplicitRun && state.traceView === rid) {
           state.historyTraces = { runId: rid, items: q.traces };
           renderTraces();
+          renderLastAction();
         } else {
           ingestTraces(q.traces);
+          renderLastAction();
         }
       });
     }
     renderTraces();
+    renderLastAction();
   });
   $("trace-lock").addEventListener("change", (e) => {
     state.traceLocked = e.target.checked;

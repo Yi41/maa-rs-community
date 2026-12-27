@@ -11,6 +11,7 @@ const esc = (value) =>
 const MAX_TRACES = 600;
 const MAX_EVENTS = 300;
 const ARM_MS = 4000; // two-click confirmation window for destructive takeovers
+const RECOMMENDED_DAILY_QUEUE = ["SanityInspect", "Award", "InfrastCollect", "MallInspect"];
 
 // ------------------------------------------------------------------ readable labels
 // Internal codes -> human label. Unknown codes fall through unchanged (never hidden).
@@ -533,6 +534,10 @@ function updateButtons() {
   if ($("policy-deny")) $("policy-deny").disabled = !daemonOk || busy || state.pendingOps.has("policy");
   if ($("auto-save")) $("auto-save").disabled = !daemonOk || busy || state.pendingOps.has("auto-save");
   $("btn-add-selected").disabled = !daemonOk || busy || !editable || state.pendingOps.has("add-selected");
+  if ($("btn-enqueue-daily-recommended")) {
+    $("btn-enqueue-daily-recommended").disabled =
+      !daemonOk || busy || !editable || state.pendingOps.has("enqueue-daily-recommended");
+  }
   $("btn-refresh-queue").disabled = !daemonOk || state.busy;
   $("btn-remove-pending").disabled = !daemonOk || busy || !editable || !hasPending || state.pendingOps.has("remove-pending");
   $("btn-start").disabled = !daemonOk || busy || st !== "connected" || !hasPending;
@@ -1036,6 +1041,38 @@ async function addSelectedTasks() {
       const ok = await action("task.append", { type, params });
       if (!ok) break;
     }
+  });
+}
+
+async function enqueueRecommendedDaily() {
+  await runExclusiveOp("enqueue-daily-recommended", async () => {
+    if (!canWrite()) {
+      toast("请先获取 GUI 控制权后再排入队列", "err");
+      return;
+    }
+    const st = state.status?.state || "unknown";
+    const editable = !["connecting", "running", "paused"].includes(st);
+    if (!editable) {
+      toast("当前运行状态不允许修改队列", "err");
+      return;
+    }
+    const missing = RECOMMENDED_DAILY_QUEUE.filter(
+      (type) => !state.catalog.some((e) => e.type === type && e.implemented === true),
+    );
+    if (missing.length) {
+      toast(`无法排入日常推荐队列：以下任务缺失或未实现：${missing.join("、")}`, "err");
+      return;
+    }
+    let added = 0;
+    for (const type of RECOMMENDED_DAILY_QUEUE) {
+      const ok = await action("task.append", { type, params: {} });
+      if (!ok) break;
+      added += 1;
+    }
+    toast(
+      `已排入 ${added}/${RECOMMENDED_DAILY_QUEUE.length} 项日常推荐任务（仅入队，未自动开始/授权）`,
+      added === RECOMMENDED_DAILY_QUEUE.length ? "ok" : "err",
+    );
   });
 }
 
@@ -1989,6 +2026,9 @@ function bindEvents() {
     });
   }
   $("btn-add-selected").addEventListener("click", () => addSelectedTasks());
+  if ($("btn-enqueue-daily-recommended")) {
+    $("btn-enqueue-daily-recommended").addEventListener("click", () => void enqueueRecommendedDaily());
+  }
   $("btn-remove-pending").addEventListener("click", () => removeAllPending());
   $("btn-hide-finished").addEventListener("click", () => {
     for (const t of state.tasks) if (t.state !== "pending") state.hiddenTaskIds.add(t.task_id);

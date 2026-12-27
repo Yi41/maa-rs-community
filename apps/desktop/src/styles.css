@@ -910,6 +910,8 @@ body.direct-on .topbar { box-shadow: inset 0 -2px 0 var(--err), var(--shadow-1);
 
 .quick-daily-bar { margin-bottom: 6px; gap: 6px; }
 .quick-daily-bar button { flex: 1; font-size: 12px; padding: 4px 6px; }
+.quick-daily-queue { margin-top: 4px; margin-bottom: 6px; }
+.quick-daily-queue button { flex: 1; min-width: 0; font-size: 12px; padding: 4px 8px; overflow: hidden; text-overflow: ellipsis; }
 body.simple-mode #settings-card,
 body.simple-mode #policy-panel,
 body.simple-mode #automation-panel,

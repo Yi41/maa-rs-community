@@ -377,7 +377,10 @@ mod tests {
             p.plan_hash = hash.into();
             let v = validate(&g, &st, &p);
             assert!(!v.approvals.is_empty());
-            assert!(v.approvals[0].grant_request.reason.contains("maa-agent plan"));
+            assert!(v.approvals[0]
+                .grant_request
+                .reason
+                .contains("maa-agent plan"));
         }
     }
 

@@ -545,7 +545,10 @@ async fn main() {
                     Err(err) => fail(
                         EXIT_INTERNAL,
                         "Internal",
-                        &format!("cannot acquire instance lock {}: {err}", lock_path.display()),
+                        &format!(
+                            "cannot acquire instance lock {}: {err}",
+                            lock_path.display()
+                        ),
                         None,
                     ),
                 }
@@ -673,12 +676,7 @@ async fn main() {
     let http_listener = if let Some(http_port) = args.http_port {
         match bind_http_listener(http_port).await {
             Ok(l) => Some(l),
-            Err((code, name, msg)) => fail(
-                code,
-                name,
-                &msg,
-                Some(json!({"http_port": http_port})),
-            ),
+            Err((code, name, msg)) => fail(code, name, &msg, Some(json!({"http_port": http_port}))),
         }
     } else {
         None
@@ -894,8 +892,7 @@ mod resource_discovery_tests {
         let err = try_acquire_instance_lock(&lock_path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
         drop(guard);
-        let guard2 =
-            try_acquire_instance_lock(&lock_path).expect("lock must succeed after drop");
+        let guard2 = try_acquire_instance_lock(&lock_path).expect("lock must succeed after drop");
         drop(guard2);
         let _ = std::fs::remove_dir_all(&dir);
     }

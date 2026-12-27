@@ -774,10 +774,7 @@ fn execute(
                     let mut out = Vec::with_capacity(a.len());
                     for (i, v) in a.iter().enumerate() {
                         let s = v.as_str().ok_or_else(|| {
-                            RpcError::new(
-                                INVALID_PARAMS,
-                                format!("`kinds[{i}]` must be a string"),
-                            )
+                            RpcError::new(INVALID_PARAMS, format!("`kinds[{i}]` must be a string"))
                         })?;
                         out.push(s.to_string());
                     }
@@ -1476,7 +1473,10 @@ mod w3_server_tests {
         let extra = tokio::time::timeout(Duration::from_secs(2), connect_ws(addr, "secret"))
             .await
             .expect("rejected connection must not hang");
-        assert!(extra.is_err(), "connection beyond MAX_WS_CONNECTIONS must fail");
+        assert!(
+            extra.is_err(),
+            "connection beyond MAX_WS_CONNECTIONS must fail"
+        );
 
         conns.pop();
         tokio::time::sleep(Duration::from_millis(50)).await;

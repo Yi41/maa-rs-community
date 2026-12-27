@@ -1226,7 +1226,10 @@ mod lib_w1_tests {
         }
         assert_eq!(inner.run_order.len(), 3);
         assert_eq!(inner.runs.len(), 3);
-        assert!(inner.runs.contains_key("run-1"), "active run must be retained");
+        assert!(
+            inner.runs.contains_key("run-1"),
+            "active run must be retained"
+        );
         assert!(!inner.runs.contains_key("run-2"));
         assert!(!inner.runs.contains_key("run-3"));
         assert!(inner.runs.contains_key("run-4"));
@@ -1243,7 +1246,9 @@ mod lib_w1_tests {
         assert!(err.message.contains("connection.adb_path"));
 
         let ok_conn = core
-            .config_patch(&json!({"connection": {"address": "127.0.0.1:5555", "config": "CompatMac"}}))
+            .config_patch(
+                &json!({"connection": {"address": "127.0.0.1:5555", "config": "CompatMac"}}),
+            )
             .unwrap();
         assert_eq!(
             ok_conn.connection.as_ref().map(|c| c.address.as_str()),

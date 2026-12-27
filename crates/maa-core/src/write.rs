@@ -246,8 +246,7 @@ impl DeviceWriteExecutor {
     }
 
     fn same_caller(entry: &LedgerEntry, req: &DeviceWriteRequest) -> bool {
-        entry.outcome.actor_kind == req.actor_kind
-            && entry.outcome.lease_holder == req.lease_holder
+        entry.outcome.actor_kind == req.actor_kind && entry.outcome.lease_holder == req.lease_holder
     }
 
     fn store_ledger(inner: &mut ExecutorInner, outcome: &WriteOutcome) {
@@ -643,10 +642,9 @@ mod tests {
         assert_eq!(other_caller.reason_code, "command_id_conflict");
 
         // Human lease blocks non-human caller even on an existing command_id.
-        let lease_blocked =
-            exec.execute_input(make_req("cmd-idemp", "ai", "human", 10.0), |_| {
-                panic!("human lease guard must precede replay")
-            });
+        let lease_blocked = exec.execute_input(make_req("cmd-idemp", "ai", "human", 10.0), |_| {
+            panic!("human lease guard must precede replay")
+        });
         assert_eq!(lease_blocked.status, InputDispatchStatus::PermissionDenied);
         assert_eq!(lease_blocked.reason_code, "ERR_HUMAN_LEASE_ACTIVE");
 

@@ -1549,13 +1549,7 @@ mod wave1_runtime_tests {
             Some(Arc::clone(&ctl) as Arc<dyn Controller>),
         );
         core.connect(&json!({})).unwrap();
-        let surface = core
-            .inner
-            .lock()
-            .unwrap()
-            .active_surface
-            .clone()
-            .unwrap();
+        let surface = core.inner.lock().unwrap().active_surface.clone().unwrap();
         let run_id = "run-unknown-type".to_string();
         let entry = TaskEntry {
             task_id: 99,
@@ -1589,7 +1583,14 @@ mod wave1_runtime_tests {
             0,
             barrier,
         );
-        let summary = core.inner.lock().unwrap().runs.get(&run_id).cloned().unwrap();
+        let summary = core
+            .inner
+            .lock()
+            .unwrap()
+            .runs
+            .get(&run_id)
+            .cloned()
+            .unwrap();
         assert_eq!(summary.status, "failed");
         assert_eq!(summary.reason.as_deref(), Some("unsupported_capability"));
         assert_eq!(ctl.taps.load(Ordering::SeqCst), 0);

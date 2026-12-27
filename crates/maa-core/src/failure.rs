@@ -254,8 +254,14 @@ mod tests {
         blocked_rows[0].decision.reason = "blocked_node: sanity_unreadable".into();
         let blocked_diag = diagnosis::summarize(summary, &blocked_rows);
         let blocked_report = failure_report(summary, &blocked_rows);
-        assert_eq!(blocked_diag.first_failed_node.as_deref(), Some("StartAtHome"));
-        assert_eq!(blocked_report.first_failed_node, blocked_diag.first_failed_node);
+        assert_eq!(
+            blocked_diag.first_failed_node.as_deref(),
+            Some("StartAtHome")
+        );
+        assert_eq!(
+            blocked_report.first_failed_node,
+            blocked_diag.first_failed_node
+        );
         assert_eq!(blocked_report.category, "popup_or_unknown_surface");
 
         let mut reason_only_rows = rows;
@@ -263,7 +269,13 @@ mod tests {
         reason_only_rows[0].decision.reason_code = "blocked_node".into();
         let reason_diag = diagnosis::summarize(summary, &reason_only_rows);
         let reason_report = failure_report(summary, &reason_only_rows);
-        assert_eq!(reason_diag.first_failed_node.as_deref(), Some("StartAtHome"));
-        assert_eq!(reason_report.first_failed_node, reason_diag.first_failed_node);
+        assert_eq!(
+            reason_diag.first_failed_node.as_deref(),
+            Some("StartAtHome")
+        );
+        assert_eq!(
+            reason_report.first_failed_node,
+            reason_diag.first_failed_node
+        );
     }
 }

@@ -138,9 +138,9 @@ impl AutomationStore {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("automation.json");
-        let tmp = self
-            .path
-            .with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+        let tmp =
+            self.path
+                .with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
         if let Err(e) = std::fs::write(&tmp, text) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
@@ -678,17 +678,18 @@ mod tests {
             ..AutomationConfig::default()
         };
         assert!(core.automation().configure(&core, cfg, "human").is_err());
-        let active_reconnect = core
-            .policy()
-            .status(16)
-            .grants
-            .into_iter()
-            .any(|g| !g.revoked && g.subject == "automation" && g.capability == "device:reconnect");
+        let active_reconnect =
+            core.policy().status(16).grants.into_iter().any(|g| {
+                !g.revoked && g.subject == "automation" && g.capability == "device:reconnect"
+            });
         assert!(
             !active_reconnect,
             "newly created grant must be rolled back when persist fails"
         );
-        assert_eq!(core.automation().status()["config"]["reconnect_enabled"], false);
+        assert_eq!(
+            core.automation().status()["config"]["reconnect_enabled"],
+            false
+        );
     }
 
     #[test]

@@ -365,9 +365,8 @@ impl AccountState {
             let superseded = outdated.get(key.as_str()).is_some_and(|(since, run_id)| {
                 at <= *since && (run_id.is_empty() || src.run_id != *run_id)
             });
-            let fresh = max_age_minutes >= 0
-                && now.signed_duration_since(at) <= window
-                && !superseded;
+            let fresh =
+                max_age_minutes >= 0 && now.signed_duration_since(at) <= window && !superseded;
             let confirmed = fresh
                 && state.facts.get(&key).is_some_and(|prev| {
                     prev.value == value
@@ -405,7 +404,14 @@ impl AccountState {
 mod tests {
     use super::*;
 
-    fn mk_run(task: &str, reason: &str, node: &str, outcome: &str, score: Option<f64>, params: Value) -> RunTraces {
+    fn mk_run(
+        task: &str,
+        reason: &str,
+        node: &str,
+        outcome: &str,
+        score: Option<f64>,
+        params: Value,
+    ) -> RunTraces {
         let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let t: NodeTrace = serde_json::from_value(json!({
             "seq": 1,

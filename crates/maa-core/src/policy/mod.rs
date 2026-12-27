@@ -1864,7 +1864,10 @@ impl PolicyStore {
                     "daemon",
                     "error",
                     "policy_persist_failed",
-                    &format!("commit succeeded in memory but failed to persist policy.json: {}", e.message),
+                    &format!(
+                        "commit succeeded in memory but failed to persist policy.json: {}",
+                        e.message
+                    ),
                     None,
                     Some("daemon"),
                     None,
@@ -1986,7 +1989,10 @@ impl PolicyStore {
                     "daemon",
                     "error",
                     "policy_persist_failed",
-                    &format!("rollback succeeded in memory but failed to persist policy.json: {}", e.message),
+                    &format!(
+                        "rollback succeeded in memory but failed to persist policy.json: {}",
+                        e.message
+                    ),
                     None,
                     Some("daemon"),
                     None,
@@ -2103,7 +2109,12 @@ fn prune_checkpoints(inner: &mut PolicyInner, now: DateTime<Utc>) {
             .iter()
             .filter(|(_, cp)| cp.claimed_by.is_none())
             .min_by_key(|(_, cp)| cp.recorded_at)
-            .or_else(|| inner.checkpoints.iter().min_by_key(|(_, cp)| cp.recorded_at))
+            .or_else(|| {
+                inner
+                    .checkpoints
+                    .iter()
+                    .min_by_key(|(_, cp)| cp.recorded_at)
+            })
             .map(|(k, _)| k.clone());
         let Some(key) = evict_key else {
             break;

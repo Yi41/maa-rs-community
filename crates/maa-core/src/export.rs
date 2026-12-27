@@ -420,6 +420,9 @@ mod tests {
             .unwrap()
             .filter_map(Result::ok)
             .collect();
-        assert!(leftovers.is_empty(), "leftover diagnostic dir: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "leftover diagnostic dir: {leftovers:?}"
+        );
     }
 }

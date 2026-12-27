@@ -906,7 +906,8 @@ mod tests {
     #[test]
     fn f_p2_124_doctor_report_fails_closed_on_rpc_errors_and_missing_ocr() {
         let connected = json!({ "state": "connected", "connection": { "provider": "pc_window" } });
-        let ok_probe = json!({ "warnings": [], "benchmark": { "black_frames": 0, "latency_ms_p95": 15 } });
+        let ok_probe =
+            json!({ "warnings": [], "benchmark": { "black_frames": 0, "latency_ms_p95": 15 } });
         let ok_res = json!({ "client_variant": "CN", "ocr": { "rec_version": "PP-OCRv5" } });
 
         let win_err = build_doctor_report(
@@ -916,11 +917,10 @@ mod tests {
             Some(&ok_res),
         );
         assert_eq!(win_err["ok"], false);
-        assert!(win_err["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap_or("").contains("discover_surfaces failed")));
+        assert!(win_err["warnings"].as_array().unwrap().iter().any(|w| w
+            .as_str()
+            .unwrap_or("")
+            .contains("discover_surfaces failed")));
 
         let res_err = build_doctor_report(
             &connected,

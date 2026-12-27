@@ -366,14 +366,20 @@ mod tests {
 
     #[test]
     fn outdates_covers_all_state_mutating_write_tasks() {
-        assert_eq!(outdates("MallBuyCredit"), &["credit.balance", "mall.purchasable"]);
+        assert_eq!(
+            outdates("MallBuyCredit"),
+            &["credit.balance", "mall.purchasable"]
+        );
         assert_eq!(outdates("Award"), &["award.claimable", "award.section"]);
         assert_eq!(outdates("MailClaim"), &["mail.claimable"]);
         assert_eq!(
             outdates("RecruitStart"),
             &["recruit.tags", "recruit.manual_review_required"]
         );
-        assert_eq!(outdates("InfrastCollect"), &["infrast.notification_visible"]);
+        assert_eq!(
+            outdates("InfrastCollect"),
+            &["infrast.notification_visible"]
+        );
         assert_eq!(
             outdates("InfrastShift"),
             &["infrast.rooms", "infrast.notification_visible"]

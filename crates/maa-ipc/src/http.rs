@@ -1334,7 +1334,10 @@ mod w3_http_tests {
             "ws://[::1]:9000",
             "ws://[::1]:9000/events?x=1",
         ] {
-            assert!(is_loopback_ws_url(good), "expected valid loopback url: {good}");
+            assert!(
+                is_loopback_ws_url(good),
+                "expected valid loopback url: {good}"
+            );
         }
         for bad in [
             "ws://127.0.0.1:80@evil.com/rpc",
@@ -1428,8 +1431,8 @@ mod w3_http_tests {
             assert_eq!(err.status, 401);
         }
         assert!(check_http_security(&make_req(Some("Bearer secret")), "secret", &limiter).is_ok());
-        let err = check_http_security(&make_req(Some("Bearer secret")), "secret", &limiter)
-            .unwrap_err();
+        let err =
+            check_http_security(&make_req(Some("Bearer secret")), "secret", &limiter).unwrap_err();
         assert_eq!(err.status, 429);
     }
 
@@ -1476,9 +1479,7 @@ mod w3_http_tests {
         ));
 
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let req = format!(
-            "GET /sse HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok\r\n\r\n"
-        );
+        let req = format!("GET /sse HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok\r\n\r\n");
         client.write_all(req.as_bytes()).await.unwrap();
         let mut buf = [0u8; 512];
         let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
@@ -1509,8 +1510,9 @@ mod w3_http_tests {
         assert_eq!(st0, 202);
         assert_eq!(body0["accepted"], true);
 
-        let (st1, _, body1) =
-            format_rpc_http_outputs(vec![r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.into()]);
+        let (st1, _, body1) = format_rpc_http_outputs(vec![
+            r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.into(),
+        ]);
         assert_eq!(st1, 200);
         assert_eq!(body1["id"], 1);
 
@@ -1519,7 +1521,9 @@ mod w3_http_tests {
             r#"{"jsonrpc":"2.0","method":"event","params":{"seq":1}}"#.into(),
         ]);
         assert_eq!(st2, 200);
-        let arr = body2.as_array().expect("multiple outputs must serialize as JSON array");
+        let arr = body2
+            .as_array()
+            .expect("multiple outputs must serialize as JSON array");
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["id"], 1);
         assert_eq!(arr[1]["method"], "event");
@@ -1547,7 +1551,10 @@ mod w3_http_tests {
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        assert!(resp.contains("200 OK"), "unexpected health response: {resp}");
+        assert!(
+            resp.contains("200 OK"),
+            "unexpected health response: {resp}"
+        );
         handle.shutdown();
     }
 }

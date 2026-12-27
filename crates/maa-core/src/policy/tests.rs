@@ -1855,7 +1855,9 @@ fn in_memory_tables_stay_bounded_on_long_runs() {
     {
         let mut inner = p.inner.lock().unwrap();
         for i in 0..(MAX_BUILTIN_USAGE_KEYS + 100) {
-            inner.builtin_usage.insert(format!("2020-1-1|read|human|{i}"), 1);
+            inner
+                .builtin_usage
+                .insert(format!("2020-1-1|read|human|{i}"), 1);
         }
         prune_builtin_usage(&mut inner, &day_key(now));
         assert!(inner.builtin_usage.len() <= MAX_BUILTIN_USAGE_KEYS);

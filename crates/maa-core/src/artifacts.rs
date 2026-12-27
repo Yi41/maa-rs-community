@@ -184,9 +184,7 @@ impl ArtifactStore {
             let png_path = dir.join(format!("{candidate}.png"));
             let meta_path = dir.join(format!("{candidate}.json"));
             let rgba = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
-                .ok_or_else(|| {
-                    MaaError::new(MaaCode::Internal, "invalid RGBA frame dimensions")
-                })?;
+                .ok_or_else(|| MaaError::new(MaaCode::Internal, "invalid RGBA frame dimensions"))?;
             rgba.save(&png_path).map_err(|e| {
                 MaaError::new(
                     MaaCode::Io,

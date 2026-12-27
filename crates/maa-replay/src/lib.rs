@@ -241,10 +241,7 @@ pub fn replay_with_recorded(
     let unknown_frame_ids: HashSet<String> = recorded
         .iter()
         .filter(|t| {
-            t.action
-                .as_ref()
-                .and_then(|a| a.dispatch_status.as_deref())
-                == Some("unknown")
+            t.action.as_ref().and_then(|a| a.dispatch_status.as_deref()) == Some("unknown")
                 || t.stages
                     .as_ref()
                     .is_some_and(|s| s.dispatch_status == "unknown")
@@ -606,7 +603,17 @@ mod tests {
 
     #[test]
     fn validate_path_segment_and_load_frames_reject_traversal() {
-        for bad in ["", ".", "..", "../secret", "a/b", r"a\b", "C:foo", "a..b", "a\0b"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../secret",
+            "a/b",
+            r"a\b",
+            "C:foo",
+            "a..b",
+            "a\0b",
+        ] {
             assert!(
                 validate_path_segment(bad, "frame_id").is_err(),
                 "must reject {bad:?}"
@@ -640,8 +647,14 @@ mod tests {
         // DecisionKey and diff must detect dispatch_status divergence.
         let orig = sample_trace(1, "f1", Some("accepted"), Some("accepted"), true);
         let rep = sample_trace(1, "f1", Some("unknown"), Some("unknown"), true);
-        assert_eq!(DecisionKey::of(&orig).dispatch_status.as_deref(), Some("accepted"));
-        assert_eq!(DecisionKey::of(&rep).dispatch_status.as_deref(), Some("unknown"));
+        assert_eq!(
+            DecisionKey::of(&orig).dispatch_status.as_deref(),
+            Some("accepted")
+        );
+        assert_eq!(
+            DecisionKey::of(&rep).dispatch_status.as_deref(),
+            Some("unknown")
+        );
         let d = diff(&[orig], &[rep]);
         assert!(!d.identical);
         assert_eq!(

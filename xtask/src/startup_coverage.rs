@@ -540,7 +540,10 @@ impl<'a> Scanner<'a> {
                     self.unresolved.insert(bt);
                 }
                 let base = base.unwrap_or_default();
-                return (Some(merge_direct_over_base(&direct, &node, &base)), hit_cycle);
+                return (
+                    Some(merge_direct_over_base(&direct, &node, &base)),
+                    hit_cycle,
+                );
             }
             if let Some((p, base_name)) = self.find_template_base(name) {
                 let (base, hit_cycle) = self.effective_lists_inner(&base_name);

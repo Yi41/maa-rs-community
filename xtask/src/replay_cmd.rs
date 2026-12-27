@@ -149,7 +149,10 @@ mod tests {
 
     #[test]
     fn default_frames_dir_rejects_traversal_run_id() {
-        let trace = PathBuf::from("state").join("runs").join("run-1").join("trace.jsonl");
+        let trace = PathBuf::from("state")
+            .join("runs")
+            .join("run-1")
+            .join("trace.jsonl");
         assert!(default_frames_dir(&trace, "run-1").is_some());
         for bad in ["", ".", "..", "../escape", "a/b", r"a\b", "C:foo"] {
             assert!(

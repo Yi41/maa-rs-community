@@ -662,7 +662,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut schemas = std::collections::BTreeMap::new();
         schemas.insert("a.schema.json".to_string(), serde_json::json!({"ok": true}));
-        let expected = format!("{}\n", serde_json::to_string_pretty(&schemas["a.schema.json"]).unwrap());
+        let expected = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&schemas["a.schema.json"]).unwrap()
+        );
         std::fs::write(dir.path().join("a.schema.json"), &expected).unwrap();
 
         check_schemas_dir(dir.path(), &schemas).unwrap();

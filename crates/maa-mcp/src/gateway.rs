@@ -213,7 +213,12 @@ impl Gateway {
     }
 
     fn ensure_lease(&self) -> Result<(String, u64), BackendError> {
-        if let Some(l) = self.lease.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(l) = self
+            .lease
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
             return Ok(l.clone());
         }
         let key = self.ai_key.as_ref().ok_or_else(|| {
@@ -337,16 +342,12 @@ fn validate_value(key: &str, val: &Value, schema: &Value) -> Result<(), BackendE
         let len = s.chars().count();
         if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
             if (len as u64) < min {
-                return Err(invalid(format!(
-                    "argument `{key}` length must be >= {min}"
-                )));
+                return Err(invalid(format!("argument `{key}` length must be >= {min}")));
             }
         }
         if let Some(max) = schema.get("maxLength").and_then(Value::as_u64) {
             if (len as u64) > max {
-                return Err(invalid(format!(
-                    "argument `{key}` length must be <= {max}"
-                )));
+                return Err(invalid(format!("argument `{key}` length must be <= {max}")));
             }
         }
     }

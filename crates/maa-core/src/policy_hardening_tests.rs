@@ -2775,7 +2775,11 @@ fn fight_capacity_exhausted_without_prunable_records_fails_closed() {
 #[test]
 fn fight_tampered_plan_or_floor_in_task_params_denied_zero_click() {
     let cases = [
-        ("plan_id", serde_json::json!("plan-evil"), "fight_plan_mismatch"),
+        (
+            "plan_id",
+            serde_json::json!("plan-evil"),
+            "fight_plan_mismatch",
+        ),
         (
             "plan_hash",
             serde_json::json!("hash-evil"),
@@ -2828,7 +2832,11 @@ fn fight_tampered_plan_or_floor_in_task_params_denied_zero_click() {
             Some(30),
             DispatchMode::Accepted,
         );
-        assert_eq!(r.status, InputDispatchStatus::PermissionDenied, "field={field}");
+        assert_eq!(
+            r.status,
+            InputDispatchStatus::PermissionDenied,
+            "field={field}"
+        );
         assert_eq!(
             last_audit_reason(&env.policy, "fight:start"),
             expected_code,

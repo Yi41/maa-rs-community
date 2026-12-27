@@ -1270,6 +1270,9 @@ mod tests {
         assert!(validate_pc_task_params("DailyRun", obj).is_ok());
         let parsed = parse_daily_runtime_params(obj).unwrap();
         assert!(!parsed.infrast_live_cfg.room_anchors.is_empty());
-        assert!(parsed.infrast_live_cfg.room_anchors.contains_key("custom_room"));
+        assert!(parsed
+            .infrast_live_cfg
+            .room_anchors
+            .contains_key("custom_room"));
     }
 }

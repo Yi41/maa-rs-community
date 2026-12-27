@@ -624,6 +624,30 @@ pub(crate) fn update_cached_hwnd_and_strategy(
     changed
 }
 
+/// Update sticky capture strategy after a capture attempt, skipping the mutation when
+/// `PrintWindow` was skipped because the window preflight found it unresponsive. Transient
+/// hung-window states must not downgrade the sticky strategy away from `PrintWindowFirst`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn apply_capture_strategy_outcome(
+    strategy: &mut Win32CaptureStrategy,
+    pw_skipped_unresponsive: bool,
+    outcome: (bool, bool, bool, bool, bool, bool),
+) {
+    if pw_skipped_unresponsive {
+        return;
+    }
+    let (print_window_ok, print_window_black, bitblt_ok, bitblt_black, desktop_ok, desktop_black) =
+        outcome;
+    strategy.record_outcome_with_desktop(
+        print_window_ok,
+        print_window_black,
+        bitblt_ok,
+        bitblt_black,
+        desktop_ok,
+        desktop_black,
+    );
+}
+
 /// Combine move/absolute/virtual-desktop flags with `MOUSEEVENTF_LEFTUP` so Win32 `SendInput`
 /// honors the endpoint `(dx, dy)` instead of silently ignoring coordinates on a bare `LEFTUP`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -697,6 +721,31 @@ mod tests {
         // Desktop DC fails/black, PrintWindow recovers clean -> back to PrintWindowFirst
         s.record_outcome_with_desktop(true, false, false, true, false, true);
         assert_eq!(s, Win32CaptureStrategy::PrintWindowFirst);
+    }
+
+    #[test]
+    fn unresponsive_printwindow_skip_preserves_sticky_capture_strategy() {
+        let mut strategy = Win32CaptureStrategy::PrintWindowFirst;
+        // This outcome would normally downgrade PrintWindowFirst to BitBltFirst.
+        apply_capture_strategy_outcome(
+            &mut strategy,
+            true,
+            (false, true, true, false, false, true),
+        );
+        assert_eq!(strategy, Win32CaptureStrategy::PrintWindowFirst);
+
+        let mut strategy = Win32CaptureStrategy::BitBltFirst;
+        // This outcome would normally switch BitBltFirst to DesktopBitBltFirst.
+        apply_capture_strategy_outcome(&mut strategy, true, (true, true, false, true, true, false));
+        assert_eq!(strategy, Win32CaptureStrategy::BitBltFirst);
+
+        // When PrintWindow actually ran, the same outcome updates the sticky strategy normally.
+        apply_capture_strategy_outcome(
+            &mut strategy,
+            false,
+            (true, true, false, true, true, false),
+        );
+        assert_eq!(strategy, Win32CaptureStrategy::DesktopBitBltFirst);
     }
 
     #[test]
@@ -1065,11 +1114,14 @@ mod tests {
 
 #[cfg(target_os = "windows")]
 mod win32_impl {
+    use std::cell::Cell;
     use std::ffi::c_void;
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
+
+    use super::apply_capture_strategy_outcome;
 
     use maa_types::error::{MaaCode, MaaError};
     use maa_types::frame::Frame;
@@ -1099,9 +1151,10 @@ mod win32_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumChildWindows, EnumWindows, GetClientRect, GetForegroundWindow, GetSystemMetrics,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+        IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_KEYDOWN,
+        WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL,
     };
 
     use super::{
@@ -1128,6 +1181,8 @@ mod win32_impl {
     const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
     /// Combined flags for client-sized DIB capture so non-client OS chrome never shifts or clips frames.
     const PW_CLIENT_FULL_CONTENT: u32 = PW_CLIENTONLY | PW_RENDERFULLCONTENT;
+    /// Maximum time spent probing a target window's message loop before skipping `PrintWindow`.
+    const PRINT_WINDOW_PREFLIGHT_TIMEOUT_MS: u32 = 300;
 
     struct WindowDcGuard {
         hwnd: HWND,
@@ -1346,6 +1401,36 @@ mod win32_impl {
                 return String::new();
             }
             String::from_utf16_lossy(&buf[..copied as usize])
+        }
+    }
+
+    /// Read a title on capture/metrics hot paths without risking a synchronous `GetWindowTextW`
+    /// (`WM_GETTEXT`) block when the target window is currently hung.
+    fn read_window_title_if_responsive(hwnd: HWND) -> Option<String> {
+        if unsafe { IsHungAppWindow(hwnd) } != 0 {
+            None
+        } else {
+            Some(read_window_title(hwnd))
+        }
+    }
+
+    /// Fast preflight before `PrintWindow`: reject hung windows immediately, then bound the
+    /// message-loop responsiveness probe with `SendMessageTimeoutW` to avoid wedging the daemon.
+    fn is_window_responsive(hwnd: HWND, timeout_ms: u32) -> bool {
+        if unsafe { IsHungAppWindow(hwnd) } != 0 {
+            return false;
+        }
+        let mut result: usize = 0;
+        unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_NULL,
+                0,
+                0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                timeout_ms,
+                &mut result,
+            ) != 0
         }
     }
 
@@ -1604,8 +1689,16 @@ mod win32_impl {
                         let hwnd = *cached_raw as HWND;
                         let valid = unsafe { IsWindow(hwnd) } != 0;
                         let visible = valid && unsafe { IsWindowVisible(hwnd) } != 0;
-                        if visible && selector.matches_title(&read_window_title(hwnd)) {
-                            return Ok(hwnd);
+                        if visible {
+                            let title_matches = match read_window_title_if_responsive(hwnd) {
+                                Some(title) => selector.matches_title(&title),
+                                // Hung but valid/visible cached HWND: keep the cache so capture
+                                // preflight can fail fast with the explicit unresponsive error.
+                                None => true,
+                            };
+                            if title_matches {
+                                return Ok(hwnd);
+                            }
                         }
                     }
                 }
@@ -1695,7 +1788,7 @@ mod win32_impl {
             let visible = unsafe { IsWindowVisible(hwnd) } != 0;
             let minimized = unsafe { IsIconic(hwnd) } != 0;
             let focused = unsafe { GetForegroundWindow() } == hwnd;
-            let title = read_window_title(hwnd);
+            let title = read_window_title_if_responsive(hwnd).unwrap_or_default();
             let client_rect =
                 if let Some(child) = find_embedded_render_child(hwnd, origin, width, height) {
                     PcClientRect::new(
@@ -1773,8 +1866,13 @@ mod win32_impl {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
 
+            let pw_skipped_unresponsive = Cell::new(false);
             let run_print =
                 |dib: &CachedDibBuffer| -> Result<(bool, bool, Option<Frame>), MaaError> {
+                    if !is_window_responsive(hwnd, PRINT_WINDOW_PREFLIGHT_TIMEOUT_MS) {
+                        pw_skipped_unresponsive.set(true);
+                        return Ok((false, true, None));
+                    }
                     let ok = unsafe { PrintWindow(hwnd, dib.mem_dc, PW_CLIENT_FULL_CONTENT) } != 0;
                     if !ok {
                         return Ok((false, true, None));
@@ -1907,13 +2005,21 @@ mod win32_impl {
                 }
             }
 
-            self.capture_strategy
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_outcome_with_desktop(
-                    pw_ok, pw_black, blt_ok, blt_black, desk_ok, desk_black,
-                );
+            apply_capture_strategy_outcome(
+                &mut self
+                    .capture_strategy
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+                pw_skipped_unresponsive.get(),
+                (pw_ok, pw_black, blt_ok, blt_black, desk_ok, desk_black),
+            );
 
+            if frame.is_none() && pw_skipped_unresponsive.get() {
+                return Err(MaaError::new(
+                    MaaCode::DeviceError,
+                    "PC window is not responding (PrintWindow skipped to avoid blocking daemon)",
+                ));
+            }
             let captured = frame.ok_or_else(|| {
                 MaaError::new(MaaCode::DeviceError, "Win32 capture produced no frame")
             })?;
@@ -2154,6 +2260,16 @@ mod win32_impl {
             self.resolve_hwnd_cached(window_id)
                 .ok()
                 .map(check_hwnd_uipi_status)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::is_window_responsive;
+
+        #[test]
+        fn is_window_responsive_rejects_null_hwnd() {
+            assert!(!is_window_responsive(std::ptr::null_mut(), 50));
         }
     }
 }

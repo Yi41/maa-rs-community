@@ -1691,7 +1691,8 @@ mod w7_p2_slice_tests {
     use crate::slices::fight::sanity_parse_strict;
     use crate::slices::infrast::{
         infrast_build_exit_reward_obs, infrast_check_residual_notification,
-        infrast_inspect_click_policy, infrast_validate_exec_node, run_infrast_collect,
+        infrast_inspect_click_policy, infrast_remaining_reward_task, infrast_reward_drawer_open,
+        infrast_reward_matched_marker, infrast_validate_exec_node, run_infrast_collect,
         run_infrast_inspect,
     };
     use crate::slices::mall::{mall_credit_tab_should_poll, mall_select_candidate_for_balance};
@@ -2393,6 +2394,249 @@ mod w7_p2_slice_tests {
         assert_eq!(
             mail_classify_reward_lines(&["活动奖励".to_string(), "未识别礼盒".to_string()]),
             (false, "mail_reward_unknown")
+        );
+    }
+
+    #[test]
+    fn infrast_collect_multi_category_helpers_advance_and_forbid_duplicates_and_unsafe_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        make_infrast_fixture_dir(dir.path());
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let resolver = TaskResolver::new(&res);
+        let base_reward = resolver.resolve("InfrastReward").unwrap();
+
+        let make_ocr_obs =
+            |matched: bool, score: f64, matched_text: &str, lines: &[(&str, f64)]| Observation {
+                algorithm: "OcrDetect".to_string(),
+                roi: Some(Rect::new(0, 594, 793, 117)),
+                params: serde_json::json!({ "matchedText": matched_text }),
+                result: ObserveResult {
+                    matched,
+                    score: Some(score),
+                    threshold: None,
+                    rect: None,
+                    ocr: Some(maa_types::trace::OcrObservation {
+                        text: lines
+                            .iter()
+                            .map(|(t, _)| *t)
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                        confidence: Some(score),
+                        regions: lines
+                            .iter()
+                            .map(|(t, s)| OcrRegion {
+                                text: (*t).to_string(),
+                                score: *s,
+                                rect: Rect::new(200, 650, 80, 30),
+                            })
+                            .collect(),
+                    }),
+                    alternatives: vec![],
+                    error: None,
+                },
+                elapsed_ms: 1.0,
+            };
+
+        // win32-7.png: both manufacture (`可收获`) and trade (`订单交付`) present.
+        let win7 = make_ocr_obs(
+            true,
+            0.99,
+            "可收获",
+            &[
+                ("4点击全部收获", 0.99),
+                ("2点击全部交付", 0.99),
+                ("订单交付", 0.99),
+                ("待办事项", 0.99),
+                ("可收获", 0.99),
+            ],
+        );
+        assert_eq!(infrast_reward_matched_marker(&win7), Some("可收获"));
+        assert!(infrast_reward_drawer_open(&win7));
+
+        // win32-8.png: after clicking `可收获`, only `订单交付` remains collectible.
+        let next_task = infrast_remaining_reward_task(&base_reward, &["可收获"])
+            .expect("remaining collectible markers must exist");
+        assert_eq!(next_task.text, vec!["订单交付", "员信赖", "材料产出"]);
+        let win8 = make_ocr_obs(
+            true,
+            0.99,
+            "订单交付",
+            &[
+                ("2点击全部交付", 0.99),
+                ("订单交付", 0.99),
+                ("待办事项", 0.99),
+            ],
+        );
+        assert_eq!(infrast_reward_matched_marker(&win8), Some("订单交付"));
+        assert!(infrast_reward_drawer_open(&win8));
+
+        // Exhausting all 4 whitelisted markers stops further reward passes.
+        assert!(infrast_remaining_reward_task(
+            &base_reward,
+            &["可收获", "订单交付", "员信赖", "材料产出"]
+        )
+        .is_none());
+
+        // Forbidden / non-collectible labels are never accepted as reward markers.
+        for label in ["一键换班", "无人机", "干员疲劳", "待办事项"] {
+            let unsafe_obs = make_ocr_obs(true, 0.99, label, &[(label, 0.99)]);
+            assert_eq!(
+                infrast_reward_matched_marker(&unsafe_obs),
+                None,
+                "label `{label}` must never be clicked"
+            );
+        }
+
+        // Drawer open check honors `待办事项` at finite confidence >= 0.6 only.
+        let drawer_only = make_ocr_obs(false, 0.95, "", &[("待办事项", 0.95)]);
+        assert!(infrast_reward_drawer_open(&drawer_only));
+        let drawer_low_conf = make_ocr_obs(false, 0.95, "", &[("待办事项", 0.45)]);
+        assert!(!infrast_reward_drawer_open(&drawer_low_conf));
+        let unrelated = make_ocr_obs(false, 0.95, "", &[("开始行动", 0.95)]);
+        assert!(!infrast_reward_drawer_open(&unrelated));
+    }
+
+    #[test]
+    fn infrast_collect_rechecks_bell_after_toast_settle_and_never_retries_stuck_marker() {
+        let vendor = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/MaaAssistantArknights/resource");
+        if !vendor.is_dir() {
+            eprintln!("skip: vendored resource snapshot not present");
+            return;
+        }
+        let reward_roi = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/infrast_reward_text_roi.png");
+        let res = ResourceSet::load(&vendor, ClientVariant::Cn, None).expect("load vendor");
+        let ocr_assets = res.ocr.as_ref().expect("vendor OCR assets");
+        let ocr = maa_vision::OcrEngine::load(
+            &ocr_assets.det_model,
+            &ocr_assets.rec_model,
+            &ocr_assets.rec_keys,
+            1,
+        )
+        .expect("load OCR engine");
+        let templates = TemplateLibrary::new();
+
+        let paste_in_roi = |rgba: &mut [u8], path: &std::path::Path, roi: [u32; 4]| {
+            let img = image::open(path).unwrap().to_rgb8();
+            let (iw, ih) = img.dimensions();
+            let x = roi[0] + (roi[2] - iw) / 2;
+            let y = roi[1] + (roi[3] - ih) / 2;
+            for py in 0..ih {
+                for px in 0..iw {
+                    let src = ((py * iw + px) * 3) as usize;
+                    let dst = (((y + py) * 1280 + (x + px)) * 4) as usize;
+                    rgba[dst..dst + 3].copy_from_slice(&img.as_raw()[src..src + 3]);
+                    rgba[dst + 3] = 255;
+                }
+            }
+        };
+        let paste_at = |rgba: &mut [u8], path: &std::path::Path, x: u32, y: u32| {
+            let img = image::open(path).unwrap().to_rgb8();
+            let (iw, ih) = img.dimensions();
+            for py in 0..ih {
+                for px in 0..iw {
+                    let src = ((py * iw + px) * 3) as usize;
+                    let dst = (((y + py) * 1280 + (x + px)) * 4) as usize;
+                    rgba[dst..dst + 3].copy_from_slice(&img.as_raw()[src..src + 3]);
+                    rgba[dst + 3] = 255;
+                }
+            }
+        };
+        let make_overview = |id: &str, with_bell: bool| {
+            let mut rgba = solid_frame(1280, 720).rgba;
+            paste_in_roi(
+                &mut rgba,
+                &vendor.join("template/InfrastPic/InfrastOverview.png"),
+                [0, 100, 300, 150],
+            );
+            if with_bell {
+                paste_in_roi(
+                    &mut rgba,
+                    &vendor.join("template/InfrastPic/Notification/InfrastNotification.png"),
+                    [1100, 0, 180, 300],
+                );
+            }
+            Frame::new(id, 1280, 720, rgba)
+        };
+        let make_reward = |id: &str| {
+            let mut rgba = solid_frame(1280, 720).rgba;
+            paste_at(&mut rgba, &reward_roi, 0, 600);
+            Frame::new(id, 1280, 720, rgba)
+        };
+
+        // Case A: top-right toast occludes bell immediately after collect; settle recheck catches it.
+        let ctrl_a = MockController::new(vec![
+            make_overview("a0", true),
+            make_reward("a1"),
+            make_overview("a2_toast_occluded", false),
+            make_overview("a3_toast_faded_bell_visible", true),
+        ]);
+        let cancel_a = AtomicBool::new(false);
+        let ctx_a = EngineContext {
+            run_id: "infrast-toast-settle",
+            task_id: 1,
+            task_type: "InfrastCollect",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl_a),
+            ocr: Some(&ocr),
+            templates: &templates,
+            cancel: &cancel_a,
+            max_steps: 20,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let mut traces_a = Vec::new();
+        let out_a = run_infrast_collect(&ctx_a, &mut |t| traces_a.push(t));
+        assert_eq!(out_a.status, RunStatus::Failed, "{:?}", out_a.reason);
+        assert_eq!(out_a.reason.as_deref(), Some("infrast_collect_unverified"));
+        assert_eq!(
+            ctrl_a.clicks().len(),
+            2,
+            "notification + single reward click only"
+        );
+        let last_a = traces_a.last().unwrap();
+        assert_eq!(last_a.observation.params["toastSettleVerified"], true);
+        assert_eq!(last_a.observation.params["notificationVisible"], true);
+
+        // Case B: stuck `可收获` marker is never double-clicked; exits cleanly and fails closed.
+        let ctrl_b = MockController::new(vec![
+            make_overview("b0", true),
+            make_reward("b1"),
+            make_reward("b2_stuck_same_marker"),
+            make_overview("b3_exit_with_bell", true),
+        ]);
+        let cancel_b = AtomicBool::new(false);
+        let ctx_b = EngineContext {
+            run_id: "infrast-stuck-marker",
+            task_id: 2,
+            task_type: "InfrastCollect",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl_b),
+            ocr: Some(&ocr),
+            templates: &templates,
+            cancel: &cancel_b,
+            max_steps: 20,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let mut traces_b = Vec::new();
+        let out_b = run_infrast_collect(&ctx_b, &mut |t| traces_b.push(t));
+        assert_eq!(out_b.status, RunStatus::Failed, "{:?}", out_b.reason);
+        assert_eq!(out_b.reason.as_deref(), Some("infrast_collect_unverified"));
+        assert_eq!(
+            ctrl_b.clicks().len(),
+            3,
+            "notification + reward once + exit reward"
+        );
+        let reward_dispatches: usize = traces_b
+            .iter()
+            .filter(|t| t.node == "InfrastReward" && t.action.is_some())
+            .count();
+        assert_eq!(reward_dispatches, 1, "stuck marker must never be retried");
+        assert_eq!(
+            traces_b.last().unwrap().observation.params["collectedMarkers"],
+            serde_json::json!(["可收获"])
         );
     }
 }

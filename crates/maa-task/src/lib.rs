@@ -762,6 +762,15 @@ struct ActionOutcome {
     failure: Option<(String, MaaCode)>,
 }
 
+fn apply_click_rect_move(target: Rect, mv: Rect) -> Rect {
+    Rect::new(
+        target.x + mv.x,
+        target.y + mv.y,
+        if mv.w > 0 { mv.w } else { target.w },
+        if mv.h > 0 { mv.h } else { target.h },
+    )
+}
+
 fn execute_action_resolved(
     ctx: &EngineContext<'_>,
     task: &ResolvedTask,
@@ -796,12 +805,7 @@ fn execute_action_resolved(
                 let mv = observation_viewport(observation)
                     .map(|vp| vp.baseline_offset_to_source(Rect::from_array(rm)))
                     .unwrap_or_else(|| Rect::from_array(rm).scale_from_baseline(fw, fh));
-                target = Rect::new(
-                    target.x + mv.x,
-                    target.y + mv.y,
-                    (target.w + mv.w).max(0),
-                    (target.h + mv.h).max(0),
-                );
+                target = apply_click_rect_move(target, mv);
                 moved = true;
             }
             let (x, y) = target.center();

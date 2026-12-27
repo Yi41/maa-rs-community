@@ -777,7 +777,7 @@ fn swipe_action_uses_specific_rect_and_rect_move_and_rejects_unsupported_extras(
 }
 
 #[test]
-fn clickself_rect_move_adds_scaled_offset_and_clicks_move_rect_center() {
+fn clickself_rect_move_replaces_positive_size_and_clicks_move_rect_center() {
     let dir = tempfile::tempdir().unwrap();
     let pa = pattern_rgb(30, 20, 91);
     write_resource(
@@ -797,11 +797,42 @@ fn clickself_rect_move_adds_scaled_offset_and_clicks_move_rect_center() {
     assert_eq!(out.status, RunStatus::Completed, "reason={:?}", out.reason);
     let clicks = ctrl.clicks();
     assert_eq!(clicks.len(), 1);
-    // clicked rect = matched rect + rectMove delta [10, 20, 5, 6] => [110, 120, 35, 26], center (127.5, 133.0)
-    assert!((clicks[0].0 - 127.5).abs() < 1e-6, "click={:?}", clicks[0]);
-    assert!((clicks[0].1 - 133.0).abs() < 1e-6, "click={:?}", clicks[0]);
+    // clicked rect = matched rect moved by rectMove, positive w/h replace size:
+    // [100+10, 100+20, 5, 6] => [110, 120, 5, 6], center (112.5, 123.0)
+    assert!((clicks[0].0 - 112.5).abs() < 1e-6, "click={:?}", clicks[0]);
+    assert!((clicks[0].1 - 123.0).abs() < 1e-6, "click={:?}", clicks[0]);
     let params = &traces[0].action.as_ref().unwrap().params;
-    assert_eq!(params["rect"], json!([110, 120, 35, 26]));
+    assert_eq!(params["rect"], json!([110, 120, 5, 6]));
+}
+
+#[test]
+fn clickself_rect_move_dailytask_layout_clicks_daily_tab_center() {
+    let dir = tempfile::tempdir().unwrap();
+    let pa = pattern_rgb(147, 49, 95);
+    write_resource(
+        dir.path(),
+        r##"{
+          "DailyTaskLike": {
+            "algorithm": "MatchTemplate", "template": "daily.png", "templThreshold": 0.9,
+            "roi": [694, 12, 147, 49],
+            "action": "ClickSelf", "rectMove": [-150, 0, 100, 30], "next": ["Stop"]
+          }
+        }"##,
+        &[("daily.png", 147, 49, &pa)],
+    );
+    let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+    let ra = Rect::new(694, 12, 147, 49);
+    let ctrl = MockController::new(vec![make_frame("f1", 1280, 720, &[(ra, &pa)])]);
+    let (out, traces) = run_with(&res, &ctrl, "DailyTaskLike", 50);
+    assert_eq!(out.status, RunStatus::Completed, "reason={:?}", out.reason);
+    let clicks = ctrl.clicks();
+    assert_eq!(clicks.len(), 1);
+    // DailyTask real case: [694,12,147,49] + [-150,0,100,30] => [544,12,100,30],
+    // center = (594.0, 27.0).
+    assert!((clicks[0].0 - 594.0).abs() < 1e-6, "click={:?}", clicks[0]);
+    assert!((clicks[0].1 - 27.0).abs() < 1e-6, "click={:?}", clicks[0]);
+    let params = &traces[0].action.as_ref().unwrap().params;
+    assert_eq!(params["rect"], json!([544, 12, 100, 30]));
 }
 
 #[test]
@@ -891,29 +922,30 @@ fn normalized_award_order_click_and_missing_target() {
 #[test]
 fn clickself_rect_move_zero_size_delta_preserves_matched_dimensions() {
     let dir = tempfile::tempdir().unwrap();
-    let pa = pattern_rgb(30, 20, 93);
+    let pa = pattern_rgb(80, 40, 93);
     write_resource(
         dir.path(),
         r##"{
           "ClickMovedZeroSize": {
             "algorithm": "MatchTemplate", "template": "a.png", "templThreshold": 0.9,
-            "action": "ClickSelf", "rectMove": [10, 20, 0, 0], "next": ["Stop"]
+            "roi": [100, 200, 80, 40],
+            "action": "ClickSelf", "rectMove": [10, -20, 0, 0], "next": ["Stop"]
           }
         }"##,
-        &[("a.png", 30, 20, &pa)],
+        &[("a.png", 80, 40, &pa)],
     );
     let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
-    let ra = Rect::new(100, 100, 30, 20);
+    let ra = Rect::new(100, 200, 80, 40);
     let ctrl = MockController::new(vec![make_frame("f1", 1280, 720, &[(ra, &pa)])]);
     let (out, traces) = run_with(&res, &ctrl, "ClickMovedZeroSize", 50);
     assert_eq!(out.status, RunStatus::Completed, "reason={:?}", out.reason);
     let clicks = ctrl.clicks();
     assert_eq!(clicks.len(), 1);
-    // [100+10, 100+20, 30+0, 20+0] = [110, 120, 30, 20], center = (125.0, 130.0)
-    assert!((clicks[0].0 - 125.0).abs() < 1e-6, "click={:?}", clicks[0]);
-    assert!((clicks[0].1 - 130.0).abs() < 1e-6, "click={:?}", clicks[0]);
+    // [100+10, 200-20, 80, 40] = [110, 180, 80, 40], center = (150.0, 200.0)
+    assert!((clicks[0].0 - 150.0).abs() < 1e-6, "click={:?}", clicks[0]);
+    assert!((clicks[0].1 - 200.0).abs() < 1e-6, "click={:?}", clicks[0]);
     let params = &traces[0].action.as_ref().unwrap().params;
-    assert_eq!(params["rect"], json!([110, 120, 30, 20]));
+    assert_eq!(params["rect"], json!([110, 180, 80, 40]));
 }
 
 #[test]

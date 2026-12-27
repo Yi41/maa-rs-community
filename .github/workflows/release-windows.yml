@@ -1,0 +1,194 @@
+# Windows release packaging workflow for maa-rs.
+#
+# Builds release binaries (maad.exe, maa.exe, maa-desktop.exe), packages them
+# into a portable click-to-run zip alongside LICENSE and start-maa-desktop.ps1,
+# generates SHA256SUMS.txt, uploads workflow artifacts, and publishes assets to
+# the GitHub Release when triggered by a v* tag push.
+name: release-windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  release-windows:
+    name: release windows-x64 (maad, maa, maa-desktop)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # Full-parallel cargo builds can crash rustc with 0xc0000005 on Windows (read-after-link);
+      # verified locally on Win11 with -j 4. See docs/acceptance/windows-m0-checklist.md.
+      CARGO_BUILD_JOBS: "4"
+      # windows-latest now ships MSVC 14.52 STL headers, which assert Clang >= 22 when parsed by
+      # libclang 20 during opencv-binding-generator. The actual C++ wrapper is built by MSVC,
+      # so allow libclang to parse newer STL headers for binding generation.
+      OPENCV_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM and OpenCV (bindgen needs libclang; maa-vision links opencv_world)
+        timeout-minutes: 10
+        run: |
+          choco install -y llvm opencv
+          $opencvRoots = New-Object System.Collections.Generic.List[string]
+          foreach ($candidate in @(
+              "C:\tools\opencv\build",
+              "C:\opencv\build",
+              (Join-Path $env:ChocolateyInstall "lib\opencv\tools\opencv\build")
+            )) {
+            if (Test-Path -LiteralPath $candidate) { $opencvRoots.Add((Resolve-Path -LiteralPath $candidate).Path) }
+          }
+          if (Test-Path -LiteralPath "C:\tools") {
+            Get-ChildItem -LiteralPath "C:\tools" -Directory -Filter "opencv*" -ErrorAction SilentlyContinue |
+              ForEach-Object { $root = Join-Path $_.FullName "build"; if (Test-Path -LiteralPath $root) { $opencvRoots.Add($root) } }
+          }
+          $opencvRoots = @($opencvRoots | Select-Object -Unique)
+          if ($opencvRoots.Count -eq 0) { throw "opencv installation directory not found after choco install" }
+
+          $lib = $null; $linkDir = $null; $binDir = $null; $includeDir = $null
+          foreach ($root in $opencvRoots) {
+            $inc = Join-Path $root "include"
+            foreach ($vc in @("vc17", "vc16")) {
+              $ldir = Join-Path $root "x64\$vc\lib"
+              if (-not (Test-Path -LiteralPath $ldir)) { continue }
+              $candidates = @(Get-ChildItem -LiteralPath $ldir -Filter "opencv_world*.lib" -ErrorAction SilentlyContinue | Sort-Object Name)
+              if ($candidates.Count -eq 0) { continue }
+              $lib = $candidates | Where-Object { $_.Name -notmatch "d\.lib$" } | Select-Object -First 1
+              if (-not $lib) { $lib = $candidates | Select-Object -First 1 }
+              $linkDir = $ldir
+              $binDir = Join-Path $root "x64\$vc\bin"
+              $includeDir = $inc
+              break
+            }
+            if ($lib) { break }
+          }
+          if (-not $lib) { throw "opencv_world*.lib not found under vc17/vc16 lib directories in: $($opencvRoots -join ', ')" }
+          if (-not (Test-Path -LiteralPath $binDir)) { throw "opencv bin directory not found: $binDir" }
+
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "OPENCV_INCLUDE_PATHS=$includeDir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "OPENCV_LINK_PATHS=$linkDir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "OPENCV_LINK_LIBS=$($lib.BaseName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$binDir" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          Write-Host "using $($lib.BaseName) from $linkDir (OpenCV root $opencvRoots)"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+
+      - name: Harden DirectML.dll copies (ort-sys symlink workaround)
+        run: |
+          . .\scripts\windows\ort-directml-guard.ps1
+          Invoke-OrtDirectmlGuard -Root (Get-Location).Path
+
+      - name: Build release daemon and CLI (locked)
+        run: cargo build --release --locked -p maa-daemon -p maa-cli
+
+      - name: Harden DirectML.dll copies after workspace build
+        run: |
+          . .\scripts\windows\ort-directml-guard.ps1
+          Invoke-OrtDirectmlGuard -Root (Get-Location).Path
+
+      - name: Build release desktop shell (Tauri 2, locked)
+        working-directory: apps/desktop/src-tauri
+        run: cargo build --release --locked
+
+      - name: Package portable zip and generate SHA256SUMS.txt
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distDir = Join-Path (Get-Location).Path "dist"
+          $stageDir = Join-Path $distDir "staging"
+          $zipPath = Join-Path $distDir "maa-rs-windows-x64.zip"
+          $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+
+          if (Test-Path -LiteralPath $distDir) {
+            Remove-Item -Recurse -Force -LiteralPath $distDir
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $artifacts = @(
+            @{ Src = "target\release\maad.exe"; Dst = "maad.exe" },
+            @{ Src = "target\release\maa.exe"; Dst = "maa.exe" },
+            @{ Src = "apps\desktop\src-tauri\target\release\maa-desktop.exe"; Dst = "maa-desktop.exe" },
+            @{ Src = "LICENSE"; Dst = "LICENSE" },
+            @{ Src = "scripts\windows\start-maa-desktop.ps1"; Dst = "start-maa-desktop.ps1" }
+          )
+
+          foreach ($item in $artifacts) {
+            if (-not (Test-Path -LiteralPath $item.Src)) {
+              throw "required release file missing: $($item.Src)"
+            }
+            Copy-Item -LiteralPath $item.Src -Destination (Join-Path $stageDir $item.Dst) -Force
+          }
+
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
+
+          $sumLines = New-Object System.Collections.Generic.List[string]
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumLines.Add("$zipHash  maa-rs-windows-x64.zip")
+
+          foreach ($item in $artifacts) {
+            $stagedPath = Join-Path $stageDir $item.Dst
+            $fileHash = (Get-FileHash -LiteralPath $stagedPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumLines.Add("$fileHash  $($item.Dst)")
+          }
+
+          [System.IO.File]::WriteAllText(
+            $sumsPath,
+            (($sumLines -join "`n") + "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          Remove-Item -Recurse -Force -LiteralPath $stageDir
+          Write-Host "Packaged artifacts:"
+          Get-ChildItem -LiteralPath $distDir | Format-Table Name, Length
+          Write-Host "SHA256SUMS.txt:"
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: maa-rs-windows-x64
+          path: |
+            dist/maa-rs-windows-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
+            throw "RELEASE_TAG environment variable is empty"
+          }
+          $assets = @(
+            "dist/maa-rs-windows-x64.zip",
+            "dist/SHA256SUMS.txt"
+          )
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $env:RELEASE_TAG @assets --title $env:RELEASE_TAG --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

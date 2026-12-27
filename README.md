@@ -93,14 +93,15 @@ MaaAssistantArknights 的非官方社区重写 · 复用上游 <code>resource/</
 | 任务 | 状态 | 范围 | 证据 |
 | :-- | :-: | :-- | :-- |
 | `StartUp` | ● | 完整闭包（含 `StartWithSanity` 等）；冷启动与切换账号未验证 | [m1-a3](docs/acceptance/m1-a3-report.md) · [m1-b](docs/acceptance/m1-b-report.md) |
-| `Award` | ● | 默认领奖，空参数；`Mission` 在接口层显式映射为 `Award`；低风险奖励领取，`input:tap/swipe` 保持 AutoAllow | [m2-award](docs/acceptance/m2-award-slice.md) |
+| `Award` | ● | 默认领奖，空参数；`Mission` 在接口层显式映射为 `Award`；低风险奖励领取，`input:tap/swipe` 保持 AutoAllow；Win11 PC `1269×713` 已真机验证（`5/5` 点击 accepted） | [m2-award](docs/acceptance/m2-award-slice.md) · [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
 | `AwardInspect` | ● | 只读当前任务页/标签；日常、周常、大厅、150ms 过渡帧与领取弹窗打开均零点击（异常场景 fail-closed）；不自行导航、不领取 | [m2-award-inspect](docs/acceptance/m2-award-inspect-slice.md) |
 | `MailInspect` / `MailClaim` | ◐ | 无红点早退、自然红点 `MailInspect` 只读与未授权 `MailClaim` 在 `ReceiveMail` 被 Ask 拒绝均真机 PASS（零领奖点击）；**普通低价值邮件单次授权领取待补验**（不领高价值/活动歧义项） | [m2-mail](docs/acceptance/m2-mail-slice.md) |
-| `FightInspect` / `FightStart` | ◐ | 自动安全导航到**固定 1-7** + 单关单次；hardening 与 CLI 单次 grant 复验（`182→177`、4 点击、用后 revoke）；离线 `PrtsErrorConfirm` / `FightMissionFailed` / `AbandonAction` / `OfflineConfirm` / 未知弹窗 / `agent_not_ready` 守卫零后续点击 | [m2-fight](docs/acceptance/m2-fight-slice.md) · [coverage](docs/acceptance/m2-fight-coverage.md) |
-| `SanityInspect` | ● | 1-7 详情页（`117/201`）与大厅（`201/201`）零点击只读；严格解析、双锚点确认大厅，其他界面 fail-closed | [m2-sanity](docs/acceptance/m2-sanity-slice.md) |
+| `FightInspect` / `FightStart` | ◐ | 自动安全导航到**固定 1-7** + 单关单次；Win11 MuMu（`182→177`）与 PC 原生 `1269×713`（`2c6bdd2` 扩宽标题 ROI 后 `196→190`，`5/5` 点击 accepted，战前/战后 `SanityInspect` 精确扣减 `-6`）均真机 PASS；离线 `PrtsErrorConfirm` / `FightMissionFailed` / `AbandonAction` / `OfflineConfirm` / 未知弹窗 / `agent_not_ready` 守卫零后续点击 | [m2-fight](docs/acceptance/m2-fight-slice.md) · [coverage](docs/acceptance/m2-fight-coverage.md) · [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
+| `SanityInspect` | ● | 1-7 详情页（`117/201`）与大厅（`201/201`；PC `1269×713` 战后 `190/201`）零点击只读；严格解析、双锚点确认大厅，其他界面 fail-closed | [m2-sanity](docs/acceptance/m2-sanity-slice.md) · [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
 | `RecruitInspect` / `RecruitStart` | ◐ | 公开招募**单槽位单次**，只用普通标签；高资 / 资深 / 稀有一律 fail-closed（实测许可 `47 → 46`）；Inspect 不自行导航 | [m2-recruit](docs/acceptance/m2-recruit-slice.md) |
-| `MallInspect` / `MallBuyCredit` | ◐ | 信用商店总览只读 + **单次**信用点购买普通商品（实测 `679 → 629`）；Inspect 不自行导航 | [m2-mall](docs/acceptance/m2-mall-slice.md) |
+| `MallInspect` / `MallBuyCredit` | ◐ | 信用商店总览只读 + **单次**信用点购买普通商品（MuMu 实测 `679 → 629`；Win11 PC `1269×713` `MallInspect` 实测 `14/300` 售罄安全跳过购买）；Inspect 不自行导航 | [m2-mall](docs/acceptance/m2-mall-slice.md) · [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
 | `InfrastInspect` | ◐ | 基建概览**只读**识别，零换班点击；通知字段有图标 `true` / 无图标 `false` 均真机验证；不自行导航 | [m2-infrast](docs/acceptance/m2-infrast-slice.md) |
+| `InfrastCollect` | ◐ | 仅基建铃铛通知收取（不换班）；Win11 PC `1269×713` 真机 `6 → 2`（`4/4` 点击 accepted，单轮制造 toast 短暂遮挡贸易站）；多分类收取与 toast 消散后复检修复已合入 `a1d223b`（离线单测覆盖，多分类全清待真机复验） | [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
 | 通用 `Fight` / `Recruit` / `Mall` / `Infrast` | ○ | 完整闭包、`InfrastShift`、`custom_infrast` 均未实现 | [m2-matrix](docs/acceptance/m2-matrix.md) |
 | 肉鸽 / Copilot / SSS | ○ | 不在当前范围 | [ROADMAP](docs/ROADMAP.md) |
 
@@ -113,6 +114,7 @@ MaaAssistantArknights 的非官方社区重写 · 复用上游 <code>resource/</
 
 | 能力 | 结果 |
 | :-- | :-- |
+| Win11 PC 原生客户端全栈验收（`0 P0 / 0 P1 / 0 P2`，`pc_window:明日方舟` `1269×713`，`maa doctor --bench 5` `40.39 FPS` / `p50 24.67 ms` / `p95 25.16 ms`，`maa-desktop` 7/7 只读验收） | [通过](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
 | 暂停 / 恢复 / 停止（含停止屏障） | Win11 真机通过 |
 | 租约：`epoch` 递增、`command_id` 重试、重启后旧凭证被拒 | Win11 真机通过 |
 | GUI 关闭后任务继续，重开后接回租约 | Win11 真机通过 |
@@ -160,7 +162,7 @@ flowchart LR
 
   GUI & CLI & AI -- "WS + Bearer" --> IPC
   MCP -- "WS + Bearer" --> IPC
-  CTRL --> DEV[("模拟器<br/>1280×720")]
+  CTRL --> DEV[("模拟器 / PC 客户端<br/>1280×720 · 1269×713")]
 
   classDef client fill:#eef2ff,stroke:#6366f1,color:#1e1b4b
   classDef core fill:#f8fafc,stroke:#334155,color:#0f172a
@@ -179,7 +181,7 @@ flowchart LR
   G -- 通过 --> E["DeviceWriteExecutor<br/>单写线性化点"]
   E --> L["停止屏障 · kill latch"]
   L --> P["Policy 两阶段预算<br/>deny · ask · auto_allow"]
-  P --> S["InputSink<br/>ADB tap · swipe"]
+  P --> S["InputSink<br/>ADB / Win32 tap · swipe"]
   S --> T["NodeTrace<br/>accepted · unknown"]
 ```
 
@@ -223,7 +225,21 @@ cargo run -p maa-cli -- status
 cargo run -p maa-cli -- rpc rpc.discover
 ```
 
-真机任务还需要 MuMu 模拟器（1280×720、国服客户端）与 ADB 连接，见 [`QUICKSTART.md` §4](docs/QUICKSTART.md)。
+### 一键启动桌面端（Windows）
+
+使用 [scripts/windows/start-maa-desktop.ps1](scripts/windows/start-maa-desktop.ps1) 自动检测并复用在线 `maad`；若未运行，则以默认**只读安全模式**在后台启动 `maad` 并打开 `maa-desktop`（同时支持源码仓库布局与便携发布包同目录布局）：
+
+```powershell
+# 直接复用已有构建或便携包启动
+powershell -ExecutionPolicy Bypass -File scripts\windows\start-maa-desktop.ps1
+
+# 若缺少 release 产物，先执行 --release --locked 构建再启动
+powershell -ExecutionPolicy Bypass -File scripts\windows\start-maa-desktop.ps1 -Build
+```
+
+该脚本不会传入 `--direct-input`、`--ai-allow-config-patch` 或 `--allow-ai-consuming`；默认只读，写权限仍需由用户按需显式打开。
+
+真机任务还需要 MuMu 模拟器（1280×720、国服客户端）与 ADB 连接，或《明日方舟》PC 原生客户端（已实测 `pc_window:明日方舟` `1269×713`，`foreground_only` 模式），见 [`QUICKSTART.md` §4](docs/QUICKSTART.md) 与 [Win11 PC 全栈验收报告](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md)。
 
 <br>
 
@@ -231,7 +247,7 @@ cargo run -p maa-cli -- rpc rpc.discover
 
 | 入口 | 适合 | 起步 |
 | :-- | :-- | :-- |
-| **桌面 GUI** | 日常操作、看诊断 | `scripts\windows\build-desktop.ps1 -Run`，或在 `apps/desktop` 下 `cargo tauri dev` |
+| **桌面 GUI** | 日常操作、看诊断 | [start-maa-desktop.ps1](scripts/windows/start-maa-desktop.ps1)，或 `scripts\windows\build-desktop.ps1 -Run` / `apps/desktop` 下 `cargo tauri dev` |
 | **CLI** | 脚本、排障 | `maa status` · `maa task append --type Award --params '{}'` · `maa kill-switch` |
 | **MCP** | AI 助手 | `maa-mcp`（stdio，默认只读），见 [`docs/mcp.md`](docs/mcp.md) |
 | **JSON-RPC** | 自定义客户端 | 回环 WebSocket + Bearer，先调 `rpc.discover`，见 [`docs/protocol.md`](docs/protocol.md) |
@@ -262,13 +278,14 @@ cargo run -p maa-cli -- rpc rpc.discover
 | 方面 | 现状 |
 | :-- | :-- |
 | 任务覆盖 | 只有上表中的任务与切片；远未达到原版覆盖，不使用"1:1 复刻""全功能"之类的说法 |
-| 平台 | 只在 **Windows 11 + MuMu** 上真机验证；Linux 只有 Mock / fixture 离线验收；macOS 未验证 |
-| 分辨率 | 固定 **1280×720** 基线，其他分辨率的归一化未做 |
+| 平台 | 已在 **Windows 11 + MuMu（ADB）** 与 **Windows 11 + 《明日方舟》PC 原生客户端**（`pc_window:明日方舟` `1269×713`、`foreground_only`）完成真机验证；Linux 只有 Mock / fixture 离线验收；macOS 未验证 |
+| 分辨率 | 以 **1280×720** 为基线；PC 原生客户端已真机验证 **1269×713**（16:9，见 [Win11 PC 验收报告](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md)），其他分辨率归一化未做 |
 | 客户端与资源 | 只验证过国服与官方资源快照 `bf524a2`；不追上游最新资源 |
 | 视觉栈 | 冻结为 `MatchTemplate` + `OcrDetect`（PP-OCRv6）；`PaddleCharOCR`、`resource/onnx/*` 不支持 |
 | 直写 | 权限闸门已真机验证；真实下发只覆盖 P0 安全空白区用例，**没有用于常规任务流程** |
-| PC Window Surface | 只在 `feature/pc-surface-poc` 分支上有 PoC，**未合入 `main`** |
-| 传输层 | stdio 与回环 WS 已实现；loopback HTTP/SSE **未实现** |
+| PC Window Surface | **已合入 `main`**（`crates/maa-controller/src/pc_window.rs`、`win32_backend.rs`）并完成 Win11 `1269×713` 真机全栈验收（含 `PrintWindow` 挂起防护 `b14a825` 与 `foreground_only` 焦点守卫） |
+| 传输层 | stdio、回环 WS 及回环 **HTTP/SSE**（`crates/maa-ipc/src/http.rs`：`POST /rpc`、`GET /health`、`GET /events`）均已实现 |
+| 基线状态 | `origin/main @ a1d223b` 已包含 `0 P0 / 0 P1 / 0 P2` 收敛、Win11 PC 全栈验收（`e74e90c`）、桌面 UI 打磨（`fde5b0a`）与 `InfrastCollect` 多分类收取 + toast 消散复检修复（`a1d223b`） |
 | GUI | 最小闭环控制台，不是原版 GUI 的等价实现 |
 
 <br>

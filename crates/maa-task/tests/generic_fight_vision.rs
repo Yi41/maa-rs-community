@@ -444,3 +444,144 @@ fn use_medicine_without_medicine_confirm_does_not_fallback_to_use_medicine_rect(
         "must not fall back to UseMedicine rect when MedicineConfirm is unmatched"
     );
 }
+
+#[test]
+fn just_return_click_corner_maps_specific_rect_on_1269x713() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_res, patches) = build_fixture(root);
+
+    let tasks_path = root.join("tasks/fixture.json");
+    let raw = std::fs::read_to_string(&tasks_path).unwrap();
+    let updated = raw.replace(
+        r#""ClickCorner": { "algorithm": "MatchTemplate", "template": "click_corner.png", "templThreshold": 0.9, "roi": [980, 540, 220, 120] }"#,
+        r#""ClickCorner": { "algorithm": "JustReturn", "action": "ClickRect", "specificRect": [1000, 20, 270, 50] }"#,
+    );
+    assert_ne!(raw, updated);
+    std::fs::write(&tasks_path, updated).unwrap();
+    let res = ResourceSet::load(root, ClientVariant::Cn, None).unwrap();
+
+    let resolver = TaskResolver::new(&res);
+    let templates = TemplateLibrary::new();
+    let ctrl = MockController::new(vec![]);
+    let cancel = AtomicBool::new(false);
+    let ctx = EngineContext {
+        run_id: "run-click-corner-pc",
+        task_id: 5,
+        task_type: "GenericFight",
+        resources: &res,
+        surface: SurfaceRef::from_controller(&ctrl),
+        ocr: None,
+        templates: &templates,
+        cancel: &cancel,
+        max_steps: 10,
+        max_wall_ms: 0,
+        boundary: None,
+    };
+
+    let mut base = blank_1280x720_frame();
+    paste_rgb(&mut base, Rect::new(140, 520, 96, 48), &patches.end_action);
+    let frame_pc = resize_frame(&base, 1269, 713).unwrap();
+
+    let obs = observe_generic_fight_frame(&ctx, &resolver, &frame_pc);
+    assert_eq!(obs.screen, FightScreen::ResultSettlement);
+    assert_eq!(obs.matched_node.as_deref(), Some("EndOfAction"));
+    let corner = obs.targets.settle_corner.expect("specificRect mapped");
+    assert_eq!(corner, Rect::new(991, 20, 268, 50));
+    assert_ne!(corner, Rect::full(1269, 713));
+
+    // Fail-closed: JustReturn ClickCorner without specificRect yields None instead of full frame.
+    let no_sr = std::fs::read_to_string(&tasks_path).unwrap().replace(
+        r#""ClickCorner": { "algorithm": "JustReturn", "action": "ClickRect", "specificRect": [1000, 20, 270, 50] }"#,
+        r#""ClickCorner": { "algorithm": "JustReturn", "action": "ClickRect" }"#,
+    );
+    std::fs::write(&tasks_path, no_sr).unwrap();
+    let res_no_sr = ResourceSet::load(root, ClientVariant::Cn, None).unwrap();
+    let resolver_no_sr = TaskResolver::new(&res_no_sr);
+    let ctx_no_sr = EngineContext {
+        resources: &res_no_sr,
+        ..ctx
+    };
+    let obs_no_sr = observe_generic_fight_frame(&ctx_no_sr, &resolver_no_sr, &frame_pc);
+    assert_eq!(obs_no_sr.screen, FightScreen::ResultSettlement);
+    assert!(obs_no_sr.targets.settle_corner.is_none());
+}
+
+#[test]
+fn terminal_default_prefers_uitheme_over_quickswitch_on_1269x713() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_res, patches) = build_fixture(root);
+
+    std::fs::create_dir_all(root.join("template/QuickSwitch")).unwrap();
+    std::fs::create_dir_all(root.join("template/UiTheme/Default")).unwrap();
+    image::RgbImage::from_raw(96, 48, patches.start2.clone())
+        .unwrap()
+        .save(root.join("template/QuickSwitch/Terminal.png"))
+        .unwrap();
+    image::RgbImage::from_raw(96, 48, patches.click_corner.clone())
+        .unwrap()
+        .save(root.join("template/UiTheme/Default/Terminal.png"))
+        .unwrap();
+    image::RgbImage::from_raw(96, 48, patches.unused.clone())
+        .unwrap()
+        .save(root.join("template/UiTheme/Default/Terminal-90.png"))
+        .unwrap();
+
+    let tasks_path = root.join("tasks/fixture.json");
+    let raw = std::fs::read_to_string(&tasks_path).unwrap();
+    let updated = raw.replace(
+        r#""UsePrtsSuccessCheck": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] }"#,
+        r#""UsePrtsSuccessCheck": { "algorithm": "MatchTemplate", "template": "unused.png", "templThreshold": 0.92, "roi": [40, 40, 140, 90] },
+      "TerminalDefault": { "algorithm": "MatchTemplate", "template": "Default/Terminal.png", "templThreshold": 0.8, "roi": [844, 58, 268, 272] }"#,
+    );
+    assert_ne!(raw, updated);
+    std::fs::write(&tasks_path, updated).unwrap();
+    let res = ResourceSet::load(root, ClientVariant::Cn, None).unwrap();
+
+    let resolver = TaskResolver::new(&res);
+    let templates = TemplateLibrary::new();
+    let ctrl = MockController::new(vec![]);
+    let cancel = AtomicBool::new(false);
+    let ctx = EngineContext {
+        run_id: "run-terminal-collision",
+        task_id: 6,
+        task_type: "GenericFight",
+        resources: &res,
+        surface: SurfaceRef::from_controller(&ctrl),
+        ocr: None,
+        templates: &templates,
+        cancel: &cancel,
+        max_steps: 10,
+        max_wall_ms: 0,
+        boundary: None,
+    };
+
+    // Frame with only QuickSwitch/Terminal.png must NOT match Lobby.
+    let mut decoy_base = blank_1280x720_frame();
+    paste_rgb(
+        &mut decoy_base,
+        Rect::new(900, 120, 96, 48),
+        &patches.start2,
+    );
+    let decoy_pc = resize_frame(&decoy_base, 1269, 713).unwrap();
+    let decoy_obs = observe_generic_fight_frame(&ctx, &resolver, &decoy_pc);
+    assert!(matches!(decoy_obs.screen, FightScreen::Unknown { .. }));
+
+    // Frame with UiTheme/Default/Terminal.png MUST match Lobby with 1269x713 mapped rect.
+    let mut real_base = blank_1280x720_frame();
+    paste_rgb(
+        &mut real_base,
+        Rect::new(900, 120, 96, 48),
+        &patches.click_corner,
+    );
+    let real_pc = resize_frame(&real_base, 1269, 713).unwrap();
+    let real_obs = observe_generic_fight_frame(&ctx, &resolver, &real_pc);
+    assert_eq!(real_obs.screen, FightScreen::Lobby);
+    assert_eq!(real_obs.matched_node.as_deref(), Some("TerminalDefault"));
+    let rect = real_obs.targets.terminal.expect("terminal rect mapped");
+    assert!(
+        (rect.x - 892).abs() <= 4 && (rect.y - 119).abs() <= 4,
+        "unexpected mapped terminal rect at 1269x713: {rect:?}"
+    );
+}

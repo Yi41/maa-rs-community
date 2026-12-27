@@ -9,7 +9,8 @@ use maa_controller::is_frame_all_black;
 use maa_types::frame::Frame;
 use maa_types::geometry::Rect;
 use maa_vision::{
-    prepare_template_frame, PreparedTemplateFrame, MIN_USABLE_FRAME_HEIGHT, MIN_USABLE_FRAME_WIDTH,
+    prepare_template_frame, PreparedTemplateFrame, ViewportTransform, MIN_USABLE_FRAME_HEIGHT,
+    MIN_USABLE_FRAME_WIDTH,
 };
 
 use maa_types::trace::OcrRegion;
@@ -54,6 +55,31 @@ pub fn map_popup_node(node: &str) -> FightPopup {
         "AbandonAction" => FightPopup::AbandonAction,
         _ => FightPopup::UnknownPopup,
     }
+}
+
+fn resolve_settle_corner_rect(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+    prepared: Option<&PreparedTemplateFrame<'_>>,
+    ocr_cache: &mut Option<&mut OcrCacheMap>,
+) -> Option<Rect> {
+    let task = resolver.resolve("ClickCorner").ok()?;
+    if task.algorithm == "JustReturn" {
+        if task.action != "ClickRect" {
+            return None;
+        }
+        let specific = task.specific_rect?;
+        let vp = prepared
+            .map(|p| *p.transform())
+            .or_else(|| ViewportTransform::from_frame(frame).ok())?;
+        return vp.baseline_rect_to_source_clamped(
+            Rect::from_array(specific),
+            frame.width as i32,
+            frame.height as i32,
+        );
+    }
+    try_observe_node(ctx, resolver, "ClickCorner", frame, prepared, ocr_cache)
 }
 
 fn try_observe_node(
@@ -159,16 +185,13 @@ pub fn observe_generic_fight_frame(
         };
     }
 
-    // 4. Battle settlement (`EndOfAction` or `ClickCorner`)
-    if let Some(end_rect) =
-        try_observe_node(ctx, resolver, "EndOfAction", frame, prep, &mut cache_opt)
-    {
-        let corner = try_observe_node(ctx, resolver, "ClickCorner", frame, prep, &mut cache_opt)
-            .unwrap_or(end_rect);
+    // 4. Battle settlement (`EndOfAction` + `ClickCorner`)
+    if try_observe_node(ctx, resolver, "EndOfAction", frame, prep, &mut cache_opt).is_some() {
+        let corner = resolve_settle_corner_rect(ctx, resolver, frame, prep, &mut cache_opt);
         return GenericFightObservation {
             screen: FightScreen::ResultSettlement,
             targets: GenericFightTargets {
-                settle_corner: Some(corner),
+                settle_corner: corner,
                 ..Default::default()
             },
             matched_node: Some("EndOfAction".to_string()),
@@ -316,22 +339,21 @@ pub fn observe_generic_fight_frame(
     }
 
     // 9. Main Lobby (`TerminalDefault`) -> open Combat Terminal
-    if let Some(terminal_rect) = try_observe_node(
-        ctx,
-        resolver,
-        "TerminalDefault",
-        frame,
-        prep,
-        &mut cache_opt,
-    ) {
-        return GenericFightObservation {
-            screen: FightScreen::Lobby,
-            targets: GenericFightTargets {
-                terminal: Some(terminal_rect),
-                ..Default::default()
-            },
-            matched_node: Some("TerminalDefault".to_string()),
-        };
+    // Resolve `UiTheme/Default/Terminal.png` explicitly because the basename `Terminal.png`
+    // collides with `QuickSwitch/Terminal.png` in the merged upstream resource tree.
+    let (terminal_obs, terminal_fatal) =
+        crate::slices::nav::fight_observe_terminal_entry(ctx, frame);
+    if terminal_fatal.is_none() && terminal_obs.result.matched {
+        if let Some(terminal_rect) = terminal_obs.result.rect {
+            return GenericFightObservation {
+                screen: FightScreen::Lobby,
+                targets: GenericFightTargets {
+                    terminal: Some(terminal_rect),
+                    ..Default::default()
+                },
+                matched_node: Some("TerminalDefault".to_string()),
+            };
+        }
     }
 
     GenericFightObservation {

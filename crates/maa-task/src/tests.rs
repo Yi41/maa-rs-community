@@ -1319,6 +1319,14 @@ mod w6_track_c_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("tasks")).expect("tasks");
         std::fs::create_dir_all(dir.path().join("image")).expect("image");
+        std::fs::create_dir_all(dir.path().join("template")).expect("template");
+        // Placeholder so ResourceSet validation sees the explicit template during load; tests
+        // that exercise runtime missing-template fail-closed remove it after load.
+        std::fs::write(
+            dir.path().join("template/missing_popup.png"),
+            b"placeholder",
+        )
+        .expect("placeholder template");
         std::fs::write(
             dir.path().join("tasks/tasks.json"),
             serde_json::to_string(&tasks).unwrap(),
@@ -1554,6 +1562,8 @@ mod w6_track_c_tests {
                 "action": "Stop"
             }
         }));
+        std::fs::remove_file(_dir2.path().join("template/missing_popup.png"))
+            .expect("remove template before run");
         let ctx2 = EngineContext {
             run_id: "mail-watch-unreadable",
             task_id: 2,
@@ -1812,6 +1822,17 @@ mod w7_p2_slice_tests {
         ] {
             write_png_at(&root.join("template").join(tpl), 16, 16, 7);
         }
+        // Placeholders so ResourceSet validation succeeds during load; the lobby-probe tests
+        // remove them before execution to exercise the runtime missing-template fatal path.
+        for tpl in ["Default/Terminal.png", "Default/EnterInfrast.png"] {
+            write_png_at(&root.join("template").join(tpl), 16, 16, 7);
+        }
+    }
+
+    fn remove_lobby_probe_templates(root: &std::path::Path) {
+        for tpl in ["Default/Terminal.png", "Default/EnterInfrast.png"] {
+            std::fs::remove_file(root.join("template").join(tpl)).unwrap();
+        }
     }
 
     fn make_tpl_obs(matched: bool, score: Option<f64>, threshold: Option<f64>) -> Observation {
@@ -1905,6 +1926,7 @@ mod w7_p2_slice_tests {
         // Deliberately omit UiTheme/Default/Terminal.png so nav_probe_lobby returns LobbyProbe::Fatal.
         make_infrast_fixture_dir(dir.path());
         let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        remove_lobby_probe_templates(dir.path());
         let templates = TemplateLibrary::new();
         let cancel = AtomicBool::new(false);
 
@@ -1988,6 +2010,7 @@ mod w7_p2_slice_tests {
         let dir = tempfile::tempdir().unwrap();
         make_infrast_fixture_dir(dir.path());
         let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        remove_lobby_probe_templates(dir.path());
         let templates = TemplateLibrary::new();
         let cancel = AtomicBool::new(true);
 
@@ -2368,7 +2391,7 @@ mod w7_p2_slice_tests {
             (true, "mail_reward_safe")
         );
         assert_eq!(
-            mail_classify_reward_lines(&["活动奖励".to_string(), "未知礼盒".to_string()]),
+            mail_classify_reward_lines(&["活动奖励".to_string(), "未识别礼盒".to_string()]),
             (false, "mail_reward_unknown")
         );
     }

@@ -107,16 +107,9 @@ impl RecordingSurface {
                         "mall_credit_authorization_missing: purchase requires validated detail price proof",
                     );
                 };
-                if product.trim().is_empty()
-                    || !maa_types::policy::MALL_CREDIT_WHITELIST_PRODUCTS
-                        .contains(&product.as_str())
-                    || *price == 0
-                    || *price > maa_types::policy::MALL_MAX_UNIT_PRICE
-                {
-                    return InputDispatchResult::permission_denied(
-                        "mall_credit_authorization_invalid: product/price failed daemon validation",
-                    );
-                }
+                // Preserve the raw product/price proof so Policy can perform the authoritative
+                // whitelist/price validation and record `mall_product_untrusted` /
+                // `mall_price_untrusted` audit decisions (zero-click denial, fail closed).
                 cost_units = *price as f64;
                 resource_kind = Some("credit_points".into());
                 mall_product = Some(product.clone());

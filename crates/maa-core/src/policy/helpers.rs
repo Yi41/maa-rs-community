@@ -471,6 +471,35 @@ pub(super) fn mall_proof_denial(
         || cost > MALL_MAX_UNIT_PRICE as f64
         || (cost - cost.round()).abs() > f64::EPSILON
     {
+        // Preserve an already-exhausted daemon-persisted daily budget as the denial
+        // reason for integer credit amounts (still denied, zero-click) instead of
+        // masking it behind the unit-price bound.
+        if cost.is_finite()
+            && cost > MALL_MAX_UNIT_PRICE as f64
+            && (cost - cost.round()).abs() <= f64::EPSILON
+        {
+            let committed = if inner.daily_ledger.day == day {
+                inner.daily_ledger.mall_credit_spent
+            } else {
+                0
+            };
+            let pending: u64 = if inner.daily_ledger.day == day {
+                inner.daily_ledger.mall_pending.values().sum()
+            } else {
+                0
+            };
+            if committed
+                .saturating_add(pending)
+                .saturating_add(cost.round() as u64)
+                > MALL_DAILY_CREDIT_CAP
+            {
+                return Some((
+                    "policy_budget_exhausted".into(),
+                    "mall daily credit budget exhausted (max 100 credit/day, daemon-persisted)"
+                        .into(),
+                ));
+            }
+        }
         return Some((
             "mall_price_untrusted".into(),
             "mall:buy_credit requires a validated positive integer credit price in 1..=50".into(),

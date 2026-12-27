@@ -1103,10 +1103,10 @@ impl<'a, 'r> Decoder<'a, 'r> {
     }
 
     fn decode_tasks(&mut self) -> Result<Vec<Sym>, String> {
-        let mut x = self.decode_multasks()?;
+        let mut x = self.decode_atasks()?;
         while matches!(self.peek(), Sym::Add | Sym::Sub) {
             let op = self.next();
-            let y = self.decode_multasks()?;
+            let y = self.decode_atasks()?;
             if op == Sym::Add {
                 if x.len().saturating_add(y.len()) > MAX_EXPANDED_TASK_LIST {
                     return Err(format!(
@@ -1126,7 +1126,7 @@ impl<'a, 'r> Decoder<'a, 'r> {
     }
 
     fn decode_multasks(&mut self) -> Result<Vec<Sym>, String> {
-        let mut x = self.decode_vtasks()?;
+        let mut x = self.decode_parens()?;
         while self.peek() == &Sym::Mul {
             self.next();
             let y = self.decode_name_or_vtask()?;
@@ -1176,11 +1176,11 @@ impl<'a, 'r> Decoder<'a, 'r> {
         Ok(x)
     }
 
-    fn decode_vtasks(&mut self) -> Result<Vec<Sym>, String> {
-        let mut x = self.decode_parens()?;
+    fn decode_atasks(&mut self) -> Result<Vec<Sym>, String> {
+        let mut x = self.decode_multasks()?;
         while self.peek() == &Sym::At {
             self.next();
-            let y = self.decode_parens()?;
+            let y = self.decode_multasks()?;
             let min_product = x
                 .len()
                 .checked_mul(y.len())

@@ -1058,12 +1058,18 @@ async fn ws_connection(
     let mut pending_rpc: Option<tokio::task::JoinHandle<(ConnSession, Vec<String>)>> = None;
     let mut pending_texts: VecDeque<String> = VecDeque::new();
     loop {
-        if *shutdown.borrow() {
+        // If a shutdown RPC (or external signal) flips the watch while its own response is
+        // still being produced off-thread, drain that pending RPC and flush the response
+        // before closing the socket; closing first drops the TCP stream without a close
+        // handshake and clients observe ResetWithoutClosingHandshake.
+        if *shutdown.borrow() && pending_rpc.is_none() {
             break;
         }
         tokio::select! {
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() { break; }
+                if changed.is_err() || (*shutdown.borrow() && pending_rpc.is_none()) {
+                    break;
+                }
             }
             rpc_res = async {
                 match pending_rpc.as_mut() {
@@ -1086,7 +1092,9 @@ async fn ws_connection(
                         for o in outs {
                             if send_text(&mut sink, o).await.is_err() { return; }
                         }
-                        if session.shutdown_requested { break; }
+                        if session.shutdown_requested || *shutdown.borrow() {
+                            break;
+                        }
                         if let Some(next_text) = pending_texts.pop_front() {
                             pending_rpc = Some(spawn_rpc_blocking(&core, &mut session, next_text));
                         }
@@ -1512,11 +1520,16 @@ mod w3_server_tests {
         for i in 0..600 {
             core.push_log("info", "test", format!("pre-sub log {i}"), json!({}));
         }
+        let since_seq = core
+            .events_since(Some(0), None)
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(0);
         let sub_req = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "events.subscribe",
-            "params": {"logs": {"level": "info"}}
+            "params": {"since_seq": since_seq, "logs": {"level": "info"}}
         });
         ws.send(Message::Text(sub_req.to_string())).await.unwrap();
         let ack_frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
@@ -1590,11 +1603,16 @@ mod w3_server_tests {
         ));
         let mut out_lines = BufReader::new(stdout_rx).lines();
 
+        let since_seq = core
+            .events_since(Some(0), None)
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(0);
         let req = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "events.subscribe",
-            "params": {"logs": {"level": "info"}}
+            "params": {"since_seq": since_seq, "logs": {"level": "info"}}
         });
         stdin_tx
             .write_all(format!("{req}\n").as_bytes())

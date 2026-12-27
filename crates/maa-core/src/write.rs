@@ -560,6 +560,25 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    fn install_human_tap_grant(policy: &PolicyStore) {
+        policy
+            .grant(
+                maa_types::policy::GrantRequest {
+                    capability: "input:tap".into(),
+                    subject: "human".into(),
+                    scope: maa_types::policy::GrantScope::Session,
+                    budget: maa_types::policy::PolicyBudget {
+                        count: Some(16),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                "human",
+                None,
+            )
+            .expect("grant human input:tap");
+    }
+
     fn make_req(
         command_id: &str,
         actor_kind: &str,
@@ -590,7 +609,9 @@ mod tests {
     #[test]
     fn f_p2_101_snapshot_and_in_flight_unknown_do_not_block_during_dispatch() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = Arc::new(PolicyStore::load(dir.path(), false));
+        let policy = PolicyStore::load(dir.path(), false);
+        install_human_tap_grant(&policy);
+        let policy = Arc::new(policy);
         let exec = Arc::new(DeviceWriteExecutor::new(policy));
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -618,8 +639,9 @@ mod tests {
     #[test]
     fn f_p2_102_kill_switch_and_human_lease_precede_replay_and_bind_caller() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = Arc::new(PolicyStore::load(dir.path(), false));
-        let exec = DeviceWriteExecutor::new(policy);
+        let policy = PolicyStore::load(dir.path(), false);
+        install_human_tap_grant(&policy);
+        let exec = DeviceWriteExecutor::new(Arc::new(policy));
 
         let first = exec.execute_input(make_req("cmd-idemp", "human", "human", 10.0), |_| {
             InputDispatchResult::accepted()
@@ -660,8 +682,9 @@ mod tests {
     #[test]
     fn f_p2_103_command_id_conflict_is_recorded_in_recent_audit() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = Arc::new(PolicyStore::load(dir.path(), false));
-        let exec = DeviceWriteExecutor::new(policy);
+        let policy = PolicyStore::load(dir.path(), false);
+        install_human_tap_grant(&policy);
+        let exec = DeviceWriteExecutor::new(Arc::new(policy));
 
         let first = exec.execute_input(make_req("cmd-dup", "human", "human", 10.0), |_| {
             InputDispatchResult::accepted()

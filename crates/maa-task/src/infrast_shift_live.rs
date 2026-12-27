@@ -2001,11 +2001,11 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("tasks")).expect("tasks dir");
-        std::fs::create_dir_all(dir.path().join("image")).expect("image dir");
+        std::fs::create_dir_all(dir.path().join("template")).expect("template dir");
         let mut watch_patch = image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 255]));
         watch_patch.put_pixel(0, 0, image::Rgba([250, 240, 230, 255]));
         watch_patch
-            .save(dir.path().join("image/watch_dummy.png"))
+            .save(dir.path().join("template/watch_dummy.png"))
             .expect("save watch png");
         let tasks_json = serde_json::json!({
             "OfflineConfirm": {"algorithm": "MatchTemplate", "template": "watch_dummy.png", "templThreshold": 0.99},

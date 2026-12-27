@@ -424,7 +424,10 @@ impl PolicyStore {
             .get(run_id)
             .and_then(|cp| cp.claimed_by.clone());
         if !inner.checkpoints.contains_key(run_id) {
-            prune_checkpoints(&mut inner, recorded_at);
+            // Prune against wall-clock now, not the incoming checkpoint's (possibly
+            // backdated test/harness) recorded_at; otherwise a stale record would evict
+            // currently valid checkpoints for other runs/plans.
+            prune_checkpoints(&mut inner, Utc::now());
         }
         inner.checkpoints.insert(
             run_id.to_string(),

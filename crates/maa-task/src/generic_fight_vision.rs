@@ -362,20 +362,22 @@ pub(crate) fn extract_stage_code_from_ocr_regions(regions: &[OcrRegion]) -> Stri
         } else {
             0.0
         };
-        if validate_stage_code(trimmed).is_ok() {
-            if best_valid.as_ref().is_none_or(|(s, _)| score > *s) {
-                best_valid = Some((score, trimmed.to_string()));
-            }
-            continue;
-        }
         let norm = normalize_stage_code(trimmed);
+        let mut candidate = None;
         for prefix in STAGE_HEADER_PREFIXES {
             if let Some(rest) = norm.strip_prefix(prefix) {
-                if validate_stage_code(rest).is_ok()
-                    && best_valid.as_ref().is_none_or(|(s, _)| score > *s)
-                {
-                    best_valid = Some((score, rest.to_string()));
+                if validate_stage_code(rest).is_ok() {
+                    candidate = Some(rest.to_string());
+                    break;
                 }
+            }
+        }
+        if candidate.is_none() && validate_stage_code(&norm).is_ok() {
+            candidate = Some(norm);
+        }
+        if let Some(code) = candidate {
+            if best_valid.as_ref().is_none_or(|(s, _)| score > *s) {
+                best_valid = Some((score, code));
             }
         }
     }

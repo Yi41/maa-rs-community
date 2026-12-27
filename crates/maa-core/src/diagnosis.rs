@@ -33,7 +33,10 @@ pub(crate) fn is_failure_trace(t: &NodeTrace) -> bool {
         || t.decision.outcome == "blocked_node"
         || t.decision.reason_code == "blocked_node"
         || t.action.as_ref().is_some_and(|a| !a.ok)
-        || (t.decision.reason_code == "timeout_no_next_matched" && t.decision.next.is_none())
+        || (matches!(
+            t.decision.reason_code.as_str(),
+            "timeout_no_next_matched" | "max_times_exceeded" | "timeout"
+        ) && t.decision.next.is_none())
 }
 
 /// Independent of the requested page, so a limit=1 query still diagnoses the full retained run.

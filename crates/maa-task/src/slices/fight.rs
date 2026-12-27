@@ -42,7 +42,10 @@ pub(crate) const FIGHT_STAGE_OCR_PREFIXES: &[&str] =
 pub(crate) const FIGHT_NAV_MAX_ATTEMPTS: u32 = 3;
 pub(crate) const FIGHT_CLOSE_ANNO_MAX_ATTEMPTS: u32 = 1;
 pub(crate) const FIGHT_NAV_SETTLE_MS: u64 = 1_800;
-pub(crate) const FIGHT_STAGE_TITLE_ROI: [i32; 4] = [890, 65, 110, 45];
+/// Widen left margin to x=850 so native PC 16:9 captures the full `OPERATION` label
+/// instead of clipping it mid-character (e.g. `STION 1-7`), while staying a superset
+/// of the legacy `[890, 65, 110, 45]` fixture crop.
+pub(crate) const FIGHT_STAGE_TITLE_ROI: [i32; 4] = [850, 65, 150, 45];
 pub(crate) const FIGHT_SANITY_ROI: [i32; 4] = [1080, 15, 190, 55];
 const LOBBY_SANITY_ROI: [i32; 4] = [700, 125, 200, 150];
 pub(crate) const LOBBY_TERMINAL_ROI: [i32; 4] = [844, 58, 268, 272];
@@ -1964,5 +1967,28 @@ mod pc_ocr_roi_mapping_tests {
         let r219 =
             map_baseline_roi_to_frame(base, &letterboxed_frame(2560, 1080, 320, 0, 1920, 1080));
         assert_eq!(r219, Rect::new(1940, 23, 285, 83));
+    }
+
+    #[test]
+    fn fight_stage_title_roi_covers_full_operation_prefix_on_pc_16_9() {
+        let [x, y, w, h] = FIGHT_STAGE_TITLE_ROI;
+        // Superset of legacy [890, 65, 110, 45] with left margin before OPERATION (x≈858).
+        assert!(x <= 850, "left edge must cover full OPERATION prefix: {x}");
+        assert_eq!(y, 65);
+        assert_eq!(x + w, 1000);
+        assert_eq!(h, 45);
+
+        let mapped = map_baseline_roi_to_frame(
+            fight_roi_from_array(FIGHT_STAGE_TITLE_ROI),
+            &non_black_frame(1269, 713),
+        );
+        assert!(
+            mapped.x <= 845,
+            "1269x713 mapped left edge must cover OPERATION at x≈851: {mapped:?}"
+        );
+        assert!(
+            mapped.x + mapped.w >= 990,
+            "1269x713 mapped right edge must cover 1-7 at x≈972: {mapped:?}"
+        );
     }
 }

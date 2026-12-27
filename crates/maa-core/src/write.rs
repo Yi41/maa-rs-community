@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn f_p2_101_snapshot_and_in_flight_unknown_do_not_block_during_dispatch() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = Arc::new(PolicyStore::load(dir.path()));
+        let policy = Arc::new(PolicyStore::load(dir.path(), false));
         let exec = Arc::new(DeviceWriteExecutor::new(policy));
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn f_p2_102_kill_switch_and_human_lease_precede_replay_and_bind_caller() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = Arc::new(PolicyStore::load(dir.path()));
+        let policy = Arc::new(PolicyStore::load(dir.path(), false));
         let exec = DeviceWriteExecutor::new(policy);
 
         let first = exec.execute_input(make_req("cmd-idemp", "human", "human", 10.0), |_| {
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn f_p2_103_command_id_conflict_is_recorded_in_recent_audit() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = Arc::new(PolicyStore::load(dir.path()));
+        let policy = Arc::new(PolicyStore::load(dir.path(), false));
         let exec = DeviceWriteExecutor::new(policy);
 
         let first = exec.execute_input(make_req("cmd-dup", "human", "human", 10.0), |_| {

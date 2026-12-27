@@ -13,7 +13,7 @@ use std::{
 };
 
 #[derive(Default)]
-struct Authority {
+pub(crate) struct Authority {
     key: Option<[u8; 32]>,
     ai: Option<[u8; 32]>,
     owner: String,
@@ -69,7 +69,7 @@ pub struct AdmittedWrite {
 }
 
 #[derive(Default)]
-pub struct Admission(Mutex<Authority>);
+pub(crate) struct Admission(pub(crate) Mutex<Authority>);
 fn digest(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()
 }
@@ -953,6 +953,10 @@ impl CoreService {
     }
 }
 
+fn automation_command_id(task_type: &str, date: &str) -> String {
+    format!("automation:{task_type}:{date}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,8 +1133,4 @@ mod tests {
         assert_eq!(err.code, MaaCode::InvalidState);
         assert_eq!(core.control_status().unwrap()["owner"], "");
     }
-}
-
-fn automation_command_id(task_type: &str, date: &str) -> String {
-    format!("automation:{task_type}:{date}")
 }

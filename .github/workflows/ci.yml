@@ -80,7 +80,7 @@ jobs:
         run: gitleaks detect --source . --no-git --config .gitleaks.toml --redact --verbose --exit-code 1
 
       - name: Actionlint workflow check
-        run: actionlint -no-color .github/workflows/ci.yml
+        run: actionlint -no-color .github/workflows/*.yml
 
       - name: Cargo deny (bans, advisories, licenses, sources)
         run: cargo-deny check

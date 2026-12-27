@@ -3,6 +3,9 @@
 .SYNOPSIS
   Fetches the pinned upstream snapshots into maa-rs\vendor (gitignored) on Windows.
 .DESCRIPTION
+  - Supports both repository layout (scripts\windows\bootstrap-vendor.ps1 -> fetches into
+    repo root vendor\) and portable-zip layout (sibling to maad.exe -> fetches into
+    script directory vendor\, skipping MaaTestSet by default unless -IncludeTestSet is passed).
   - Clones with `-c core.autocrlf=false -c core.eol=lf` and sets the same options in each
     vendor repository BEFORE any checkout, so line-ending sensitive files (notably
     resource\PaddleOCR\rec\keys.txt) are materialized with LF on Windows.
@@ -13,11 +16,24 @@
     $ErrorActionPreference = 'Continue'; exit codes are the source of truth).
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\windows\bootstrap-vendor.ps1
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File bootstrap-vendor.ps1 -ResourceOnly
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File bootstrap-vendor.ps1 -IncludeTestSet
 #>
 [CmdletBinding()]
-param()
+param(
+    [switch]$ResourceOnly,
+    [switch]$IncludeTestSet
+)
 $ErrorActionPreference = "Stop"
-$Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+if ($ResourceOnly -and $IncludeTestSet) {
+    throw "Cannot specify both -ResourceOnly and -IncludeTestSet."
+}
+$CandidateRepoRoot = Join-Path $PSScriptRoot "..\.."
+$IsRepoLayout = Test-Path -LiteralPath (Join-Path $CandidateRepoRoot "Cargo.toml")
+$Root = if ($IsRepoLayout) { (Resolve-Path -LiteralPath $CandidateRepoRoot).Path } else { $PSScriptRoot }
+$FetchTestSet = if ($ResourceOnly) { $false } elseif ($IncludeTestSet) { $true } else { $IsRepoLayout }
 Set-Location $Root
 # Keep native command output/messages UTF-8 on Windows PowerShell 5.1.
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
@@ -58,7 +74,11 @@ function Ensure-Repo([string]$url, [string]$dir, [string]$commit, [string]$check
 New-Item -ItemType Directory -Force -Path vendor | Out-Null
 
 Ensure-Repo "https://github.com/MaaAssistantArknights/MaaAssistantArknights" "vendor\MaaAssistantArknights" "bf524a20b2c1028940f9fa00aeb46e11de65bde9" "resource"
-Ensure-Repo "https://github.com/MaaAssistantArknights/MaaTestSet" "vendor\MaaTestSet" "dfb2238c3882a396026d9963e0b5c6fcc6c858c4" ""
+if ($FetchTestSet) {
+    Ensure-Repo "https://github.com/MaaAssistantArknights/MaaTestSet" "vendor\MaaTestSet" "dfb2238c3882a396026d9963e0b5c6fcc6c858c4" ""
+} else {
+    Write-Host "skipping MaaTestSet (resource-only / portable layout; pass -IncludeTestSet to fetch it)"
+}
 
 # ---------- CRLF guard: resource\PaddleOCR\rec\keys.txt must be LF and match resource.lock ----------
 $keys = "vendor\MaaAssistantArknights\resource\PaddleOCR\rec\keys.txt"

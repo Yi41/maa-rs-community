@@ -1,9 +1,10 @@
 # Windows release packaging workflow for maa-rs.
 #
 # Builds release binaries (maad.exe, maa.exe, maa-desktop.exe), packages them
-# into a portable click-to-run zip alongside LICENSE and start-maa-desktop.ps1,
-# generates SHA256SUMS.txt, uploads workflow artifacts, and publishes assets to
-# the GitHub Release when triggered by a v* tag push.
+# into a portable click-to-run zip alongside LICENSE, NOTICE, resource.lock,
+# start-maa-desktop.ps1, and bootstrap-vendor.ps1, generates SHA256SUMS.txt,
+# runs a clean-PATH portable smoke test, uploads workflow artifacts, and
+# publishes assets to the GitHub Release when triggered by a v* tag push.
 name: release-windows
 
 on:
@@ -31,60 +32,10 @@ jobs:
       # Full-parallel cargo builds can crash rustc with 0xc0000005 on Windows (read-after-link);
       # verified locally on Win11 with -j 4. See docs/acceptance/windows-m0-checklist.md.
       CARGO_BUILD_JOBS: "4"
-      # windows-latest now ships MSVC 14.52 STL headers, which assert Clang >= 22 when parsed by
-      # libclang 20 during opencv-binding-generator. The actual C++ wrapper is built by MSVC,
-      # so allow libclang to parse newer STL headers for binding generation.
-      OPENCV_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install LLVM and OpenCV (bindgen needs libclang; maa-vision links opencv_world)
-        timeout-minutes: 10
-        run: |
-          choco install -y llvm opencv
-          $opencvRoots = New-Object System.Collections.Generic.List[string]
-          foreach ($candidate in @(
-              "C:\tools\opencv\build",
-              "C:\opencv\build",
-              (Join-Path $env:ChocolateyInstall "lib\opencv\tools\opencv\build")
-            )) {
-            if (Test-Path -LiteralPath $candidate) { $opencvRoots.Add((Resolve-Path -LiteralPath $candidate).Path) }
-          }
-          if (Test-Path -LiteralPath "C:\tools") {
-            Get-ChildItem -LiteralPath "C:\tools" -Directory -Filter "opencv*" -ErrorAction SilentlyContinue |
-              ForEach-Object { $root = Join-Path $_.FullName "build"; if (Test-Path -LiteralPath $root) { $opencvRoots.Add($root) } }
-          }
-          $opencvRoots = @($opencvRoots | Select-Object -Unique)
-          if ($opencvRoots.Count -eq 0) { throw "opencv installation directory not found after choco install" }
-
-          $lib = $null; $linkDir = $null; $binDir = $null; $includeDir = $null
-          foreach ($root in $opencvRoots) {
-            $inc = Join-Path $root "include"
-            foreach ($vc in @("vc17", "vc16")) {
-              $ldir = Join-Path $root "x64\$vc\lib"
-              if (-not (Test-Path -LiteralPath $ldir)) { continue }
-              $candidates = @(Get-ChildItem -LiteralPath $ldir -Filter "opencv_world*.lib" -ErrorAction SilentlyContinue | Sort-Object Name)
-              if ($candidates.Count -eq 0) { continue }
-              $lib = $candidates | Where-Object { $_.Name -notmatch "d\.lib$" } | Select-Object -First 1
-              if (-not $lib) { $lib = $candidates | Select-Object -First 1 }
-              $linkDir = $ldir
-              $binDir = Join-Path $root "x64\$vc\bin"
-              $includeDir = $inc
-              break
-            }
-            if ($lib) { break }
-          }
-          if (-not $lib) { throw "opencv_world*.lib not found under vc17/vc16 lib directories in: $($opencvRoots -join ', ')" }
-          if (-not (Test-Path -LiteralPath $binDir)) { throw "opencv bin directory not found: $binDir" }
-
-          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "OPENCV_INCLUDE_PATHS=$includeDir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "OPENCV_LINK_PATHS=$linkDir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "OPENCV_LINK_LIBS=$($lib.BaseName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "$binDir" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          Write-Host "using $($lib.BaseName) from $linkDir (OpenCV root $opencvRoots)"
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -127,7 +78,10 @@ jobs:
             @{ Src = "target\release\maa.exe"; Dst = "maa.exe" },
             @{ Src = "apps\desktop\src-tauri\target\release\maa-desktop.exe"; Dst = "maa-desktop.exe" },
             @{ Src = "LICENSE"; Dst = "LICENSE" },
-            @{ Src = "scripts\windows\start-maa-desktop.ps1"; Dst = "start-maa-desktop.ps1" }
+            @{ Src = "NOTICE"; Dst = "NOTICE" },
+            @{ Src = "resource.lock"; Dst = "resource.lock" },
+            @{ Src = "scripts\windows\start-maa-desktop.ps1"; Dst = "start-maa-desktop.ps1" },
+            @{ Src = "scripts\windows\bootstrap-vendor.ps1"; Dst = "bootstrap-vendor.ps1" }
           )
 
           foreach ($item in $artifacts) {
@@ -161,6 +115,74 @@ jobs:
           Write-Host "SHA256SUMS.txt:"
           Get-Content -LiteralPath $sumsPath
 
+      - name: Verify portable zip (clean PATH smoke test and SHA256)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distDir = Join-Path (Get-Location).Path "dist"
+          $zipPath = Join-Path $distDir "maa-rs-windows-x64.zip"
+          $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+          $verifyRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $verifyDir = Join-Path $verifyRoot "maa-rs-portable-verify"
+
+          if (Test-Path -LiteralPath $verifyDir) {
+            Remove-Item -Recurse -Force -LiteralPath $verifyDir
+          }
+          New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
+
+          $origPath = $env:PATH
+          try {
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $verifyDir -Force
+
+            $sumLines = @(Get-Content -LiteralPath $sumsPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($sumLines.Count -ne 9) {
+              throw "Expected 9 entries in SHA256SUMS.txt, got $($sumLines.Count)"
+            }
+            foreach ($line in $sumLines) {
+              if ($line -notmatch '^([0-9a-fA-F]{64})\s+(.+)$') {
+                throw "Malformed SHA256SUMS.txt line: $line"
+              }
+              $expectedHash = $matches[1].ToLowerInvariant()
+              $fileName = $matches[2].Trim()
+              $targetPath = if ($fileName -eq "maa-rs-windows-x64.zip") { $zipPath } else { Join-Path $verifyDir $fileName }
+              if (-not (Test-Path -LiteralPath $targetPath)) {
+                throw "Missing file listed in SHA256SUMS.txt: $targetPath"
+              }
+              $actualHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualHash -ne $expectedHash) {
+                throw "SHA-256 mismatch for ${fileName}: expected $expectedHash, got $actualHash"
+              }
+            }
+            Write-Host "SHA256SUMS.txt verification passed (9/9 entries)."
+
+            foreach ($scriptName in @("start-maa-desktop.ps1", "bootstrap-vendor.ps1")) {
+              $scriptPath = Join-Path $verifyDir $scriptName
+              $parseErrors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$parseErrors)
+              if ($null -ne $parseErrors -and $parseErrors.Count -gt 0) {
+                $msgs = ($parseErrors | ForEach-Object { $_.Message }) -join "; "
+                throw "PowerShell parse errors in ${scriptName}: $msgs"
+              }
+            }
+            Write-Host "PowerShell AST parse check passed for bundled scripts."
+
+            $desktopPath = Join-Path $verifyDir "maa-desktop.exe"
+            if (-not (Test-Path -LiteralPath $desktopPath) -or (Get-Item -LiteralPath $desktopPath).Length -le 0) {
+              throw "maa-desktop.exe is missing or empty in extracted zip"
+            }
+
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            $maadVersion = & (Join-Path $verifyDir "maad.exe") --version
+            if ($LASTEXITCODE -ne 0) { throw "maad.exe --version failed under clean PATH with exit $LASTEXITCODE" }
+            Write-Host "clean-PATH maad --version: $maadVersion"
+
+            $maaVersion = & (Join-Path $verifyDir "maa.exe") --version
+            if ($LASTEXITCODE -ne 0) { throw "maa.exe --version failed under clean PATH with exit $LASTEXITCODE" }
+            Write-Host "clean-PATH maa --version: $maaVersion"
+          } finally {
+            $env:PATH = $origPath
+            Remove-Item -Recurse -Force -LiteralPath $verifyDir -ErrorAction SilentlyContinue
+          }
+
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -184,11 +206,18 @@ jobs:
             "dist/maa-rs-windows-x64.zip",
             "dist/SHA256SUMS.txt"
           )
-          gh release view $env:RELEASE_TAG *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:RELEASE_TAG @assets --clobber
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          try {
+            & gh release view $env:RELEASE_TAG *> $null
+            $viewCode = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $prevEap
+          }
+          if ($viewCode -eq 0) {
+            & gh release upload $env:RELEASE_TAG @assets --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create $env:RELEASE_TAG @assets --title $env:RELEASE_TAG --generate-notes
+            & gh release create $env:RELEASE_TAG @assets --title $env:RELEASE_TAG --generate-notes
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

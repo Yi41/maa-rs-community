@@ -142,6 +142,54 @@ async fn take_control(
     Ok(epoch)
 }
 
+fn is_read_only_proxy_method(method: &str) -> bool {
+    matches!(
+        method,
+        "core.status"
+            | "core.probe_surface"
+            | "core.discover_surfaces"
+            | "core.dump_blackbox"
+            | "control.status"
+            | "task.list"
+            | "task.catalog"
+            | "trace.last"
+            | "trace.query"
+            | "trace.runs"
+            | "frame.get"
+            | "observe.screenshot"
+            | "config.get"
+            | "log.query"
+            | "policy.status"
+            | "diagnosis.export"
+            | "automation.status"
+            | "control.coop_status"
+            // Kill switch / privilege removal only: no lease required (one-click from the GUI).
+            | "control.kill_switch"
+            | "control.coop_revoke"
+    )
+}
+
+fn is_leased_proxy_method(method: &str) -> bool {
+    matches!(
+        method,
+        "core.screenshot"
+            | "control.release"
+            | "task.start"
+            | "task.pause"
+            | "task.resume"
+            | "task.stop"
+            | "task.append"
+            | "task.remove"
+            | "core.connect"
+            | "core.disconnect"
+            | "config.patch"
+            | "policy.grant"
+            | "policy.revoke"
+            | "automation.configure"
+            | "control.coop_grant"
+    )
+}
+
 #[tauri::command]
 async fn rpc_call_proxy(
     state: tauri::State<'_, AppState>,
@@ -158,31 +206,23 @@ async fn rpc_call_proxy(
         return Err("daemon ws_url is not loopback".into());
     }
     let current_daemon = DaemonIdentity::from_discovery(&disc);
-    match method.as_str() {
-        "core.status" | "core.probe_surface" | "core.discover_surfaces" | "core.dump_blackbox"
-        | "control.status" | "task.list" | "task.catalog" | "trace.last" | "trace.query"
-        | "trace.runs" | "observe.screenshot" | "config.get" | "log.query" | "policy.status"
-        | "diagnosis.export" | "automation.status" | "control.coop_status"
-        // Kill switch / privilege removal only: no lease required (one-click from the GUI).
-        | "control.kill_switch" | "control.coop_revoke" => {}
-        "core.screenshot" | "control.release" | "task.start" | "task.pause" | "task.resume"
-        | "task.stop" | "task.append" | "task.remove" | "core.connect" | "core.disconnect"
-        | "config.patch" | "policy.grant" | "policy.revoke" | "automation.configure"
-        | "control.coop_grant" => {
-            let mut guard = state.lease.lock().unwrap_or_else(|e| e.into_inner());
-            let mut lease = match guard.as_ref() {
-                Some(cached) if cached.daemon == current_daemon => cached.lease.clone(),
-                Some(_) => {
-                    *guard = None;
-                    return Err("daemon 已重启，请重新获取控制权".into());
-                }
-                None => return Err("请先获取控制权".into()),
-            };
-            drop(guard);
-            lease["command_id"] = json!(command_id.ok_or("missing command id")?);
-            p["_control"] = lease;
-        }
-        _ => return Err("method not exposed by desktop".into()),
+    if is_read_only_proxy_method(&method) {
+        // Default read-only / privilege-removal methods require no lease.
+    } else if is_leased_proxy_method(&method) {
+        let mut guard = state.lease.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lease = match guard.as_ref() {
+            Some(cached) if cached.daemon == current_daemon => cached.lease.clone(),
+            Some(_) => {
+                *guard = None;
+                return Err("daemon 已重启，请重新获取控制权".into());
+            }
+            None => return Err("请先获取控制权".into()),
+        };
+        drop(guard);
+        lease["command_id"] = json!(command_id.ok_or("missing command id")?);
+        p["_control"] = lease;
+    } else {
+        return Err("method not exposed by desktop".into());
     }
     let result = rpc_call_with_timeout(&disc.ws_url, &disc.token, &method, p, PROXY_RPC_TIMEOUT)
         .await
@@ -296,7 +336,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_ws_url;
+    use super::{is_leased_proxy_method, is_loopback_ws_url, is_read_only_proxy_method};
 
     #[test]
     fn loopback_ws_url_validation_rejects_spoofed_and_non_loopback_hosts() {
@@ -308,5 +348,43 @@ mod tests {
         assert!(!is_loopback_ws_url("ws://127.0.0.1:8080.evil.com/rpc"));
         assert!(!is_loopback_ws_url("ws://192.168.1.2:8080/rpc"));
         assert!(!is_loopback_ws_url("wss://127.0.0.1:8080/rpc"));
+    }
+
+    #[test]
+    fn proxy_method_allowlist_exposes_read_only_frame_get_and_rejects_unknown() {
+        assert!(is_read_only_proxy_method("frame.get"));
+        assert!(!is_leased_proxy_method("frame.get"));
+        assert!(is_read_only_proxy_method("observe.screenshot"));
+        assert!(!is_leased_proxy_method("observe.screenshot"));
+
+        for denied in [
+            "control.acquire",
+            "input.tap",
+            "input.swipe",
+            "frame.delete",
+            "",
+        ] {
+            assert!(
+                !is_read_only_proxy_method(denied),
+                "{denied} must not be read-only"
+            );
+            assert!(
+                !is_leased_proxy_method(denied),
+                "{denied} must not be leased"
+            );
+        }
+
+        for leased in [
+            "core.screenshot",
+            "task.start",
+            "policy.grant",
+            "policy.revoke",
+        ] {
+            assert!(
+                !is_read_only_proxy_method(leased),
+                "{leased} must not be read-only"
+            );
+            assert!(is_leased_proxy_method(leased), "{leased} must be leased");
+        }
     }
 }

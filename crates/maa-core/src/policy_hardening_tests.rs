@@ -2144,7 +2144,19 @@ fn fight_retention_concurrent_prune_and_execution_is_safe() {
     let pruned = t_prune.join().unwrap();
     let ra = t_a.join().unwrap();
     let rb = t_b.join().unwrap();
-    assert_eq!(pruned, 512);
+    // Under `Barrier::new(3)`, either `t_prune` acquires the lock first (`pruned == 512`)
+    // or `t_a`/`t_b` enters `reserve_at` first and auto-prunes all 512 expired records inline
+    // (`pruned == 0`).
+    assert!(
+        pruned == 512 || pruned == 0,
+        "expected atomic prune of either all 512 expired records or 0 when inline reserve auto-pruned first, got {pruned}"
+    );
+    for i in 0..512 {
+        assert_eq!(
+            policy.fight_start_state(&format!("grant-conc-old-{i}"), &format!("run-{i}")),
+            None
+        );
+    }
     assert_eq!(ra.status, InputDispatchStatus::Accepted);
     assert_eq!(rb.status, InputDispatchStatus::Accepted);
     assert_eq!(ctl_a.clicks().len(), 1);

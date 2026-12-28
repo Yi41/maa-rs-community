@@ -5,10 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>maa-rs · 非官方控制台</title>
     <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="daily-ui.css" />
+    <link rel="stylesheet" href="debug-ui.css" />
   </head>
   <body>
-    <header class="topbar">
-      <div class="brand">maa-rs <span class="tag">非官方社区重写 · 单设备</span></div>
+    <header class="topbar prts-ui">
+      <div class="brand">maa-rs <span id="topbar-ch-badge" class="prts-ch-gauge prts-mono" title="当前终端通道（CH-01 日常主页 / CH-02 调试运维）"><span id="topbar-ch-num" class="prts-ch-num">CH-01</span></span> <span class="tag">非官方社区重写 · 单设备</span></div>
       <div class="statusbar" id="statusbar">
         <span class="dot" id="dot"></span>
         <span id="phase">连接中…</span>
@@ -18,8 +20,19 @@
         <span id="resource-info">resource —</span>
       </div>
       <span id="stream-pill" class="pill warn" title="events.subscribe 推送流状态">事件流 连接中</span>
-      <button id="btn-ui-mode" title="在「日常模式」（精简一键长草界面）与「专业运维」（完整策略/审计/事件流控制台）间切换">日常模式</button>
+      <div id="ui-mode-switch" class="ui-mode-switch" data-active="daily" role="group" aria-label="视图切换">
+        <span class="prts-switch-thumb" aria-hidden="true"></span>
+        <button type="button" id="btn-mode-daily" data-ui-mode="daily" aria-pressed="true" class="active" title="清爽 PRTS 终端风日常主页：一键预检授权与只读画面预览">日常主页</button>
+        <button type="button" id="btn-mode-debug" data-ui-mode="debug" aria-pressed="false" title="完整 NodeTrace / 事件流 / 日志 / 策略审计 / 基础设置控制台">调试运维</button>
+      </div>
       <button id="btn-start-daemon" class="primary" hidden title="自动拉起本地 maad 守护进程（无需手动开终端）">启动 maad</button>
+      <button type="button" id="btn-sfx-toggle" class="prts-sfx-btn" aria-pressed="true" title="切换终端机械微音效（纯本地 WebAudio 合成，默认轻音开启）" aria-label="终端机械微音效">
+        <svg class="prts-sfx-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M2.5 6H5.5L9 3V13L5.5 10H2.5V6Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="miter" />
+          <path class="prts-sfx-wave" d="M11 5.5C12.1 6.7 12.1 9.3 11 10.5M12.8 3.8C14.6 5.9 14.6 10.1 12.8 12.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="square" />
+          <path class="prts-sfx-mute" d="M11 6L14.5 10M14.5 6L11 10" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
+        </svg>
+      </button>
       <button id="refresh" title="重新探测 daemon 并刷新队列/日志/trace">刷新</button>
     </header>
 
@@ -34,11 +47,389 @@
       <button id="error-dismiss" class="link" title="清除界面错误提示（daemon 的 last_error 会在下一次成功操作后清除）">关闭</button>
     </div>
 
-    <main class="workspace">
+    <div id="prts-stage" class="prts-stage">
+    <section id="daily-home" class="prts-ui daily-home" aria-label="日常主页">
+      <div id="daily-plane-far" class="prts-plane-far" aria-hidden="true">
+        <svg id="daily-hangar-orbit" class="prts-hangar-orbit" viewBox="0 0 1280 840" fill="none" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+          <circle cx="960" cy="420" r="440" stroke="currentColor" stroke-opacity="0.055" stroke-width="1" />
+          <circle cx="960" cy="420" r="360" stroke="currentColor" stroke-opacity="0.045" stroke-width="1" stroke-dasharray="14 10" />
+          <path d="M 110 180 A 520 520 0 0 1 560 40" stroke="currentColor" stroke-opacity="0.05" stroke-width="1" />
+          <line x1="0" y1="420" x2="1280" y2="420" stroke="currentColor" stroke-opacity="0.035" stroke-width="1" stroke-dasharray="4 12" />
+          <line x1="960" y1="0" x2="960" y2="840" stroke="currentColor" stroke-opacity="0.035" stroke-width="1" stroke-dasharray="4 12" />
+        </svg>
+        <span class="prts-hangar-watermark">PRTS // RHODES</span>
+      </div>
+      <div id="daily-plane-optics" class="prts-plane-optics" aria-hidden="true">
+        <div id="daily-dot-bg" class="prts-dot-bg"></div>
+        <div id="daily-sight-crosshair" class="prts-sight-crosshair">
+          <svg class="prts-sight-svg" viewBox="-260 -260 520 520" fill="none" aria-hidden="true">
+            <circle cx="0" cy="0" r="150" stroke="currentColor" stroke-opacity="0.10" stroke-width="1" stroke-dasharray="10 8 2 8" />
+            <circle cx="0" cy="0" r="82" stroke="currentColor" stroke-opacity="0.07" stroke-width="1" stroke-dasharray="4 6" />
+            <path d="M -212 -88 A 230 230 0 0 1 -88 -212" stroke="currentColor" stroke-opacity="0.09" stroke-width="1" />
+            <path d="M 88 -212 A 230 230 0 0 1 212 -88" stroke="currentColor" stroke-opacity="0.09" stroke-width="1" />
+            <path d="M 212 88 A 230 230 0 0 1 88 212" stroke="currentColor" stroke-opacity="0.09" stroke-width="1" />
+            <path d="M -88 212 A 230 230 0 0 1 -212 88" stroke="currentColor" stroke-opacity="0.09" stroke-width="1" />
+            <line x1="-113" y1="-113" x2="-99" y2="-99" stroke="currentColor" stroke-opacity="0.12" stroke-width="1" />
+            <line x1="113" y1="-113" x2="99" y2="-99" stroke="currentColor" stroke-opacity="0.12" stroke-width="1" />
+            <line x1="113" y1="113" x2="99" y2="99" stroke="currentColor" stroke-opacity="0.12" stroke-width="1" />
+            <line x1="-113" y1="113" x2="-99" y2="99" stroke="currentColor" stroke-opacity="0.12" stroke-width="1" />
+            <line x1="-166" y1="-166" x2="-154" y2="-154" stroke="currentColor" stroke-opacity="0.10" stroke-width="1" />
+            <line x1="166" y1="-166" x2="154" y2="-154" stroke="currentColor" stroke-opacity="0.10" stroke-width="1" />
+            <line x1="166" y1="166" x2="154" y2="154" stroke="currentColor" stroke-opacity="0.10" stroke-width="1" />
+            <line x1="-166" y1="166" x2="-154" y2="154" stroke="currentColor" stroke-opacity="0.10" stroke-width="1" />
+            <rect x="-112" y="-112" width="224" height="224" stroke="currentColor" stroke-opacity="0.12" stroke-width="1" />
+            <line x1="-16" y1="0" x2="16" y2="0" stroke="currentColor" stroke-opacity="0.16" stroke-width="1" />
+            <line x1="0" y1="-16" x2="0" y2="16" stroke="currentColor" stroke-opacity="0.16" stroke-width="1" />
+          </svg>
+        </div>
+        <span class="prts-reg prts-reg-a" aria-hidden="true"></span>
+        <span class="prts-reg prts-reg-b" aria-hidden="true"></span>
+        <span class="prts-reg prts-reg-c" aria-hidden="true"></span>
+      </div>
+      <div id="daily-foreglass-hud" class="prts-foreglass-hud" aria-hidden="true">
+        <div id="daily-foreglass-corners" class="prts-foreglass-corners">
+          <span class="prts-fg-corner prts-fg-tl"></span>
+          <span class="prts-fg-corner prts-fg-tr"></span>
+          <span class="prts-fg-corner prts-fg-bl"></span>
+          <span class="prts-fg-corner prts-fg-br"></span>
+        </div>
+        <div id="daily-rail-top" class="prts-rail-top">
+          <span id="daily-vernier-x" class="prts-vernier-x"></span>
+        </div>
+        <div id="daily-rail-left" class="prts-rail-left">
+          <span id="daily-vernier-y" class="prts-vernier-y"></span>
+        </div>
+        <div id="daily-rail-right" class="prts-rail-right">
+          <span id="daily-vernier-y2" class="prts-vernier-y2"></span>
+        </div>
+        <div id="daily-rail-bottom" class="prts-rail-bottom">
+          <span class="prts-rail-bottom-line"></span>
+          <span id="daily-sight-coords" class="prts-sight-coords">SIGHT // X 0640 · Y 0420 · Z+2</span>
+        </div>
+      </div>
+      <div id="daily-conn-bar" class="prts-conn-bar">
+        <div class="prts-conn-status">
+          <span id="daily-conn-lamp" class="prts-lamp is-idle" aria-hidden="true"></span>
+          <span id="daily-conn-state" class="prts-conn-label">未连接</span>
+          <span id="daily-conn-meta" class="prts-conn-meta prts-mono" title="">—</span>
+        </div>
+        <div class="prts-conn-fields">
+          <select id="daily-conn-provider" class="prts-provider-select" aria-label="连接方式">
+            <option value="pc_window">PC 桌面窗口</option>
+            <option value="adb">ADB 模拟器</option>
+          </select>
+          <input id="daily-conn-target" class="prts-conn-target" type="text" spellcheck="false" placeholder="明日方舟 或 hwnd:0x..." aria-label="连接目标" />
+          <select id="daily-conn-picker" class="prts-conn-picker" aria-label="已发现窗口" hidden></select>
+        </div>
+        <div class="prts-conn-actions">
+          <button type="button" id="daily-btn-refresh-win">刷新窗口</button>
+          <button type="button" id="daily-btn-connect">连接</button>
+          <button type="button" id="daily-btn-disconnect">断开</button>
+          <button type="button" id="daily-btn-probe">自检</button>
+          <button type="button" id="daily-btn-replay-splash" class="prts-btn-ghost" title="重播 PRTS 接入握手序列">握手</button>
+        </div>
+        <div id="daily-focus-notice" class="prts-focus-notice" hidden>
+          <span class="prts-lamp is-confirm" aria-hidden="true"></span>
+          <span>PC 窗口模式：若运行于 <span class="prts-mono">foreground_only</span>，执行前请将《明日方舟》置前聚焦并避免移动鼠标。</span>
+        </div>
+      </div>
+
+      <div id="daily-workspace-3d" class="prts-workspace-3d">
+        <div class="prts-grid">
+          <div id="daily-col-left" class="prts-col prts-col-left">
+            <div class="prts-panel-slot is-grow">
+              <div class="prts-panel-base" data-depth-base="left" aria-hidden="true"></div>
+              <section class="prts-panel" data-depth-panel="left">
+              <span class="prts-glass-sheen" data-depth-sheen="left" aria-hidden="true"></span>
+              <span class="prts-watermark" aria-hidden="true">OPS</span>
+              <div class="prts-panel-head">
+                <div class="prts-panel-title-wrap">
+                  <span class="prts-num-block" aria-hidden="true">01</span>
+                  <h2 class="prts-panel-title">今日行动</h2>
+                  <span class="prts-kicker" aria-hidden="true">PRTS-TERM / 01</span>
+                  <span class="prts-head-hatch" aria-hidden="true"></span>
+                </div>
+                <span id="daily-ops-badge" class="prts-badge">空闲</span>
+              </div>
+              <div class="prts-panel-body">
+                <div class="prts-presets" role="group" aria-label="行动预设">
+                  <button type="button" class="prts-preset-btn" data-daily-preset="readonly">只读体检</button>
+                  <button type="button" class="prts-preset-btn" data-daily-preset="safe">推荐日常</button>
+                  <button type="button" class="prts-preset-btn" data-daily-preset="fight">日常 + 刷图</button>
+                </div>
+
+                <div id="daily-run-banner" class="prts-run-banner" hidden>
+                  <div class="prts-run-banner-top">
+                    <div class="prts-run-banner-status">
+                      <span id="daily-run-lamp" class="prts-lamp is-running" aria-hidden="true"></span>
+                      <span id="daily-run-title">正在执行任务</span>
+                    </div>
+                    <span id="daily-run-elapsed" class="prts-num-right">00:00</span>
+                  </div>
+                  <div class="prts-run-banner-meta">
+                    <span id="daily-run-node">当前节点：—</span>
+                    <span id="daily-run-progress-text" class="prts-mono">0 / 0</span>
+                  </div>
+                  <div class="prts-progress-track">
+                    <div id="daily-run-progress-fill" class="prts-progress-fill"></div>
+                  </div>
+                  <div class="prts-run-banner-actions">
+                    <button type="button" id="daily-btn-pause">暂停</button>
+                    <button type="button" id="daily-btn-resume" hidden>恢复</button>
+                    <span class="prts-estop-guard">
+                      <button type="button" id="daily-btn-stop" class="prts-btn-danger">紧急停止</button>
+                    </span>
+                  </div>
+                </div>
+
+                <div id="daily-task-list" class="prts-task-list" aria-label="日常任务清单"></div>
+              </div>
+              <div class="prts-action-bar">
+                <span id="daily-selection-summary" class="prts-action-summary">已选 0 项行动</span>
+                <div class="prts-action-buttons">
+                  <button type="button" id="daily-btn-enqueue-only">仅排入队列</button>
+                  <span id="daily-cta-wrap" class="prts-cta-wrap">
+                    <button type="button" id="daily-btn-preflight" class="prts-btn-primary">
+                      <span class="prts-btn-main">开始日常行动…</span>
+                      <span class="prts-btn-sub" aria-hidden="true">PREFLIGHT &amp; START &gt;&gt;</span>
+                    </button>
+                  </span>
+                </div>
+              </div>
+              </section>
+            </div>
+          </div>
+
+          <div id="daily-col-right" class="prts-col prts-col-right">
+            <div class="prts-panel-slot">
+              <div class="prts-panel-base" data-depth-base="right" aria-hidden="true"></div>
+              <section class="prts-panel" data-depth-panel="right">
+              <span class="prts-glass-sheen" data-depth-sheen="right" aria-hidden="true"></span>
+              <div class="prts-panel-head">
+                <div class="prts-panel-title-wrap">
+                  <span class="prts-num-block" aria-hidden="true">02</span>
+                  <h2 class="prts-panel-title">只读画面监视</h2>
+                  <span class="prts-kicker" aria-hidden="true">LIVE-FEED / 02</span>
+                  <span class="prts-head-hatch" aria-hidden="true"></span>
+                </div>
+                <div class="prts-panel-tools">
+                  <span id="daily-preview-mode" class="prts-badge">只读待机</span>
+                  <button type="button" id="daily-btn-capture">抓取画面</button>
+                </div>
+              </div>
+              <div class="prts-panel-body">
+                <div id="daily-monitor-bezel" class="prts-monitor-bezel">
+                  <span class="prts-reticle prts-reticle-tl" aria-hidden="true"></span>
+                  <span class="prts-reticle prts-reticle-tr" aria-hidden="true"></span>
+                  <span class="prts-reticle prts-reticle-bl" aria-hidden="true"></span>
+                  <span class="prts-reticle prts-reticle-br" aria-hidden="true"></span>
+                  <div class="prts-monitor-tag-row">
+                    <span id="daily-monitor-tag" class="prts-monitor-tag">PRTS // STANDBY</span>
+                    <span id="daily-preview-dim" class="prts-monitor-tag">—</span>
+                  </div>
+                  <div id="daily-preview-stage" class="prts-preview-stage" role="button" tabindex="0" aria-label="画面预览（有图时点击放大）">
+                    <img id="daily-preview-img" class="prts-preview-img" alt="游戏画面只读预览" hidden />
+                    <div id="daily-preview-placeholder" class="prts-preview-placeholder">
+                      <span class="prts-scanline" aria-hidden="true"></span>
+                      <span>尚未抓取画面</span>
+                      <span id="daily-preview-hint">点击「抓取画面」，默认只读不改变游戏状态</span>
+                    </div>
+                    <svg id="daily-vision-svg" class="prts-vision-svg" aria-hidden="true" hidden></svg>
+                    <div id="daily-vision-labels" class="prts-vision-labels" aria-hidden="true" hidden></div>
+                  </div>
+                  <div class="prts-monitor-ruler" aria-hidden="true"></div>
+                </div>
+                <div id="daily-vision-strip" class="prts-vstrip" hidden aria-label="画面目标锁定置信度列表"></div>
+                <div class="prts-preview-meta">
+                  <span id="daily-preview-id" class="prts-mono">帧号：—</span>
+                  <span class="prts-preview-meta-tools">
+                    <label class="prts-hud-toggle" title="叠加显示 Rust 视觉引擎真实的识别锁定框与置信度（只读）">
+                      <input type="checkbox" id="daily-toggle-vision-hud" checked />
+                      <span>目标锁定</span>
+                    </label>
+                    <button type="button" id="daily-btn-load-trace-frame" class="prts-btn-ghost" title="加载最近一条带识别坐标的真实 NodeTrace 画面及锁定框（只读 frame.get）" disabled>识别帧</button>
+                    <span id="daily-preview-time" class="prts-mono">—</span>
+                  </span>
+                </div>
+                <div id="daily-preview-status" class="prts-empty-note" role="status" hidden></div>
+              </div>
+              </section>
+            </div>
+
+            <div class="prts-panel-slot is-grow">
+              <div class="prts-panel-base" data-depth-base="right" aria-hidden="true"></div>
+              <section class="prts-panel" data-depth-panel="right">
+                <span class="prts-glass-sheen" data-depth-sheen="right" aria-hidden="true"></span>
+                <span class="prts-watermark" aria-hidden="true">PRTS</span>
+                <div class="prts-panel-head">
+                  <div class="prts-panel-title-wrap">
+                    <span class="prts-num-block" aria-hidden="true">03</span>
+                    <h2 class="prts-panel-title">战况与授权</h2>
+                    <span class="prts-kicker" aria-hidden="true">STATUS / 03</span>
+                    <span class="prts-head-hatch" aria-hidden="true"></span>
+                  </div>
+                  <span id="daily-auth-badge" class="prts-badge">只读</span>
+                </div>
+                <div class="prts-panel-body">
+                  <section id="daily-debrief-card" class="prts-debrief" hidden aria-label="作战结算简报">
+                    <div class="prts-debrief-head">
+                      <div class="prts-debrief-title-row">
+                        <span id="daily-debrief-stamp" class="prts-debrief-stamp">OP COMPLETE</span>
+                        <span id="daily-debrief-ratio" class="prts-debrief-ratio">0 / 0</span>
+                        <span class="prts-kicker" aria-hidden="true">03-R</span>
+                      </div>
+                      <div class="prts-debrief-actions">
+                        <button type="button" id="daily-debrief-trace" class="prts-btn-ghost">查看 Trace</button>
+                        <button type="button" id="daily-debrief-dismiss" class="prts-btn-ghost">收起</button>
+                      </div>
+                    </div>
+                    <div class="prts-debrief-meter" aria-hidden="true">
+                      <div class="prts-debrief-meter-track">
+                        <div id="daily-debrief-meter-fill" class="prts-debrief-meter-fill"></div>
+                      </div>
+                      <div class="prts-debrief-meter-ticks"></div>
+                    </div>
+                    <div class="prts-debrief-plates">
+                      <div class="prts-dplate is-hot">
+                        <span class="prts-dplate-no">D-01 // ELAPSED</span>
+                        <span id="daily-debrief-elapsed" class="prts-dplate-val">—</span>
+                      </div>
+                      <div class="prts-dplate">
+                        <span class="prts-dplate-no">D-02 // SANITY</span>
+                        <span id="daily-debrief-sanity" class="prts-dplate-val">—</span>
+                      </div>
+                      <div class="prts-dplate">
+                        <span class="prts-dplate-no">D-03 // GATE</span>
+                        <span id="daily-debrief-grants" class="prts-dplate-val">—</span>
+                      </div>
+                    </div>
+                    <div class="prts-debrief-foot">
+                      <div id="daily-debrief-barcode" class="prts-debrief-barcode" aria-hidden="true"></div>
+                      <span id="daily-debrief-runid" class="prts-kicker prts-mono">RUN // —</span>
+                      <span id="daily-debrief-note" class="prts-debrief-note prts-dim"></span>
+                    </div>
+                  </section>
+                  <div class="prts-metrics">
+                    <div id="daily-sanity-box" class="prts-metric-box">
+                    <span class="prts-metric-label">理智</span>
+                    <div class="prts-metric-val-row">
+                      <span id="daily-sanity-cur" class="prts-num-sanity">—</span>
+                      <span id="daily-sanity-max" class="prts-metric-sub">/ —</span>
+                    </div>
+                    <div class="prts-sanity-track" aria-hidden="true">
+                      <div id="daily-sanity-fill" class="prts-sanity-fill"></div>
+                    </div>
+                  </div>
+                  <div class="prts-metric-box">
+                    <span class="prts-metric-label">待执行</span>
+                    <div class="prts-metric-val-row">
+                      <span id="daily-pending-count" class="prts-num-sec">0</span>
+                    </div>
+                  </div>
+                  <div class="prts-metric-box">
+                    <span class="prts-metric-label">已完成</span>
+                    <div class="prts-metric-val-row">
+                      <span id="daily-done-count" class="prts-num-sec">0</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="prts-lease-row">
+                  <div class="prts-lease-state">
+                    <span id="daily-lease-lamp" class="prts-lamp is-idle" aria-hidden="true"></span>
+                    <span id="daily-lease-text">只读（无人持锁）</span>
+                  </div>
+                  <button type="button" id="daily-btn-lease">获取控制权</button>
+                </div>
+
+                <div class="prts-subhead">
+                  <span>当前临时授权</span>
+                  <button type="button" id="daily-btn-revoke-all" class="prts-btn-ghost" hidden>撤销全部</button>
+                </div>
+                <ul id="daily-active-grants" class="prts-grant-list">
+                  <li class="prts-empty-note">当前无活动临时授权</li>
+                </ul>
+
+                <div class="prts-subhead">
+                  <span>最近进度</span>
+                </div>
+                <ul id="daily-activity-list" class="prts-activity-list">
+                  <li class="prts-empty-note">暂无记录</li>
+                </ul>
+              </div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <main id="debug-workspace" class="workspace prts-debug" hidden>
+      <div id="dbg-plane-far" class="dbg-plane-far" aria-hidden="true">
+        <svg id="dbg-hangar-orbit" class="dbg-hangar-orbit" viewBox="0 0 1280 840" fill="none" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+          <circle cx="960" cy="420" r="440" stroke="currentColor" stroke-opacity="0.055" stroke-width="1" />
+          <circle cx="960" cy="420" r="360" stroke="currentColor" stroke-opacity="0.045" stroke-width="1" stroke-dasharray="14 10" />
+          <path d="M 110 180 A 520 520 0 0 1 560 40" stroke="currentColor" stroke-opacity="0.05" stroke-width="1" />
+          <line x1="0" y1="420" x2="1280" y2="420" stroke="currentColor" stroke-opacity="0.035" stroke-width="1" stroke-dasharray="4 12" />
+          <line x1="960" y1="0" x2="960" y2="840" stroke="currentColor" stroke-opacity="0.035" stroke-width="1" stroke-dasharray="4 12" />
+        </svg>
+        <span class="dbg-hangar-watermark">PRTS // BENCH</span>
+      </div>
+      <div id="dbg-plane-optics" class="dbg-plane-optics" aria-hidden="true">
+        <div class="dbg-dot-bg"></div>
+        <div class="dbg-sight-crosshair">
+          <svg class="dbg-sight-svg" viewBox="-260 -260 520 520" fill="none" aria-hidden="true">
+            <circle cx="0" cy="0" r="150" stroke="currentColor" stroke-opacity="0.10" stroke-width="1" stroke-dasharray="10 8 2 8" />
+            <circle cx="0" cy="0" r="82" stroke="currentColor" stroke-opacity="0.07" stroke-width="1" stroke-dasharray="4 6" />
+            <path d="M -212 -88 A 230 230 0 0 1 -88 -212" stroke="currentColor" stroke-opacity="0.09" stroke-width="1" />
+            <path d="M 88 -212 A 230 230 0 0 1 212 -88" stroke="currentColor" stroke-opacity="0.09" stroke-width="1" />
+            <path d="M 212 88 A 230 230 0 0 1 88 212" stroke="currentColor" stroke-opacity="0.09" stroke-width="1" />
+            <path d="M -88 212 A 230 230 0 0 1 -212 88" stroke="currentColor" stroke-opacity="0.09" stroke-width="1" />
+            <rect x="-112" y="-112" width="224" height="224" stroke="currentColor" stroke-opacity="0.12" stroke-width="1" />
+            <line x1="-16" y1="0" x2="16" y2="0" stroke="currentColor" stroke-opacity="0.16" stroke-width="1" />
+            <line x1="0" y1="-16" x2="0" y2="16" stroke="currentColor" stroke-opacity="0.16" stroke-width="1" />
+          </svg>
+        </div>
+        <span class="dbg-reg dbg-reg-a" aria-hidden="true"></span>
+        <span class="dbg-reg dbg-reg-b" aria-hidden="true"></span>
+        <span class="dbg-reg dbg-reg-c" aria-hidden="true"></span>
+      </div>
+      <div id="dbg-foreglass-hud" class="dbg-foreglass-hud" aria-hidden="true">
+        <div id="dbg-foreglass-corners" class="dbg-foreglass-corners">
+          <span class="dbg-fg-corner dbg-fg-tl"></span>
+          <span class="dbg-fg-corner dbg-fg-tr"></span>
+          <span class="dbg-fg-corner dbg-fg-bl"></span>
+          <span class="dbg-fg-corner dbg-fg-br"></span>
+        </div>
+        <div id="dbg-rail-top" class="dbg-rail-top">
+          <span id="dbg-vernier-x" class="dbg-vernier-x"></span>
+        </div>
+        <div id="dbg-rail-left" class="dbg-rail-left">
+          <span id="dbg-vernier-y" class="dbg-vernier-y"></span>
+        </div>
+        <div id="dbg-rail-right" class="dbg-rail-right">
+          <span id="dbg-vernier-y2" class="dbg-vernier-y2"></span>
+        </div>
+        <div id="dbg-rail-bottom" class="dbg-rail-bottom">
+          <span class="dbg-rail-bottom-line"></span>
+          <span id="dbg-sight-coords" class="dbg-sight-coords">CH-02 // X 0640 · Y 0420 · Z+2</span>
+        </div>
+      </div>
+
       <aside class="sidebar">
         <!-- 固定区：控制权 + 运行控制 + 当前运行。始终在首屏，不随下方分区滚走。 -->
-        <section class="card sticky-card" id="run-card">
-          <div class="authority-box" id="authority-box">
+        <div class="dbg-panel-slot">
+          <div class="dbg-panel-base" data-dbg-base="1" aria-hidden="true"></div>
+          <div id="dbg-r0-wrap" class="dbg-r0-wrap">
+            <section class="card sticky-card" id="run-card">
+              <span class="dbg-glass-sheen" data-dbg-sheen="1" aria-hidden="true"></span>
+              <div class="dbg-rack-head">
+                <span class="dbg-num-block" aria-hidden="true">R0</span>
+                <span class="dbg-rack-title">控制权与急停闸门</span>
+                <span id="dbg-r0-mode" class="dbg-r0-mode">READ-ONLY</span>
+                <span id="dbg-r0-lamp" class="dbg-lamp" aria-hidden="true"></span>
+              </div>
+              <div class="authority-box" id="authority-box">
             <div class="authority-head">
               <span id="authority-badge" class="state-badge">只读</span>
               <span id="authority" class="authority-text" role="status">只读</span>
@@ -70,11 +461,13 @@
             <span class="k">最近动作</span><span id="last-action" class="v">—</span>
             <span class="k">最近事件</span><span id="last-event" class="v">—</span>
           </div>
-        </section>
+            </section>
+          </div>
+        </div>
 
         <div class="sidebar-scroll">
           <details class="card fold" id="device-card" open>
-            <summary><h2>设备连接</h2><span id="core-state" class="state-badge">—</span></summary>
+            <summary><span class="dbg-fold-title"><span class="dbg-rack-no" aria-hidden="true">R1</span><h2>设备连接</h2></span><span id="core-state" class="state-badge">—</span></summary>
             <div id="device-hint" class="hint warn-hint" hidden></div>
             <label class="field">
               <span>连接方式</span>
@@ -134,7 +527,7 @@
           </details>
 
           <details class="card fold" id="task-card" open>
-            <summary><h2>任务</h2><span id="queue-count" class="muted small"></span></summary>
+            <summary><span class="dbg-fold-title"><span class="dbg-rack-no" aria-hidden="true">R2</span><h2>任务编排</h2></span><span id="queue-count" class="muted small"></span></summary>
             <div id="quick-daily-bar" class="row quick-daily-bar">
               <button id="btn-preset-readonly" type="button" title="一键勾选只读体检组合（SanityInspect + AwardInspect + InfrastInspect，零消耗）">只读体检</button>
               <button id="btn-preset-safe-daily" type="button" title="一键勾选保守日常编排（DailyRun：StartUp + 基建收获/换班 + 领奖，消耗项默认关闭）">安全日常</button>
@@ -196,7 +589,7 @@
           </details>
 
           <details class="card fold" id="settings-card">
-            <summary><h2>基础设置</h2><span id="settings-dirty" class="pill warn small" hidden>未保存</span></summary>
+            <summary><span class="dbg-fold-title"><span class="dbg-rack-no" aria-hidden="true">R3</span><h2>基础设置</h2></span><span id="settings-dirty" class="pill warn small" hidden>未保存</span></summary>
             <fieldset class="group">
               <legend>可编辑（config.patch）</legend>
               <label class="field">
@@ -240,15 +633,15 @@
           </details>
 
           <details class="card fold" id="policy-panel">
-            <summary><h2>策略与自动授权</h2><span id="policy-summary" class="muted small">默认安全</span></summary>
-            <label class="field"><span>能力 / 主体</span><div class="row"><select id="policy-capability"><option>input:tap</option><option>input:swipe</option><option>config:write</option><option>task:consuming</option><option>task:start</option></select><select id="policy-subject"><option value="gui">human/gui</option><option value="cli">human/cli</option><option value="ai">ai</option><option value="automation">automation</option><option value="any">any</option></select></div></label>
+            <summary><span class="dbg-fold-title"><span class="dbg-rack-no" aria-hidden="true">R4</span><h2>策略与自动授权</h2></span><span id="policy-summary" class="muted small">默认安全</span></summary>
+            <label class="field"><span>能力 / 主体</span><div class="row"><select id="policy-capability"><option>input:tap</option><option>input:swipe</option><option>config:write</option><option>task:consuming</option><option>task:start</option><option>infrast:collect</option><option>mall:buy_credit</option><option>fight:start</option><option>mail:claim</option><option>recruit:start</option></select><select id="policy-subject"><option value="gui">human/gui</option><option value="cli">human/cli</option><option value="ai">ai</option><option value="automation">automation</option><option value="any">any</option></select></div></label>
             <div class="row"><select id="policy-scope" title="记住选择作用域"><option value="once">once</option><option value="this_run">this_run</option><option value="session" selected>session</option><option value="time_window">time_window</option><option value="persistent">persistent</option></select><input id="policy-count" type="number" min="1" max="100000" value="10" title="次数预算" style="width:82px"><input id="policy-ttl" type="number" min="1" max="604800" value="3600" title="time_window 秒数" style="width:92px"></div>
             <div class="row"><button id="policy-grant">按范围自动允许</button><button id="policy-deny" class="danger">拒绝并记住</button></div>
             <div class="hint small">超预算/条件回退 ask；持久授权可撤销；kill switch 永远优先。</div><div id="policy-grants" class="hint small"></div><div id="policy-audit" class="hint small"></div>
           </details>
 
           <details class="card fold" id="automation-panel">
-            <summary><h2>无人值守</h2><span class="pill small">默认关闭</span></summary>
+            <summary><span class="dbg-fold-title"><span class="dbg-rack-no" aria-hidden="true">R5</span><h2>无人值守</h2></span><span class="pill small">默认关闭</span></summary>
             <label><input id="auto-reconnect" type="checkbox"> ADB 安全自愈（不抢租约）</label>
             <label><input id="auto-notify" type="checkbox"> 完成/失败本地通知</label>
             <label><input id="auto-schedule" type="checkbox"> 每日定时 StartUp/Award</label>
@@ -260,9 +653,58 @@
       </aside>
 
       <section class="content">
-        <section class="panel trace-panel">
-          <div class="panel-head">
-            <h2>NodeTrace · 运行诊断</h2>
+        <div class="dbg-panel-slot">
+          <div class="dbg-panel-base" data-dbg-base="1" aria-hidden="true"></div>
+          <section id="dbg-telemetry-bar" class="dbg-telemetry-bar" aria-label="工程遥测总览">
+            <span class="dbg-glass-sheen" data-dbg-sheen="1" aria-hidden="true"></span>
+            <div class="dbg-wb-cell">
+            <div class="dbg-wb-head">
+              <span class="dbg-num-block is-accent" aria-hidden="true">WB</span>
+              <span class="dbg-kicker">CH-01 // LINK</span>
+            </div>
+            <div id="dbg-wb-link" class="dbg-wb-val">IDLE</div>
+            <div id="dbg-wb-link-sub" class="dbg-wb-sub">等待连接 · 只读</div>
+          </div>
+          <div class="dbg-wb-cell">
+            <div class="dbg-wb-head">
+              <span class="dbg-kicker">CH-02 // TRACE RATIO</span>
+            </div>
+            <div id="dbg-wb-ratio" class="dbg-wb-val">0 / 0</div>
+            <div class="dbg-wb-meter" aria-hidden="true"><div id="dbg-wb-ratio-fill" class="dbg-wb-meter-fill"></div></div>
+            <div id="dbg-wb-ratio-sub" class="dbg-wb-sub">MATCH 0 · MISS 0 · ERR 0</div>
+          </div>
+          <div class="dbg-wb-cell">
+            <div class="dbg-wb-head">
+              <span class="dbg-kicker">CH-03 // LATENCY</span>
+            </div>
+            <div id="dbg-wb-lat" class="dbg-wb-val">—</div>
+            <div id="dbg-wb-lat-sub" class="dbg-wb-sub">P95 — · MAX —</div>
+          </div>
+          <div class="dbg-wb-cell is-scope">
+            <div class="dbg-wb-head">
+              <span class="dbg-kicker">CH-04 // WAVEFORM</span>
+              <span id="dbg-wb-scope-meta" class="dbg-kicker dbg-mono">NO SAMPLES</span>
+            </div>
+            <svg id="dbg-wb-scope-svg" class="dbg-scope-svg" viewBox="0 0 240 32" preserveAspectRatio="none" role="img" aria-label="NodeTrace 识别耗时波形"></svg>
+          </div>
+          </section>
+        </div>
+
+        <div class="dbg-panel-slot is-grow">
+          <div class="dbg-panel-base" data-dbg-base="1" aria-hidden="true"></div>
+          <section class="panel trace-panel">
+            <span class="dbg-glass-sheen" data-dbg-sheen="1" aria-hidden="true"></span>
+            <div class="panel-head">
+            <div class="dbg-title-wrap">
+              <span class="dbg-num-block" aria-hidden="true">D1</span>
+              <h2>NodeTrace · 运行诊断</h2>
+              <span class="dbg-kicker" aria-hidden="true">DIAG // TRACE</span>
+              <span class="dbg-head-hatch" aria-hidden="true"></span>
+            </div>
+            <div id="dbg-d1-spark-wrap" class="dbg-spark-wrap" title="最近 20 条节点真实识别耗时脉冲（虚线 100ms 阈值，琥珀点 >100ms）">
+              <svg id="dbg-d1-spark-svg" class="dbg-spark-svg" viewBox="0 0 112 20" preserveAspectRatio="none" role="img" aria-label="最近 20 条 NodeTrace 识别耗时波形"></svg>
+              <span id="dbg-d1-spark-val" class="dbg-kicker dbg-mono">—</span>
+            </div>
             <div class="toolbar">
               <label class="inline">视图
                 <select id="trace-view" title="当前 run：自动跟随正在运行/最近一次运行；本会话：本窗口收到的全部 trace">
@@ -276,7 +718,7 @@
             </div>
           </div>
           <div id="diagnosis" class="diagnosis" role="status">等待运行记录</div>
-          <div class="row"><button id="btn-export-diagnosis">一键导出脱敏诊断包</button><span id="diagnosis-export-result" class="hint small"></span></div>
+          <div class="row dbg-export-row"><button id="btn-export-diagnosis">一键导出脱敏诊断包</button><span id="diagnosis-export-result" class="hint small"></span></div>
           <div id="failure-summary" class="diagnosis" role="status" hidden></div>
           <div class="table-wrap" id="trace-wrap">
             <table>
@@ -297,15 +739,41 @@
             </table>
           </div>
           <details class="trace-detail">
-            <summary>选中 trace 详情（完整 NodeTrace JSON，供 AI 可读性检查）<button id="copy-trace" class="link">复制 JSON</button></summary>
+            <summary>选中 trace 详情（完整 NodeTrace JSON，供 AI 可读性检查）<button id="btn-preview-trace-frame" class="link" disabled title="使用只读 frame.get 预览选中 trace 的画面帧">预览此帧</button><button id="copy-trace" class="link">复制 JSON</button></summary>
+            <div id="dbg-trace-inspector" class="dbg-inspector" hidden>
+              <div class="dbg-ins-top">
+                <span id="dbg-ins-seq" class="dbg-ins-seq">#0</span>
+                <span id="dbg-ins-outcome" class="dbg-ins-stamp">MATCHED</span>
+                <span id="dbg-ins-node" class="dbg-ins-node">—</span>
+                <span id="dbg-ins-algo" class="dbg-kicker dbg-mono">—</span>
+                <span id="dbg-ins-frames" class="dbg-kicker dbg-mono">—</span>
+              </div>
+              <div id="dbg-ins-metric-row" class="dbg-ins-metric-row" hidden>
+                <span class="dbg-kicker">CONFIDENCE</span>
+                <div class="dbg-ins-bar">
+                  <div id="dbg-ins-bar-fill" class="dbg-ins-bar-fill"></div>
+                  <span id="dbg-ins-bar-head" class="dbg-ins-bar-head"></span>
+                  <span id="dbg-ins-bar-thr" class="dbg-ins-bar-thr" hidden></span>
+                </div>
+                <span id="dbg-ins-score" class="dbg-ins-score">—</span>
+                <span id="dbg-ins-action" class="dbg-kicker dbg-mono">—</span>
+              </div>
+              <div id="dbg-pipeline-ribbon" class="dbg-ribbon" aria-label="节点执行阶段链路"></div>
+            </div>
             <pre id="trace-detail">点击上方任意一行查看完整 trace</pre>
           </details>
-        </section>
+          </section>
+        </div>
 
-        <section class="panel stream-panel">
-          <div class="tabs">
+        <div class="dbg-panel-slot is-grow">
+          <div class="dbg-panel-base" data-dbg-base="1" aria-hidden="true"></div>
+          <section class="panel stream-panel">
+            <span class="dbg-glass-sheen" data-dbg-sheen="1" aria-hidden="true"></span>
+            <div class="tabs">
+            <span class="dbg-num-block" aria-hidden="true">D2</span>
             <button class="tab active" data-tab="events">结构化事件 <span id="event-count" class="muted"></span></button>
             <button class="tab" data-tab="logs">实时日志 <span id="log-count" class="muted"></span></button>
+            <span id="dbg-stream-rate" class="dbg-kicker dbg-mono dbg-stream-rate">BUS · 0 EV</span>
             <div class="toolbar stream-toolbar">
               <input id="log-search" type="search" placeholder="搜索（target / 消息 / kind）" spellcheck="false" />
               <select id="log-level" title="最低显示级别（仅日志）">
@@ -328,12 +796,293 @@
           </div>
           <div id="events-view" class="stream-list"></div>
           <div id="logs-view" class="stream-list" hidden></div>
-        </section>
+          </section>
+        </div>
       </section>
     </main>
+    </div>
+
+    <dialog id="preflight-dialog" class="prts-ui prts-dialog" aria-labelledby="preflight-title">
+      <div class="prts-panel-head">
+        <div class="prts-panel-title-wrap">
+          <span class="prts-num-block" aria-hidden="true">04</span>
+          <h2 id="preflight-title" class="prts-panel-title">日常执行前预检与授权确认</h2>
+          <span class="prts-kicker" aria-hidden="true">SEC-GATE / 04</span>
+          <span class="prts-head-hatch" aria-hidden="true"></span>
+        </div>
+        <button type="button" id="pf-btn-close" class="prts-btn-ghost" aria-label="关闭预检弹窗">关闭</button>
+      </div>
+      <div class="prts-dialog-body">
+        <section id="pf-queue-warning" class="prts-pf-block is-warn" hidden>
+          <h3 class="prts-pf-title">
+            <span class="prts-lamp is-confirm" aria-hidden="true"></span>
+            <span id="pf-queue-warning-title">当前队列已有待执行任务</span>
+            <span class="prts-kicker prts-mono" aria-hidden="true">00 // QUEUE GUARD</span>
+          </h3>
+          <div id="pf-queue-warning-detail" class="prts-dim"></div>
+          <div class="prts-pf-radio-group" role="radiogroup" aria-label="已有队列处理方式">
+            <label class="prts-pf-radio-label">
+              <input type="radio" name="pf-queue-action" value="cancel" checked />
+              <span>取消本次执行，保持现有队列不变（默认）</span>
+            </label>
+            <label class="prts-pf-radio-label">
+              <input type="radio" name="pf-queue-action" value="replace" />
+              <span id="pf-queue-replace-label">清空现有待执行任务，仅执行本次清单</span>
+            </label>
+            <label class="prts-pf-radio-label">
+              <input type="radio" name="pf-queue-action" value="append" />
+              <span>保留现有任务，将本次清单追加到队尾</span>
+            </label>
+          </div>
+          <div id="pf-append-hint" class="prts-amber-text" hidden>追加模式将保留原有待执行项，确认后从队首任务开始执行。</div>
+        </section>
+
+        <section class="prts-pf-block">
+          <h3 class="prts-pf-title">
+            <span>前置环境检查</span>
+            <span class="prts-kicker prts-mono" aria-hidden="true">01 // ENV CHECK</span>
+          </h3>
+          <ul id="pf-env-checks" class="prts-pf-list"></ul>
+        </section>
+
+        <section class="prts-pf-block">
+          <h3 class="prts-pf-title">
+            <span>行动队列预览</span>
+            <span class="prts-kicker prts-mono" aria-hidden="true">02 // OPS QUEUE</span>
+          </h3>
+          <ol id="pf-task-summary" class="prts-pf-list"></ol>
+        </section>
+
+        <section class="prts-pf-block">
+          <h3 class="prts-pf-title">
+            <span>所需临时授权明细</span>
+            <span class="prts-kicker prts-mono" aria-hidden="true">03 // AUTH BUDGET</span>
+          </h3>
+          <div id="pf-safe-items" class="prts-dim"></div>
+          <div id="pf-grants-list" class="prts-pf-grants-list"></div>
+          <label id="pf-auto-revoke-row" class="prts-pf-check-row" hidden>
+            <input type="checkbox" id="pf-auto-revoke" checked />
+            <span>队列全部结束后自动撤销本次签发的临时授权（出错/急停时立即回滚）</span>
+          </label>
+        </section>
+
+        <section id="pf-error" class="prts-pf-block is-error" hidden>
+          <span id="pf-error-text" class="prts-red-text"></span>
+        </section>
+      </div>
+      <div class="prts-dialog-foot">
+        <span class="prts-kicker prts-mono prts-pf-foot-note">SEC-GATE // DEFAULT READ-ONLY</span>
+        <button type="button" id="pf-btn-cancel">取消</button>
+        <span id="pf-cta-wrap" class="prts-cta-wrap">
+          <button type="button" id="pf-btn-confirm" class="prts-btn-primary">
+            <span class="prts-btn-main">确认授权并开始执行</span>
+            <span class="prts-btn-sub" aria-hidden="true">CONFIRM &amp; EXECUTE &gt;&gt;</span>
+          </button>
+        </span>
+      </div>
+    </dialog>
+
+    <dialog id="frame-lightbox" class="prts-ui prts-lightbox" aria-label="光学目标档案">
+      <header class="prts-lb-top">
+        <div class="prts-lb-top-l">
+          <span class="prts-lamp is-idle" aria-hidden="true"></span>
+          <h2 class="prts-lb-title">光学目标档案</h2>
+          <span class="prts-kicker" aria-hidden="true">SPECIMEN INSPECTION</span>
+          <span id="lightbox-meta" class="prts-kicker prts-mono">SPECIMEN // FRAME</span>
+        </div>
+        <div class="prts-lb-top-r">
+          <span id="lightbox-vision-summary" class="prts-badge prts-mono" hidden></span>
+          <label class="prts-hud-toggle" title="叠加显示 Rust 视觉引擎真实的识别锁定框与置信度（只读）">
+            <input type="checkbox" id="lightbox-toggle-vision-hud" checked />
+            <span>目标锁定</span>
+          </label>
+          <button type="button" id="lightbox-close" class="prts-btn-ghost">关闭 · ESC</button>
+        </div>
+      </header>
+      <div id="lightbox-body" class="prts-lb-body is-solo">
+        <div class="prts-lightbox-stage">
+          <span class="prts-lb-corner prts-lb-c-tl" aria-hidden="true"></span>
+          <span class="prts-lb-corner prts-lb-c-tr" aria-hidden="true"></span>
+          <span class="prts-lb-corner prts-lb-c-bl" aria-hidden="true"></span>
+          <span class="prts-lb-corner prts-lb-c-br" aria-hidden="true"></span>
+          <span class="prts-reg prts-lb-reg-a" aria-hidden="true"></span>
+          <span class="prts-reg prts-lb-reg-b" aria-hidden="true"></span>
+          <div id="lightbox-frame-wrap" class="prts-lightbox-frame">
+            <img id="lightbox-img" class="prts-lightbox-img" alt="原图放大预览" />
+            <svg id="lightbox-vision-svg" class="prts-vision-svg" aria-hidden="true" hidden></svg>
+            <div id="lightbox-vision-labels" class="prts-vision-labels" aria-hidden="true" hidden></div>
+          </div>
+          <div class="prts-lb-scale" aria-hidden="true">
+            <span class="prts-lb-scale-bar"></span>
+            <span id="lightbox-scale-dim" class="prts-kicker prts-mono">—</span>
+          </div>
+        </div>
+        <aside id="lightbox-dossier" class="prts-lb-dossier" hidden aria-label="目标档案详情">
+          <div class="prts-lb-hero">
+            <div class="prts-lb-hero-head">
+              <span id="lb-hero-idx" class="prts-lb-hero-idx prts-mono">01</span>
+              <span id="lb-hero-kind" class="prts-vhud-kind">LOCK</span>
+              <span id="lb-hero-name" class="prts-lb-hero-name">—</span>
+            </div>
+            <div class="prts-lb-hero-score">
+              <span id="lb-hero-pct" class="prts-lb-pct">—</span>
+              <span id="lb-hero-unit" class="prts-lb-pct-unit">%</span>
+            </div>
+            <div id="lb-hero-rlbar" class="prts-rlbar" aria-hidden="true">
+              <div class="prts-rlbar-track">
+                <div id="lb-hero-bar-fill" class="prts-rlbar-fill"></div>
+                <span id="lb-hero-bar-head" class="prts-rlbar-head"></span>
+                <span id="lb-hero-bar-thr" class="prts-rlbar-thr" hidden></span>
+              </div>
+              <div class="prts-rlbar-ticks"></div>
+            </div>
+          </div>
+          <dl class="prts-lb-filebox">
+            <div class="prts-lb-kv">
+              <dt>BBOX</dt>
+              <dd id="lb-hero-bbox">—</dd>
+            </div>
+            <div class="prts-lb-kv">
+              <dt>ENGINE</dt>
+              <dd id="lb-hero-algo">—</dd>
+            </div>
+            <div class="prts-lb-kv">
+              <dt>GATE</dt>
+              <dd id="lb-hero-thr">—</dd>
+            </div>
+          </dl>
+          <div class="prts-lb-index-sec">
+            <div class="prts-lb-index-head">
+              <span class="prts-kicker">INDEXED TARGETS</span>
+              <span id="lightbox-dock-count" class="prts-kicker prts-mono">0</span>
+            </div>
+            <ul id="lightbox-det-list" class="prts-lb-index-list"></ul>
+          </div>
+          <div class="prts-lb-dossier-foot">
+            <div id="lightbox-dock-barcode" class="prts-lb-barcode" aria-hidden="true"></div>
+            <div class="prts-lb-foot-meta">
+              <span class="prts-kicker prts-mono">PRTS // OPTICS</span>
+              <span class="prts-kicker">READ-ONLY ARCHIVE</span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </dialog>
+
+    <div id="prts-splash" class="prts-ui prts-splash" role="dialog" aria-modal="true" aria-label="PRTS 接入握手序列" hidden>
+      <div class="prts-splash-door prts-splash-door-top" aria-hidden="true"></div>
+      <div class="prts-splash-door prts-splash-door-bottom" aria-hidden="true"></div>
+      <div class="prts-splash-seam" aria-hidden="true"></div>
+      <div class="prts-splash-stage">
+        <div class="prts-splash-field" aria-hidden="true"></div>
+        <svg id="prts-splash-orbits" class="prts-splash-orbits" viewBox="0 0 1280 840" fill="none" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+          <circle cx="640" cy="420" r="360" stroke="currentColor" stroke-opacity="0.065" stroke-width="1" />
+          <circle cx="640" cy="420" r="280" stroke="currentColor" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="10 8" />
+          <line x1="0" y1="420" x2="1280" y2="420" stroke="currentColor" stroke-opacity="0.04" stroke-width="1" />
+        </svg>
+        <span class="prts-splash-corner prts-sc-tl" aria-hidden="true"></span>
+        <span class="prts-splash-corner prts-sc-tr" aria-hidden="true"></span>
+        <span class="prts-splash-corner prts-sc-bl" aria-hidden="true"></span>
+        <span class="prts-splash-corner prts-sc-br" aria-hidden="true"></span>
+        <span class="prts-reg prts-splash-reg-a" aria-hidden="true"></span>
+        <span class="prts-reg prts-splash-reg-b" aria-hidden="true"></span>
+        <span class="prts-reg prts-splash-reg-c" aria-hidden="true"></span>
+        <div class="prts-splash-top">
+          <div class="prts-splash-top-l">
+            <span id="prts-splash-lamp" class="prts-lamp is-running" aria-hidden="true"></span>
+            <span id="prts-splash-phase" class="prts-mono">HANDSHAKE</span>
+            <span class="prts-kicker" aria-hidden="true">// 终端接入序列</span>
+          </div>
+          <div class="prts-splash-top-r">
+            <span id="prts-splash-seed" class="prts-kicker prts-mono">ORBIT // —</span>
+            <span id="prts-splash-clock" class="prts-kicker prts-mono">--:--:--</span>
+            <button type="button" id="prts-splash-skip" class="prts-btn-ghost">跳过 · ESC</button>
+          </div>
+        </div>
+        <div class="prts-splash-lockup" aria-hidden="true">
+          <div class="prts-lk-main">RHODES ISLAND</div>
+          <div class="prts-lk-sub">TACTICAL AUTOMATION CONSOLE</div>
+          <div class="prts-lk-ops">BUILD <span class="prts-lk-main">v0.1</span> · LOCAL</div>
+        </div>
+        <div class="prts-splash-main">
+          <ol id="prts-splash-rail" class="prts-splash-rail" aria-label="握手步骤">
+            <span class="prts-srail-spine" aria-hidden="true"></span>
+            <li class="prts-srail-item" data-step="0">
+              <span class="prts-srail-mk" aria-hidden="true"></span>
+              <div class="prts-srail-row"><span class="prts-mono prts-srail-no">01</span><span class="prts-srail-tx">LINK</span><span id="prts-srail-link" class="prts-srail-meta prts-mono">INIT</span></div>
+              <span class="prts-srail-bar" aria-hidden="true"></span>
+            </li>
+            <li class="prts-srail-item" data-step="1">
+              <span class="prts-srail-mk" aria-hidden="true"></span>
+              <div class="prts-srail-row"><span class="prts-mono prts-srail-no">02</span><span class="prts-srail-tx">IPC</span><span id="prts-srail-daemon" class="prts-srail-meta prts-mono">WAIT</span></div>
+              <span class="prts-srail-bar" aria-hidden="true"></span>
+            </li>
+            <li class="prts-srail-item" data-step="2">
+              <span class="prts-srail-mk" aria-hidden="true"></span>
+              <div class="prts-srail-row"><span class="prts-mono prts-srail-no">03</span><span class="prts-srail-tx">GRAPH</span><span id="prts-srail-res" class="prts-srail-meta prts-mono">SYNC</span></div>
+              <span class="prts-srail-bar" aria-hidden="true"></span>
+            </li>
+            <li class="prts-srail-item" data-step="3">
+              <span class="prts-srail-mk" aria-hidden="true"></span>
+              <div class="prts-srail-row"><span class="prts-mono prts-srail-no">04</span><span class="prts-srail-tx">VISION</span><span id="prts-srail-ocr" class="prts-srail-meta prts-mono">PP-OCRV6</span></div>
+              <span class="prts-srail-bar" aria-hidden="true"></span>
+            </li>
+            <li class="prts-srail-item" data-step="4">
+              <span class="prts-srail-mk" aria-hidden="true"></span>
+              <div class="prts-srail-row"><span class="prts-mono prts-srail-no">05</span><span class="prts-srail-tx">INTERLOCK</span><span id="prts-srail-gate" class="prts-srail-meta prts-mono">SAFE</span></div>
+              <span class="prts-srail-bar" aria-hidden="true"></span>
+            </li>
+          </ol>
+          <div class="prts-splash-center">
+            <div class="prts-splash-emblem-wrap" aria-hidden="true">
+              <svg class="prts-splash-emblem" viewBox="0 0 220 220" fill="none">
+                <path d="M110 10V2M110 210V218M10 110H2M210 110H218" stroke="currentColor" stroke-opacity="0.35" stroke-width="1" />
+                <circle cx="110" cy="110" r="96" stroke="currentColor" stroke-opacity="0.16" stroke-width="1" stroke-dasharray="2 8" />
+                <g class="prts-emblem-orbit">
+                  <circle cx="110" cy="110" r="84" stroke="currentColor" stroke-opacity="0.28" stroke-width="1" stroke-dasharray="36 52 10 52" />
+                  <rect x="107" y="23" width="6" height="6" class="prts-emblem-accent" />
+                </g>
+                <g class="prts-emblem-orbit-rev">
+                  <circle cx="110" cy="110" r="68" stroke="currentColor" stroke-opacity="0.18" stroke-width="1" stroke-dasharray="14 22" />
+                </g>
+                <path d="M151.57 86V134L110 158L68.43 134V86L110 62Z" stroke="currentColor" stroke-opacity="0.72" stroke-width="1.5" />
+                <path d="M134 96V124L110 138L86 124V96L110 82Z" stroke="currentColor" stroke-opacity="0.32" stroke-width="1" />
+                <rect x="102" y="102" width="16" height="16" fill="currentColor" fill-opacity="0.9" />
+              </svg>
+            </div>
+            <div class="prts-splash-title">PRTS // MAA-RS</div>
+            <div id="prts-splash-decode" class="prts-splash-decode prts-mono">ESTABLISHING LOCAL SESSION</div>
+            <div class="prts-splash-tiles">
+              <div class="prts-stile" data-tile="0"><span class="prts-stile-dot" aria-hidden="true"></span><span class="prts-kicker">M-01</span><span class="prts-stile-ab prts-mono">DAEMON</span><span id="prts-stile-maad" class="prts-stile-cap">IPC v1 · WAIT</span></div>
+              <div class="prts-stile" data-tile="1"><span class="prts-stile-dot" aria-hidden="true"></span><span class="prts-kicker">M-02</span><span class="prts-stile-ab prts-mono">TEMPLATES</span><span id="prts-stile-res" class="prts-stile-cap">CN IMGS</span></div>
+              <div class="prts-stile" data-tile="2"><span class="prts-stile-dot" aria-hidden="true"></span><span class="prts-kicker">M-03</span><span class="prts-stile-ab prts-mono">SURFACE</span><span id="prts-stile-ocr" class="prts-stile-cap">16:9 · IDLE</span></div>
+              <div class="prts-stile" data-tile="3"><span class="prts-stile-dot" aria-hidden="true"></span><span class="prts-kicker">M-04</span><span class="prts-stile-ab prts-mono">GRANTS</span><span id="prts-stile-gate" class="prts-stile-cap">0 ACTIVE</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="prts-splash-foot">
+          <div id="prts-splash-barcode" class="prts-splash-barcode" aria-hidden="true"></div>
+          <div class="prts-splash-prog-wrap">
+            <div class="prts-splash-prog-track">
+              <div id="prts-splash-prog-fill" class="prts-splash-prog-fill"></div>
+              <div id="prts-splash-prog-head-rail" class="prts-splash-prog-head-rail" aria-hidden="true">
+                <span class="prts-splash-prog-head"></span>
+              </div>
+            </div>
+            <div class="prts-splash-prog-ticks" aria-hidden="true"></div>
+            <div class="prts-splash-foot-meta">
+              <span id="prts-splash-log" class="prts-mono">01 // SESSION HANDSHAKE</span>
+              <span id="prts-splash-formula" class="prts-kicker prts-mono">HARMONIC // —</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <div id="toasts" class="toasts" aria-live="polite"></div>
 
     <script src="main.js"></script>
+    <script src="daily-ui.js"></script>
+    <script src="debug-ui.js"></script>
   </body>
 </html>

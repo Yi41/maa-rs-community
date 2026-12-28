@@ -270,6 +270,7 @@ function renderTop() {
     startDaemonBtn.textContent = state.startingDaemon ? "启动中…" : "启动 maad";
   }
   renderStreamPill();
+  window.MaaDailyUI?.sync?.();
 }
 
 // ------------------------------------------------------------------ core / run area
@@ -415,6 +416,7 @@ function renderCore() {
   renderPolicy();
   renderError();
   updateButtons();
+  window.MaaDailyUI?.sync?.();
 }
 
 function canWrite() {
@@ -545,6 +547,8 @@ function updateButtons() {
   $("btn-resume").disabled = !daemonOk || busy || st !== "paused";
   $("btn-stop").disabled = !daemonOk || busy || !["running", "paused"].includes(st);
   renderSettings();
+  window.MaaDailyUI?.sync?.();
+  window.MaaDebugUI?.sync?.();
 }
 
 // ------------------------------------------------------------------ policy / unattended automation
@@ -588,6 +592,8 @@ function renderPolicy() {
     $("automation-status").textContent = `reconnect=${!!a.reconnect_enabled} notify=${!!a.notifications_enabled} schedules=${(a.schedules || []).filter((s) => s.enabled).length} · ${a.last_result || "未执行"}`;
   }
   $("diagnosis-export-result").textContent = state.diagnosisExport;
+  window.MaaDailyUI?.sync?.();
+  window.MaaDebugUI?.sync?.();
 }
 
 async function grantPolicy(effect) {
@@ -927,6 +933,7 @@ function renderCatalog() {
     })
     .join("");
   renderPcTaskConfig();
+  window.MaaDailyUI?.sync?.();
 }
 
 function isDailyFightStepEnabled() {
@@ -1108,6 +1115,7 @@ function renderQueue() {
           : "队列为空";
     list.innerHTML = `<li class="queue-empty">${msg}</li>`;
     updateButtons();
+    window.MaaDailyUI?.sync?.();
     return;
   }
   const canEdit = canWrite() && !["connecting", "running", "paused"].includes(state.status?.state || "unknown") && !state.busy;
@@ -1169,10 +1177,22 @@ function findTraceBySeq(seq) {
   );
 }
 
+function selectTraceBySeq(seq) {
+  state.selectedTraceSeq = seq;
+  const t = findTraceBySeq(seq);
+  if (t?.run_id) void diagnose(t.run_id);
+  renderTraces();
+}
+
 function renderTraceDetail() {
   const el = $("trace-detail");
   const trace = findTraceBySeq(state.selectedTraceSeq);
   el.textContent = trace ? JSON.stringify(trace, null, 2) : "点击上方任意一行查看完整 trace";
+  const previewBtn = $("btn-preview-trace-frame");
+  if (previewBtn) {
+    previewBtn.disabled = !trace?.frame_id;
+  }
+  window.MaaDebugUI?.sync?.();
 }
 
 function visibleTraces() {
@@ -1215,6 +1235,7 @@ function renderTraces() {
         else if (outcome === "unmatched") cls.push("unmatched");
         const elapsed = fmtNum(obs.elapsed_ms);
         const ver = s?.verification;
+        const hasFrame = !!t.frame_id;
         return `<tr data-seq="${esc(t.seq)}" class="${cls.join(" ")}">
           <td>${esc(t.seq)}</td>
           <td title="${esc(t.run_id)}">${esc(shortRun(t.run_id))}</td>
@@ -1224,7 +1245,7 @@ function renderTraces() {
           <td title="${esc(d.reason_code)}${d.reason ? " · " + esc(d.reason) : ""}">${esc(LABELS[d.reason_code] || d.reason_code || "")}</td>
           <td title="${esc(a ? `${a.kind} ok=${a.ok}${a.error ? " " + a.error : ""}` : "")}">${esc(actionText)}</td>
           <td title="${esc(ver || "")}" class="ver-${esc(ver || "none")}">${ver ? esc(label(ver)) : ""}</td>
-          <td>${elapsed ? `${esc(elapsed)} ms` : ""}</td>
+          <td class="dbg-td-time"><span class="dbg-time-val">${elapsed ? `${esc(elapsed)} ms` : ""}</span><span class="dbg-row-actions"><button type="button" class="dbg-row-act" data-row-act="preview" data-seq="${esc(t.seq)}" ${hasFrame ? "" : "disabled"} title="${hasFrame ? "只读预览此帧" : "此 trace 无关联帧"}">预览此帧</button><button type="button" class="dbg-row-act" data-row-act="copy" data-seq="${esc(t.seq)}" title="复制完整 NodeTrace JSON">复制</button></span></td>
         </tr>`;
       })
       .join("");
@@ -1302,6 +1323,7 @@ function renderEvents() {
       ? rows.map((ev) => `<div class="stream-line"><span class="ts">${esc(fmtTime(ev.ts))}</span> <span class="kind">#${esc(ev.seq)} ${esc(ev.kind)}</span> ${esc(summarizeEvent(ev))}</div>`).join("")
       : `<div class="stream-empty">${state.events.length ? "没有匹配的事件" : "等待结构化事件（state.changed / run.finished / node.trace …）"}</div>`;
   });
+  window.MaaDebugUI?.sync?.();
 }
 
 function visibleLogs() {
@@ -1325,6 +1347,7 @@ function renderLogs() {
           .join("")
       : `<div class="stream-empty">${state.logs.length ? "没有匹配的日志（调整搜索或级别）" : "暂无可显示日志"}</div>`;
   });
+  window.MaaDebugUI?.sync?.();
 }
 
 function trimLogs() {
@@ -1401,10 +1424,13 @@ async function capture() {
     out.textContent = `✓ ${frame.frame_id} · ${frame.width}×${frame.height}`;
     out.title = `${method}\n${frame.path || ""}`;
     toast(`新帧 ${frame.frame_id}（${writer ? "core.screenshot" : "只读 observe.screenshot"}）`, "ok");
+    window.MaaDailyUI?.onFrameCaptured?.(frame, method);
+    return frame;
   } catch (e) {
     out.className = "capture-result small err";
     out.textContent = `✗ ${errText(e)}`;
     out.title = String(e);
+    return null;
   } finally {
     state.busy = false;
     await pollCoreNow();
@@ -1664,19 +1690,261 @@ function syncProviderFields() {
   if ($("pc-window-fields")) $("pc-window-fields").hidden = !isPc;
 }
 
-function applyUiMode(mode) {
-  const simple = mode === "simple";
-  document.body.classList.toggle("simple-mode", simple);
-  const btn = $("btn-ui-mode");
-  if (btn) {
-    btn.textContent = simple ? "专业运维" : "日常模式";
-    btn.classList.toggle("primary", simple);
-  }
+const UI_TX_STAGGER_MS = 370;
+let uiTxTimer = 0;
+let uiTxGen = 0;
+let uiGaugeTimer = 0;
+
+// Procedural WebAudio tactile micro-SFX (zero external audio files, lazy init).
+const MaaSfx = (() => {
+  let ctx = null;
+  let enabled = true;
   try {
-    localStorage.setItem("maa.uiMode", simple ? "simple" : "pro");
+    const saved = localStorage.getItem("maa.uiSfx");
+    if (saved === "0" || saved === "false") enabled = false;
   } catch (_) {
     // ignore storage failure
   }
+
+  function isMuted() {
+    if (!enabled || document.hidden) return true;
+    return prefersReducedMotion();
+  }
+
+  function ensureCtx() {
+    if (isMuted()) return null;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!ctx) ctx = new AC();
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+      return ctx;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function playTone(c, opts) {
+    try {
+      const t0 = c.currentTime + (opts.delay || 0);
+      const dur = opts.dur || 0.03;
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = opts.type || "triangle";
+      osc.frequency.setValueAtTime(opts.freqStart, t0);
+      if (opts.freqEnd && opts.freqEnd !== opts.freqStart) {
+        osc.frequency.exponentialRampToValueAtTime(opts.freqEnd, t0 + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(opts.gain || 0.03, t0 + 0.003);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(c.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.005);
+    } catch (_) {
+      // ignore audio graph errors
+    }
+  }
+
+  function playNoiseClick(c, delay, dur, freq, peakGain) {
+    try {
+      const t0 = c.currentTime + (delay || 0);
+      const len = Math.max(1, Math.floor(c.sampleRate * dur));
+      const buf = c.createBuffer(1, len, c.sampleRate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = c.createBufferSource();
+      src.buffer = buf;
+      const bp = c.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(freq, t0);
+      bp.Q.setValueAtTime(2.2, t0);
+      const gain = c.createGain();
+      gain.gain.setValueAtTime(peakGain, t0);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      src.connect(bp);
+      bp.connect(gain);
+      gain.connect(c.destination);
+      src.start(t0);
+    } catch (_) {
+      // ignore audio graph errors
+    }
+  }
+
+  return {
+    isEnabled() { return enabled; },
+    setEnabled(next) {
+      enabled = !!next;
+      try {
+        localStorage.setItem("maa.uiSfx", enabled ? "1" : "0");
+      } catch (_) {
+        // ignore storage failure
+      }
+      const btn = $("btn-sfx-toggle");
+      if (btn) btn.setAttribute("aria-pressed", enabled ? "true" : "false");
+    },
+    playSwitch() {
+      const c = ensureCtx();
+      if (!c) return;
+      playNoiseClick(c, 0, 0.018, 2200, 0.055);
+      playTone(c, { type: "triangle", freqStart: 720, freqEnd: 480, dur: 0.022, gain: 0.045 });
+    },
+    playBayChoreography() {
+      const c = ensureCtx();
+      if (!c) return;
+      const beats = [
+        [0.12, 175, 95],
+        [0.175, 210, 115],
+        [0.23, 250, 140],
+      ];
+      for (const [delay, f0, f1] of beats) {
+        playTone(c, { type: "triangle", delay, freqStart: f0, freqEnd: f1, dur: 0.028, gain: 0.032 });
+        playTone(c, { type: "square", delay, freqStart: 1800, freqEnd: 1800, dur: 0.008, gain: 0.014 });
+      }
+    },
+    playArm() {
+      const c = ensureCtx();
+      if (!c) return;
+      playTone(c, { type: "triangle", delay: 0, freqStart: 640, freqEnd: 640, dur: 0.035, gain: 0.035 });
+      playTone(c, { type: "triangle", delay: 0.055, freqStart: 960, freqEnd: 960, dur: 0.035, gain: 0.035 });
+    },
+    playHandshake() {
+      const c = ensureCtx();
+      if (!c) return;
+      playTone(c, { type: "sine", delay: 0, freqStart: 880, freqEnd: 880, dur: 0.15, gain: 0.032 });
+      playTone(c, { type: "sine", delay: 0.07, freqStart: 1318.5, freqEnd: 1318.5, dur: 0.15, gain: 0.032 });
+    },
+  };
+})();
+window.MaaSfx = MaaSfx;
+
+function prefersReducedMotion() {
+  try {
+    return !!window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  } catch (_) {
+    return false;
+  }
+}
+
+function updateTopbarChannelGauge(targetMode, animate) {
+  const sw = $("ui-mode-switch");
+  if (sw) sw.dataset.active = targetMode;
+  const badge = $("topbar-ch-badge");
+  const num = $("topbar-ch-num");
+  if (!num) return;
+  num.textContent = targetMode === "daily" ? "CH-01" : "CH-02";
+  if (uiGaugeTimer) {
+    clearTimeout(uiGaugeTimer);
+    uiGaugeTimer = 0;
+  }
+  num.classList.remove("is-up", "is-down");
+  badge?.classList.remove("is-tick");
+  if (!animate || prefersReducedMotion()) return;
+  void num.offsetWidth;
+  num.classList.add(targetMode === "debug" ? "is-up" : "is-down");
+  badge?.classList.add("is-tick");
+  uiGaugeTimer = setTimeout(() => {
+    uiGaugeTimer = 0;
+    num.classList.remove("is-up", "is-down");
+    badge?.classList.remove("is-tick");
+  }, 140);
+}
+
+function cleanupUiTransition(stage, dailyHome, debugWorkspace) {
+  if (uiTxTimer) {
+    clearTimeout(uiTxTimer);
+    uiTxTimer = 0;
+  }
+  if (stage) {
+    stage.classList.remove("is-tx-active", "is-tx-stagger");
+  }
+  if (dailyHome) dailyHome.classList.remove("is-tx-in", "is-tx-out");
+  if (debugWorkspace) debugWorkspace.classList.remove("is-tx-in", "is-tx-out");
+}
+
+function applyUiMode(mode, opts = {}) {
+  const normalized =
+    mode === "debug" || mode === "pro"
+      ? "debug"
+      : "daily";
+  const isDaily = normalized === "daily";
+  const prevMode = document.body.dataset.uiMode || "";
+  const stage = $("prts-stage");
+  const dailyHome = $("daily-home");
+  const debugWorkspace = $("debug-workspace");
+  const immediate =
+    !!opts.immediate ||
+    !prevMode ||
+    prevMode === normalized ||
+    !stage ||
+    !dailyHome ||
+    !debugWorkspace ||
+    prefersReducedMotion();
+
+  document.body.dataset.uiMode = normalized;
+  document.body.classList.remove("simple-mode");
+  const btnDaily = $("btn-mode-daily");
+  const btnDebug = $("btn-mode-debug");
+  if (btnDaily) {
+    btnDaily.classList.toggle("active", isDaily);
+    btnDaily.setAttribute("aria-pressed", isDaily ? "true" : "false");
+  }
+  if (btnDebug) {
+    btnDebug.classList.toggle("active", !isDaily);
+    btnDebug.setAttribute("aria-pressed", !isDaily ? "true" : "false");
+  }
+  updateTopbarChannelGauge(normalized, !immediate);
+  try {
+    localStorage.setItem("maa.uiMode", normalized);
+  } catch (_) {
+    // ignore storage failure
+  }
+
+  uiTxGen += 1;
+  cleanupUiTransition(stage, dailyHome, debugWorkspace);
+
+  if (immediate) {
+    if (dailyHome) dailyHome.hidden = !isDaily;
+    if (debugWorkspace) debugWorkspace.hidden = isDaily;
+    window.MaaDailyUI?.syncBgOrbitPhase?.(isDaily ? "daily" : "debug");
+    window.MaaDailyUI?.sync?.();
+    window.MaaDebugUI?.sync?.();
+    window.MaaDailyUI?.applyPerspectiveTransforms?.(false);
+    window.MaaDebugUI?.applyDepthTransforms?.(false);
+    return;
+  }
+
+  const outEl = isDaily ? debugWorkspace : dailyHome;
+  const inEl = isDaily ? dailyHome : debugWorkspace;
+  const outSnap = isDaily
+    ? window.MaaDebugUI?.getDepthState?.()
+    : window.MaaDailyUI?.getDepthState?.();
+
+  dailyHome.hidden = false;
+  debugWorkspace.hidden = false;
+  if (isDaily) window.MaaDailyUI?.seedDepthState?.(outSnap);
+  else window.MaaDebugUI?.seedDepthState?.(outSnap);
+  window.MaaDailyUI?.syncBgOrbitPhase?.(isDaily ? "daily" : "debug");
+  window.MaaDailyUI?.sync?.();
+  window.MaaDebugUI?.sync?.();
+
+  outEl.classList.add("is-tx-out");
+  inEl.classList.add("is-tx-in");
+  void stage.offsetWidth;
+  stage.classList.add("is-tx-active", "is-tx-stagger");
+  window.MaaSfx?.playSwitch?.();
+  window.MaaSfx?.playBayChoreography?.();
+
+  const gen = uiTxGen;
+  uiTxTimer = setTimeout(() => {
+    if (gen !== uiTxGen) return;
+    uiTxTimer = 0;
+    outEl.hidden = true;
+    cleanupUiTransition(stage, dailyHome, debugWorkspace);
+    window.MaaDailyUI?.applyPerspectiveTransforms?.(false);
+    window.MaaDebugUI?.applyDepthTransforms?.(false);
+  }, UI_TX_STAGGER_MS + 20);
 }
 
 function selectTaskPreset(types, dailyConservative) {
@@ -1726,7 +1994,10 @@ function initInputs() {
       return d;
     }
   };
-  applyUiMode(get("maa.uiMode", "pro"));
+  if ($("btn-sfx-toggle")) {
+    $("btn-sfx-toggle").setAttribute("aria-pressed", MaaSfx.isEnabled() ? "true" : "false");
+  }
+  applyUiMode(get("maa.uiMode", "daily"), { immediate: true });
   if ($("conn-provider")) $("conn-provider").value = get("maa.connProvider", "adb");
   $("adb-path").value = get("maa.adbPath", "D:\\MuMuPlayer\\nx_main\\adb.exe");
   $("serial").value = get("maa.serial", "127.0.0.1:16384");
@@ -1780,6 +2051,7 @@ async function takeControl() {
   try {
     state.epoch = await invoke("take_control", { expectedEpoch: rotate ? a.epoch : null });
     state.pageError = "";
+    window.MaaSfx?.playArm?.();
     toast(rotate ? `已接管，epoch ${state.epoch}` : `已获得控制权，epoch ${state.epoch}`, "ok");
   } catch (e) {
     state.pageError = `获取控制权失败：${errText(e)}`;
@@ -2052,11 +2324,22 @@ function bindEvents() {
       if (e.target.closest("input.daily-step-check")) renderPcTaskConfig();
     });
   }
-  if ($("btn-ui-mode")) {
-    $("btn-ui-mode").addEventListener("click", () => {
-      const next = document.body.classList.contains("simple-mode") ? "pro" : "simple";
+  if ($("btn-sfx-toggle")) {
+    $("btn-sfx-toggle").addEventListener("click", () => {
+      const next = !MaaSfx.isEnabled();
+      MaaSfx.setEnabled(next);
+      if (next) MaaSfx.playSwitch();
+      toast(next ? "已开启终端机械微音效" : "已静音终端微音效", "ok");
+    });
+  }
+  if ($("ui-mode-switch")) {
+    $("ui-mode-switch").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-ui-mode]");
+      if (!btn) return;
+      const next = btn.dataset.uiMode;
+      if (document.body.dataset.uiMode === next) return;
       applyUiMode(next);
-      toast(next === "simple" ? "已切换至精简「日常模式」" : "已切换至完整「专业运维」视图", "ok");
+      toast(next === "daily" ? "已切换至「日常主页」" : "已切换至「调试运维」控制台", "ok");
     });
   }
   if ($("btn-preset-readonly")) {
@@ -2162,11 +2445,28 @@ function bindEvents() {
 
   // trace view
   $("trace-body").addEventListener("click", (e) => {
+    const actBtn = e.target.closest("button[data-row-act]");
+    if (actBtn) {
+      e.stopPropagation();
+      const seq = Number(actBtn.dataset.seq);
+      if (!Number.isFinite(seq)) return;
+      selectTraceBySeq(seq);
+      const t = findTraceBySeq(seq);
+      if (!t) return;
+      if (actBtn.dataset.rowAct === "preview" && t.frame_id) {
+        void window.MaaDailyUI?.previewFrameById?.(
+          t.frame_id,
+          `TRACE #${t.seq} · ${t.node || ""}`,
+          t,
+        );
+      } else if (actBtn.dataset.rowAct === "copy") {
+        void copyText(JSON.stringify(t, null, 2), " NodeTrace JSON");
+      }
+      return;
+    }
     const tr = e.target.closest("tr[data-seq]");
     if (!tr) return;
-    state.selectedTraceSeq = Number(tr.dataset.seq);
-    void diagnose(findTraceBySeq(state.selectedTraceSeq)?.run_id);
-    renderTraces();
+    selectTraceBySeq(Number(tr.dataset.seq));
   });
   $("trace-view").addEventListener("change", (e) => {
     state.traceView = e.target.value;
@@ -2215,6 +2515,19 @@ function bindEvents() {
     const t = findTraceBySeq(state.selectedTraceSeq);
     if (t) copyText(JSON.stringify(t, null, 2), " NodeTrace JSON");
   });
+  if ($("btn-preview-trace-frame")) {
+    $("btn-preview-trace-frame").addEventListener("click", (e) => {
+      e.preventDefault();
+      const t = findTraceBySeq(state.selectedTraceSeq);
+      if (t?.frame_id) {
+        void window.MaaDailyUI?.previewFrameById?.(
+          t.frame_id,
+          `TRACE #${t.seq} · ${t.node || ""}`,
+          t,
+        );
+      }
+    });
+  }
   $("diagnosis").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-copy]");
     if (!b || !state.diag) return;
@@ -2274,9 +2587,68 @@ function bindEvents() {
   });
 }
 
+function openTraceForRun(runId) {
+  applyUiMode("debug");
+  if (!runId) {
+    renderTraces();
+    return;
+  }
+  state.traceView = runId;
+  renderTraceViewSelect();
+  const sel = $("trace-view");
+  if (sel) {
+    const hasOpt = [...sel.options].some((o) => o.value === runId);
+    sel.value = hasOpt ? runId : "current";
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  } else {
+    void diagnose(runId);
+    renderTraces();
+  }
+  $("trace-wrap")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+window.MaaDesktopBridge = {
+  state,
+  rpc,
+  safeRpc,
+  action,
+  takeControl,
+  capture,
+  pollCoreNow,
+  pollDaemon,
+  canWrite,
+  errText,
+  toast,
+  esc,
+  runExclusiveOp,
+  onNewRun,
+  saveInputs,
+  syncProviderFields,
+  buildGenericFightParams,
+  findTraceBySeq,
+  visibleTraces,
+  selectTraceBySeq,
+  applyUiMode,
+  openTraceForRun,
+  updateButtons,
+  renderCore,
+  renderQueue,
+  renderTraces,
+  renderEvents,
+  renderLogs,
+  renderDiagnosis,
+  fmtTime,
+  shortRun,
+  LABELS,
+  STATE_LABELS,
+  OWNER_LABELS,
+};
+
 window.addEventListener("DOMContentLoaded", () => {
   initInputs();
   bindEvents();
+  window.MaaDailyUI?.init?.(window.MaaDesktopBridge);
+  window.MaaDebugUI?.init?.(window.MaaDesktopBridge);
   $("log-level").disabled = true; // events tab is active first
   renderTraceViewSelect();
   renderTraces();

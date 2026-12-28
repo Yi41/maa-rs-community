@@ -1,0 +1,1633 @@
+/* ============================================================================
+   maa-desktop — PRTS Engineering Diagnostics Console (Debug Ops View)
+   Strictly scoped under .prts-debug (calm, rock-steady, zero parallax/tilt).
+   Matches Daily Home's Rhodes Island terminal palette and industrial geometry.
+   Zero :root mutations, zero blurred shadows, zero external assets/fonts.
+   ========================================================================== */
+
+.prts-debug {
+  --bg: #111317;
+  --surface: #181C22;
+  --surface-panel: rgba(24, 28, 34, 0.68);
+  --surface-head: rgba(30, 35, 43, 0.78);
+  --surface-well: rgba(11, 12, 14, 0.66);
+  --surface-hi: #1E232B;
+  --base-line: rgba(255, 255, 255, 0.08);
+  --base-shadow: rgba(0, 0, 0, 0.58);
+  --glass-sheen: rgba(244, 246, 248, 0.045);
+  --reg-mark: rgba(255, 255, 255, 0.18);
+  --watermark-hangar: rgba(244, 246, 248, 0.021);
+  --vignette: rgba(6, 7, 9, 0.42);
+  --ink: #0B0C0E;
+  --white: #F4F6F8;
+  --text: #E6E8EB;
+  --text-dim: #9AA3AD;
+  --text-faint: #6B7480;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.16);
+  --stripe: rgba(255, 255, 255, 0.04);
+  --dot-grid: rgba(255, 255, 255, 0.045);
+  --grid-mm: rgba(255, 255, 255, 0.024);
+  --focus: #E6E8EB;
+  --ice: #5CC8DD;
+  --ice-bg: rgba(92, 200, 221, 0.10);
+  --ice-deep: #2B6D7C;
+  --amber: #D99B38;
+  --amber-bg: rgba(217, 155, 56, 0.12);
+  --rhine-orange: #F0893E;
+  --rhine-orange-bg: rgba(240, 137, 62, 0.14);
+  --red: #C83A4B;
+  --red-hi: #D94859;
+  --red-bg: rgba(200, 58, 75, 0.12);
+  --red-text: #F0808E;
+  --ok-prts: #4EB89B;
+  --ok-bg: rgba(78, 184, 155, 0.12);
+  --shadow-hard: rgba(0, 0, 0, 0.5);
+  --bevel-dark: rgba(0, 0, 0, 0.65);
+  --bevel-light: rgba(255, 255, 255, 0.10);
+  --r0-track-hi: rgba(255, 255, 255, 0.14);
+  --r0-track-lo: rgba(0, 0, 0, 0.42);
+  --radius: 2px;
+  --cut: 8px;
+  --t: 120ms;
+  --font-ui: "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --font-cond: "Bahnschrift", "DIN Alternate", "Arial Narrow", "Microsoft YaHei UI", sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
+
+  color: var(--text);
+  font-family: var(--font-ui);
+}
+
+/* ---------------------------------------------------------------- Option A 6-layer zero-focal-plane deck */
+.prts-debug.workspace {
+  position: relative;
+  overflow: hidden;
+  padding: 16px 24px 24px 24px;
+  gap: 12px;
+  background-color: var(--bg);
+  background-image: radial-gradient(ellipse at 50% 46%, transparent 58%, var(--vignette) 100%);
+}
+
+.prts-debug .dbg-plane-far {
+  position: absolute;
+  inset: -24px;
+  z-index: 0;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-image:
+    linear-gradient(var(--grid-mm) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-mm) 1px, transparent 1px);
+  background-size: 64px 64px;
+  transform: translate3d(0, 0, 0);
+}
+
+.prts-debug .dbg-hangar-orbit {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--white);
+  opacity: 0.96;
+  pointer-events: none;
+}
+
+.prts-debug .dbg-bg-orbit-ring,
+.prts-debug .dbg-bg-orbit-curve,
+.prts-debug .dbg-bg-orbit-sat {
+  transform-box: view-box;
+}
+
+.prts-debug .dbg-bg-orbit-ring.dbg-orbit-cw {
+  animation: dbg-orbit-cw 140s linear infinite;
+}
+
+.prts-debug .dbg-bg-orbit-ring.dbg-orbit-ccw {
+  animation: dbg-orbit-ccw 140s linear infinite;
+}
+
+.prts-debug .dbg-bg-orbit-curve.dbg-orbit-cw {
+  animation: dbg-orbit-cw 210s linear infinite;
+}
+
+.prts-debug .dbg-bg-orbit-curve.dbg-orbit-ccw {
+  animation: dbg-orbit-ccw 210s linear infinite;
+}
+
+.prts-debug .dbg-bg-orbit-sat.dbg-orbit-cw {
+  animation: dbg-orbit-cw 48s linear infinite;
+}
+
+.prts-debug .dbg-bg-orbit-sat.dbg-orbit-ccw {
+  animation: dbg-orbit-ccw 48s linear infinite;
+}
+
+.prts-debug .dbg-hangar-orbit .dbg-orbit-accent {
+  fill: var(--rhine-orange);
+  animation: dbg-orbit-pulse 6s ease-in-out infinite;
+}
+
+.prts-debug .dbg-hangar-orbit .dbg-orbit-accent-stroke {
+  stroke: var(--rhine-orange);
+  opacity: 0.74;
+}
+
+.prts-debug .dbg-hangar-watermark {
+  position: relative;
+  font-family: var(--mono);
+  font-size: 140px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.12em;
+  color: var(--watermark-hangar);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.prts-debug .dbg-plane-optics {
+  position: absolute;
+  inset: -24px;
+  z-index: 0;
+  pointer-events: none;
+  transform: translate3d(0, 0, 0);
+}
+
+.prts-debug .dbg-dot-bg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(var(--dot-grid) 1px, transparent 1.5px);
+  background-size: 16px 16px;
+}
+
+.prts-debug .dbg-sight-crosshair {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--white);
+  background-image:
+    linear-gradient(var(--line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size: 100% 1px, 1px 100%;
+  background-position: center center, center center;
+  background-repeat: no-repeat;
+}
+
+.prts-debug .dbg-sight-svg {
+  width: 520px;
+  height: 520px;
+  flex: none;
+  display: block;
+  opacity: 0.48;
+}
+
+.prts-debug .dbg-reg {
+  position: absolute;
+  width: 13px;
+  height: 13px;
+  pointer-events: none;
+}
+
+.prts-debug .dbg-reg::before,
+.prts-debug .dbg-reg::after {
+  content: "";
+  position: absolute;
+  background-color: var(--reg-mark);
+}
+
+.prts-debug .dbg-reg::before { left: 6px; top: 0; width: 1px; height: 13px; }
+.prts-debug .dbg-reg::after { top: 6px; left: 0; width: 13px; height: 1px; }
+.prts-debug .dbg-reg-a { top: 40px; left: 50%; transform: translateX(-50%); }
+.prts-debug .dbg-reg-b { bottom: 40px; left: 34%; }
+.prts-debug .dbg-reg-c { top: 50%; right: 32px; transform: translateY(-50%); }
+
+.prts-debug .dbg-foreglass-hud {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.prts-debug .dbg-foreglass-corners {
+  position: absolute;
+  inset: 8px;
+  pointer-events: none;
+  transform: translate3d(0, 0, 0);
+}
+
+.prts-debug .dbg-fg-corner {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border-color: var(--line-strong);
+  border-style: solid;
+  border-width: 0;
+}
+
+.prts-debug .dbg-fg-tl { top: 0; left: 0; border-top-width: 1px; border-left-width: 1px; }
+.prts-debug .dbg-fg-tr { top: 0; right: 0; border-top-width: 1px; border-right-width: 1px; }
+.prts-debug .dbg-fg-bl { bottom: 0; left: 0; border-bottom-width: 1px; border-left-width: 1px; }
+.prts-debug .dbg-fg-br { bottom: 0; right: 0; border-bottom-width: 1px; border-right-width: 1px; }
+
+.prts-debug .dbg-rail-top {
+  position: absolute;
+  top: 4px;
+  left: 32px;
+  right: 32px;
+  height: 4px;
+  pointer-events: none;
+  background-image: repeating-linear-gradient(90deg, var(--line-strong) 0 1px, transparent 1px 32px);
+  overflow: hidden;
+}
+
+.prts-debug .dbg-vernier-x {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 24px;
+  height: 2px;
+  background-color: var(--white);
+  transform: translate3d(0, 0, 0);
+}
+
+.prts-debug .dbg-rail-left {
+  position: absolute;
+  left: 4px;
+  top: 32px;
+  bottom: 32px;
+  width: 4px;
+  pointer-events: none;
+  background-image: repeating-linear-gradient(180deg, var(--line-strong) 0 1px, transparent 1px 32px);
+  overflow: hidden;
+}
+
+.prts-debug .dbg-vernier-y {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 2px;
+  height: 24px;
+  background-color: var(--white);
+  transform: translate3d(0, 0, 0);
+}
+
+.prts-debug .dbg-rail-right {
+  position: absolute;
+  right: 4px;
+  top: 32px;
+  bottom: 32px;
+  width: 4px;
+  pointer-events: none;
+  background-image: repeating-linear-gradient(180deg, var(--line) 0 1px, transparent 1px 32px);
+  overflow: hidden;
+}
+
+.prts-debug .dbg-vernier-y2 {
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 2px;
+  height: 24px;
+  background-color: var(--line-strong);
+  transform: translate3d(0, 0, 0);
+}
+
+.prts-debug .dbg-rail-bottom {
+  position: absolute;
+  left: 32px;
+  right: 32px;
+  bottom: 4px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  pointer-events: none;
+}
+
+.prts-debug .dbg-rail-bottom-line {
+  flex: 1;
+  height: 4px;
+  background-image: repeating-linear-gradient(90deg, var(--line) 0 1px, transparent 1px 32px);
+}
+
+.prts-debug .dbg-sight-coords {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.08em;
+  line-height: 1.2;
+  color: var(--text-faint);
+  white-space: nowrap;
+  flex: none;
+}
+
+.prts-debug .dbg-plane-far.is-smooth-flatten,
+.prts-debug .dbg-plane-optics.is-smooth-flatten,
+.prts-debug .dbg-panel-base.is-smooth-flatten,
+.prts-debug .dbg-glass-sheen.is-smooth-flatten,
+.prts-debug .dbg-foreglass-corners.is-smooth-flatten,
+.prts-debug .dbg-vernier-x.is-smooth-flatten,
+.prts-debug .dbg-vernier-y.is-smooth-flatten,
+.prts-debug .dbg-vernier-y2.is-smooth-flatten {
+  transition: transform 200ms ease, opacity 200ms ease;
+}
+
+.prts-debug .sidebar,
+.prts-debug .content {
+  position: relative;
+  z-index: 1;
+}
+
+.prts-debug .sidebar,
+.prts-debug .sidebar-scroll {
+  gap: 12px;
+}
+
+.prts-debug .content {
+  grid-template-rows: auto minmax(0, 1.75fr) minmax(0, 0.68fr);
+  gap: 12px;
+}
+
+.prts-debug .dbg-panel-slot {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  flex: none;
+}
+
+.prts-debug .dbg-panel-slot.is-grow {
+  flex: 1;
+}
+
+.prts-debug .dbg-panel-slot.is-grow > .panel {
+  flex: 1;
+  min-height: 0;
+}
+
+.prts-debug .dbg-panel-base {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-color: transparent;
+  border: 1px solid var(--base-line);
+  border-radius: var(--radius);
+  box-shadow: 0 6px 0 0 var(--base-shadow);
+  transform: translate3d(0, 0, 0);
+}
+
+.prts-debug .dbg-panel-base::before,
+.prts-debug .dbg-panel-base::after {
+  content: "";
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-color: var(--line-strong);
+  border-style: solid;
+  border-width: 0;
+}
+
+.prts-debug .dbg-panel-base::before { top: -1px; left: -1px; border-top-width: 1px; border-left-width: 1px; }
+.prts-debug .dbg-panel-base::after { bottom: -1px; right: -1px; border-bottom-width: 1px; border-right-width: 1px; }
+
+.prts-debug .dbg-glass-sheen {
+  position: absolute;
+  inset: -24px;
+  z-index: 2;
+  pointer-events: none;
+  background-image: linear-gradient(122deg, transparent 36%, var(--glass-sheen) 48%, transparent 56%);
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+  transition: opacity 200ms ease;
+}
+
+.prts-debug .dbg-glass-sheen.is-sheen-off {
+  opacity: 0;
+}
+
+/* ---------------------------------------------------------------- workbench telemetry strip (WB-00) */
+.prts-debug .dbg-telemetry-bar {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.05fr) minmax(0, 0.95fr) minmax(0, 1.65fr);
+  background-color: var(--surface-panel);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: none;
+  overflow: hidden;
+  flex: none;
+}
+
+.prts-debug .dbg-telemetry-bar::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 4px;
+  pointer-events: none;
+  background-image: repeating-linear-gradient(90deg, var(--line-strong) 0 1px, transparent 1px 8px);
+}
+
+.prts-debug .dbg-wb-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 8px 12px;
+  min-width: 0;
+  border-right: 1px solid var(--line);
+}
+
+.prts-debug .dbg-wb-cell:last-child {
+  border-right: 0;
+}
+
+.prts-debug .dbg-wb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.prts-debug .dbg-wb-head .dbg-num-block {
+  margin-right: auto;
+}
+
+.prts-debug .dbg-num-block.is-accent {
+  background-color: var(--rhine-orange);
+  color: var(--ink);
+}
+
+.prts-debug .dbg-mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.prts-debug .dbg-wb-val {
+  font-family: var(--font-cond);
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0.02em;
+  color: var(--white);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prts-debug .dbg-wb-sub {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.prts-debug .dbg-wb-meter {
+  width: 100%;
+  height: 2px;
+  background-color: var(--line);
+  overflow: hidden;
+}
+
+.prts-debug .dbg-wb-meter-fill {
+  width: 100%;
+  height: 100%;
+  background-color: var(--ok-prts);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform var(--t) ease;
+}
+
+.prts-debug .dbg-scope-svg {
+  width: 100%;
+  height: 36px;
+  display: block;
+  background-color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 0;
+}
+
+.prts-debug .dbg-scope-grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.prts-debug .dbg-scope-mean {
+  stroke: var(--text-faint);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+
+.prts-debug .dbg-scope-bar {
+  cursor: pointer;
+  transition: opacity var(--t) ease;
+}
+
+.prts-debug .dbg-scope-bar:hover {
+  opacity: 0.78;
+}
+
+.prts-debug .dbg-bar-ok {
+  fill: var(--ok-prts);
+}
+
+.prts-debug .dbg-bar-miss {
+  fill: var(--text-faint);
+}
+
+.prts-debug .dbg-bar-err {
+  fill: var(--red);
+}
+
+.prts-debug .dbg-bar-active {
+  fill: var(--rhine-orange);
+}
+
+/* ---------------------------------------------------------------- hardware rack left console (R0..R5) */
+.prts-debug .dbg-rack-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.prts-debug .dbg-rack-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--white);
+  white-space: nowrap;
+}
+
+@keyframes dbg-r0-hazard-scroll {
+  0% { transform: translate3d(0px, 0px, 0px); }
+  100% { transform: translate3d(16px, 0px, 0px); }
+}
+
+@keyframes dbg-r0-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@keyframes dbg-orbit-cw {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes dbg-orbit-ccw {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(-360deg); }
+}
+
+@keyframes dbg-orbit-pulse {
+  0%, 100% { opacity: 0.48; }
+  50% { opacity: 0.88; }
+}
+
+.prts-debug .dbg-r0-wrap {
+  position: relative;
+  z-index: 1;
+  border-radius: var(--radius);
+  overflow: hidden;
+  transition: border-color var(--t) ease;
+}
+
+.prts-debug .dbg-r0-wrap.is-armed {
+  padding: 4px;
+  border: 1px solid var(--red);
+  background-color: var(--ink);
+}
+
+.prts-debug .dbg-r0-wrap.is-armed::before {
+  content: "";
+  position: absolute;
+  inset: -16px;
+  z-index: 0;
+  pointer-events: none;
+  background-image: linear-gradient(
+    -45deg,
+    var(--red) 0%,
+    var(--red) 23%,
+    var(--red-hi) 23%,
+    var(--red-hi) 25%,
+    var(--ink) 25%,
+    var(--ink) 50%,
+    var(--red) 50%,
+    var(--red) 73%,
+    var(--red-hi) 73%,
+    var(--red-hi) 75%,
+    var(--ink) 75%,
+    var(--ink) 100%
+  );
+  background-size: 16px 16px;
+  animation: dbg-r0-hazard-scroll 1200ms linear infinite;
+}
+
+.prts-debug .dbg-r0-wrap.is-armed::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image: linear-gradient(135deg, var(--r0-track-hi) 0%, transparent 28%, transparent 66%, var(--r0-track-lo) 100%);
+  box-shadow: inset 1px 1px 0 0 var(--bevel-dark), inset -1px -1px 0 0 var(--bevel-light);
+}
+
+.prts-debug .dbg-r0-wrap.is-armed .dbg-lamp {
+  animation: dbg-r0-pulse 1600ms ease-in-out infinite;
+}
+
+.prts-debug .dbg-r0-mode {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.08em;
+  line-height: 1.3;
+  color: var(--text-faint);
+  padding: 0 4px;
+  border-radius: 0;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.prts-debug .dbg-r0-wrap.is-armed .dbg-r0-mode {
+  background-color: var(--red);
+  color: var(--white);
+  font-weight: 700;
+}
+
+.prts-debug .dbg-lamp {
+  width: 6px;
+  height: 6px;
+  border-radius: 0;
+  background-color: var(--text-faint);
+  flex: none;
+}
+
+.prts-debug .dbg-lamp.is-ok { background-color: var(--ok-prts); }
+.prts-debug .dbg-lamp.is-live { background-color: var(--rhine-orange); }
+.prts-debug .dbg-lamp.is-warn { background-color: var(--amber); }
+.prts-debug .dbg-lamp.is-err { background-color: var(--red); }
+
+.prts-debug .dbg-fold-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.prts-debug .dbg-rack-no {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 0 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+  flex: none;
+}
+
+.prts-debug details.fold[open] .dbg-rack-no {
+  background-color: var(--white);
+  border-color: var(--white);
+  color: var(--ink);
+}
+
+/* ---------------------------------------------------------------- floating charcoal modules */
+.prts-debug .card,
+.prts-debug .panel {
+  position: relative;
+  z-index: 1;
+  background-color: var(--surface-panel);
+  background-image: none;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: 0 3px 0 0 var(--shadow-hard);
+}
+
+.prts-debug .panel {
+  border-color: var(--line-strong);
+  box-shadow: none;
+}
+
+.prts-debug .sticky-card {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--surface-panel);
+  background-image: none;
+  border-color: var(--line-strong);
+  border-top: 2px solid var(--white);
+  box-shadow: none;
+}
+
+.prts-debug .dbg-r0-wrap.is-armed .sticky-card {
+  position: relative;
+  z-index: 1;
+  border-color: var(--red);
+  border-top-color: var(--red);
+  background-color: var(--surface);
+  box-shadow: 0 0 0 1px var(--ink);
+}
+
+.prts-debug .card h2 {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--white);
+}
+
+.prts-debug .card h3 {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-dim);
+}
+
+/* ---------------------------------------------------------------- chamfered headers (D1 / D2) */
+.prts-debug .panel-head {
+  padding: 8px 12px;
+  background-color: var(--surface-head);
+  background-image: none;
+  border-bottom: 1px solid var(--line);
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%);
+}
+
+.prts-debug .dbg-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.prts-debug .dbg-num-block {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 0 4px;
+  border-radius: var(--radius);
+  background-color: var(--white);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  flex: none;
+}
+
+.prts-debug .panel-head h2 {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--white);
+  white-space: nowrap;
+}
+
+.prts-debug .dbg-kicker {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.prts-debug .dbg-head-hatch {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 8px;
+  background-image: repeating-linear-gradient(135deg, var(--stripe) 0 1px, transparent 1px 6px);
+}
+
+.prts-debug .dbg-spark-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 0 8px;
+  border-left: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+}
+
+.prts-debug .dbg-spark-svg {
+  width: 112px;
+  height: 20px;
+  display: block;
+  flex: none;
+  background-color: var(--ink);
+  border: 1px solid var(--line);
+}
+
+.prts-debug .dbg-spark-base {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.prts-debug .dbg-spark-thr {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+  stroke-dasharray: 3 2;
+}
+
+.prts-debug .dbg-spark-line {
+  fill: none;
+  stroke: var(--ice);
+  stroke-width: 1.5;
+  stroke-linejoin: miter;
+}
+
+.prts-debug .dbg-spark-dot {
+  fill: var(--ice);
+}
+
+.prts-debug .dbg-spark-peak {
+  fill: var(--amber);
+}
+
+.prts-debug .trace-panel .panel-head {
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.prts-debug .trace-panel .panel-head .toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.prts-debug .trace-panel #trace-view {
+  max-width: 112px;
+}
+
+@media (max-width: 1360px) {
+  .prts-debug .trace-panel .panel-head .dbg-title-wrap > .dbg-kicker,
+  .prts-debug .trace-panel .panel-head .dbg-head-hatch {
+    display: none;
+  }
+}
+
+/* ---------------------------------------------------------------- controls & custom checkboxes */
+.prts-debug button {
+  background-color: var(--surface-hi);
+  background-image: none;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  color: var(--text);
+  transition: background-color var(--t) ease, border-color var(--t) ease, color var(--t) ease, opacity var(--t) ease;
+}
+
+.prts-debug button:hover:not(:disabled) {
+  background-color: var(--surface);
+  background-image: none;
+  border-color: var(--text-dim);
+}
+
+.prts-debug button:active:not(:disabled) {
+  transform: none;
+}
+
+.prts-debug button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.prts-debug button:focus-visible,
+.prts-debug input:focus-visible,
+.prts-debug select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+.prts-debug button.primary {
+  background-color: var(--ice);
+  background-image: none;
+  border-color: var(--ice);
+  color: var(--ink);
+  font-weight: 700;
+  box-shadow: 0 2px 0 0 var(--ice-deep);
+}
+
+.prts-debug button.primary:hover:not(:disabled) {
+  background-color: var(--ice);
+  border-color: var(--white);
+  color: var(--ink);
+}
+
+.prts-debug button.primary:disabled {
+  background-color: var(--line-strong);
+  border-color: var(--line-strong);
+  color: var(--text);
+  box-shadow: none;
+  opacity: 0.4;
+}
+
+.prts-debug button.danger {
+  background-color: var(--red);
+  background-image: none;
+  border-color: var(--red);
+  color: var(--white);
+  font-weight: 400;
+}
+
+.prts-debug button.danger:hover:not(:disabled) {
+  background-color: var(--red-hi);
+  border-color: var(--red-hi);
+  color: var(--white);
+}
+
+.prts-debug button.link {
+  background-color: transparent;
+  background-image: none;
+  border: 0;
+  border-radius: var(--radius);
+  color: var(--ice);
+  padding: 0 4px;
+}
+
+.prts-debug button.link:hover:not(:disabled) {
+  background-color: var(--surface-hi);
+  color: var(--white);
+}
+
+.prts-debug .field input,
+.prts-debug .field select,
+.prts-debug .toolbar select,
+.prts-debug .toolbar input[type="search"],
+.prts-debug input[type="number"],
+.prts-debug input[type="time"],
+.prts-debug input[type="text"],
+.prts-debug select {
+  background-color: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  color: var(--text);
+}
+
+.prts-debug .field input:focus,
+.prts-debug .field select:focus,
+.prts-debug .toolbar select:focus,
+.prts-debug .toolbar input[type="search"]:focus {
+  border-color: var(--focus);
+  background-color: var(--ink);
+}
+
+.prts-debug input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 0;
+  background-color: var(--bg);
+  position: relative;
+  cursor: pointer;
+  flex: none;
+  vertical-align: middle;
+}
+
+.prts-debug input[type="checkbox"]:checked {
+  background-color: var(--ice);
+  border-color: var(--ice);
+}
+
+.prts-debug input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid var(--ink);
+  border-bottom: 2px solid var(--ink);
+  transform: rotate(45deg);
+}
+
+/* ---------------------------------------------------------------- badges, chips & pills */
+.prts-debug .state-badge,
+.prts-debug .chip,
+.prts-debug .pill {
+  border-radius: var(--radius);
+  border-color: var(--line-strong);
+  background-color: var(--bg);
+  color: var(--text-dim);
+}
+
+.prts-debug .state-badge.connected,
+.prts-debug .chip.ok,
+.prts-debug .pill.ok {
+  color: var(--ok-prts);
+  border-color: var(--ok-prts);
+  background-color: var(--ok-bg);
+}
+
+.prts-debug .state-badge.running {
+  color: var(--ice);
+  border-color: var(--ice);
+  background-color: var(--surface-hi);
+}
+
+.prts-debug .state-badge.paused,
+.prts-debug .chip.warn,
+.prts-debug .pill.warn {
+  color: var(--amber);
+  border-color: var(--amber);
+  background-color: var(--amber-bg);
+}
+
+.prts-debug .state-badge.error,
+.prts-debug .chip.err,
+.prts-debug .pill.err {
+  color: var(--red-text);
+  border-color: var(--red);
+  background-color: var(--red-bg);
+}
+
+/* ---------------------------------------------------------------- segmented filters */
+.prts-debug .seg-btn {
+  border-radius: 0;
+  background-color: var(--bg);
+  border-color: var(--line-strong);
+  color: var(--text-dim);
+}
+
+.prts-debug .seg-btn:first-child {
+  border-radius: var(--radius) 0 0 var(--radius);
+}
+
+.prts-debug .seg-btn:last-child {
+  border-radius: 0 var(--radius) var(--radius) 0;
+}
+
+.prts-debug .seg-btn.active {
+  background-color: var(--surface-hi);
+  border-color: var(--line-strong);
+  color: var(--white);
+  font-weight: 700;
+  box-shadow: inset 0 -2px 0 0 var(--ice);
+}
+
+/* ---------------------------------------------------------------- catalog, queue & fieldsets */
+.prts-debug .catalog-item,
+.prts-debug .queue-item {
+  background-color: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.prts-debug .catalog-item:hover {
+  background-color: var(--surface-hi);
+  border-color: var(--line-strong);
+}
+
+.prts-debug .catalog-item .impl {
+  color: var(--ok-prts);
+}
+
+.prts-debug .queue-item.live {
+  background-color: var(--surface-hi);
+  border-color: var(--line-strong);
+  box-shadow: inset 3px 0 0 0 var(--ice);
+}
+
+.prts-debug .queue-item.state-failed {
+  border-color: var(--red);
+}
+
+.prts-debug fieldset.group {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+}
+
+.prts-debug fieldset.group.readonly {
+  background-color: var(--ink);
+}
+
+.prts-debug .warn-hint {
+  color: var(--amber);
+  background-color: var(--amber-bg);
+  border: 1px solid var(--amber);
+  border-left: 3px solid var(--amber);
+  border-radius: var(--radius);
+}
+
+.prts-debug .settings-msg {
+  background-color: var(--bg);
+  border-color: var(--line-strong);
+  border-radius: var(--radius);
+  color: var(--text-dim);
+}
+
+.prts-debug .settings-msg.ok {
+  color: var(--ok-prts);
+  border-color: var(--ok-prts);
+  background-color: var(--ok-bg);
+}
+
+.prts-debug .settings-msg.err {
+  color: var(--red-text);
+  border-color: var(--red);
+  background-color: var(--red-bg);
+}
+
+.prts-debug .capture-result.ok { color: var(--ok-prts); }
+.prts-debug .capture-result.err { color: var(--red-text); }
+.prts-debug .capture-result.warn { color: var(--amber); }
+
+/* ---------------------------------------------------------------- diagnosis bar & export row */
+.prts-debug .diagnosis {
+  padding: 4px 12px;
+  color: var(--text);
+  background-color: var(--bg);
+  background-image: none;
+  border-left: 3px solid var(--line-strong);
+  border-bottom: 1px solid var(--line);
+  box-shadow: inset 2px 2px 0 0 var(--bevel-dark);
+}
+
+.prts-debug .diag-line .k {
+  color: var(--text-dim);
+  font-family: var(--mono);
+}
+
+.prts-debug .diag-cands summary {
+  color: var(--text-dim);
+}
+
+.prts-debug .diag-cands summary:hover {
+  color: var(--white);
+}
+
+.prts-debug .diag-cands li.ok {
+  color: var(--ok-prts);
+}
+
+.prts-debug .dbg-export-row {
+  margin-top: 0;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface);
+}
+
+.prts-debug .table-wrap {
+  min-height: 112px;
+}
+
+/* ---------------------------------------------------------------- NodeTrace table & recessed wells */
+.prts-debug thead th {
+  background-color: var(--surface-head);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.prts-debug tbody td {
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+}
+
+.prts-debug tbody tr:nth-child(even) {
+  background-color: var(--stripe);
+}
+
+.prts-debug tbody tr:hover:not(.empty-row) {
+  background-color: var(--surface-hi);
+}
+
+.prts-debug tbody tr:hover:not(.empty-row) td:first-child {
+  box-shadow: inset 3px 0 0 0 var(--ice);
+}
+
+.prts-debug tbody tr.selected {
+  background-color: var(--ice-bg);
+}
+
+.prts-debug tbody tr.selected td:first-child {
+  box-shadow: inset 3px 0 0 0 var(--ice);
+}
+
+.prts-debug tbody tr.error td {
+  color: var(--red-text);
+}
+
+.prts-debug tbody tr.unmatched td {
+  color: var(--text-dim);
+}
+
+.prts-debug tbody tr.matched td:nth-child(5) {
+  color: var(--ok-prts);
+}
+
+.prts-debug tbody tr.live-run td:first-child {
+  box-shadow: inset 3px 0 0 0 var(--ice);
+}
+
+.prts-debug tbody tr.selected.live-run td:first-child {
+  box-shadow: inset 3px 0 0 0 var(--ice);
+}
+
+.prts-debug td.dbg-td-time {
+  position: relative;
+  text-align: right;
+  overflow: visible;
+  min-width: 112px;
+}
+
+.prts-debug .dbg-time-val {
+  display: inline-block;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  transition: opacity var(--t) ease;
+}
+
+.prts-debug .dbg-row-actions {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t) ease;
+}
+
+.prts-debug tbody tr:hover:not(.empty-row) .dbg-row-actions,
+.prts-debug tbody tr.selected .dbg-row-actions,
+.prts-debug tbody tr:focus-within .dbg-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.prts-debug tbody tr:hover:not(.empty-row) .dbg-time-val,
+.prts-debug tbody tr.selected .dbg-time-val,
+.prts-debug tbody tr:focus-within .dbg-time-val {
+  opacity: 0;
+}
+
+.prts-debug .dbg-row-act {
+  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+  background-color: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  color: var(--text);
+}
+
+.prts-debug .dbg-row-act:hover:not(:disabled) {
+  background-color: var(--surface-hi);
+  border-color: var(--ice);
+  color: var(--white);
+}
+
+.prts-debug td.ver-verified { color: var(--ok-prts); }
+.prts-debug td.ver-unknown { color: var(--amber); }
+.prts-debug td.ver-failed { color: var(--red-text); }
+.prts-debug td.ver-none { color: var(--text-faint); }
+
+.prts-debug .trace-detail {
+  padding: 4px 12px;
+  background-color: var(--surface);
+  border-top: 1px solid var(--line);
+}
+
+/* ---------------------------------------------------------------- NodeTrace signal inspector */
+.prts-debug .dbg-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 4px 12px;
+  border-left: 3px solid var(--rhine-orange);
+  background-color: var(--bg);
+}
+
+.prts-debug .dbg-ins-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.prts-debug .dbg-ins-seq {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--rhine-orange);
+  font-variant-numeric: tabular-nums;
+}
+
+.prts-debug .dbg-ins-stamp {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  background-color: var(--ok-prts);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0.04em;
+}
+
+.prts-debug .dbg-ins-stamp.is-miss {
+  background-color: var(--line-strong);
+  color: var(--white);
+}
+
+.prts-debug .dbg-ins-stamp.is-err {
+  background-color: var(--red);
+  color: var(--white);
+}
+
+.prts-debug .dbg-ins-node {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--white);
+}
+
+.prts-debug .dbg-ins-metric-row {
+  display: grid;
+  grid-template-columns: auto minmax(80px, 180px) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.prts-debug .dbg-ins-bar {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  background-color: var(--line);
+}
+
+.prts-debug .dbg-ins-bar-fill {
+  width: 100%;
+  height: 100%;
+  background-color: var(--ok-prts);
+  transform-origin: left center;
+  transform: scaleX(0);
+}
+
+.prts-debug .dbg-ins-bar-fill.is-miss { background-color: var(--text-dim); }
+.prts-debug .dbg-ins-bar-fill.is-err { background-color: var(--red); }
+
+.prts-debug .dbg-ins-bar-head {
+  position: absolute;
+  top: -3px;
+  left: 0%;
+  width: 6px;
+  height: 8px;
+  background-color: var(--rhine-orange);
+  transform: translateX(-50%);
+}
+
+.prts-debug .dbg-ins-bar-thr {
+  position: absolute;
+  top: -4px;
+  width: 2px;
+  height: 10px;
+  background-color: var(--white);
+}
+
+.prts-debug .dbg-ins-score {
+  font-family: var(--font-cond);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--white);
+  font-variant-numeric: tabular-nums;
+}
+
+.prts-debug .dbg-ribbon {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0;
+  margin-top: 4px;
+}
+
+.prts-debug .dbg-rib-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  min-height: 20px;
+  background-color: var(--surface-hi);
+  border-left: 2px solid var(--line-strong);
+  clip-path: polygon(0 0, calc(100% - 4px) 0, 100% 4px, 100% 100%, 0 100%);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.prts-debug .dbg-rib-stage {
+  color: var(--text-dim);
+}
+
+.prts-debug .dbg-rib-val {
+  color: var(--white);
+  font-weight: 700;
+}
+
+.prts-debug .dbg-rib-node.is-ok {
+  border-left-color: var(--ok-prts);
+  background-color: var(--ok-bg);
+}
+
+.prts-debug .dbg-rib-node.is-ice {
+  border-left-color: var(--ice);
+  background-color: var(--ice-bg);
+}
+
+.prts-debug .dbg-rib-node.is-warn {
+  border-left-color: var(--amber);
+  background-color: var(--amber-bg);
+}
+
+.prts-debug .dbg-rib-node.is-err {
+  border-left-color: var(--red);
+  background-color: var(--red-bg);
+}
+
+.prts-debug .dbg-rib-node.is-dim .dbg-rib-val {
+  color: var(--text-faint);
+  font-weight: 400;
+}
+
+.prts-debug .dbg-rib-conn {
+  width: 16px;
+  height: 1px;
+  background-color: var(--line-strong);
+  flex: none;
+}
+
+.prts-debug .trace-detail pre {
+  margin: 4px 0 0;
+  padding: 4px 8px;
+  max-height: 60px;
+  background-color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: inset 2px 2px 0 0 var(--bevel-dark), inset -1px -1px 0 0 var(--bevel-light);
+  color: var(--text);
+}
+
+/* ---------------------------------------------------------------- stream tabs & recessed log well */
+.prts-debug .stream-panel .tabs {
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 0;
+  background-color: var(--surface-hi);
+  background-image: none;
+  border-bottom: 1px solid var(--line);
+  clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%);
+}
+
+.prts-debug .stream-panel .dbg-num-block {
+  margin-bottom: 8px;
+}
+
+.prts-debug .dbg-stream-rate {
+  padding-bottom: 4px;
+  color: var(--text-dim);
+}
+
+.prts-debug .tab {
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background-color: transparent;
+  color: var(--text-dim);
+  padding: 4px 12px;
+}
+
+.prts-debug .tab:hover:not(:disabled) {
+  background-color: var(--surface);
+  color: var(--text);
+}
+
+.prts-debug .tab.active {
+  background-color: var(--ink);
+  border-color: var(--line);
+  color: var(--white);
+  box-shadow: inset 0 -2px 0 0 var(--ice);
+}
+
+.prts-debug .stream-list {
+  background-color: var(--surface-well);
+  box-shadow: inset 2px 2px 0 0 var(--bevel-dark), inset -1px -1px 0 0 var(--bevel-light);
+  padding: 8px;
+}
+
+.prts-debug .stream-line {
+  border-radius: 0;
+}
+
+.prts-debug .stream-line:hover {
+  background-color: var(--stripe);
+}
+
+.prts-debug .stream-line .ts { color: var(--text-faint); }
+.prts-debug .stream-line .kind { color: var(--ice); }
+.prts-debug .stream-line.level-warn { color: var(--amber); }
+.prts-debug .stream-line.level-error { color: var(--red-text); background-color: var(--red-bg); }
+.prts-debug .stream-line.level-debug,
+.prts-debug .stream-line.level-trace { color: var(--text-dim); }
+
+/* ---------------------------------------------------------------- folds & narrow sidebar hygiene */
+.prts-debug details.fold > summary h2::before,
+.prts-debug details.fold[open] > summary h2::before {
+  content: none;
+}
+
+.prts-debug .authority-text {
+  color: var(--white);
+}
+
+.prts-debug .run-grid {
+  border-top: 1px solid var(--line);
+}
+
+.prts-debug .audit-cmd {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.prts-debug #automation-panel > label:not(.field) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.prts-debug.is-paused-anim .dbg-r0-wrap.is-armed::before,
+.prts-debug.is-paused-anim .dbg-r0-wrap.is-armed .dbg-lamp,
+.prts-debug.is-paused-anim .dbg-bg-orbit-ring,
+.prts-debug.is-paused-anim .dbg-bg-orbit-curve,
+.prts-debug.is-paused-anim .dbg-bg-orbit-sat,
+.prts-debug.is-paused-anim .dbg-hangar-orbit .dbg-orbit-accent,
+.prts-debug.is-task-running .dbg-bg-orbit-ring,
+.prts-debug.is-task-running .dbg-bg-orbit-curve,
+.prts-debug.is-task-running .dbg-bg-orbit-sat,
+.prts-debug.is-task-running .dbg-hangar-orbit .dbg-orbit-accent {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prts-debug .dbg-r0-wrap.is-armed::before,
+  .prts-debug .dbg-r0-wrap.is-armed .dbg-lamp,
+  .prts-debug .dbg-bg-orbit-ring,
+  .prts-debug .dbg-bg-orbit-curve,
+  .prts-debug .dbg-bg-orbit-sat,
+  .prts-debug .dbg-hangar-orbit .dbg-orbit-accent {
+    animation: none !important;
+  }
+  .prts-debug .dbg-plane-far.is-smooth-flatten,
+  .prts-debug .dbg-plane-optics.is-smooth-flatten,
+  .prts-debug .dbg-panel-base.is-smooth-flatten,
+  .prts-debug .dbg-glass-sheen.is-smooth-flatten,
+  .prts-debug .dbg-foreglass-corners.is-smooth-flatten,
+  .prts-debug .dbg-vernier-x.is-smooth-flatten,
+  .prts-debug .dbg-vernier-y.is-smooth-flatten,
+  .prts-debug .dbg-vernier-y2.is-smooth-flatten {
+    transition-duration: 0ms;
+  }
+}

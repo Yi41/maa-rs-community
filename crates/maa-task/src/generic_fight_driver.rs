@@ -5,7 +5,9 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use maa_controller::InputDispatchStatus;
+use maa_controller::{
+    FightStartPhase, InputDispatchResult, InputDispatchStatus, WriteAuthorization,
+};
 use maa_types::frame::{Frame, FrameTileSignature};
 use maa_types::geometry::Rect;
 
@@ -238,6 +240,43 @@ fn is_cacheable_wait_screen(screen: &FightScreen) -> bool {
     )
 }
 
+fn dispatch_generic_fight_tap(
+    ctx: &EngineContext<'_>,
+    action: FightAction,
+    sanity_current: Option<u64>,
+    x: f64,
+    y: f64,
+) -> InputDispatchResult {
+    match action {
+        FightAction::ClickTerminal | FightAction::ClickLastBattle => ctx
+            .surface
+            .dispatch_tap_with_capability("fight:inspect", x, y),
+        FightAction::ClickStart2 => ctx.surface.dispatch_tap_authorized(
+            "fight:start",
+            &WriteAuthorization::FightStart {
+                phase: FightStartPhase::Start,
+                sanity_current,
+            },
+            x,
+            y,
+        ),
+        FightAction::ClickStart1
+        | FightAction::ClickAutoDeploy
+        | FightAction::DismissLevelUp
+        | FightAction::ClickSettleCorner
+        | FightAction::ConfirmMedicine => ctx.surface.dispatch_tap_authorized(
+            "fight:start",
+            &WriteAuthorization::FightStart {
+                phase: FightStartPhase::Prepare,
+                sanity_current,
+            },
+            x,
+            y,
+        ),
+        FightAction::Wait => InputDispatchResult::dropped("Wait action does not dispatch input"),
+    }
+}
+
 /// Drive [`GenericFightMachine`] live against `ctx.surface` using Milestone 2 multi-resolution
 /// vision (`observe_generic_fight_frame`) with bounded 256-tile dirty-mask short-circuiting.
 pub fn run_generic_fight_live(
@@ -313,6 +352,10 @@ where
         let frame_key = (frame.width, frame.height, frame.sample_fingerprint());
         let obs = observe(ctx, &resolver, &frame);
         let matched_node = obs.matched_node.clone();
+        let sanity_current = match &obs.screen {
+            FightScreen::StageDetail { current_sanity, .. } => Some(*current_sanity),
+            _ => None,
+        };
 
         let step_dt = effective_tick_dt(driver_cfg.tick_dt, driver_cfg.poll_interval, prev_sleep);
         match machine.step(obs.screen, step_dt) {
@@ -391,7 +434,7 @@ where
                 }
 
                 let (cx, cy) = rect.center();
-                let dispatch = ctx.surface.dispatch_tap(cx, cy);
+                let dispatch = dispatch_generic_fight_tap(ctx, action, sanity_current, cx, cy);
                 let status = dispatch.status;
                 audit.push(FightDriverAuditEntry {
                     tick,
@@ -549,5 +592,124 @@ mod tile_cache_tests {
             "sleep_cancellable took too long to abort: {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn generic_fight_routes_capabilities_without_input_tap() {
+        use maa_controller::{FrameSource, InputSink, Supervisor, SupervisorReport, SurfaceRef};
+        use maa_resource::{ClientVariant, ResourceSet};
+        use maa_types::error::MaaError;
+        use maa_vision::TemplateLibrary;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingMock {
+            calls: Mutex<Vec<(String, Option<WriteAuthorization>)>>,
+        }
+        impl FrameSource for RecordingMock {
+            fn capture(&self) -> Result<Frame, MaaError> {
+                Ok(solid_frame("mock", 1280, 720, [0, 0, 0]))
+            }
+        }
+        impl InputSink for RecordingMock {
+            fn tap(&self, _x: f64, _y: f64) -> Result<(), MaaError> {
+                panic!("legacy tap must not be called");
+            }
+            fn swipe(&self, _from: (f64, f64), _to: (f64, f64), _ms: u64) -> Result<(), MaaError> {
+                panic!("legacy swipe must not be called");
+            }
+            fn dispatch_tap(&self, _x: f64, _y: f64) -> InputDispatchResult {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(("input:tap".to_string(), None));
+                InputDispatchResult::accepted()
+            }
+            fn dispatch_tap_with_capability(
+                &self,
+                capability: &str,
+                _x: f64,
+                _y: f64,
+            ) -> InputDispatchResult {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((capability.to_string(), None));
+                InputDispatchResult::accepted()
+            }
+            fn dispatch_tap_authorized(
+                &self,
+                capability: &str,
+                authorization: &WriteAuthorization,
+                _x: f64,
+                _y: f64,
+            ) -> InputDispatchResult {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((capability.to_string(), Some(authorization.clone())));
+                InputDispatchResult::accepted()
+            }
+        }
+        impl Supervisor for RecordingMock {
+            fn supervise(&self) -> SupervisorReport {
+                SupervisorReport::disconnected()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("tasks")).expect("tasks dir");
+        std::fs::create_dir_all(dir.path().join("PaddleOCR/det")).expect("det");
+        std::fs::create_dir_all(dir.path().join("PaddleOCR/rec")).expect("rec");
+        std::fs::write(dir.path().join("tasks/tasks.json"), "{}").expect("tasks");
+        std::fs::write(dir.path().join("PaddleOCR/det/inference.onnx"), b"det").expect("det");
+        std::fs::write(dir.path().join("PaddleOCR/det/version.txt"), "v1\n").expect("detv");
+        std::fs::write(dir.path().join("PaddleOCR/rec/inference.onnx"), b"rec").expect("rec");
+        std::fs::write(dir.path().join("PaddleOCR/rec/keys.txt"), "a\n").expect("keys");
+        std::fs::write(dir.path().join("PaddleOCR/rec/version.txt"), "v1\n").expect("recv");
+        std::fs::write(dir.path().join("ocr_config.json"), "{}\n").expect("ocrcfg");
+        let resources = ResourceSet::load(dir.path(), ClientVariant::Cn, None).expect("res");
+        let templates = TemplateLibrary::new();
+        let cancel = AtomicBool::new(false);
+        let mock = RecordingMock::default();
+        let ctx = EngineContext {
+            run_id: "gf-cap-test",
+            task_id: 1,
+            task_type: "GenericFight",
+            resources: &resources,
+            surface: SurfaceRef::from_surface(&mock),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let _ = dispatch_generic_fight_tap(&ctx, FightAction::ClickTerminal, None, 1.0, 2.0);
+        let _ = dispatch_generic_fight_tap(&ctx, FightAction::ClickLastBattle, None, 1.0, 2.0);
+        let _ = dispatch_generic_fight_tap(&ctx, FightAction::ClickStart1, Some(120), 1.0, 2.0);
+        let _ = dispatch_generic_fight_tap(&ctx, FightAction::ClickSettleCorner, None, 1.0, 2.0);
+        let _ = dispatch_generic_fight_tap(&ctx, FightAction::ClickStart2, None, 1.0, 2.0);
+        let wait_res = dispatch_generic_fight_tap(&ctx, FightAction::Wait, None, 1.0, 2.0);
+        assert!(!wait_res.is_accepted());
+
+        let calls = mock.calls.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[0], ("fight:inspect".to_string(), None));
+        assert_eq!(calls[1], ("fight:inspect".to_string(), None));
+        assert!(matches!(
+            &calls[2],
+            (c, Some(WriteAuthorization::FightStart { phase: FightStartPhase::Prepare, sanity_current: Some(120) })) if c == "fight:start"
+        ));
+        assert!(matches!(
+            &calls[3],
+            (c, Some(WriteAuthorization::FightStart { phase: FightStartPhase::Prepare, sanity_current: None })) if c == "fight:start"
+        ));
+        assert!(matches!(
+            &calls[4],
+            (c, Some(WriteAuthorization::FightStart { phase: FightStartPhase::Start, sanity_current: None })) if c == "fight:start"
+        ));
+        assert!(calls.iter().all(|(c, _)| c != "input:tap"));
     }
 }

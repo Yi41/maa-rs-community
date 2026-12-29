@@ -42,10 +42,10 @@ pub(crate) const FIGHT_STAGE_OCR_PREFIXES: &[&str] =
 pub(crate) const FIGHT_NAV_MAX_ATTEMPTS: u32 = 3;
 pub(crate) const FIGHT_CLOSE_ANNO_MAX_ATTEMPTS: u32 = 1;
 pub(crate) const FIGHT_NAV_SETTLE_MS: u64 = 1_800;
-/// Widen left margin to x=850 so native PC 16:9 captures the full `OPERATION` label
-/// instead of clipping it mid-character (e.g. `STION 1-7`), while staying a superset
-/// of the legacy `[890, 65, 110, 45]` fixture crop.
-pub(crate) const FIGHT_STAGE_TITLE_ROI: [i32; 4] = [850, 65, 150, 45];
+/// Widen left margin to x=850 so native PC 16:9 captures the full `OPERATION` label,
+/// and widen right/bottom edges to x=1025 / y=115 so multi-character codes like `PR-D-2`
+/// are not clipped mid-digit (while remaining clear of `FIGHT_SANITY_ROI` at x=1080).
+pub(crate) const FIGHT_STAGE_TITLE_ROI: [i32; 4] = [850, 65, 175, 50];
 pub(crate) const FIGHT_SANITY_ROI: [i32; 4] = [1080, 15, 190, 55];
 const LOBBY_SANITY_ROI: [i32; 4] = [700, 125, 200, 150];
 pub(crate) const LOBBY_TERMINAL_ROI: [i32; 4] = [844, 58, 268, 272];
@@ -1912,6 +1912,82 @@ pub(crate) fn sanity_observe_lobby_anchor(
     )
 }
 
+/// Clean the light-theme lobby sanity card's upper digit area before OCR so the circular `+`
+/// button (left 37% of `mapped_roi`) and gray brain watermark (`luma >= 125`) are not fused into
+/// the large charcoal sanity digits (e.g. `51` -> `751`/`0751`).
+///
+/// Returns `None` on dark-theme cards (`median_luma < 160`) or unusable rects so callers fall
+/// back cleanly to the original frame. The lower `理智/<max>` capsule is never modified.
+pub(crate) fn prepare_lobby_sanity_frame(frame: &Frame, mapped_roi: Rect) -> Option<Frame> {
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let x0 = mapped_roi.x.clamp(0, fw);
+    let y0 = mapped_roi.y.clamp(0, fh);
+    let x1 = mapped_roi.x.saturating_add(mapped_roi.w).clamp(0, fw);
+    let y1 = mapped_roi.y.saturating_add(mapped_roi.h).clamp(0, fh);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w < 10 || h < 10 {
+        return None;
+    }
+    let upper_h = (h * 62) / 100;
+    let plus_cut = x0 + (w * 37) / 100;
+    let y_upper_end = y0 + upper_h;
+    if upper_h <= 0 || plus_cut >= x1 {
+        return None;
+    }
+
+    let stride = frame.width as usize * 4;
+    let mut lumas: Vec<u8> = Vec::with_capacity(((x1 - plus_cut) * upper_h) as usize);
+    for y in y0..y_upper_end {
+        let row = y as usize * stride;
+        for x in plus_cut..x1 {
+            let idx = row + x as usize * 4;
+            let r = frame.rgba[idx] as u32;
+            let g = frame.rgba[idx + 1] as u32;
+            let b = frame.rgba[idx + 2] as u32;
+            lumas.push(((r * 299 + g * 587 + b * 114) / 1000) as u8);
+        }
+    }
+    if lumas.is_empty() {
+        return None;
+    }
+    let mid = lumas.len() / 2;
+    let (_, median, _) = lumas.select_nth_unstable(mid);
+    if *median < 160 {
+        return None;
+    }
+
+    let mut data = frame.rgba.clone();
+    for y in y0..y_upper_end {
+        let row = y as usize * stride;
+        for x in x0..plus_cut {
+            let idx = row + x as usize * 4;
+            data[idx] = 245;
+            data[idx + 1] = 245;
+            data[idx + 2] = 245;
+        }
+        for x in plus_cut..x1 {
+            let idx = row + x as usize * 4;
+            let r = data[idx] as u32;
+            let g = data[idx + 1] as u32;
+            let b = data[idx + 2] as u32;
+            let luma = (r * 299 + g * 587 + b * 114) / 1000;
+            if luma >= 125 {
+                data[idx] = 245;
+                data[idx + 1] = 245;
+                data[idx + 2] = 245;
+            }
+        }
+    }
+    Some(Frame::new(
+        frame.id.clone(),
+        frame.width,
+        frame.height,
+        data,
+    ))
+}
+
 #[cfg(test)]
 mod pc_ocr_roi_mapping_tests {
     use super::*;
@@ -1972,11 +2048,16 @@ mod pc_ocr_roi_mapping_tests {
     #[test]
     fn fight_stage_title_roi_covers_full_operation_prefix_on_pc_16_9() {
         let [x, y, w, h] = FIGHT_STAGE_TITLE_ROI;
-        // Superset of legacy [890, 65, 110, 45] with left margin before OPERATION (x≈858).
+        // Superset of legacy [890, 65, 110, 45] with left margin before OPERATION (x≈858)
+        // and right/bottom margin for multi-character codes like PR-D-2 (x≈1007, y≈112).
         assert!(x <= 850, "left edge must cover full OPERATION prefix: {x}");
         assert_eq!(y, 65);
-        assert_eq!(x + w, 1000);
-        assert_eq!(h, 45);
+        assert!(
+            (1020..=1040).contains(&(x + w)),
+            "right edge must cover PR-D-2 without touching sanity ROI: {}",
+            x + w
+        );
+        assert!(h >= 50, "height must cover descenders/bottom pixels: {h}");
 
         let mapped = map_baseline_roi_to_frame(
             fight_roi_from_array(FIGHT_STAGE_TITLE_ROI),
@@ -1987,8 +2068,53 @@ mod pc_ocr_roi_mapping_tests {
             "1269x713 mapped left edge must cover OPERATION at x≈851: {mapped:?}"
         );
         assert!(
-            mapped.x + mapped.w >= 990,
-            "1269x713 mapped right edge must cover 1-7 at x≈972: {mapped:?}"
+            mapped.x + mapped.w >= 1010,
+            "1269x713 mapped right edge must cover PR-D-2 at x≈998: {mapped:?}"
         );
+    }
+
+    #[test]
+    fn prepare_lobby_sanity_frame_erases_plus_and_watermark_on_light_card_only() {
+        let mut frame = non_black_frame(1280, 720);
+        let fill_rect = |f: &mut Frame, rx: i32, ry: i32, rw: i32, rh: i32, rgb: [u8; 3]| {
+            for y in ry..(ry + rh) {
+                for x in rx..(rx + rw) {
+                    let i = (y as usize * f.width as usize + x as usize) * 4;
+                    f.rgba[i] = rgb[0];
+                    f.rgba[i + 1] = rgb[1];
+                    f.rgba[i + 2] = rgb[2];
+                    f.rgba[i + 3] = 255;
+                }
+            }
+        };
+        let roi = fight_roi_from_array(LOBBY_SANITY_ROI); // [700, 125, 200, 150]
+                                                          // Light card upper area background (luma 230)
+        fill_rect(&mut frame, roi.x, roi.y, roi.w, 93, [230, 230, 230]);
+        // Dark '+' badge (base1280 x=736..767)
+        fill_rect(&mut frame, 736, 150, 31, 40, [51, 51, 51]);
+        // Brain watermark (base1280 x=775..810, luma 150)
+        fill_rect(&mut frame, 775, 145, 35, 50, [150, 150, 150]);
+        // Actual sanity digit strokes (base1280 x=815..880, luma 51)
+        fill_rect(&mut frame, 815, 145, 20, 50, [51, 51, 51]);
+        // Bottom dark capsule (`理智/201`, y >= 220)
+        fill_rect(&mut frame, 750, 225, 120, 35, [30, 30, 30]);
+
+        let cleaned = prepare_lobby_sanity_frame(&frame, roi).expect("light card cleaned");
+        assert_eq!(cleaned.id, frame.id);
+        let px = |f: &Frame, x: i32, y: i32| -> [u8; 3] {
+            let i = (y as usize * f.width as usize + x as usize) * 4;
+            [f.rgba[i], f.rgba[i + 1], f.rgba[i + 2]]
+        };
+        // '+' badge and watermark lifted to [245,245,245]
+        assert_eq!(px(&cleaned, 750, 170), [245, 245, 245]);
+        assert_eq!(px(&cleaned, 790, 170), [245, 245, 245]);
+        // Digit strokes and bottom dark capsule preserved untouched
+        assert_eq!(px(&cleaned, 825, 170), [51, 51, 51]);
+        assert_eq!(px(&cleaned, 800, 240), [30, 30, 30]);
+
+        // Dark-theme lobby card returns None so original frame is kept
+        let mut dark = non_black_frame(1280, 720);
+        fill_rect(&mut dark, roi.x, roi.y, roi.w, roi.h, [40, 40, 40]);
+        assert!(prepare_lobby_sanity_frame(&dark, roi).is_none());
     }
 }

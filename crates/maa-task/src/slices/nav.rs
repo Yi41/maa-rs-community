@@ -276,7 +276,14 @@ pub(crate) fn sanity_read_and_emit(
     sanity_roi: Rect,
     layout: &str,
 ) -> Result<(), Box<RunOutcome>> {
-    let (mut obs, fatal) = fight_ocr_read(ctx, &[], sanity_roi, frame);
+    let cleaned_lobby_frame = if layout == "lobby" {
+        let mapped_roi = map_baseline_roi_to_frame(sanity_roi, frame);
+        prepare_lobby_sanity_frame(frame, mapped_roi)
+    } else {
+        None
+    };
+    let ocr_frame = cleaned_lobby_frame.as_ref().unwrap_or(frame);
+    let (mut obs, fatal) = fight_ocr_read(ctx, &[], sanity_roi, ocr_frame);
     sanity_check_fatal(ctx, sink, chain, SANITY_NODE, frame_id, &obs, fatal)?;
     let mut regions = obs
         .result
@@ -296,8 +303,8 @@ pub(crate) fn sanity_read_and_emit(
             }
         };
         if let (Some(rect), Some(ocr)) = (slash_rect, ctx.ocr) {
-            if let Some(box_rect) = lobby_sanity_current_box(rect, frame.width as i32) {
-                if let Ok(rec) = ocr.recognize_rect(frame, box_rect) {
+            if let Some(box_rect) = lobby_sanity_current_box(rect, ocr_frame.width as i32) {
+                if let Ok(rec) = ocr.recognize_rect(ocr_frame, box_rect) {
                     let text = rec.text.trim().to_string();
                     if !text.is_empty() {
                         let region = OcrRegion {

@@ -24,8 +24,9 @@ use crate::infrast_shift_driver::InfrastLiveError;
 use crate::infrast_shift_vision::{parse_drone_count, InfrastTargets, INFRAST_WATCH_NODES};
 use crate::{fight_observe_prepared, EngineContext, TaskResolver};
 
-/// Canonical 1280x720 ROI for the top-right RIIC drone counter (`"180/200"`).
-pub const RIIC_DRONE_ROI: Rect = Rect::new(1050, 12, 180, 44);
+/// Canonical 1280x720 ROI for the top-right RIIC drone counter (`"100/179"`).
+/// Calibrated from live PC 1269x713 capture: digits span x=779..865, `+` button begins at x=867.
+pub const RIIC_DRONE_ROI: Rect = Rect::new(750, 12, 125, 44);
 /// Canonical 1280x720 ROI for the right-side stationed-operator info panel.
 pub const RIIC_STATIONED_PANEL_ROI: Rect = Rect::new(800, 70, 480, 580);
 /// Canonical 1280x720 ROI for the operator selection grid during shift assignment.
@@ -641,7 +642,9 @@ fn tap_rect_checked(
         return Err(InfrastLiveError::Cancelled);
     }
     let (cx, cy) = rect.center();
-    let res = ctx.surface.dispatch_tap(cx, cy);
+    let res = ctx
+        .surface
+        .dispatch_tap_with_capability("infrast:collect", cx, cy);
     if res.status != InputDispatchStatus::Accepted {
         return Err(InfrastLiveError::Failed(format!(
             "tap `{label}` rejected ({:?}): {}",
@@ -670,9 +673,12 @@ fn swipe_baseline_checked(
     let end_rect = vt
         .baseline_rect_to_source_clamped(end_baseline, frame.width as i32, frame.height as i32)
         .ok_or_else(|| InfrastLiveError::Failed(format!("failed to clamp `{label}` end rect")))?;
-    let swipe_res = ctx
-        .surface
-        .dispatch_swipe(start_rect.center(), end_rect.center(), duration_ms);
+    let swipe_res = ctx.surface.dispatch_swipe_with_capability(
+        "infrast:collect",
+        start_rect.center(),
+        end_rect.center(),
+        duration_ms,
+    );
     if swipe_res.status != InputDispatchStatus::Accepted {
         return Err(InfrastLiveError::Failed(format!(
             "{label} swipe rejected ({:?}): {}",
@@ -797,9 +803,18 @@ fn parse_drone_count_strict(
         .filter(|l| l.score.is_finite() && l.score >= min_ocr_score)
         .find_map(|l| parse_drone_count(&l.text))
         .ok_or_else(|| {
-            InfrastLiveError::Failed(
-                "unable to parse RIIC drone count from overview OCR; failing closed".to_string(),
-            )
+            let mut summary: String = lines
+                .iter()
+                .map(|l| format!("{}({:.2})", l.text.trim(), l.score))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if summary.chars().count() > 120 {
+                summary = summary.chars().take(120).collect();
+                summary.push('…');
+            }
+            InfrastLiveError::Failed(format!(
+                "unable to parse RIIC drone count from overview OCR (raw=[{summary}]); failing closed"
+            ))
         })
 }
 
@@ -2057,5 +2072,158 @@ mod tests {
         };
         let fresh = return_to_overview(&ctx, &resolver, &live_cfg).expect("fresh overview frame");
         assert_eq!(fresh.id, "fresh-overview-1");
+    }
+
+    #[test]
+    fn riic_drone_roi_covers_pc_digits_and_parse_error_includes_ocr_summary() {
+        // Measured on live PC 1269x713 -> baseline 1280x720:
+        // "100/179" spans x=779..865; '+' badge starts at x=867; power/LMD are >= 986.
+        const {
+            assert!(RIIC_DRONE_ROI.x <= 775);
+            assert!(RIIC_DRONE_ROI.x + RIIC_DRONE_ROI.w >= 866);
+            assert!(RIIC_DRONE_ROI.x + RIIC_DRONE_ROI.w <= 900);
+        }
+
+        let err = parse_drone_count_strict(
+            &[maa_vision::OcrLine {
+                text: "460/540".to_string(),
+                score: 0.91,
+                rect: Rect::new(1000, 12, 60, 30),
+            }],
+            0.95,
+        )
+        .expect_err("low-score line must fail closed");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("460/540(0.91)"), "unexpected error: {msg}");
+
+        // Long raw OCR output is capped cleanly.
+        let many: Vec<maa_vision::OcrLine> = (0..30)
+            .map(|i| maa_vision::OcrLine {
+                text: format!("tok{i}"),
+                score: 0.50,
+                rect: Rect::new(0, 0, 10, 10),
+            })
+            .collect();
+        let err_long = parse_drone_count_strict(&many, 0.90).expect_err("must fail closed");
+        let msg_long = format!("{err_long:?}");
+        assert!(
+            msg_long.contains('…'),
+            "expected truncation ellipsis: {msg_long}"
+        );
+    }
+
+    #[test]
+    fn infrast_shift_tap_and_swipe_use_infrast_collect_capability() {
+        use maa_controller::{
+            FrameSource, InputDispatchResult, InputSink, Supervisor, SupervisorReport, SurfaceRef,
+        };
+        use maa_resource::{ClientVariant, ResourceSet};
+        use maa_types::error::MaaError;
+        use maa_vision::TemplateLibrary;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct CapMock {
+            caps: Mutex<Vec<String>>,
+        }
+        impl FrameSource for CapMock {
+            fn capture(&self) -> Result<Frame, MaaError> {
+                Ok(make_solid_bar_frame(1280, 720, 0))
+            }
+        }
+        impl InputSink for CapMock {
+            fn tap(&self, _x: f64, _y: f64) -> Result<(), MaaError> {
+                panic!("legacy tap must not be called");
+            }
+            fn swipe(&self, _f: (f64, f64), _t: (f64, f64), _ms: u64) -> Result<(), MaaError> {
+                panic!("legacy swipe must not be called");
+            }
+            fn dispatch_tap(&self, _x: f64, _y: f64) -> InputDispatchResult {
+                self.caps.lock().unwrap().push("input:tap".to_string());
+                InputDispatchResult::accepted()
+            }
+            fn dispatch_swipe(
+                &self,
+                _f: (f64, f64),
+                _t: (f64, f64),
+                _ms: u64,
+            ) -> InputDispatchResult {
+                self.caps.lock().unwrap().push("input:swipe".to_string());
+                InputDispatchResult::accepted()
+            }
+            fn dispatch_tap_with_capability(
+                &self,
+                capability: &str,
+                _x: f64,
+                _y: f64,
+            ) -> InputDispatchResult {
+                self.caps.lock().unwrap().push(format!("tap:{capability}"));
+                InputDispatchResult::accepted()
+            }
+            fn dispatch_swipe_with_capability(
+                &self,
+                capability: &str,
+                _f: (f64, f64),
+                _t: (f64, f64),
+                _ms: u64,
+            ) -> InputDispatchResult {
+                self.caps
+                    .lock()
+                    .unwrap()
+                    .push(format!("swipe:{capability}"));
+                InputDispatchResult::accepted()
+            }
+        }
+        impl Supervisor for CapMock {
+            fn supervise(&self) -> SupervisorReport {
+                SupervisorReport::disconnected()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("tasks")).expect("tasks dir");
+        std::fs::create_dir_all(dir.path().join("PaddleOCR/det")).expect("det");
+        std::fs::create_dir_all(dir.path().join("PaddleOCR/rec")).expect("rec");
+        std::fs::write(dir.path().join("tasks/tasks.json"), "{}").expect("tasks");
+        std::fs::write(dir.path().join("PaddleOCR/det/inference.onnx"), b"det").expect("det");
+        std::fs::write(dir.path().join("PaddleOCR/det/version.txt"), "v1\n").expect("detv");
+        std::fs::write(dir.path().join("PaddleOCR/rec/inference.onnx"), b"rec").expect("rec");
+        std::fs::write(dir.path().join("PaddleOCR/rec/keys.txt"), "a\n").expect("keys");
+        std::fs::write(dir.path().join("PaddleOCR/rec/version.txt"), "v1\n").expect("recv");
+        std::fs::write(dir.path().join("ocr_config.json"), "{}\n").expect("ocrcfg");
+        let resources = ResourceSet::load(dir.path(), ClientVariant::Cn, None).expect("res");
+        let templates = TemplateLibrary::new();
+        let cancel = AtomicBool::new(false);
+        let mock = CapMock::default();
+        let ctx = EngineContext {
+            run_id: "riic-cap-test",
+            task_id: 1,
+            task_type: "InfrastShift",
+            resources: &resources,
+            surface: SurfaceRef::from_surface(&mock),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let frame = make_solid_bar_frame(1280, 720, 0);
+        let vt = ViewportTransform::from_frame(&frame).expect("vt");
+        tap_rect_checked(&ctx, Rect::new(10, 10, 20, 20), "test_tap").expect("tap ok");
+        swipe_baseline_checked(
+            &ctx,
+            &vt,
+            &frame,
+            Rect::new(600, 300, 20, 20),
+            Rect::new(300, 300, 20, 20),
+            200,
+            "test_swipe",
+        )
+        .expect("swipe ok");
+
+        let caps = mock.caps.lock().unwrap().clone();
+        assert_eq!(caps, vec!["tap:infrast:collect", "swipe:infrast:collect"]);
     }
 }

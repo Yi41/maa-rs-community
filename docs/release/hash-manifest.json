@@ -1,8 +1,8 @@
 {
   "algorithm": "sha256; text files CRLF->LF normalised before hashing",
   "files": {
-    "Cargo.lock": "77a748914fb8d1d37a8f313aaa56a13a36617995b64b179348e83577667bf961",
-    "apps/desktop/src-tauri/Cargo.lock": "b1866664e7b9afb481e955e8f1fe45ff6af71bad44e2dda7f0697530c80fdbfb",
+    "Cargo.lock": "57b78eaeca70eab17b54215d3d54aadc9dc9f76e717eab3def09faa4520f76a8",
+    "apps/desktop/src-tauri/Cargo.lock": "a1a9f6650e9c427c0111f7f0298e38ddce1f66dd358a086b47ee5cf3bab97cfa",
     "resource.lock": "b3f54acd78c969a0560e76bd2f75dc1f8e3751425460db382b165b7e5d8ba88a",
     "schemas/automation-config.schema.json": "de7248181d35fa60141b166db0d53b94ae257bc70cbe3ac74c2a935390f1a8d5",
     "schemas/config.schema.json": "83bc86a8cd34320e59f3eb5db7e2cb61a3812941306ff8840e7cce59e1bcf660",

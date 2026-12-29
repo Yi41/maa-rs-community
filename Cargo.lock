@@ -1104,7 +1104,7 @@ checksum = "e20f57f9918e5bd7bc58c22cdd70a6afc7375d4dd9683af5f2b34bd3d2bba619"
 
 [[package]]
 name = "maa-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "chrono",
@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "maa-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "maa-controller"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "image",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "maa-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "hex",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "maa-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "maa-desktop-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "maa-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "maa-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "maa-replay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "maa-controller",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "maa-resource"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "image",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "maa-schema"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "maa-types",
  "schemars",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "maa-task"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "image",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "maa-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "maa-vision"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "image",
@@ -3050,7 +3050,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",

@@ -1,6 +1,6 @@
 [package]
 name = "maa-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.92"
 description = "MAA Rust desktop shell (Tauri 2) — M0 status-bar shell, M1 minimal run loop"

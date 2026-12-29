@@ -152,10 +152,19 @@
                 <span id="daily-ops-badge" class="prts-badge">空闲</span>
               </div>
               <div class="prts-panel-body">
-                <div class="prts-presets" role="group" aria-label="行动预设">
-                  <button type="button" class="prts-preset-btn" data-daily-preset="readonly">只读体检</button>
-                  <button type="button" class="prts-preset-btn" data-daily-preset="safe">推荐日常</button>
-                  <button type="button" class="prts-preset-btn" data-daily-preset="fight">日常 + 刷图</button>
+                <div class="prts-presets-wrap">
+                  <div class="prts-presets" role="group" aria-label="行动预设">
+                    <button type="button" class="prts-preset-btn" data-daily-preset="readonly">只读体检</button>
+                    <button type="button" class="prts-preset-btn" data-daily-preset="safe">推荐日常</button>
+                    <button type="button" class="prts-preset-btn" data-daily-preset="fight">日常 + 刷图</button>
+                    <span id="daily-custom-presets" class="prts-custom-presets" role="group" aria-label="自定义方案"></span>
+                    <button type="button" id="daily-btn-save-preset" class="prts-btn-ghost" title="保存当前勾选任务与刷图参数为本地方案（最多 6 个）">存为方案</button>
+                  </div>
+                  <div id="daily-preset-bar" class="prts-preset-bar" hidden>
+                    <input id="daily-preset-name" type="text" maxlength="16" spellcheck="false" placeholder="方案名称（最多 16 字）" aria-label="自定义方案名称" />
+                    <button type="button" id="daily-preset-confirm">保存</button>
+                    <button type="button" id="daily-preset-cancel" class="prts-btn-ghost">取消</button>
+                  </div>
                 </div>
 
                 <div id="daily-run-banner" class="prts-run-banner" hidden>
@@ -243,6 +252,10 @@
                 <div class="prts-preview-meta">
                   <span id="daily-preview-id" class="prts-mono">帧号：—</span>
                   <span class="prts-preview-meta-tools">
+                    <label class="prts-hud-toggle" title="运行中收到带帧号的 NodeTrace 时自动通过只读 frame.get 更新画面与锁定框（900ms 节流）">
+                      <input type="checkbox" id="daily-toggle-autofollow" checked />
+                      <span>实时追踪</span>
+                    </label>
                     <label class="prts-hud-toggle" title="叠加显示 Rust 视觉引擎真实的识别锁定框与置信度（只读）">
                       <input type="checkbox" id="daily-toggle-vision-hud" checked />
                       <span>目标锁定</span>
@@ -356,6 +369,51 @@
                 <ul id="daily-activity-list" class="prts-activity-list">
                   <li class="prts-empty-note">暂无记录</li>
                 </ul>
+
+                <details id="daily-auto-drawer" class="prts-auto-drawer">
+                  <summary class="prts-auto-summary">
+                    <span class="prts-auto-summary-title">无人值守与托盘</span>
+                    <span id="daily-auto-summary-meta" class="prts-kicker prts-mono">默认关闭</span>
+                  </summary>
+                  <div class="prts-auto-body">
+                    <div class="prts-auto-toggles">
+                      <label class="prts-auto-check">
+                        <input type="checkbox" id="daily-auto-reconnect" />
+                        <span>ADB 安全自愈（不抢租约）</span>
+                      </label>
+                      <label class="prts-auto-check">
+                        <input type="checkbox" id="daily-auto-notify" />
+                        <span>完成 / 失败本地通知</span>
+                      </label>
+                      <label class="prts-auto-check">
+                        <input type="checkbox" id="daily-tray-close-min" />
+                        <span>关闭窗口最小化到托盘</span>
+                      </label>
+                      <label class="prts-auto-check">
+                        <input type="checkbox" id="daily-auto-schedule" />
+                        <span>每日定时执行</span>
+                      </label>
+                    </div>
+                    <div class="prts-auto-sched-row">
+                      <label class="prts-field" for="daily-auto-time" title="按 UTC 时间（HH:MM）触发，非本地时区">
+                        <span>UTC 时间</span>
+                        <input id="daily-auto-time" type="time" value="08:00" />
+                      </label>
+                      <label class="prts-field" for="daily-auto-task">
+                        <span>定时任务</span>
+                        <select id="daily-auto-task">
+                          <option value="StartUp">StartUp</option>
+                          <option value="Award">Award</option>
+                          <option value="InfrastCollect">InfrastCollect</option>
+                          <option value="MallInspect">MallInspect</option>
+                          <option value="SanityInspect">SanityInspect</option>
+                        </select>
+                      </label>
+                      <button type="button" id="daily-auto-save">保存配置</button>
+                    </div>
+                    <div id="daily-auto-status" class="prts-empty-note prts-auto-status">默认关闭；保存仍受 config:write 策略门控。</div>
+                  </div>
+                </details>
               </div>
               </section>
             </div>
@@ -510,9 +568,9 @@
               <label class="field">
                 <span>输入模式</span>
                 <select id="pc-input-mode">
+                  <option value="foreground" selected>foreground（前台 SendInput，Unity/PC 游戏推荐）</option>
                   <option value="auto">auto（后台 PostMessage 优先，卡顿时自动热切前台）</option>
                   <option value="background">background（仅后台 PostMessage，不抢鼠标）</option>
-                  <option value="foreground">foreground（前台 SendInput，需窗口在前台）</option>
                 </select>
               </label>
             </div>
@@ -646,7 +704,7 @@
             <label><input id="auto-notify" type="checkbox"> 完成/失败本地通知</label>
             <label><input id="auto-schedule" type="checkbox"> 每日定时 StartUp/Award</label>
             <label class="field"><span>回环 HTTP Webhook（可选，脱敏）</span><input id="auto-webhook" type="text" placeholder="http://127.0.0.1:8765/hook"></label>
-            <div class="row"><label class="inline" for="auto-time" title="按 UTC 时间（HH:MM）触发，例如北京时间 08:00 对应 UTC 00:00">UTC 时间</label><input id="auto-time" type="time" value="08:00" title="按 UTC 时间（HH:MM）触发，非本地时区"><select id="auto-task"><option>StartUp</option><option>Award</option></select><button id="auto-save">保存配置</button></div>
+            <div class="row"><label class="inline" for="auto-time" title="按 UTC 时间（HH:MM）触发，例如北京时间 08:00 对应 UTC 00:00">UTC 时间</label><input id="auto-time" type="time" value="08:00" title="按 UTC 时间（HH:MM）触发，非本地时区"><select id="auto-task"><option>StartUp</option><option>Award</option><option>InfrastCollect</option><option>MallInspect</option><option>SanityInspect</option></select><button id="auto-save">保存配置</button></div>
             <div id="automation-status" class="hint small">不会自动恢复危险写；仅回环 HTTP Webhook。</div>
           </details>
         </div>
@@ -1085,6 +1143,7 @@
     <script src="orbit-engine.js"></script>
     <script src="splash.js"></script>
     <script src="vision-hud.js"></script>
+    <script src="daily-presets.js"></script>
     <script src="main.js"></script>
     <script src="daily-ui.js"></script>
     <script src="debug-ui.js"></script>

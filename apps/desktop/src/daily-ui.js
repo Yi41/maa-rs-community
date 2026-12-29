@@ -113,10 +113,25 @@
   let currentDebrief = null;
   let lastStandaloneDebriefKey = null;
 
-  // Vision HUD observer
+  // Vision HUD observer & live trace auto-follow
   let visionHudEnabled = loadBoolPref("maa.visionHud", true);
+  let autoFollowEnabled = loadBoolPref("maa.autoFollow", true);
+  let lastAutoFollowAt = 0;
+  let autoFollowInFlight = false;
   let previewResizeObserver = null;
   let lightboxResizeObserver = null;
+
+  // Unattended drawer dirty guard & per-run start clock
+  const DAILY_AUTO_IDS = [
+    "daily-auto-reconnect",
+    "daily-auto-notify",
+    "daily-auto-schedule",
+    "daily-auto-time",
+    "daily-auto-task",
+  ];
+  let dailyAutoDirty = false;
+  const runStartTimes = new Map();
+  let lastActivitySig = "";
 
   const reducedMotionQuery = window.matchMedia
     ? window.matchMedia("(prefers-reduced-motion: reduce)")
@@ -773,8 +788,18 @@
         badges.push(`<span class="prts-badge is-error">未实现</span>`);
       }
 
+      const stageUpper = String(stageVal || "").trim().toUpperCase();
+      const quickPicks = window.MaaDailyPresets?.STAGE_QUICK_PICKS || ["1-7", "CE-6", "LS-6", "AP-5", "CA-5"];
+      const chipsHtml = quickPicks
+        .map((code) => `<button type="button" class="prts-stage-chip${stageUpper === code ? " is-active" : ""}" data-stage-pick="${esc(code)}" ${disabled ? "disabled" : ""}>${esc(code)}</button>`)
+        .join("");
+
       const fightPanel = def.isFight && checked
         ? `<div class="prts-fight-params" data-fight-panel="1">
+            <div class="prts-stage-picks" role="group" aria-label="常用关卡快捷选择">
+              <span class="prts-stage-picks-label">常用关卡</span>
+              ${chipsHtml}
+            </div>
             <label class="prts-field">
               <span>关卡代号</span>
               <input id="daily-gf-stage" type="text" spellcheck="false" value="${esc(stageVal)}" placeholder="1-7" ${disabled ? "disabled" : ""} />
@@ -808,6 +833,7 @@
             </div>
             <div class="prts-task-badges">${badges.join("")}</div>
           </label>
+          <div class="prts-task-telemetry" data-telemetry-for="${esc(def.type)}" hidden></div>
           ${fightPanel}
         </div>
       </div>`;
@@ -822,6 +848,343 @@
           ? `已选 ${selectedDefs.length} 项 · 涉及 ${caps.size} 类受控授权`
           : `已选 ${selectedDefs.length} 项 · 全部只读/安全`
         : "尚未选择任何行动";
+    }
+    syncTaskCardTelemetry();
+  }
+
+  function readCurrentFightPrefs() {
+    const stageRaw = $("daily-gf-stage")?.value ?? $("gf-stage-code")?.value ?? "1-7";
+    const runsRaw = Number($("daily-gf-runs")?.value ?? $("gf-max-runs")?.value ?? 1);
+    const minRaw = Number($("daily-gf-min-sanity")?.value ?? $("gf-min-sanity")?.value ?? 0);
+    const reqAutoEl = $("daily-gf-auto") || $("gf-require-auto");
+    return {
+      stageCode: String(stageRaw).trim() || "1-7",
+      maxRuns: Number.isInteger(runsRaw) && runsRaw >= 1 && runsRaw <= 999 ? runsRaw : 1,
+      minSanity: Number.isInteger(minRaw) && minRaw >= 0 && minRaw <= 999 ? minRaw : 0,
+      requireAuto: reqAutoEl ? !!reqAutoEl.checked : true,
+    };
+  }
+
+  function applyFightPrefsToLegacy(prefs) {
+    if (!prefs) return;
+    if ($("gf-stage-code")) $("gf-stage-code").value = prefs.stageCode || "1-7";
+    if ($("gf-max-runs")) $("gf-max-runs").value = String(prefs.maxRuns ?? 1);
+    if ($("gf-min-sanity")) $("gf-min-sanity").value = String(prefs.minSanity ?? 0);
+    if ($("gf-require-auto")) $("gf-require-auto").checked = prefs.requireAuto !== false;
+  }
+
+  function syncStageChipActive(stageVal) {
+    const upper = String(stageVal || "").trim().toUpperCase();
+    document.querySelectorAll("#daily-task-list button[data-stage-pick]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.stagePick === upper);
+    });
+  }
+
+  function persistFightPrefs() {
+    window.MaaDailyPresets?.saveFightPrefs?.(readCurrentFightPrefs());
+  }
+
+  function renderCustomPresets() {
+    const box = $("daily-custom-presets");
+    const saveBtn = $("daily-btn-save-preset");
+    const api = window.MaaDailyPresets;
+    if (!box || !api) return;
+    const list = api.loadCustomPresets();
+    if (!list.length) {
+      box.innerHTML = "";
+    } else {
+      box.innerHTML = list
+        .map((p) => `<span class="prts-custom-preset-chip">
+          <button type="button" class="prts-custom-preset-apply" data-custom-preset="${esc(p.id)}" title="应用方案：${esc(p.name)}（${esc(p.tasks.join(" / "))}）">${esc(p.name)}</button>
+          <button type="button" class="prts-custom-preset-del" data-preset-delete="${esc(p.id)}" aria-label="删除方案 ${esc(p.name)}" title="删除方案">×</button>
+        </span>`)
+        .join("");
+    }
+    if (saveBtn) {
+      const full = list.length >= api.MAX_CUSTOM_PRESETS;
+      saveBtn.disabled = full;
+      saveBtn.title = full
+        ? `已达上限（${api.MAX_CUSTOM_PRESETS} 个），请先删除旧方案`
+        : "保存当前勾选任务与刷图参数为本地方案（最多 6 个）";
+    }
+  }
+
+  function openPresetBar() {
+    const bar = $("daily-preset-bar");
+    const input = $("daily-preset-name");
+    if (!bar || !input) return;
+    bar.hidden = false;
+    input.value = "";
+    input.focus();
+  }
+
+  function closePresetBar() {
+    const bar = $("daily-preset-bar");
+    if (bar) bar.hidden = true;
+    if ($("daily-preset-name")) $("daily-preset-name").value = "";
+  }
+
+  function confirmSaveCustomPreset() {
+    const api = window.MaaDailyPresets;
+    const input = $("daily-preset-name");
+    if (!api || !input) return;
+    const name = input.value.trim();
+    if (!name) {
+      bridge?.toast?.("请输入方案名称", "warn");
+      input.focus();
+      return;
+    }
+    const tasks = DAILY_TASKS.filter((d) => selected.has(d.type) && isImplemented(d.type)).map((d) => d.type);
+    if (!tasks.length) {
+      bridge?.toast?.("请先勾选至少一项任务", "warn");
+      return;
+    }
+    const fightPrefs = tasks.includes("GenericFight") ? readCurrentFightPrefs() : null;
+    const res = api.saveCustomPreset({ name, tasks, fightPrefs });
+    if (!res.ok) {
+      bridge?.toast?.(res.reason === "limit" ? `最多只能保存 ${api.MAX_CUSTOM_PRESETS} 个自定义方案` : "方案名称或任务无效", "warn");
+      return;
+    }
+    closePresetBar();
+    renderCustomPresets();
+    bridge?.toast?.(`已保存方案：${res.preset.name}`, "ok");
+  }
+
+  function applyCustomPresetById(id) {
+    const api = window.MaaDailyPresets;
+    if (!api) return;
+    const entry = api.loadCustomPresets().find((p) => p.id === id);
+    if (!entry) return;
+    selected.clear();
+    for (const t of entry.tasks) {
+      if (isImplemented(t)) selected.add(t);
+    }
+    if (entry.fightPrefs) {
+      applyFightPrefsToLegacy(entry.fightPrefs);
+      api.saveFightPrefs(entry.fightPrefs);
+    }
+    renderTaskList();
+    syncRunBannerAndActions();
+    bridge?.toast?.(`已应用方案：${entry.name}`, "ok");
+  }
+
+  function getRunStartMs(runId) {
+    if (!runId) return Date.now();
+    if (runStartTimes.has(runId)) return runStartTimes.get(runId);
+    if (activeSession?.activeRunId === runId && activeSession.startedAt) {
+      runStartTimes.set(runId, activeSession.startedAt);
+      return activeSession.startedAt;
+    }
+    const evs = bridge?.state?.events || [];
+    for (let i = evs.length - 1; i >= 0; i--) {
+      const ev = evs[i];
+      if ((ev.kind === "run.started" || ev.kind === "task.started") && (ev.run_id === runId || ev.data?.run_id === runId)) {
+        const parsed = ev.ts ? Date.parse(ev.ts) : NaN;
+        if (Number.isFinite(parsed)) {
+          runStartTimes.set(runId, parsed);
+          return parsed;
+        }
+      }
+    }
+    const now = Date.now();
+    runStartTimes.set(runId, now);
+    return now;
+  }
+
+  function findLatestTraceForRun(runId) {
+    if (!runId || !bridge) return null;
+    const traces = bridge.state.traces || [];
+    for (let i = traces.length - 1; i >= 0; i--) {
+      if (traces[i]?.run_id === runId) return traces[i];
+    }
+    const hist = bridge.state.historyTraces;
+    if (hist?.runId === runId && Array.isArray(hist.items)) {
+      for (let i = hist.items.length - 1; i >= 0; i--) {
+        if (hist.items[i]) return hist.items[i];
+      }
+    }
+    return null;
+  }
+
+  function findLatestFinishedInfoForType(taskType) {
+    if (!bridge) return null;
+    const tasks = bridge.state.tasks || [];
+    for (let i = tasks.length - 1; i >= 0; i--) {
+      const t = tasks[i];
+      if (t?.task_type !== taskType) continue;
+      if (["done", "completed", "failed", "error", "stopped"].includes(t.state)) {
+        const isFail = t.state === "failed" || t.state === "error" || t.state === "stopped";
+        let runId = t.run_id || null;
+        if (!runId) {
+          const runs = bridge.state.runs || [];
+          const runMatch = runs.find((r) => t.task_id != null && r.task_id === t.task_id)
+            || runs.find((r) => r.task_type === taskType);
+          if (runMatch) runId = runMatch.run_id;
+        }
+        return { failed: isFail, runId, status: t.state };
+      }
+    }
+    const evs = bridge.state.events || [];
+    for (let i = evs.length - 1; i >= 0; i--) {
+      const ev = evs[i];
+      if (ev.kind !== "run.finished" && ev.kind !== "task.finished") continue;
+      if ((ev.data?.task_type || "") !== taskType) continue;
+      const st = ev.data?.status || "";
+      return {
+        failed: st !== "completed" && st !== "done",
+        runId: ev.run_id || ev.data?.run_id || null,
+        status: st || "done",
+      };
+    }
+    const runs = bridge.state.runs || [];
+    for (let i = 0; i < runs.length; i++) {
+      const r = runs[i];
+      if (r?.task_type !== taskType) continue;
+      if (r.status && r.status !== "running") {
+        return {
+          failed: r.status !== "completed" && r.status !== "done",
+          runId: r.run_id || null,
+          status: r.status,
+        };
+      }
+    }
+    return null;
+  }
+
+  function syncTaskCardTelemetry() {
+    if (!bridge) return;
+    const st = bridge.state.status?.state || "unknown";
+    const curRun = bridge.state.status?.current_run;
+    const isRunningState = st === "running" || st === "paused";
+    const pendingTasks = (bridge.state.tasks || []).filter((t) => t.state === "pending");
+
+    for (const def of DAILY_TASKS) {
+      const card = document.querySelector(`.prts-task-card[data-card-type="${def.type}"]`);
+      const tel = document.querySelector(`.prts-task-telemetry[data-telemetry-for="${def.type}"]`);
+      if (!card || !tel) continue;
+
+      let mode = "none";
+      let sig = "none";
+      let html = "";
+
+      if (isRunningState && curRun && curRun.task_type === def.type) {
+        mode = "running";
+        const latestTrace = findLatestTraceForRun(curRun.run_id);
+        const nodeText = curRun.node || latestTrace?.node || "初始化…";
+        const scoreVal = latestTrace?.observation?.result?.score;
+        const scoreText = typeof scoreVal === "number" && Number.isFinite(scoreVal)
+          ? scoreVal.toFixed(3)
+          : "";
+        const elapsedText = formatElapsed(Date.now() - getRunStartMs(curRun.run_id));
+        const runStateLabel = st === "paused" ? "已暂停" : "执行中";
+        sig = `run|${st}|${curRun.run_id || ""}|${nodeText}|${scoreText}|${elapsedText}`;
+        html = `<span class="prts-lamp ${st === "paused" ? "is-confirm" : "is-running"}" aria-hidden="true"></span>` +
+          `<span class="prts-ttel-state">${esc(runStateLabel)}</span>` +
+          `<span class="prts-ttel-meta prts-mono" title="${esc(nodeText)}">${esc(nodeText)}${scoreText ? ` · ${esc(scoreText)}` : ""} · ${esc(elapsedText)}</span>`;
+      } else {
+        const qIdx = pendingTasks.findIndex((t) => t.task_type === def.type);
+        if (qIdx >= 0) {
+          mode = "queued";
+          const qCount = pendingTasks.filter((t) => t.task_type === def.type).length;
+          sig = `q|${qIdx + 1}|${qCount}`;
+          html = `<span class="prts-ttel-qbadge prts-mono">#${qIdx + 1}</span>` +
+            `<span class="prts-ttel-meta">排队等待执行${qCount > 1 ? ` · 共 ${qCount} 项` : ""}</span>`;
+        } else {
+          const fin = findLatestFinishedInfoForType(def.type);
+          if (fin) {
+            mode = fin.failed ? "failed" : "done";
+            const labelText = fin.failed ? (bridge.LABELS[fin.status] || "已失败") : "已完成";
+            const btnText = fin.failed ? "查看失败 Trace" : "查看 Trace";
+            sig = `fin|${mode}|${fin.status}|${fin.runId || ""}`;
+            html = `<span class="prts-lamp ${fin.failed ? "is-error" : "is-idle"}" aria-hidden="true"></span>` +
+              `<span class="prts-ttel-state ${fin.failed ? "prts-red-text" : "prts-dim"}">${esc(labelText)}</span>` +
+              `<button type="button" class="prts-btn-ghost prts-ttel-jump${fin.failed ? " is-err" : ""}" data-jump-run="${esc(fin.runId || "")}">${esc(btnText)}</button>`;
+          }
+        }
+      }
+
+      card.classList.toggle("is-running-card", mode === "running");
+      card.classList.toggle("is-queued-card", mode === "queued");
+      card.classList.toggle("is-done-card", mode === "done");
+      card.classList.toggle("is-failed-card", mode === "failed");
+
+      if (mode === "none") {
+        if (!tel.hidden) tel.hidden = true;
+        if (tel.dataset.sig !== "none") {
+          tel.dataset.sig = "none";
+          tel.innerHTML = "";
+        }
+      } else {
+        if (tel.hidden) tel.hidden = false;
+        if (tel.dataset.sig !== sig) {
+          tel.dataset.sig = sig;
+          tel.innerHTML = html;
+        }
+      }
+    }
+  }
+
+  function dailyAutoFocused() {
+    const id = document.activeElement?.id;
+    return !!id && DAILY_AUTO_IDS.includes(id);
+  }
+
+  function syncAutoDrawer() {
+    if (!bridge) return;
+    const a = bridge.state.automation;
+    const trayOn = loadBoolPref("maa.closeToTray", false);
+    const metaEl = $("daily-auto-summary-meta");
+    const statusEl = $("daily-auto-status");
+    const saveBtn = $("daily-auto-save");
+    const trayChk = $("daily-tray-close-min");
+
+    if (trayChk && document.activeElement !== trayChk) {
+      trayChk.checked = trayOn;
+    }
+
+    if (a && !dailyAutoDirty && !dailyAutoFocused()) {
+      if ($("daily-auto-reconnect")) $("daily-auto-reconnect").checked = !!a.reconnect_enabled;
+      if ($("daily-auto-notify")) $("daily-auto-notify").checked = !!a.notifications_enabled;
+      const scheds = Array.isArray(a.schedules) ? a.schedules : [];
+      if ($("daily-auto-schedule")) $("daily-auto-schedule").checked = scheds.some((s) => s.enabled);
+      const first = scheds[0];
+      if (first) {
+        if ($("daily-auto-time")) $("daily-auto-time").value = first.time_utc || "08:00";
+        if ($("daily-auto-task")) $("daily-auto-task").value = first.task_type || "StartUp";
+      }
+    }
+
+    if (metaEl) {
+      if (dailyAutoDirty) {
+        metaEl.textContent = "未保存";
+      } else {
+        const parts = [];
+        if (a?.reconnect_enabled) parts.push("自愈");
+        if (a?.notifications_enabled) parts.push("通知");
+        if ((a?.schedules || []).some((s) => s.enabled)) parts.push("定时");
+        if (trayOn) parts.push("托盘");
+        metaEl.textContent = parts.length ? parts.join(" · ") : "默认关闭";
+      }
+    }
+
+    if (statusEl) {
+      if (dailyAutoDirty) {
+        statusEl.textContent = "有未保存修改；点击「保存配置」写入（仍需 config:write 授权）。";
+      } else if (a) {
+        const schedCount = (a.schedules || []).filter((s) => s.enabled).length;
+        statusEl.textContent = `自愈=${a.reconnect_enabled ? "开" : "关"} · 通知=${a.notifications_enabled ? "开" : "关"} · 定时=${schedCount} · ${a.last_result || "未执行"}`;
+      } else if (!bridge.state.daemon?.connected) {
+        statusEl.textContent = "等待 maad 连接…";
+      } else {
+        statusEl.textContent = "默认关闭；保存仍受 config:write 策略门控。";
+      }
+    }
+
+    if (saveBtn) {
+      const legacySave = $("auto-save");
+      saveBtn.disabled = legacySave
+        ? !!legacySave.disabled
+        : !bridge.state.daemon?.connected || !bridge.canWrite() || bridge.state.busy;
     }
   }
 
@@ -924,8 +1287,40 @@
     };
     copyDisabled("daily-btn-refresh-win", "btn-refresh-windows");
     if ($("daily-btn-refresh-win")) $("daily-btn-refresh-win").hidden = !isPc;
-    copyDisabled("daily-btn-connect", "btn-connect");
-    copyDisabled("daily-btn-disconnect", "btn-disconnect");
+    const daemonOk = !!bridge.state.daemon?.connected;
+    const a = bridge.state.authority;
+    const otherOwner = !bridge.canWrite() && !!a?.owner && a.owner !== "gui";
+    const ownerLabel = otherOwner ? (bridge.OWNER_LABELS?.[a.owner] || a.owner) : "";
+    const canAutoClaimGui = !bridge.canWrite() && (!a?.owner || a.owner === "gui") && !a?.closed;
+    const connBtn = $("daily-btn-connect");
+    if (connBtn) {
+      const busyConn = ["connected", "connecting", "running", "paused"].includes(st);
+      connBtn.disabled = !daemonOk || bridge.state.busy || otherOwner || !!a?.closed || busyConn;
+      if (!daemonOk) {
+        connBtn.title = "等待 maad 守护进程上线";
+      } else if (otherOwner) {
+        connBtn.title = `控制权由 ${ownerLabel} 持有，请先在右下角「战况与授权」手动接管`;
+      } else if (a?.closed) {
+        connBtn.title = "daemon 正在关闭，无法连接";
+      } else if (busyConn) {
+        connBtn.title = st === "connected" ? "当前设备已连接" : "设备连接或任务运行中";
+      } else if (canAutoClaimGui) {
+        connBtn.title = "点击将先获取/接回 GUI 控制权并连接设备";
+      } else {
+        connBtn.title = "连接目标设备或 PC 窗口";
+      }
+    }
+    const discBtn = $("daily-btn-disconnect");
+    if (discBtn) {
+      discBtn.disabled = !daemonOk || bridge.state.busy || otherOwner || !!a?.closed || st === "idle" || st === "unknown";
+      if (otherOwner) {
+        discBtn.title = `控制权由 ${ownerLabel} 持有，请先在右下角「战况与授权」手动接管`;
+      } else if (canAutoClaimGui && st !== "idle" && st !== "unknown") {
+        discBtn.title = "点击将先获取/接回 GUI 控制权并断开设备";
+      } else {
+        discBtn.title = "断开当前设备连接";
+      }
+    }
     copyDisabled("daily-btn-probe", "btn-probe");
   }
 
@@ -1021,6 +1416,7 @@
           elapsedTimer = setInterval(() => {
             const base = activeSession?.startedAt || Date.now();
             if ($("daily-run-elapsed")) $("daily-run-elapsed").textContent = formatElapsed(Date.now() - base);
+            syncTaskCardTelemetry();
           }, 1000);
         }
         if ($("daily-run-elapsed") && activeSession?.startedAt) {
@@ -1037,7 +1433,19 @@
       $("daily-cta-wrap")?.classList.toggle("is-disabled", !!preflightBtn.disabled);
     }
     if (enqueueBtn) {
-      enqueueBtn.disabled = !bridge.state.daemon?.connected || running || bridge.state.busy || !bridge.canWrite() || selectedCount === 0;
+      const daemonOk = !!bridge.state.daemon?.connected;
+      enqueueBtn.disabled = !daemonOk || running || bridge.state.busy || !bridge.canWrite() || selectedCount === 0;
+      if (!daemonOk) {
+        enqueueBtn.title = "等待 maad 守护进程上线";
+      } else if (running) {
+        enqueueBtn.title = "任务运行中，暂不可入队";
+      } else if (selectedCount === 0) {
+        enqueueBtn.title = "请先勾选至少一项任务";
+      } else if (!bridge.canWrite()) {
+        enqueueBtn.title = "需先持有 GUI 控制权（点击右下角「获取/接回控制权」，或点「开始日常行动…」自动申请）";
+      } else {
+        enqueueBtn.title = "仅将所选任务排入队列，不签发授权、不自动启动";
+      }
     }
     const prevRun = state3d.running;
     state3d.running = running;
@@ -1049,7 +1457,11 @@
   function syncStatusAndGrants() {
     if (!bridge) return;
     const sanity = extractLatestSanity();
-    if ($("daily-sanity-cur")) $("daily-sanity-cur").textContent = sanity ? sanity.current : "—";
+    const sanityCurEl = $("daily-sanity-cur");
+    if (sanityCurEl) {
+      sanityCurEl.textContent = sanity ? sanity.current : "—";
+      sanityCurEl.classList.toggle("is-empty", !sanity);
+    }
     if ($("daily-sanity-max")) $("daily-sanity-max").textContent = sanity ? `/ ${sanity.max}` : "/ —";
     const sanityFill = $("daily-sanity-fill");
     if (sanityFill) {
@@ -1087,6 +1499,18 @@
         leaseBtn.disabled = !!legacyRelease?.disabled;
         leaseBtn.dataset.mode = "release";
       }
+    } else if (a?.owner === "gui") {
+      if (leaseLamp) leaseLamp.className = "prts-lamp is-confirm";
+      if (leaseText) leaseText.textContent = `已有 GUI 租约 · epoch ${a.epoch ?? "?"}`;
+      if (authBadge) {
+        authBadge.className = "prts-badge";
+        authBadge.textContent = "只读";
+      }
+      if (leaseBtn) {
+        leaseBtn.textContent = legacyTake?.textContent || "接回 GUI 租约";
+        leaseBtn.disabled = !!legacyTake?.disabled;
+        leaseBtn.dataset.mode = "take";
+      }
     } else if (a?.owner && a.owner !== "gui") {
       if (leaseLamp) leaseLamp.className = "prts-lamp is-confirm";
       if (leaseText) leaseText.textContent = `由 ${bridge.OWNER_LABELS[a.owner] || a.owner} 持锁`;
@@ -1121,24 +1545,38 @@
         .filter((e) => ["run.started", "run.finished", "task.started", "task.finished", "connection.changed"].includes(e.kind))
         .slice(-5)
         .reverse();
-      if (!items.length) {
-        actEl.innerHTML = `<li class="prts-empty-note">暂无记录</li>`;
-      } else {
-        actEl.innerHTML = items.map((ev) => {
-          const d = ev.data || {};
-          let text = ev.kind;
-          if (ev.kind === "run.started" || ev.kind === "task.started") {
-            text = `开始 ${d.task_type || "任务"}`;
-          } else if (ev.kind === "run.finished" || ev.kind === "task.finished") {
-            text = `结束：${bridge.LABELS[d.status] || d.status || "?"}${d.failed_reason_code ? ` (${d.failed_reason_code})` : ""}`;
-          } else if (ev.kind === "connection.changed") {
-            text = `设备 ${d.connected ? "已连接" : "已断开"}`;
-          }
-          return `<li class="prts-activity-item">
-            <span class="prts-activity-text" title="${esc(text)}">${esc(text)}</span>
-            <span class="prts-mono">${esc(bridge.fmtTime(ev.ts))}</span>
-          </li>`;
-        }).join("");
+      const actSig = items.map((ev) => `${ev.kind}:${ev.seq}:${ev.run_id || ev.data?.run_id || ""}:${ev.data?.status || ""}`).join("|");
+      if (actSig !== lastActivitySig) {
+        lastActivitySig = actSig;
+        if (!items.length) {
+          actEl.innerHTML = `<li class="prts-empty-note">暂无记录</li>`;
+        } else {
+          actEl.innerHTML = items.map((ev) => {
+            const d = ev.data || {};
+            const runId = ev.run_id || d.run_id || "";
+            let text = ev.kind;
+            if (ev.kind === "run.started" || ev.kind === "task.started") {
+              text = `开始 ${d.task_type || "任务"}`;
+            } else if (ev.kind === "run.finished" || ev.kind === "task.finished") {
+              text = `结束：${bridge.LABELS[d.status] || d.status || "?"}${d.failed_reason_code ? ` (${d.failed_reason_code})` : ""}`;
+            } else if (ev.kind === "connection.changed") {
+              text = `设备 ${d.connected ? "已连接" : "已断开"}`;
+            }
+            const isJumpable = ev.kind !== "connection.changed";
+            if (isJumpable) {
+              return `<li class="prts-activity-item">
+                <button type="button" class="prts-activity-btn" data-activity-run="${esc(runId)}" title="${runId ? `跳转至 Trace (${esc(runId)})` : "无关联 run ID"}">
+                  <span class="prts-activity-text">${esc(text)}</span>
+                  <span class="prts-mono">${esc(bridge.fmtTime(ev.ts))}</span>
+                </button>
+              </li>`;
+            }
+            return `<li class="prts-activity-item">
+              <span class="prts-activity-text" title="${esc(text)}">${esc(text)}</span>
+              <span class="prts-mono">${esc(bridge.fmtTime(ev.ts))}</span>
+            </li>`;
+          }).join("");
+        }
       }
     }
   }
@@ -1161,7 +1599,7 @@
     }
   }
 
-  function applyPreviewFrame(frame, modeLabel, base64Png, detections) {
+  function applyPreviewFrame(frame, modeLabel, base64Png, detections, monitorTag) {
     const fw = frame.width || 1280;
     const fh = frame.height || 720;
     previewData = {
@@ -1184,7 +1622,12 @@
     }
     if (ph) ph.hidden = true;
     if (stage) stage.classList.add("has-image");
-    if ($("daily-monitor-tag")) $("daily-monitor-tag").textContent = "PRTS // LIVE FEED";
+    const tagEl = $("daily-monitor-tag");
+    if (tagEl) {
+      const tagText = monitorTag || "PRTS // LIVE FEED";
+      tagEl.textContent = tagText;
+      tagEl.title = tagText;
+    }
     if ($("daily-preview-mode")) $("daily-preview-mode").textContent = modeLabel;
     if ($("daily-preview-id")) $("daily-preview-id").textContent = `帧号：${frame.frame_id}`;
     if ($("daily-preview-dim")) $("daily-preview-dim").textContent = `${fw}×${fh}`;
@@ -1205,11 +1648,17 @@
 
   async function onFrameCaptured(frame, method, explicitTrace) {
     if (!bridge || !frame?.frame_id) return;
-    const modeLabel = method === "trace.frame"
-      ? "识别帧"
-      : method === "core.screenshot"
-        ? "控制权 core"
-        : "只读 observe";
+    const isAutoFollow = method === "trace.autofollow";
+    const modeLabel = isAutoFollow
+      ? "实时追踪"
+      : method === "trace.frame"
+        ? "识别帧"
+        : method === "core.screenshot"
+          ? "控制权 core"
+          : "只读 observe";
+    const monitorTag = isAutoFollow
+      ? `PRTS // LIVE TRACE · ${explicitTrace?.node || "NODE"}`
+      : "PRTS // LIVE FEED";
     try {
       const info = await bridge.rpc("frame.get", {
         frame_id: frame.frame_id,
@@ -1227,10 +1676,36 @@
         modeLabel,
         info.bytes_base64,
         dets,
+        monitorTag,
       );
     } catch (e) {
       setPreviewStatus(`预览加载失败：${bridge.errText(e)}`, true);
     }
+  }
+
+  function setAutoFollowEnabled(enabled) {
+    autoFollowEnabled = !!enabled;
+    saveBoolPref("maa.autoFollow", autoFollowEnabled);
+    const chk = $("daily-toggle-autofollow");
+    if (chk) chk.checked = autoFollowEnabled;
+    if (!autoFollowEnabled) lastAutoFollowAt = 0;
+  }
+
+  function onTraceIngested(trace) {
+    if (!autoFollowEnabled || !bridge || !trace) return;
+    if (bridge.state?.daemon?.connected === false) return;
+    const frameId = trace.frame_id || trace.stages?.pre_frame_id || null;
+    if (!frameId) return;
+    if (previewPending || autoFollowInFlight) return;
+    const now = Date.now();
+    if (now - lastAutoFollowAt < 900) return;
+    lastAutoFollowAt = now;
+    autoFollowInFlight = true;
+    Promise.resolve(onFrameCaptured({ frame_id: frameId }, "trace.autofollow", trace))
+      .catch(() => {})
+      .finally(() => {
+        autoFollowInFlight = false;
+      });
   }
 
   async function capturePreview() {
@@ -1807,9 +2282,32 @@
         $("daily-conn-target").value = e.target.value;
       }
     });
+    async function ensureGuiLeaseThenClick(legacyBtnId) {
+      if (!bridge) return;
+      if (bridge.canWrite()) {
+        $(legacyBtnId)?.click();
+        return;
+      }
+      const a = bridge.state.authority;
+      if (a?.owner && a.owner !== "gui") {
+        const ownerLabel = bridge.OWNER_LABELS?.[a.owner] || a.owner;
+        bridge.toast?.(`控制权由 ${ownerLabel} 持有，请先在右下角「战况与授权」手动接管`, "warn");
+        return;
+      }
+      if (a?.closed) {
+        bridge.toast?.("daemon 正在关闭，无法执行操作", "warn");
+        return;
+      }
+      await bridge.takeControl?.();
+      const targetBtn = $(legacyBtnId);
+      if (bridge.canWrite() && targetBtn && !targetBtn.disabled) {
+        targetBtn.click();
+      }
+    }
+
     $("daily-btn-refresh-win")?.addEventListener("click", () => $("btn-refresh-windows")?.click());
-    $("daily-btn-connect")?.addEventListener("click", () => $("btn-connect")?.click());
-    $("daily-btn-disconnect")?.addEventListener("click", () => $("btn-disconnect")?.click());
+    $("daily-btn-connect")?.addEventListener("click", () => void ensureGuiLeaseThenClick("btn-connect"));
+    $("daily-btn-disconnect")?.addEventListener("click", () => void ensureGuiLeaseThenClick("btn-disconnect"));
     $("daily-btn-probe")?.addEventListener("click", () => $("btn-probe")?.click());
     $("daily-btn-pause")?.addEventListener("click", () => $("btn-pause")?.click());
     $("daily-btn-resume")?.addEventListener("click", () => $("btn-resume")?.click());
@@ -1836,6 +2334,56 @@
       });
     });
 
+    $("daily-btn-save-preset")?.addEventListener("click", () => openPresetBar());
+    $("daily-preset-confirm")?.addEventListener("click", () => confirmSaveCustomPreset());
+    $("daily-preset-cancel")?.addEventListener("click", () => closePresetBar());
+    $("daily-preset-name")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        confirmSaveCustomPreset();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closePresetBar();
+      }
+    });
+    $("daily-custom-presets")?.addEventListener("click", (e) => {
+      const delBtn = e.target.closest("button[data-preset-delete]");
+      if (delBtn) {
+        e.stopPropagation();
+        window.MaaDailyPresets?.deleteCustomPreset?.(delBtn.dataset.presetDelete);
+        renderCustomPresets();
+        bridge.toast("已删除自定义方案", "ok");
+        return;
+      }
+      const applyBtn = e.target.closest("button[data-custom-preset]");
+      if (applyBtn) applyCustomPresetById(applyBtn.dataset.customPreset);
+    });
+
+    $("daily-task-list")?.addEventListener("click", (e) => {
+      const jumpBtn = e.target.closest("button[data-jump-run]");
+      if (jumpBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        bridge?.openTraceForRun?.(jumpBtn.dataset.jumpRun || null);
+        return;
+      }
+      const chipBtn = e.target.closest("button[data-stage-pick]");
+      if (chipBtn && !chipBtn.disabled) {
+        e.preventDefault();
+        e.stopPropagation();
+        const code = chipBtn.dataset.stagePick;
+        const stageInput = $("daily-gf-stage");
+        if (stageInput) {
+          stageInput.value = code;
+          syncFightInputsToLegacy(stageInput);
+        } else if ($("gf-stage-code")) {
+          $("gf-stage-code").value = code;
+        }
+        syncStageChipActive(code);
+        persistFightPrefs();
+      }
+    });
+
     $("daily-task-list")?.addEventListener("change", (e) => {
       const box = e.target.closest("input[data-daily-task]");
       if (box) {
@@ -1846,12 +2394,70 @@
         syncRunBannerAndActions();
         return;
       }
-      if (e.target.id === "daily-gf-auto") syncFightInputsToLegacy(e.target);
+      if (e.target.id === "daily-gf-auto") {
+        syncFightInputsToLegacy(e.target);
+        persistFightPrefs();
+      }
     });
     $("daily-task-list")?.addEventListener("input", (e) => {
       if (["daily-gf-stage", "daily-gf-runs", "daily-gf-min-sanity"].includes(e.target.id)) {
         syncFightInputsToLegacy(e.target);
+        if (e.target.id === "daily-gf-stage") syncStageChipActive(e.target.value);
+        persistFightPrefs();
       }
+    });
+
+    $("daily-activity-list")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-activity-run]");
+      if (!btn) return;
+      const runId = btn.dataset.activityRun || "";
+      if (!runId) {
+        bridge?.toast?.("该记录暂无关联 run Trace", "warn");
+        return;
+      }
+      bridge?.openTraceForRun?.(runId);
+    });
+
+    for (const id of DAILY_AUTO_IDS) {
+      const el = $(id);
+      if (!el) continue;
+      el.addEventListener("input", () => {
+        dailyAutoDirty = true;
+        syncAutoDrawer();
+      });
+      el.addEventListener("change", () => {
+        dailyAutoDirty = true;
+        syncAutoDrawer();
+      });
+    }
+    $("daily-auto-drawer")?.addEventListener("toggle", (e) => {
+      const drawer = e.currentTarget;
+      if (!drawer?.open) return;
+      requestAnimationFrame(() => {
+        drawer.scrollIntoView({
+          block: "nearest",
+          behavior: state3d.reducedMotion ? "auto" : "smooth",
+        });
+      });
+    });
+
+    $("daily-tray-close-min")?.addEventListener("change", (e) => {
+      const checked = !!e.target.checked;
+      saveBoolPref("maa.closeToTray", checked);
+      void bridge?.setCloseToTray?.(checked);
+      syncAutoDrawer();
+    });
+    $("daily-auto-save")?.addEventListener("click", async () => {
+      if (!bridge) return;
+      if ($("auto-reconnect")) $("auto-reconnect").checked = !!$("daily-auto-reconnect")?.checked;
+      if ($("auto-notify")) $("auto-notify").checked = !!$("daily-auto-notify")?.checked;
+      if ($("auto-schedule")) $("auto-schedule").checked = !!$("daily-auto-schedule")?.checked;
+      if ($("auto-time") && $("daily-auto-time")) $("auto-time").value = $("daily-auto-time").value || "08:00";
+      if ($("auto-task") && $("daily-auto-task")) $("auto-task").value = $("daily-auto-task").value || "StartUp";
+      if (bridge.state) bridge.state.automationDirty = true;
+      await bridge.saveAutomation?.();
+      if (!bridge.state?.automationDirty) dailyAutoDirty = false;
+      syncAutoDrawer();
     });
 
     $("daily-btn-enqueue-only")?.addEventListener("click", () => void enqueueOnly());
@@ -1859,6 +2465,11 @@
     $("daily-btn-capture")?.addEventListener("click", () => void capturePreview());
     $("daily-btn-load-trace-frame")?.addEventListener("click", () => void loadLatestTraceFrame());
 
+    const dailyAutoFollowChk = $("daily-toggle-autofollow");
+    if (dailyAutoFollowChk) {
+      dailyAutoFollowChk.checked = autoFollowEnabled;
+      dailyAutoFollowChk.addEventListener("change", () => setAutoFollowEnabled(dailyAutoFollowChk.checked));
+    }
     const dailyHudChk = $("daily-toggle-vision-hud");
     const lbHudChk = $("lightbox-toggle-vision-hud");
     if (dailyHudChk) {
@@ -2077,12 +2688,15 @@
     if (sig !== lastTaskListSig) {
       lastTaskListSig = sig;
       renderTaskList();
+    } else {
+      syncTaskCardTelemetry();
     }
     if (window.MaaSplash?.isActive?.()) window.MaaSplash.updateSplashTelemetry();
     syncConnBar();
     syncRunBannerAndActions();
     syncStatusAndGrants();
     syncPreviewControls();
+    syncAutoDrawer();
     checkStandaloneDebrief();
     void tickSession();
   }
@@ -2091,8 +2705,14 @@
     if (initialized) return;
     bridge = desktopBridge;
     initialized = true;
+    const savedFight = window.MaaDailyPresets?.loadFightPrefs?.();
+    if (savedFight) applyFightPrefsToLegacy(savedFight);
     bindEvents();
+    renderCustomPresets();
     renderTaskList();
+    const trayOn = loadBoolPref("maa.closeToTray", false);
+    if ($("daily-tray-close-min")) $("daily-tray-close-min").checked = trayOn;
+    void bridge?.setCloseToTray?.(trayOn);
     sync();
     applyPerspectiveTransforms(false);
     window.MaaSplash?.playSplash?.(false);
@@ -2191,6 +2811,8 @@
     syncBgOrbitPhase: (targetMode) => window.MaaOrbitEngine?.syncBgOrbitPhase?.(targetMode),
     getCurrentOrbitMeta: () => window.MaaOrbitEngine?.getCurrentOrbitMeta?.() ?? null,
     onFrameCaptured,
+    onTraceIngested,
+    setAutoFollowEnabled,
     previewFrameById,
     setLivePreviewState,
     setDepthPreviewOffset,

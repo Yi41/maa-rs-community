@@ -1440,10 +1440,12 @@ async function capture() {
 // ------------------------------------------------------------------ ingest
 function ingestTraces(list) {
   let changed = false;
+  let latestTrace = null;
   for (const t of list) {
     if (!t || t.seq == null || state.seenTraces.has(t.seq)) continue;
     state.seenTraces.add(t.seq);
     state.traces.push(t);
+    if (!latestTrace || t.seq > latestTrace.seq) latestTrace = t;
     changed = true;
   }
   if (!changed) return;
@@ -1453,6 +1455,7 @@ function ingestTraces(list) {
     for (const t of drop) state.seenTraces.delete(t.seq);
   }
   renderTraces();
+  if (latestTrace) window.MaaDailyUI?.onTraceIngested?.(latestTrace);
 }
 
 function addLog(rec) {
@@ -1854,7 +1857,7 @@ function saveInputs() {
     localStorage.setItem("maa.serial", $("serial").value.trim());
     localStorage.setItem("maa.touchMode", $("touch-mode").value);
     localStorage.setItem("maa.pcWindowTarget", $("pc-window-target")?.value.trim() || "");
-    localStorage.setItem("maa.pcInputMode", $("pc-input-mode")?.value || "auto");
+    localStorage.setItem("maa.pcInputMode", $("pc-input-mode")?.value || "foreground");
     localStorage.setItem("maa.logKeep", String(state.logKeep));
     localStorage.setItem("maa.logLevel", state.logLevel);
   } catch (_) {
@@ -1879,7 +1882,7 @@ function initInputs() {
   $("serial").value = get("maa.serial", "127.0.0.1:16384");
   $("touch-mode").value = get("maa.touchMode", "auto");
   if ($("pc-window-target")) $("pc-window-target").value = get("maa.pcWindowTarget", "");
-  if ($("pc-input-mode")) $("pc-input-mode").value = get("maa.pcInputMode", "auto");
+  if ($("pc-input-mode")) $("pc-input-mode").value = get("maa.pcInputMode", "foreground");
   syncProviderFields();
   state.logKeep = Number(get("maa.logKeep", "500")) || 500;
   state.logLevel = get("maa.logLevel", "info");
@@ -2051,7 +2054,26 @@ function bindEvents() {
             picker.appendChild(opt);
           }
           pickerField.hidden = false;
-          toast(`已发现 ${targets.length} 个可见窗口`, "ok");
+          const targetInput = $("pc-window-target");
+          const curTarget = (targetInput?.value || "").trim().toLowerCase();
+          const curStillValid = !!curTarget && targets.some((t) =>
+            [t.address, t.surface_id, t.label].some((v) => String(v || "").trim().toLowerCase() === curTarget),
+          );
+          const gameTarget = targets.find((t) => /明日方舟|Arknights/i.test(String(t.label || "")));
+          if (!curStillValid && gameTarget) {
+            const pickAddr = gameTarget.address || gameTarget.surface_id || "";
+            if (pickAddr) {
+              picker.value = pickAddr;
+              if (targetInput) targetInput.value = pickAddr;
+              saveInputs();
+              toast(`已发现 ${targets.length} 个窗口，已自动选中：${gameTarget.label || gameTarget.surface_id} (${pickAddr})`, "ok");
+            } else {
+              toast(`已发现 ${targets.length} 个可见窗口`, "ok");
+            }
+          } else {
+            toast(`已发现 ${targets.length} 个可见窗口`, "ok");
+          }
+          window.MaaDailyUI?.sync?.();
         } catch (e) {
           toast(`枚举窗口失败：${errText(e)}`, "err");
         }
@@ -2080,7 +2102,7 @@ function bindEvents() {
       params = {
         provider: "pc_window",
         address: target,
-        input_mode: $("pc-input-mode")?.value || "auto",
+        input_mode: $("pc-input-mode")?.value || "foreground",
       };
     } else {
       params = {
@@ -2483,6 +2505,25 @@ function openTraceForRun(runId) {
   $("trace-wrap")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
+async function setCloseToTray(enabled) {
+  const next = !!enabled;
+  try {
+    localStorage.setItem("maa.closeToTray", next ? "1" : "0");
+  } catch (_) {
+    // ignore storage failure
+  }
+  if (!invoke) {
+    return { ok: false, fallback: true, enabled: next };
+  }
+  try {
+    await invoke("set_close_to_tray", { enabled: next });
+    return { ok: true, enabled: next };
+  } catch (e) {
+    console.warn("set_close_to_tray failed", e);
+    return { ok: false, error: String(e?.message ?? e), enabled: next };
+  }
+}
+
 window.MaaDesktopBridge = {
   state,
   rpc,
@@ -2501,6 +2542,8 @@ window.MaaDesktopBridge = {
   saveInputs,
   syncProviderFields,
   buildGenericFightParams,
+  saveAutomation,
+  setCloseToTray,
   findTraceBySeq,
   visibleTraces,
   selectTraceBySeq,

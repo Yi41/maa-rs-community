@@ -1,12 +1,13 @@
-//! Default-off ADB recovery, notifications and UTC StartUp/Award schedules.
+//! Default-off ADB recovery, notifications and local/UTC StartUp/Award/InfrastCollect/InfrastShift schedules.
 use crate::CoreService;
-use chrono::{Datelike, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
 use maa_types::{
     automation::{AutomationConfig, AutomationSchedule},
     error::{MaaCode, MaaError},
     policy::{GrantRequest, GrantScope, PolicyBudget, PolicyRequest},
-    redact::redact_text,
+    redact::{redact_text, redact_value},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +23,14 @@ use std::{
 
 const MAX_AUTOMATION_FILE: u64 = 64 * 1024;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WebhookDelivery {
+    ts: String,
+    ok: bool,
+    event: String,
+    detail: String,
+}
+
 #[derive(Default)]
 struct AutomationInner {
     config: AutomationConfig,
@@ -29,6 +38,7 @@ struct AutomationInner {
     was_connected: bool,
     seen_runs: BTreeMap<String, String>,
     last_result: Option<String>,
+    last_webhook: Option<WebhookDelivery>,
 }
 
 pub struct AutomationStore {
@@ -58,9 +68,39 @@ impl AutomationStore {
 
     pub fn status(&self) -> Value {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        json!({"schema_version": 1, "config": g.config, "last_result": g.last_result,
+        let now_utc = Utc::now();
+        let now_local = Local::now();
+        let upcoming = compute_schedule_countdowns(&g.config.schedules, now_utc, now_local);
+        let next_run = upcoming.first().cloned().unwrap_or(Value::Null);
+        let next_shift = upcoming
+            .iter()
+            .find(|v| v["task_type"].as_str() == Some("InfrastShift"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let next_infrast = upcoming
+            .iter()
+            .find(|v| {
+                matches!(
+                    v["task_type"].as_str(),
+                    Some("InfrastShift" | "InfrastCollect")
+                )
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        json!({
+            "schema_version": 1,
+            "config": g.config,
+            "last_result": g.last_result,
+            "local_timezone": now_local.format("%:z").to_string(),
+            "server_time_local": now_local.to_rfc3339(),
+            "next_run": next_run,
+            "next_shift": next_shift,
+            "next_infrast": next_infrast,
+            "upcoming": upcoming,
+            "last_webhook": g.last_webhook,
             "defaults": {"reconnect_enabled": false, "notifications_enabled": false, "schedules": false},
-            "read_only_status_endpoint": "not_implemented"})
+            "read_only_status_endpoint": "not_implemented",
+        })
     }
 
     pub fn configure(
@@ -77,19 +117,45 @@ impl AutomationStore {
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let old = g.config.clone();
+        let old_tasks: BTreeSet<String> = old
+            .schedules
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.task_type.clone())
+            .collect();
+        let desired_tasks: BTreeSet<String> = config
+            .schedules
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.task_type.clone())
+            .collect();
+        let tasks_changed = desired_tasks != old_tasks;
+        let obsolete_ids: Vec<String> = if tasks_changed {
+            active_automation_grant_ids(
+                core,
+                &["task:start", "input:tap", "input:swipe", "infrast:collect"],
+            )
+        } else {
+            Vec::new()
+        };
         let mut created = Vec::new();
         let result = (|| {
             if config.reconnect_enabled && !old.reconnect_enabled {
                 created.push(ensure_grant(core, owner, "device:reconnect", 12, &[])?.id);
             }
-            let schedule_enabled = config.schedules.iter().any(|s| s.enabled);
-            let was_enabled = old.schedules.iter().any(|s| s.enabled);
-            if schedule_enabled && !was_enabled {
-                for (cap, count) in [("task:start", 4), ("input:tap", 4096), ("input:swipe", 256)] {
-                    created.push(
-                        ensure_grant(core, owner, cap, count, &["StartUp".into(), "Award".into()])?
-                            .id,
-                    );
+            if tasks_changed && !desired_tasks.is_empty() {
+                let task_list: Vec<String> = desired_tasks.iter().cloned().collect();
+                for (cap, count) in [("task:start", 8), ("input:tap", 4096), ("input:swipe", 256)] {
+                    created.push(ensure_grant(core, owner, cap, count, &task_list)?.id);
+                }
+                let infrast_list: Vec<String> = desired_tasks
+                    .iter()
+                    .filter(|t| matches!(t.as_str(), "InfrastCollect" | "InfrastShift"))
+                    .cloned()
+                    .collect();
+                if !infrast_list.is_empty() {
+                    created
+                        .push(ensure_grant(core, owner, "infrast:collect", 256, &infrast_list)?.id);
                 }
             }
             self.persist(&config)?;
@@ -104,10 +170,8 @@ impl AutomationStore {
         if !config.reconnect_enabled && old.reconnect_enabled {
             revoke_source(core, owner, "device:reconnect");
         }
-        if !config.schedules.iter().any(|s| s.enabled) && old.schedules.iter().any(|s| s.enabled) {
-            for cap in ["task:start", "input:tap", "input:swipe"] {
-                revoke_source(core, owner, cap);
-            }
+        for id in obsolete_ids {
+            let _ = core.policy().revoke(&id, owner);
         }
         g.config = config;
         g.last_result = Some(format!(
@@ -215,23 +279,50 @@ impl CoreService {
             g.was_connected = connected;
         }
 
-        let now = Utc::now();
-        let date = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
-        let hm = format!("{:02}:{:02}", now.hour(), now.minute());
-        let due: Vec<AutomationSchedule> = cfg
+        let now_utc = Utc::now();
+        let now_local = Local::now();
+        let utc_date = format!(
+            "{:04}-{:02}-{:02}",
+            now_utc.year(),
+            now_utc.month(),
+            now_utc.day()
+        );
+        let utc_hm = format!("{:02}:{:02}", now_utc.hour(), now_utc.minute());
+        let local_date = format!(
+            "{:04}-{:02}-{:02}",
+            now_local.year(),
+            now_local.month(),
+            now_local.day()
+        );
+        let local_hm = format!("{:02}:{:02}", now_local.hour(), now_local.minute());
+        let due: Vec<(AutomationSchedule, String)> = cfg
             .schedules
             .iter()
-            .filter(|s| {
-                s.enabled
-                    && s.time_utc == hm
-                    && s.last_attempt_date.as_deref() != Some(date.as_str())
+            .filter_map(|s| {
+                if !s.enabled {
+                    return None;
+                }
+                let local_time = s
+                    .time_local
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty());
+                let (target_hm, cur_hm, attempt_date) = if let Some(tl) = local_time {
+                    (tl, local_hm.as_str(), &local_date)
+                } else {
+                    (s.time_utc.as_str(), utc_hm.as_str(), &utc_date)
+                };
+                if target_hm == cur_hm && s.last_attempt_date.as_deref() != Some(attempt_date) {
+                    Some((s.clone(), attempt_date.clone()))
+                } else {
+                    None
+                }
             })
-            .cloned()
             .collect();
-        for schedule in due {
-            // Persist the attempt before any queue/device mutation: crash/unknown never retries the same UTC day.
+        for (schedule, attempt_date) in due {
+            // Persist the attempt before any queue/device mutation: crash/unknown never retries the same day.
             if let Err(e) = self.automation.update_schedule(&schedule.id, |s| {
-                s.last_attempt_date = Some(date.clone());
+                s.last_attempt_date = Some(attempt_date.clone());
                 s.last_result = Some("attempt started; no automatic retry".into());
             }) {
                 self.push_log(
@@ -242,13 +333,18 @@ impl CoreService {
                 );
                 continue;
             }
-            let result = self.automation_start(&schedule.task_type);
+            let result = self.automation_start_with_params(
+                &schedule.task_type,
+                Some(&schedule.id),
+                schedule.params.clone(),
+            );
             let message = match &result {
                 Ok(v) => format!(
-                    "started run={} command=automation:{}:{}",
+                    "started run={} command=automation:{}:{}:{}",
                     v["run_id"].as_str().unwrap_or("unknown"),
                     schedule.id,
-                    date
+                    schedule.task_type,
+                    attempt_date
                 ),
                 Err(e) => format!("not started: {}", e.message),
             };
@@ -356,6 +452,178 @@ impl CoreService {
         }
     }
 
+    pub fn automation_test_webhook(&self, override_url: Option<&str>) -> Result<Value, MaaError> {
+        let configured_url = {
+            let g = self
+                .automation
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.config.webhook_url.clone()
+        };
+        let url = override_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(configured_url)
+            .ok_or_else(|| err("webhook_url is not configured"))?;
+        let (addr, host, path) = webhook_endpoint(&url)?;
+        let next_shift = self.automation().status()["next_shift"].clone();
+        let next_label = next_shift["trigger_time"]
+            .as_str()
+            .map(|t| format!("下次换班：{t}"))
+            .unwrap_or_else(|| "下次换班：未启用定时".to_string());
+        let payload = redact_value(&json!({
+            "schema_version": 1,
+            "event": "webhook.test",
+            "title": "MAA-RS 基建管家测试战报",
+            "text": format!("MAA-RS Webhook 测试成功 · {next_label}"),
+            "markdown": format!("**MAA-RS 基建管家测试战报**\n- 链路：loopback/private HTTP\n- {next_label}"),
+            "report": {
+                "next_shift": next_shift,
+            },
+        }));
+        let ts = Utc::now().to_rfc3339();
+        match post_webhook(&url, &payload) {
+            Ok(()) => {
+                let mut g = self
+                    .automation
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                g.last_webhook = Some(WebhookDelivery {
+                    ts,
+                    ok: true,
+                    event: "webhook.test".into(),
+                    detail: "delivered (2xx)".into(),
+                });
+                drop(g);
+                Ok(json!({
+                    "ok": true,
+                    "event": "webhook.test",
+                    "target": format!("http://{host}:{}{path}", addr.port()),
+                    "next_shift": payload["report"]["next_shift"],
+                }))
+            }
+            Err(e) => {
+                let detail = redact_text(&e);
+                let mut g = self
+                    .automation
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                g.last_webhook = Some(WebhookDelivery {
+                    ts,
+                    ok: false,
+                    event: "webhook.test".into(),
+                    detail: detail.clone(),
+                });
+                drop(g);
+                Err(MaaError::new(
+                    MaaCode::Internal,
+                    format!("webhook test failed: {detail}"),
+                ))
+            }
+        }
+    }
+
+    fn build_webhook_battle_report(&self, run: &maa_types::trace::RunSummary) -> Value {
+        let (sanity, infrast) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let sanity = inner
+                .traces
+                .iter()
+                .rev()
+                .find(|t| t.run_id == run.run_id && t.node == "SanityOcr")
+                .map(|t| {
+                    json!({
+                        "current": t.observation.params.get("currentSanity").cloned().unwrap_or(Value::Null),
+                        "max": t.observation.params.get("maxSanity").cloned().unwrap_or(Value::Null),
+                    })
+                });
+            let infrast = inner
+                .traces
+                .iter()
+                .rev()
+                .find(|t| t.run_id == run.run_id && t.node == "InfrastShiftSummary")
+                .map(|t| t.observation.params.clone());
+            (sanity, infrast)
+        };
+        let duration_ms = match (
+            DateTime::parse_from_rfc3339(&run.started_at).ok(),
+            run.finished_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok()),
+        ) {
+            (Some(s), Some(f)) => Some((f - s).num_milliseconds().max(0)),
+            _ => None,
+        };
+        let next_shift = self.automation().status()["next_shift"].clone();
+        let dur_str = duration_ms
+            .map(|ms| format!("{:.1}s", ms as f64 / 1000.0))
+            .unwrap_or_else(|| "—".into());
+        let title = format!("MAA-RS {} {}", run.task_type, run.status);
+        let mut lines = vec![format!(
+            "MAA-RS {} {} ({}) · {} · {} 步",
+            run.task_type, run.status, run.run_id, dur_str, run.steps
+        )];
+        if let Some(reason) = run.reason.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(format!("结果：{reason}"));
+        }
+        if let Some(node) = run.failed_node.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(format!(
+                "失败节点：{node} ({})",
+                run.failed_reason_code.as_deref().unwrap_or("unknown")
+            ));
+        }
+        if let Some(ref inf) = infrast {
+            if let Some(shift_name) = inf["shift_name"].as_str() {
+                lines.push(format!("班次：{shift_name}"));
+            }
+            if let Some(spent) = inf["drones_spent"].as_u64().filter(|&v| v > 0) {
+                lines.push(format!(
+                    "无人机加速：{} -> -{spent}",
+                    inf["drone_target"].as_str().unwrap_or("—")
+                ));
+            }
+        }
+        if let Some(t) = next_shift["trigger_time"].as_str() {
+            lines.push(format!("下次换班：{t}"));
+        }
+        let text = lines.join(" | ");
+        let markdown = format!(
+            "**{title}**\n{}",
+            lines
+                .iter()
+                .map(|l| format!("- {l}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        redact_value(&json!({
+            "schema_version": 1,
+            "event": "run.finished",
+            "run_id": run.run_id,
+            "task_type": run.task_type,
+            "status": run.status,
+            "title": title,
+            "text": text,
+            "markdown": markdown,
+            "report": {
+                "started_at": run.started_at,
+                "finished_at": run.finished_at,
+                "duration_ms": duration_ms,
+                "steps": run.steps,
+                "reason": run.reason,
+                "failed_node": run.failed_node,
+                "failed_reason_code": run.failed_reason_code,
+                "last_action": run.last_action,
+                "sanity": sanity,
+                "infrast": infrast,
+                "next_shift": next_shift,
+            }
+        }))
+    }
+
     fn send_notification(&self, cfg: &AutomationConfig, run: &maa_types::trace::RunSummary) {
         let text = redact_text(&format!(
             "MAA-RS {} {} ({})",
@@ -372,16 +640,43 @@ impl CoreService {
             .args(["*", "/TIME:15", &text])
             .status();
         if let Some(url) = cfg.webhook_url.as_deref() {
-            if let Err(e) = post_webhook(
-                url,
-                &json!({"event": "run.finished", "run_id": run.run_id, "task_type": run.task_type, "status": run.status}),
-            ) {
-                self.push_log(
-                    "warn",
-                    "maa-automation",
-                    format!("webhook failed: {e}"),
-                    json!({}),
-                );
+            let report = self.build_webhook_battle_report(run);
+            let ts = Utc::now().to_rfc3339();
+            match post_webhook(url, &report) {
+                Ok(()) => {
+                    let mut g = self
+                        .automation
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    g.last_webhook = Some(WebhookDelivery {
+                        ts,
+                        ok: true,
+                        event: "run.finished".into(),
+                        detail: format!("{} (2xx)", run.run_id),
+                    });
+                }
+                Err(e) => {
+                    let safe_e = redact_text(&e);
+                    let mut g = self
+                        .automation
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    g.last_webhook = Some(WebhookDelivery {
+                        ts,
+                        ok: false,
+                        event: "run.finished".into(),
+                        detail: safe_e.clone(),
+                    });
+                    drop(g);
+                    self.push_log(
+                        "warn",
+                        "maa-automation",
+                        format!("webhook failed: {safe_e}"),
+                        json!({}),
+                    );
+                }
             }
         }
     }
@@ -416,18 +711,184 @@ fn ensure_grant(
     )
 }
 
-fn revoke_source(core: &CoreService, owner: &str, capability: &str) {
-    let grants = core
-        .policy()
-        .status(1)
+fn active_automation_grant_ids(core: &CoreService, capabilities: &[&str]) -> Vec<String> {
+    core.policy()
+        .status(200)
         .grants
         .into_iter()
-        .filter(|g| !g.revoked && g.subject == "automation" && g.capability == capability)
+        .filter(|g| {
+            !g.revoked && g.subject == "automation" && capabilities.contains(&g.capability.as_str())
+        })
         .map(|g| g.id)
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn revoke_source(core: &CoreService, owner: &str, capability: &str) {
+    let grants = active_automation_grant_ids(core, &[capability]);
     for id in grants {
         let _ = core.policy().revoke(&id, owner);
     }
+}
+
+fn parse_strict_hm(raw: &str) -> Option<(u32, u32)> {
+    let (h, m) = raw.split_once(':')?;
+    if h.len() != 2 || m.len() != 2 || !h.chars().chain(m.chars()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let h: u32 = h.parse().ok()?;
+    let m: u32 = m.parse().ok()?;
+    (h <= 23 && m <= 59).then_some((h, m))
+}
+
+fn extract_schedule_shift_name(params: Option<&Value>) -> Option<String> {
+    let obj = params?.as_object()?;
+    if let Some(name) = obj
+        .get("shift_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(name.to_string());
+    }
+    if let Some(sched) = obj.get("schedule").and_then(Value::as_object) {
+        if let Some(plans) = sched.get("plans").and_then(Value::as_array) {
+            if let Some(idx) = obj
+                .get("shift_index")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+            {
+                if let Some(n) = plans
+                    .get(idx)
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(n.to_string());
+                }
+            }
+        }
+        if let Some(title) = sched
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(title.to_string());
+        }
+    }
+    None
+}
+
+fn compute_schedule_countdowns(
+    schedules: &[AutomationSchedule],
+    now_utc: DateTime<Utc>,
+    now_local: DateTime<Local>,
+) -> Vec<Value> {
+    let utc_today = now_utc.date_naive();
+    let utc_date_str = format!(
+        "{:04}-{:02}-{:02}",
+        utc_today.year(),
+        utc_today.month(),
+        utc_today.day()
+    );
+    let local_today = now_local.date_naive();
+    let local_date_str = format!(
+        "{:04}-{:02}-{:02}",
+        local_today.year(),
+        local_today.month(),
+        local_today.day()
+    );
+    let mut rows: Vec<(i64, String, Value)> = Vec::new();
+    for s in schedules {
+        if !s.enabled {
+            continue;
+        }
+        let local_hm_str = s
+            .time_local
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let (target_utc, trigger_time, timezone) = if let Some(tl) = local_hm_str {
+            let Some((h, m)) = parse_strict_hm(tl) else {
+                continue;
+            };
+            let mut date = local_today;
+            let mut cand = date
+                .and_hms_opt(h, m, 0)
+                .and_then(|ndt| {
+                    Local
+                        .from_local_datetime(&ndt)
+                        .earliest()
+                        .or_else(|| Local.from_local_datetime(&ndt).latest())
+                })
+                .map(|dt| dt.with_timezone(&Utc));
+            if s.last_attempt_date.as_deref() == Some(local_date_str.as_str())
+                || cand.is_none_or(|dt| dt <= now_utc)
+            {
+                if let Some(next_d) = date.succ_opt() {
+                    date = next_d;
+                    cand = date
+                        .and_hms_opt(h, m, 0)
+                        .and_then(|ndt| {
+                            Local
+                                .from_local_datetime(&ndt)
+                                .earliest()
+                                .or_else(|| Local.from_local_datetime(&ndt).latest())
+                        })
+                        .map(|dt| dt.with_timezone(&Utc));
+                }
+            }
+            let Some(target) = cand else {
+                continue;
+            };
+            (target, tl.to_string(), "local")
+        } else {
+            let Some((h, m)) = parse_strict_hm(&s.time_utc) else {
+                continue;
+            };
+            let mut date = utc_today;
+            let mut cand = date
+                .and_hms_opt(h, m, 0)
+                .map(|ndt| Utc.from_utc_datetime(&ndt));
+            if s.last_attempt_date.as_deref() == Some(utc_date_str.as_str())
+                || cand.is_none_or(|dt| dt <= now_utc)
+            {
+                if let Some(next_d) = date.succ_opt() {
+                    date = next_d;
+                    cand = date
+                        .and_hms_opt(h, m, 0)
+                        .map(|ndt| Utc.from_utc_datetime(&ndt));
+                }
+            }
+            let Some(target) = cand else {
+                continue;
+            };
+            (target, s.time_utc.clone(), "utc")
+        };
+        let countdown_seconds = (target_utc - now_utc).num_seconds().max(0);
+        let shift_name = extract_schedule_shift_name(s.params.as_ref());
+        let trigger_at = if timezone == "local" {
+            target_utc.with_timezone(&Local).to_rfc3339()
+        } else {
+            target_utc.to_rfc3339()
+        };
+        rows.push((
+            countdown_seconds,
+            s.id.clone(),
+            json!({
+                "schedule_id": s.id,
+                "task_type": s.task_type,
+                "trigger_at": trigger_at,
+                "trigger_time": trigger_time,
+                "timezone": timezone,
+                "countdown_seconds": countdown_seconds,
+                "shift_name": shift_name,
+            }),
+        ));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rows.into_iter().map(|(_, _, v)| v).collect()
 }
 
 fn validate_config(cfg: &AutomationConfig) -> Result<(), MaaError> {
@@ -436,19 +897,62 @@ fn validate_config(cfg: &AutomationConfig) -> Result<(), MaaError> {
     }
     let mut ids = BTreeSet::new();
     for (i, s) in cfg.schedules.iter().enumerate() {
-        if s.enabled && !matches!(s.task_type.as_str(), "StartUp" | "Award") {
-            return Err(err("schedule only supports explicit StartUp/Award"));
-        }
-        let Some((h, m)) = s.time_utc.split_once(':') else {
-            return Err(err("schedule time must be UTC HH:MM"));
-        };
-        if h.len() != 2
-            || m.len() != 2
-            || !h.chars().chain(m.chars()).all(|c| c.is_ascii_digit())
-            || h.parse::<u8>().ok().is_none_or(|h| h > 23)
-            || m.parse::<u8>().ok().is_none_or(|m| m > 59)
+        if s.enabled
+            && !matches!(
+                s.task_type.as_str(),
+                "StartUp" | "Award" | "InfrastCollect" | "InfrastShift"
+            )
         {
+            return Err(err(
+                "schedule only supports explicit StartUp/Award/InfrastCollect/InfrastShift",
+            ));
+        }
+        if parse_strict_hm(&s.time_utc).is_none() {
             return Err(err("schedule time must be UTC HH:MM"));
+        }
+        if let Some(local) = s
+            .time_local
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            if parse_strict_hm(local).is_none() {
+                return Err(err("schedule time_local must be local HH:MM"));
+            }
+        }
+        if let Some(params) = &s.params {
+            let obj = params
+                .as_object()
+                .ok_or_else(|| err("schedule params must be a JSON object"))?;
+            match s.task_type.as_str() {
+                "InfrastShift" => {
+                    crate::pc_tasks::validate_pc_task_params("InfrastShift", obj)?;
+                }
+                "StartUp" => {
+                    if obj.len() > 1
+                        || obj.keys().any(|k| k != "start_game_enabled")
+                        || obj
+                            .get("start_game_enabled")
+                            .is_some_and(|v| v != &Value::Bool(false))
+                    {
+                        return Err(err(
+                            "StartUp schedule params only allow empty {} or {\"start_game_enabled\": false}",
+                        ));
+                    }
+                }
+                "Award" | "InfrastCollect" => {
+                    if !obj.is_empty() {
+                        return Err(err(
+                            "Award/InfrastCollect schedule params must be an empty object {}",
+                        ));
+                    }
+                }
+                _ => {
+                    if !obj.is_empty() {
+                        return Err(err("schedule params not allowed for this task type"));
+                    }
+                }
+            }
         }
         let effective_id = if s.id.is_empty() {
             format!("schedule-{i}")
@@ -534,8 +1038,13 @@ fn post_webhook(url: &str, body: &Value) -> Result<(), String> {
         TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
-    write!(stream, "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).map_err(|e| e.to_string())?;
-    stream.write_all(&payload).map_err(|e| e.to_string())?;
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(&payload);
+    stream.write_all(&request).map_err(|e| e.to_string())?;
     let mut response = [0u8; 128];
     let n = stream.read(&mut response).map_err(|e| e.to_string())?;
     let first = String::from_utf8_lossy(&response[..n]);
@@ -724,5 +1233,154 @@ mod tests {
             !entries.is_empty(),
             "expected diagnostic bundle exported for failed run"
         );
+    }
+
+    #[test]
+    fn infrast_schedule_grants_least_privilege_and_local_countdown() {
+        let (core, _res, _state) = new_automation_test_core();
+        let cfg = AutomationConfig {
+            schedules: vec![AutomationSchedule {
+                id: "shift-am".into(),
+                enabled: true,
+                time_utc: "00:00".into(),
+                time_local: Some("08:30".into()),
+                task_type: "InfrastShift".into(),
+                params: Some(json!({
+                    "layout": "243",
+                    "config": { "morale_threshold": 10.0 }
+                })),
+                ..Default::default()
+            }],
+            ..AutomationConfig::default()
+        };
+        let st = core.automation().configure(&core, cfg, "human").unwrap();
+        assert_eq!(st["next_shift"]["task_type"], "InfrastShift");
+        assert_eq!(st["next_shift"]["timezone"], "local");
+        assert_eq!(st["next_shift"]["trigger_time"], "08:30");
+        assert!(st["next_shift"]["countdown_seconds"].as_i64().unwrap() >= 0);
+
+        let grants = core.policy().status(64).grants;
+        let infrast_grant = grants
+            .iter()
+            .find(|g| !g.revoked && g.subject == "automation" && g.capability == "infrast:collect")
+            .expect("expected bounded infrast:collect grant for InfrastShift schedule");
+        assert_eq!(
+            infrast_grant.conditions.allowed_task_types,
+            vec!["InfrastShift".to_string()]
+        );
+
+        // Switching back to StartUp revokes infrast:collect automatically.
+        let startup_only = AutomationConfig {
+            schedules: vec![AutomationSchedule {
+                id: "morning".into(),
+                enabled: true,
+                time_utc: "08:00".into(),
+                task_type: "StartUp".into(),
+                ..Default::default()
+            }],
+            ..AutomationConfig::default()
+        };
+        core.automation()
+            .configure(&core, startup_only, "human")
+            .unwrap();
+        let active_infrast =
+            core.policy().status(64).grants.into_iter().any(|g| {
+                !g.revoked && g.subject == "automation" && g.capability == "infrast:collect"
+            });
+        assert!(
+            !active_infrast,
+            "infrast:collect must be revoked when unused"
+        );
+
+        // Reject invalid time_local and invalid StartUp params.
+        let mut bad_time = AutomationConfig::default();
+        bad_time.schedules.push(AutomationSchedule {
+            enabled: true,
+            time_local: Some("25:99".into()),
+            task_type: "InfrastCollect".into(),
+            ..Default::default()
+        });
+        assert!(validate_config(&bad_time).is_err());
+
+        let mut bad_startup = AutomationConfig::default();
+        bad_startup.schedules.push(AutomationSchedule {
+            enabled: true,
+            time_utc: "08:00".into(),
+            task_type: "StartUp".into(),
+            params: Some(json!({"start_game_enabled": true})),
+            ..Default::default()
+        });
+        assert!(validate_config(&bad_startup).is_err());
+    }
+
+    #[test]
+    fn webhook_battle_report_and_test_webhook_deliver_redacted_json() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel::<String>();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let s = String::from_utf8_lossy(&buf);
+                    if let Some((head, body)) = s.split_once("\r\n\r\n") {
+                        let cl = head
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("Content-Length: ")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= cl {
+                            break;
+                        }
+                    }
+                }
+                tx.send(String::from_utf8_lossy(&buf).to_string()).unwrap();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+
+        let (core, _res, _state) = new_automation_test_core();
+        let url = format!("http://127.0.0.1:{port}/hook");
+        let cfg = AutomationConfig {
+            notifications_enabled: true,
+            webhook_url: Some(url.clone()),
+            ..AutomationConfig::default()
+        };
+        core.automation()
+            .configure(&core, cfg.clone(), "human")
+            .unwrap();
+
+        let test_res = core.automation_test_webhook(None).unwrap();
+        assert_eq!(test_res["ok"], true);
+        let req1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(req1.contains("\"event\":\"webhook.test\""), "{req1}");
+
+        let parsed: maa_types::trace::TraceQueryResult = serde_json::from_str(include_str!(
+            "../../../testdata/fault_runs/startup_fail_trace.json"
+        ))
+        .unwrap();
+        let mut summary = parsed.run_summary.unwrap();
+        summary.run_id = "run-wh-1".into();
+        summary.task_type = "InfrastShift".into();
+        summary.status = "completed".into();
+        summary.reason = Some("Bearer sk-secret-token-1234567890 ok".into());
+        core.send_notification(&cfg, &summary);
+        let req2 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(req2.contains("\"event\":\"run.finished\""), "{req2}");
+        assert!(req2.contains("\"report\":{"), "{req2}");
+        assert!(!req2.contains("sk-secret-token-1234567890"), "{req2}");
+        handle.join().unwrap();
     }
 }

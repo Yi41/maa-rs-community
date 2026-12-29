@@ -25,10 +25,22 @@
             "null"
           ]
         },
+        "params": {
+          "default": null,
+          "description": "Optional task parameters (e.g. InfrastShift community schedule/layout/morale/drone settings)."
+        },
         "task_type": {
           "default": "StartUp",
-          "description": "Explicitly limited to StartUp/Award; no name guessing or new task types.",
+          "description": "Explicitly limited to StartUp | Award | InfrastCollect | InfrastShift; no name guessing or new task types.",
           "type": "string"
+        },
+        "time_local": {
+          "default": null,
+          "description": "Optional local wall-clock HH:MM (daemon local timezone). When set and non-empty, overrides `time_utc` for trigger matching.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "time_utc": {
           "default": "08:00",

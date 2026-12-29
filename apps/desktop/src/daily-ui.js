@@ -24,9 +24,18 @@
       params: () => ({}),
     },
     {
+      type: "MailClaim",
+      name: "邮件领取",
+      desc: "仅收取普通安全附件（红线奖励自动跳过，不删邮件）",
+      capability: "mail:claim",
+      riskTag: "领取邮件",
+      defaultBudget: 6,
+      params: () => ({}),
+    },
+    {
       type: "Award",
       name: "日常领奖",
-      desc: "收取日常任务/邮件之外的可确认常规奖励",
+      desc: "收取日常任务/周常可确认常规奖励",
       capability: null,
       safeTag: "安全领奖",
       params: () => ({}),
@@ -43,11 +52,12 @@
     {
       type: "InfrastShift",
       name: "基建换班",
-      desc: "按既定规则执行基建排班（不消耗理智）",
+      desc: "支持社区排班 JSON 导入、多班倒、心情阈值进宿舍、无人机加速与只读预演",
       capability: "infrast:collect",
       riskTag: "写入基建",
       defaultBudget: 24,
-      params: () => ({}),
+      isInfrastShift: true,
+      params: () => buildInfrastShiftParams(),
     },
     {
       type: "MallInspect",
@@ -58,13 +68,43 @@
       params: () => ({}),
     },
     {
+      type: "MallAuto",
+      name: "信用商店自动买满",
+      desc: "领每日信用点并按白名单多件购买普通材料（单件≤200 / 每日≤500）",
+      capability: "mall:buy_credit",
+      riskTag: "消耗信用点",
+      isHazard: true,
+      defaultBudget: 10,
+      params: () => ({}),
+    },
+    {
       type: "MallBuyCredit",
       name: "信用商店购买",
-      desc: "仅用免费信用点购买白名单普通材料（受每日上限与单价校验保护）",
+      desc: "保守单次购买：仅用免费信用点购买 ≤50 白名单普通材料",
       capability: "mall:buy_credit",
       riskTag: "消耗信用点",
       isHazard: true,
       defaultBudget: 1,
+      params: () => ({}),
+    },
+    {
+      type: "RecruitAuto",
+      name: "公开招募自动收发",
+      desc: "收取已完成槽位并按 09:00 派遣普通标签（跳过稀有/高资）",
+      capability: "recruit:start",
+      riskTag: "消耗公招券",
+      isHazard: true,
+      defaultBudget: 4,
+      params: () => ({}),
+    },
+    {
+      type: "Annihilation",
+      name: "每周剿灭代理",
+      desc: "优先使用 PRTS 全权委托代理卡（无卡默认安全跳过）",
+      capability: "fight:start",
+      riskTag: "消耗理智",
+      isHazard: true,
+      defaultBudget: 15,
       params: () => ({}),
     },
     {
@@ -84,6 +124,18 @@
     readonly: ["SanityInspect", "MallInspect"],
     safe: ["SanityInspect", "Award", "InfrastCollect", "MallInspect"],
     fight: ["SanityInspect", "Award", "InfrastCollect", "GenericFight"],
+    full_daily: [
+      "StartUp",
+      "SanityInspect",
+      "MailClaim",
+      "InfrastCollect",
+      "InfrastShift",
+      "MallAuto",
+      "RecruitAuto",
+      "Annihilation",
+      "GenericFight",
+      "Award",
+    ],
   };
 
   let bridge = null;
@@ -121,17 +173,107 @@
   let previewResizeObserver = null;
   let lightboxResizeObserver = null;
 
-  // Unattended drawer dirty guard & per-run start clock
+  // Unattended drawer dirty guard, multi-slot schedule drafts & per-run start clock
+  const INFRAST_PREFS_KEY = "maa.infrastShiftPrefs";
   const DAILY_AUTO_IDS = [
     "daily-auto-reconnect",
     "daily-auto-notify",
-    "daily-auto-schedule",
-    "daily-auto-time",
-    "daily-auto-task",
+    "daily-auto-webhook",
   ];
   let dailyAutoDirty = false;
+  let dailyScheduleDraft = [];
+  let countdownTimer = null;
+  let infrastPreviewData = null;
+  let infrastPreviewError = "";
+  let infrastPreviewPending = false;
+  let infrastPrefs = loadInfrastPrefs();
   const runStartTimes = new Map();
   let lastActivitySig = "";
+
+  function defaultInfrastPrefs() {
+    return {
+      layout: "auto",
+      schedule: null,
+      scheduleFileName: "",
+      shiftMode: "auto",
+      moraleThreshold: 12,
+      dormFullMorale: 24,
+      useDrones: false,
+      droneKind: "manufacturing",
+      droneIndex: 1,
+      droneOrder: "post",
+      droneMin: 10,
+      droneMaxSpend: 200,
+    };
+  }
+
+  function loadInfrastPrefs() {
+    try {
+      const raw = localStorage.getItem(INFRAST_PREFS_KEY);
+      if (!raw) return defaultInfrastPrefs();
+      const parsed = JSON.parse(raw);
+      return { ...defaultInfrastPrefs(), ...(parsed && typeof parsed === "object" ? parsed : {}) };
+    } catch (_) {
+      return defaultInfrastPrefs();
+    }
+  }
+
+  function saveInfrastPrefs() {
+    try {
+      localStorage.setItem(INFRAST_PREFS_KEY, JSON.stringify(infrastPrefs));
+    } catch (_) {
+      // ignore storage quota errors
+    }
+  }
+
+  function buildInfrastShiftParams() {
+    const out = {};
+    const p = infrastPrefs || defaultInfrastPrefs();
+    if (p.layout && p.layout !== "auto") {
+      out.layout = p.layout;
+    }
+    const morale = Number(p.moraleThreshold);
+    const dormFull = Number(p.dormFullMorale);
+    const cfg = {
+      morale_threshold: Number.isFinite(morale) ? Math.max(0, Math.min(24, morale)) : 12,
+      dorm_full_morale: Number.isFinite(dormFull) ? Math.max(0, Math.min(24, dormFull)) : 24,
+    };
+    if (cfg.morale_threshold > cfg.dorm_full_morale) {
+      cfg.dorm_full_morale = cfg.morale_threshold;
+    }
+    if (p.useDrones) {
+      const minD = Math.max(0, Math.min(200, Math.round(Number(p.droneMin) || 0)));
+      const maxS = Math.max(1, Math.min(200, Math.round(Number(p.droneMaxSpend) || 200)));
+      const rIdx = Math.max(1, Math.min(5, Math.round(Number(p.droneIndex) || 1)));
+      cfg.drone_policy = {
+        mode: "accelerate_room",
+        kind: p.droneKind === "trading" ? "trading" : "manufacturing",
+        room_index: rIdx,
+        min_drones: minD,
+        max_spend: maxS,
+        pre_shift: p.droneOrder === "pre",
+      };
+      out.use_drones = true;
+      out.drone_min = minD;
+      out.drone_max_spend = maxS;
+    } else {
+      out.use_drones = false;
+    }
+    out.config = cfg;
+    if (p.schedule && typeof p.schedule === "object") {
+      out.schedule = p.schedule;
+      if (p.shiftMode === "auto" || p.shiftMode === "" || p.shiftMode == null) {
+        out.auto_rotate = true;
+      } else {
+        const idx = Number(p.shiftMode);
+        if (Number.isInteger(idx) && idx >= 0) {
+          out.shift_index = idx;
+          out.auto_rotate = false;
+        }
+      }
+    }
+    return out;
+  }
 
   const reducedMotionQuery = window.matchMedia
     ? window.matchMedia("(prefers-reduced-motion: reduce)")
@@ -744,8 +886,155 @@
       const autoText = params.require_auto_deploy ? "强制代理" : "不强制代理";
       return `${params.stage_code || "?"} × ${params.max_runs ?? 1} · 保留≥${params.min_remaining_sanity ?? 0} · ${autoText} · 不碎石不吃药`;
     }
+    if (type === "InfrastShift" && params) {
+      const parts = [];
+      if (params.schedule?.title) {
+        const sh = Number.isInteger(params.shift_index) ? `班次#${params.shift_index + 1}` : "自动轮换";
+        parts.push(`${params.schedule.title} (${sh})`);
+      }
+      if (params.layout) parts.push(`${params.layout}布局`);
+      if (params.config?.morale_threshold != null) parts.push(`心情≥${params.config.morale_threshold}`);
+      if (params.use_drones && params.config?.drone_policy?.room_index) {
+        const k = params.config.drone_policy.kind === "trading" ? "贸易" : "制造";
+        parts.push(`无人机:${k}${params.config.drone_policy.room_index}`);
+      } else {
+        parts.push("禁用无人机");
+      }
+      return parts.join(" · ");
+    }
+    if (type === "RecruitAuto") return "自动收满+09:00派遣普通标签";
+    if (type === "MallAuto") return "领每日信用+白名单多件 ≤200/500";
+    if (type === "Annihilation") return "优先全权委托·无卡跳过";
     if (type === "StartUp") return "start_game_enabled=false";
     return "默认安全参数";
+  }
+
+  function renderInfrastPreviewSummaryHtml(data, compact) {
+    if (!data) return "";
+    const meta = data.schedule;
+    const headerTitle = meta
+      ? `${meta.title || "已导入排班"} · ${meta.shift_name} (${meta.shift_index + 1}/${meta.shift_count} · ${meta.selection_reason})`
+      : `默认动态换班 · ${data.layout} 布局`;
+    const droneText = data.drone_plan?.enabled
+      ? `${data.drone_plan.room_id || data.drone_plan.kind || "—"} (${data.drone_plan.order || "post"} · 预计 ${data.drone_plan.planned_amount ?? "—"})`
+      : "未启用";
+    const warnHtml = (data.warnings || []).length
+      ? `<div class="prts-amber-text">${(data.warnings || []).map((w) => `⚠ ${esc(w)}`).join("<br>")}</div>`
+      : "";
+    const modeLabel = data.observation_mode === "live_drone_only" ? "实机无人机只读" : data.observation_mode === "caller_snapshot" ? "快照预演" : "离线只读预演";
+    if (compact) {
+      const changedRooms = (data.rooms || []).filter((r) => r.changed).length;
+      return `<div class="prts-infrast-preview-box">
+        <div class="prts-infrast-preview-head">
+          <span><b>${esc(headerTitle)}</b></span>
+          <span class="prts-mono prts-dim">${esc(modeLabel)} · 0 点击 · ${esc(data.plan_digest || "")}</span>
+        </div>
+        <div class="prts-dim">变更房间 ${changedRooms} 个 · 计划操作 ${data.op_count ?? 0} 步 · 心情阈值 ${data.morale_policy?.threshold ?? 12} · 无人机：${esc(droneText)} · 保护：${esc((data.protected_rooms || []).join(", ") || "training_1")}</div>
+        ${warnHtml}
+      </div>`;
+    }
+    const rowsHtml = (data.rooms || [])
+      .map((r) => `<tr>
+        <td class="prts-mono">${esc(r.room_id)}${r.product ? ` <span class="prts-dim">(${esc(r.product)})</span>` : ""}</td>
+        <td>${r.skip ? `<span class="prts-dim">跳过</span>` : esc((r.target_operators || []).join("、") || "—")}</td>
+        <td>${(r.evicted_to_dorm || []).length ? `<span class="prts-amber-text">${esc(r.evicted_to_dorm.join("、"))}</span>` : "—"}</td>
+      </tr>`)
+      .join("");
+    return `<div class="prts-infrast-preview-head">
+        <span><b>${esc(headerTitle)}</b></span>
+        <span class="prts-mono prts-dim">${esc(modeLabel)} · 0 点击 · ${esc(data.plan_digest || "")}</span>
+      </div>
+      <div class="prts-dim">布局 ${esc(data.layout)} · 操作 ${data.op_count ?? 0} 步 · 心情阈值 ${data.morale_policy?.threshold ?? 12} / 满心情 ${data.morale_policy?.dorm_full_morale ?? 24} · 无人机：${esc(droneText)} · 保护房间：${esc((data.protected_rooms || []).join(", ") || "training_1")}</div>
+      ${warnHtml}
+      <div class="prts-pf-infrast-table-wrap">
+        <table class="prts-pf-infrast-table">
+          <thead><tr><th>房间</th><th>目标进驻干员</th><th>移入宿舍</th></tr></thead>
+          <tbody>${rowsHtml || `<tr><td colspan="3" class="prts-dim">当前为默认动态排班，连接基建后按实时心情换班。</td></tr>`}</tbody>
+        </table>
+      </div>`;
+  }
+
+  function renderInfrastShiftPanel(disabled) {
+    const p = infrastPrefs || defaultInfrastPrefs();
+    const sched = p.schedule;
+    const plans = Array.isArray(sched?.plans) ? sched.plans : [];
+    const shiftOptions = `<option value="auto"${p.shiftMode === "auto" ? " selected" : ""}>自动匹配 / 轮换</option>` +
+      plans.map((pl, i) => `<option value="${i}"${String(p.shiftMode) === String(i) ? " selected" : ""}>#${i + 1} ${esc(pl?.name || `班次 ${i + 1}`)}</option>`).join("");
+    const metaLine = sched
+      ? `已导入：${esc(sched.title || p.scheduleFileName || "社区排班")} · 作者：${esc(sched.author || "—")} · ${plans.length} 班`
+      : "未导入社区 JSON（将使用内置默认动态排班；支持一图流 / MAA custom_infrast）";
+    const previewHtml = infrastPreviewPending
+      ? `<div class="prts-empty-note">正在执行只读预演（零点击）…</div>`
+      : infrastPreviewError
+        ? `<div class="prts-red-text">预演失败：${esc(infrastPreviewError)}</div>`
+        : infrastPreviewData
+          ? renderInfrastPreviewSummaryHtml(infrastPreviewData, true)
+          : "";
+    return `<div class="prts-infrast-params" data-infrast-panel="1">
+      <div class="prts-infrast-head">
+        <span class="prts-kicker prts-mono">RIIC SCHEDULE &amp; DRONES</span>
+        <div class="prts-infrast-head-btns">
+          <input type="file" id="daily-infrast-file" accept=".json,application/json" hidden ${disabled ? "disabled" : ""} />
+          <button type="button" id="daily-infrast-import-btn" ${disabled ? "disabled" : ""}>导入排班 JSON</button>
+          ${sched ? `<button type="button" id="daily-infrast-clear-btn" class="prts-btn-ghost" ${disabled ? "disabled" : ""}>清除</button>` : ""}
+          <button type="button" id="daily-infrast-preview-btn" ${disabled || infrastPreviewPending ? "disabled" : ""}>只读预演</button>
+        </div>
+      </div>
+      <div class="prts-infrast-meta">${metaLine}</div>
+      <div class="prts-infrast-grid">
+        <label class="prts-field">
+          <span>布局</span>
+          <select id="daily-infrast-layout" ${disabled ? "disabled" : ""}>
+            <option value="auto"${p.layout === "auto" ? " selected" : ""}>自动推断</option>
+            <option value="243"${p.layout === "243" ? " selected" : ""}>243</option>
+            <option value="153"${p.layout === "153" ? " selected" : ""}>153</option>
+            <option value="252"${p.layout === "252" ? " selected" : ""}>252</option>
+            <option value="333"${p.layout === "333" ? " selected" : ""}>333</option>
+          </select>
+        </label>
+        <label class="prts-field">
+          <span>班次</span>
+          <select id="daily-infrast-shift" ${disabled || !plans.length ? "disabled" : ""}>${shiftOptions}</select>
+        </label>
+        <label class="prts-field">
+          <span>换下心情阈值</span>
+          <input id="daily-infrast-morale" type="number" min="0" max="24" step="0.5" value="${esc(p.moraleThreshold)}" ${disabled ? "disabled" : ""} />
+        </label>
+        <label class="prts-field">
+          <span>出宿舍心情</span>
+          <input id="daily-infrast-dorm-full" type="number" min="0" max="24" step="0.5" value="${esc(p.dormFullMorale)}" ${disabled ? "disabled" : ""} />
+        </label>
+      </div>
+      <div class="prts-infrast-drone-row">
+        <label class="prts-infrast-drone-check">
+          <input id="daily-infrast-use-drones" type="checkbox" ${p.useDrones ? "checked" : ""} ${disabled ? "disabled" : ""} />
+          <span>无人机加速</span>
+        </label>
+        <label class="prts-field">
+          <span>设施</span>
+          <select id="daily-infrast-drone-kind" ${disabled || !p.useDrones ? "disabled" : ""}>
+            <option value="manufacturing"${p.droneKind !== "trading" ? " selected" : ""}>制造站</option>
+            <option value="trading"${p.droneKind === "trading" ? " selected" : ""}>贸易站</option>
+          </select>
+        </label>
+        <label class="prts-field">
+          <span>站号</span>
+          <input id="daily-infrast-drone-index" type="number" min="1" max="5" step="1" value="${esc(p.droneIndex)}" ${disabled || !p.useDrones ? "disabled" : ""} />
+        </label>
+        <label class="prts-field">
+          <span>时机</span>
+          <select id="daily-infrast-drone-order" ${disabled || !p.useDrones ? "disabled" : ""}>
+            <option value="post"${p.droneOrder !== "pre" ? " selected" : ""}>换班后</option>
+            <option value="pre"${p.droneOrder === "pre" ? " selected" : ""}>换班前</option>
+          </select>
+        </label>
+        <label class="prts-field">
+          <span>上限</span>
+          <input id="daily-infrast-drone-max" type="number" min="1" max="200" step="1" value="${esc(p.droneMaxSpend)}" ${disabled || !p.useDrones ? "disabled" : ""} />
+        </label>
+      </div>
+      ${previewHtml}
+    </div>`;
   }
 
   function hydrateSelectionFromCatalog() {
@@ -819,6 +1108,8 @@
           </div>`
         : "";
 
+      const infrastPanel = def.isInfrastShift && checked ? renderInfrastShiftPanel(disabled) : "";
+
       return `<div class="prts-card-wrap${disabled ? " is-disabled" : ""}">
         <div class="prts-task-card${checked ? " is-selected" : ""}" data-card-type="${esc(def.type)}">
           <span class="prts-card-bar" aria-hidden="true"></span>
@@ -835,6 +1126,7 @@
           </label>
           <div class="prts-task-telemetry" data-telemetry-for="${esc(def.type)}" hidden></div>
           ${fightPanel}
+          ${infrastPanel}
         </div>
       </div>`;
     }).join("");
@@ -1125,8 +1417,81 @@
   }
 
   function dailyAutoFocused() {
-    const id = document.activeElement?.id;
-    return !!id && DAILY_AUTO_IDS.includes(id);
+    const active = document.activeElement;
+    if (!active) return false;
+    if (active.id && DAILY_AUTO_IDS.includes(active.id)) return true;
+    return !!$("daily-auto-schedules")?.contains(active);
+  }
+
+  function formatCountdownHms(secs) {
+    const s = Math.max(0, Math.floor(secs));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function updateNextShiftBar() {
+    const bar = $("daily-next-shift-bar");
+    const labelEl = $("daily-next-shift-label");
+    const cdEl = $("daily-next-shift-countdown");
+    if (!bar || !labelEl || !cdEl || !bridge) return;
+    const a = bridge.state.automation;
+    const target = a?.next_infrast || a?.next_run || null;
+    if (!target || !target.trigger_at) {
+      bar.hidden = true;
+      return;
+    }
+    const targetMs = Date.parse(target.trigger_at);
+    const remSec = Number.isFinite(targetMs)
+      ? Math.max(0, Math.round((targetMs - Date.now()) / 1000))
+      : Math.max(0, Number(target.countdown_seconds) || 0);
+    const tzText = target.timezone === "local" ? "本地" : "UTC";
+    const shiftSuffix = target.shift_name ? ` · ${target.shift_name}` : "";
+    const prefix = target.task_type === "InfrastShift" ? "下次换班" : "下次定时";
+    labelEl.textContent = `${prefix}：${target.trigger_time || "--:--"} (${tzText}) · ${target.task_type}${shiftSuffix}`;
+    cdEl.textContent = formatCountdownHms(remSec);
+    bar.hidden = false;
+  }
+
+  function renderScheduleDraftRows() {
+    const box = $("daily-auto-schedules");
+    if (!box) return;
+    if (!dailyScheduleDraft.length) {
+      box.innerHTML = `<div class="prts-empty-note">暂无定时项；可点击「＋ 添加定时」或「按当前多班倒生成定时」。</div>`;
+      return;
+    }
+    box.innerHTML = dailyScheduleDraft
+      .map((s, idx) => `<div class="prts-auto-sched-item" data-sched-idx="${idx}">
+        <input type="checkbox" class="prts-sched-enable" data-sched-field="enabled" ${s.enabled ? "checked" : ""} aria-label="启用定时 #${idx + 1}" />
+        <input type="time" data-sched-field="time_local" value="${esc(s.time_local || s.time_utc || "08:00")}" aria-label="本地触发时间 #${idx + 1}" />
+        <select data-sched-field="task_type" aria-label="定时任务类型 #${idx + 1}">
+          <option value="InfrastShift"${s.task_type === "InfrastShift" ? " selected" : ""}>InfrastShift</option>
+          <option value="InfrastCollect"${s.task_type === "InfrastCollect" ? " selected" : ""}>InfrastCollect</option>
+          <option value="Award"${s.task_type === "Award" ? " selected" : ""}>Award</option>
+          <option value="StartUp"${s.task_type === "StartUp" ? " selected" : ""}>StartUp</option>
+        </select>
+        ${s.task_type === "InfrastShift"
+          ? `<label class="prts-auto-sched-attach" title="将当前已导入的排班/阈值/无人机参数随此定时任务保存"><input type="checkbox" data-sched-field="attach_params" ${s.attach_params ? "checked" : ""} /><span>附带排班</span></label>`
+          : `<span class="prts-dim"></span>`}
+        <button type="button" class="prts-btn-ghost" data-sched-del="${idx}" aria-label="删除定时 #${idx + 1}">×</button>
+      </div>`)
+      .join("");
+  }
+
+  function syncScheduleDraftFromAutomation(a) {
+    const src = Array.isArray(a?.schedules) ? a.schedules : [];
+    dailyScheduleDraft = src.slice(0, 8).map((s, idx) => ({
+      id: s.id || `schedule-${idx}`,
+      enabled: !!s.enabled,
+      time_local: s.time_local || s.time_utc || "08:00",
+      time_utc: s.time_utc || "00:00",
+      task_type: s.task_type || "InfrastShift",
+      params: s.params || null,
+      attach_params: s.task_type === "InfrastShift" && !!(s.params && Object.keys(s.params).length),
+      last_attempt_date: s.last_attempt_date || null,
+      last_result: s.last_result || null,
+    }));
   }
 
   function syncAutoDrawer() {
@@ -1135,7 +1500,9 @@
     const trayOn = loadBoolPref("maa.closeToTray", false);
     const metaEl = $("daily-auto-summary-meta");
     const statusEl = $("daily-auto-status");
+    const whEl = $("daily-auto-webhook-status");
     const saveBtn = $("daily-auto-save");
+    const testWhBtn = $("daily-auto-test-webhook");
     const trayChk = $("daily-tray-close-min");
 
     if (trayChk && document.activeElement !== trayChk) {
@@ -1145,12 +1512,21 @@
     if (a && !dailyAutoDirty && !dailyAutoFocused()) {
       if ($("daily-auto-reconnect")) $("daily-auto-reconnect").checked = !!a.reconnect_enabled;
       if ($("daily-auto-notify")) $("daily-auto-notify").checked = !!a.notifications_enabled;
-      const scheds = Array.isArray(a.schedules) ? a.schedules : [];
-      if ($("daily-auto-schedule")) $("daily-auto-schedule").checked = scheds.some((s) => s.enabled);
-      const first = scheds[0];
-      if (first) {
-        if ($("daily-auto-time")) $("daily-auto-time").value = first.time_utc || "08:00";
-        if ($("daily-auto-task")) $("daily-auto-task").value = first.task_type || "StartUp";
+      if ($("daily-auto-webhook")) $("daily-auto-webhook").value = a.webhook_url || "";
+      syncScheduleDraftFromAutomation(a);
+      renderScheduleDraftRows();
+    } else if (!a && !dailyAutoDirty && $("daily-auto-schedules") && !$("daily-auto-schedules").innerHTML) {
+      renderScheduleDraftRows();
+    }
+
+    if (whEl) {
+      const lw = a?.last_webhook;
+      if (lw) {
+        whEl.hidden = false;
+        whEl.className = lw.ok ? "prts-empty-note prts-auto-status" : "prts-red-text prts-auto-status";
+        whEl.textContent = `最近推送：${lw.ok ? "成功" : "失败"} · ${lw.event} · ${lw.detail} (${bridge.fmtTime ? bridge.fmtTime(lw.ts) : lw.ts})`;
+      } else {
+        whEl.hidden = true;
       }
     }
 
@@ -1159,9 +1535,10 @@
         metaEl.textContent = "未保存";
       } else {
         const parts = [];
+        const enCount = (a?.schedules || []).filter((s) => s.enabled).length;
         if (a?.reconnect_enabled) parts.push("自愈");
         if (a?.notifications_enabled) parts.push("通知");
-        if ((a?.schedules || []).some((s) => s.enabled)) parts.push("定时");
+        if (enCount > 0) parts.push(`定时 ${enCount}`);
         if (trayOn) parts.push("托盘");
         metaEl.textContent = parts.length ? parts.join(" · ") : "默认关闭";
       }
@@ -1180,11 +1557,125 @@
       }
     }
 
-    if (saveBtn) {
-      const legacySave = $("auto-save");
-      saveBtn.disabled = legacySave
-        ? !!legacySave.disabled
-        : !bridge.state.daemon?.connected || !bridge.canWrite() || bridge.state.busy;
+    const canSave = !(!bridge.state.daemon?.connected || !bridge.canWrite() || bridge.state.busy);
+    if (saveBtn) saveBtn.disabled = !canSave;
+    if (testWhBtn) testWhBtn.disabled = !canSave;
+    updateNextShiftBar();
+  }
+
+  async function saveDailyAutomation() {
+    if (!bridge?.canWrite?.()) {
+      bridge?.toast?.("请先获取 GUI 控制权", "err");
+      return;
+    }
+    const prev = bridge.state.automation || {};
+    const currentShiftParams = buildInfrastShiftParams();
+    const schedules = dailyScheduleDraft.slice(0, 8).map((s, idx) => ({
+      id: (s.id || `schedule-${idx}`).replace(/[^a-zA-Z0-9_-]/g, "-") || `schedule-${idx}`,
+      enabled: !!s.enabled,
+      time_utc: s.time_utc || "00:00",
+      time_local: s.time_local || "08:00",
+      task_type: s.task_type || "InfrastShift",
+      params:
+        s.task_type === "InfrastShift"
+          ? s.attach_params
+            ? currentShiftParams
+            : s.params || null
+          : null,
+      last_attempt_date: s.last_attempt_date || null,
+      last_result: s.last_result || null,
+    }));
+    const config = {
+      reconnect_enabled: !!$("daily-auto-reconnect")?.checked,
+      pause_on_disconnect: prev.pause_on_disconnect !== false,
+      screenshot_after_reconnect: prev.screenshot_after_reconnect !== false,
+      export_on_failure: !!prev.export_on_failure,
+      notifications_enabled: !!$("daily-auto-notify")?.checked,
+      webhook_url: $("daily-auto-webhook")?.value?.trim() || null,
+      schedules,
+    };
+    await bridge.runExclusiveOp("daily-auto-save", async () => {
+      try {
+        if (config.notifications_enabled && "Notification" in window && Notification.permission === "default") {
+          await Notification.requestPermission();
+        }
+        const r = await bridge.rpc("automation.configure", { config });
+        bridge.state.automation = {
+          ...r.config,
+          last_result: r.last_result,
+          next_run: r.next_run,
+          next_shift: r.next_shift,
+          next_infrast: r.next_infrast,
+          upcoming: r.upcoming,
+          last_webhook: r.last_webhook,
+          local_timezone: r.local_timezone,
+        };
+        dailyAutoDirty = false;
+        if (bridge.state) bridge.state.automationDirty = false;
+        bridge.toast("基建定时管家配置已保存", "ok");
+        await bridge.pollCoreNow();
+      } catch (e) {
+        bridge.toast(`保存失败：${bridge.errText(e)}`, "err");
+      }
+      syncAutoDrawer();
+    });
+  }
+
+  function generateSchedulesFromMultiShift() {
+    const sched = infrastPrefs?.schedule;
+    const plans = Array.isArray(sched?.plans) ? sched.plans : [];
+    const times = [];
+    if (plans.length > 0) {
+      for (let i = 0; i < Math.min(8, plans.length); i++) {
+        const start = plans[i]?.period?.[0]?.[0];
+        if (typeof start === "string" && /^\d{2}:\d{2}$/.test(start.trim())) {
+          times.push({ time: start.trim(), shiftIdx: i });
+        }
+      }
+      if (!times.length) {
+        const n = Math.min(8, plans.length);
+        const step = Math.max(1, Math.floor(24 / n));
+        for (let i = 0; i < n; i++) {
+          const hh = String((8 + i * step) % 24).padStart(2, "0");
+          times.push({ time: `${hh}:00`, shiftIdx: i });
+        }
+      }
+    } else {
+      times.push({ time: "08:00", shiftIdx: null }, { time: "16:00", shiftIdx: null }, { time: "00:00", shiftIdx: null });
+    }
+    dailyScheduleDraft = times.slice(0, 8).map((t, i) => ({
+      id: `shift-${i + 1}`,
+      enabled: true,
+      time_local: t.time,
+      time_utc: "00:00",
+      task_type: "InfrastShift",
+      params: t.shiftIdx != null && sched
+        ? { ...buildInfrastShiftParams(), shift_index: t.shiftIdx, auto_rotate: false }
+        : null,
+      attach_params: !!sched,
+      last_attempt_date: null,
+      last_result: null,
+    }));
+    dailyAutoDirty = true;
+    renderScheduleDraftRows();
+    syncAutoDrawer();
+    bridge?.toast?.(`已生成 ${dailyScheduleDraft.length} 条本地定时草稿（请核对后点击「保存配置」）`, "ok");
+  }
+
+  async function runInlineInfrastPreview() {
+    if (!bridge || infrastPreviewPending) return;
+    infrastPreviewPending = true;
+    infrastPreviewError = "";
+    renderTaskList();
+    try {
+      const res = await bridge.rpc("infrast.preview_shift", buildInfrastShiftParams());
+      infrastPreviewData = res;
+    } catch (e) {
+      infrastPreviewData = null;
+      infrastPreviewError = bridge.errText(e);
+    } finally {
+      infrastPreviewPending = false;
+      renderTaskList();
     }
   }
 
@@ -1809,16 +2300,50 @@
 
   // ---------------------------------------------------------------- preflight & session lifecycle
   function computePreflightPlan() {
-    const defs = DAILY_TASKS.filter((d) => selected.has(d.type) && isImplemented(d.type));
+    const rawDefs = DAILY_TASKS.filter((d) => selected.has(d.type) && isImplemented(d.type));
+    const startupDef = DAILY_TASKS.find((d) => d.type === "StartUp");
+    const sanityDef = DAILY_TASKS.find((d) => d.type === "SanityInspect");
+    const consumingTypes = new Set([
+      "GenericFight",
+      "Annihilation",
+      "MallAuto",
+      "RecruitAuto",
+      "MallBuyCredit",
+    ]);
     const items = [];
     const grantMap = new Map();
     const safeNames = [];
+    const safeSeen = new Set();
+    const addSafe = (name) => {
+      if (!safeSeen.has(name)) {
+        safeSeen.add(name);
+        safeNames.push(name);
+      }
+    };
 
-    for (const def of defs) {
+    for (let i = 0; i < rawDefs.length; i++) {
+      const def = rawDefs[i];
+      if (rawDefs.length > 1 && i > 0 && startupDef) {
+        const prev = rawDefs[i - 1].type;
+        const shareRiic = prev === "InfrastCollect" && def.type === "InfrastShift";
+        if (
+          prev !== "StartUp" &&
+          prev !== "SanityInspect" &&
+          def.type !== "StartUp" &&
+          !shareRiic
+        ) {
+          items.push({
+            def: startupDef,
+            params: { start_game_enabled: false },
+            displayName: "回到大厅（自动衔接）",
+          });
+          addSafe(startupDef.name);
+        }
+      }
       const params = readTaskParams(def);
       items.push({ def, params });
       if (!def.capability) {
-        safeNames.push(def.name);
+        addSafe(def.name);
       } else {
         const defaultCount =
           typeof def.defaultBudget === "function"
@@ -1841,6 +2366,24 @@
       }
     }
 
+    const sanityIdx = rawDefs.findIndex((d) => d.type === "SanityInspect");
+    const hasTrailingConsuming =
+      sanityIdx >= 0 && rawDefs.slice(sanityIdx + 1).some((d) => consumingTypes.has(d.type));
+    if (hasTrailingConsuming && startupDef && sanityDef) {
+      items.push({
+        def: startupDef,
+        params: { start_game_enabled: false },
+        displayName: "战后回到大厅",
+      });
+      items.push({
+        def: sanityDef,
+        params: {},
+        displayName: "战后理智核对",
+      });
+      addSafe(startupDef.name);
+      addSafe(sanityDef.name);
+    }
+
     return {
       items,
       safeNames,
@@ -1858,7 +2401,11 @@
       appendHint.hidden = preflightState.existingPending.length === 0 || queueChoice !== "append";
     }
     const queueBlocked = preflightState.existingPending.length > 0 && queueChoice === "cancel";
-    confirmBtn.disabled = !!preflightState.hasBlockers || queueBlocked;
+    const hasInfrastShift = preflightState.items.some((it) => it.def.type === "InfrastShift");
+    const infrastBlocked =
+      hasInfrastShift &&
+      (!preflightState.infrastPreview?.ok || !$("pf-infrast-confirm-check")?.checked);
+    confirmBtn.disabled = !!preflightState.hasBlockers || queueBlocked || infrastBlocked;
     $("pf-cta-wrap")?.classList.toggle("is-disabled", !!confirmBtn.disabled);
   }
 
@@ -1907,8 +2454,39 @@
       checks.push("⚠ PC 窗口前台模式：确认后请将《明日方舟》置前聚焦并避免移动鼠标");
     }
 
+    const infrastItem = plan.items.find((it) => it.def.type === "InfrastShift");
+    const infrastSection = $("pf-infrast-preview");
+    const infrastBody = $("pf-infrast-preview-body");
+    const infrastCheck = $("pf-infrast-confirm-check");
+    if (infrastCheck) infrastCheck.checked = false;
+    if (infrastSection) infrastSection.hidden = !infrastItem;
+
     const hasBlockers = !daemonOk || !connOk || !!otherOwner;
-    preflightState = { ...plan, hasBlockers };
+    preflightState = {
+      ...plan,
+      hasBlockers,
+      infrastPreview: infrastItem ? { loading: true, ok: false, data: null, error: null } : null,
+    };
+
+    if (infrastItem && infrastBody) {
+      infrastBody.innerHTML = `<div class="prts-empty-note">正在执行只读预演（零点击）…</div>`;
+      const ticketState = preflightState;
+      void bridge
+        .rpc("infrast.preview_shift", infrastItem.params || {})
+        .then((res) => {
+          if (preflightState !== ticketState) return;
+          preflightState.infrastPreview = { loading: false, ok: !!res?.ok, data: res, error: null };
+          infrastBody.innerHTML = renderInfrastPreviewSummaryHtml(res, false);
+          updatePreflightConfirmDisabled();
+        })
+        .catch((err) => {
+          if (preflightState !== ticketState) return;
+          const msg = bridge.errText(err);
+          preflightState.infrastPreview = { loading: false, ok: false, data: null, error: msg };
+          infrastBody.innerHTML = `<div class="prts-red-text">只读预演失败：${esc(msg)}</div>`;
+          updatePreflightConfirmDisabled();
+        });
+    }
 
     const warnBox = $("pf-queue-warning");
     if (warnBox) {
@@ -1941,7 +2519,7 @@
 
     if ($("pf-task-summary")) {
       $("pf-task-summary").innerHTML = plan.items
-        .map((it, idx) => `<li><span class="prts-mono">${idx + 1}.</span> ${esc(it.def.name)} <span class="prts-dim">(${esc(it.def.type)} · ${esc(formatTaskParamSummary(it.def.type, it.params))})</span></li>`)
+        .map((it, idx) => `<li><span class="prts-mono">${idx + 1}.</span> ${esc(it.displayName || it.def.name)} <span class="prts-dim">(${esc(it.def.type)} · ${esc(formatTaskParamSummary(it.def.type, it.params))})</span></li>`)
         .join("");
     }
 
@@ -2381,6 +2959,30 @@
         }
         syncStageChipActive(code);
         persistFightPrefs();
+        return;
+      }
+      if (e.target.closest("#daily-infrast-import-btn")) {
+        e.preventDefault();
+        e.stopPropagation();
+        $("daily-infrast-file")?.click();
+        return;
+      }
+      if (e.target.closest("#daily-infrast-clear-btn")) {
+        e.preventDefault();
+        e.stopPropagation();
+        infrastPrefs.schedule = null;
+        infrastPrefs.scheduleFileName = "";
+        infrastPrefs.shiftMode = "auto";
+        infrastPreviewData = null;
+        infrastPreviewError = "";
+        saveInfrastPrefs();
+        renderTaskList();
+        return;
+      }
+      if (e.target.closest("#daily-infrast-preview-btn")) {
+        e.preventDefault();
+        e.stopPropagation();
+        void runInlineInfrastPreview();
       }
     });
 
@@ -2397,6 +2999,55 @@
       if (e.target.id === "daily-gf-auto") {
         syncFightInputsToLegacy(e.target);
         persistFightPrefs();
+        return;
+      }
+      if (e.target.id === "daily-infrast-file") {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const parsed = JSON.parse(String(reader.result || ""));
+            if (!parsed || !Array.isArray(parsed.plans) || !parsed.plans.length) {
+              throw new Error("缺少有效的 plans 数组");
+            }
+            infrastPrefs.schedule = parsed;
+            infrastPrefs.scheduleFileName = file.name || "";
+            infrastPrefs.shiftMode = "auto";
+            infrastPreviewData = null;
+            infrastPreviewError = "";
+            saveInfrastPrefs();
+            bridge?.toast?.(`已导入排班：${parsed.title || file.name}（${parsed.plans.length} 班）`, "ok");
+            renderTaskList();
+          } catch (err) {
+            bridge?.toast?.(`排班 JSON 解析失败：${err.message || err}`, "err");
+          }
+        };
+        reader.readAsText(file, "utf-8");
+        return;
+      }
+      if (e.target.id === "daily-infrast-layout") {
+        infrastPrefs.layout = e.target.value;
+        saveInfrastPrefs();
+      } else if (e.target.id === "daily-infrast-shift") {
+        infrastPrefs.shiftMode = e.target.value;
+        saveInfrastPrefs();
+      } else if (e.target.id === "daily-infrast-use-drones") {
+        infrastPrefs.useDrones = !!e.target.checked;
+        saveInfrastPrefs();
+        renderTaskList();
+      } else if (e.target.id === "daily-infrast-drone-kind") {
+        infrastPrefs.droneKind = e.target.value;
+        saveInfrastPrefs();
+      } else if (e.target.id === "daily-infrast-drone-order") {
+        infrastPrefs.droneOrder = e.target.value;
+        saveInfrastPrefs();
+      } else if (["daily-infrast-morale", "daily-infrast-dorm-full", "daily-infrast-drone-index", "daily-infrast-drone-max"].includes(e.target.id)) {
+        if (e.target.id === "daily-infrast-morale") infrastPrefs.moraleThreshold = Number(e.target.value);
+        if (e.target.id === "daily-infrast-dorm-full") infrastPrefs.dormFullMorale = Number(e.target.value);
+        if (e.target.id === "daily-infrast-drone-index") infrastPrefs.droneIndex = Number(e.target.value);
+        if (e.target.id === "daily-infrast-drone-max") infrastPrefs.droneMaxSpend = Number(e.target.value);
+        saveInfrastPrefs();
       }
     });
     $("daily-task-list")?.addEventListener("input", (e) => {
@@ -2404,6 +3055,18 @@
         syncFightInputsToLegacy(e.target);
         if (e.target.id === "daily-gf-stage") syncStageChipActive(e.target.value);
         persistFightPrefs();
+      } else if (e.target.id === "daily-infrast-morale") {
+        infrastPrefs.moraleThreshold = Number(e.target.value);
+        saveInfrastPrefs();
+      } else if (e.target.id === "daily-infrast-dorm-full") {
+        infrastPrefs.dormFullMorale = Number(e.target.value);
+        saveInfrastPrefs();
+      } else if (e.target.id === "daily-infrast-drone-index") {
+        infrastPrefs.droneIndex = Number(e.target.value);
+        saveInfrastPrefs();
+      } else if (e.target.id === "daily-infrast-drone-max") {
+        infrastPrefs.droneMaxSpend = Number(e.target.value);
+        saveInfrastPrefs();
       }
     });
 
@@ -2447,18 +3110,65 @@
       void bridge?.setCloseToTray?.(checked);
       syncAutoDrawer();
     });
-    $("daily-auto-save")?.addEventListener("click", async () => {
-      if (!bridge) return;
-      if ($("auto-reconnect")) $("auto-reconnect").checked = !!$("daily-auto-reconnect")?.checked;
-      if ($("auto-notify")) $("auto-notify").checked = !!$("daily-auto-notify")?.checked;
-      if ($("auto-schedule")) $("auto-schedule").checked = !!$("daily-auto-schedule")?.checked;
-      if ($("auto-time") && $("daily-auto-time")) $("auto-time").value = $("daily-auto-time").value || "08:00";
-      if ($("auto-task") && $("daily-auto-task")) $("auto-task").value = $("daily-auto-task").value || "StartUp";
-      if (bridge.state) bridge.state.automationDirty = true;
-      await bridge.saveAutomation?.();
-      if (!bridge.state?.automationDirty) dailyAutoDirty = false;
+    $("daily-auto-add-sched")?.addEventListener("click", () => {
+      if (dailyScheduleDraft.length >= 8) {
+        bridge?.toast?.("最多支持 8 条本地定时任务", "warn");
+        return;
+      }
+      dailyScheduleDraft.push({
+        id: `schedule-${Date.now() % 100000}`,
+        enabled: true,
+        time_local: "08:00",
+        time_utc: "00:00",
+        task_type: "InfrastShift",
+        params: null,
+        attach_params: !!infrastPrefs?.schedule,
+        last_attempt_date: null,
+        last_result: null,
+      });
+      dailyAutoDirty = true;
+      renderScheduleDraftRows();
       syncAutoDrawer();
     });
+    $("daily-auto-gen-shift")?.addEventListener("click", () => generateSchedulesFromMultiShift());
+    $("daily-auto-schedules")?.addEventListener("change", (e) => {
+      const row = e.target.closest("[data-sched-idx]");
+      if (!row) return;
+      const idx = Number(row.dataset.schedIdx);
+      const item = dailyScheduleDraft[idx];
+      if (!item) return;
+      const field = e.target.dataset.schedField;
+      if (field === "enabled") item.enabled = !!e.target.checked;
+      else if (field === "time_local") item.time_local = e.target.value || "08:00";
+      else if (field === "task_type") {
+        item.task_type = e.target.value;
+        dailyAutoDirty = true;
+        renderScheduleDraftRows();
+        syncAutoDrawer();
+        return;
+      } else if (field === "attach_params") {
+        item.attach_params = !!e.target.checked;
+      }
+      dailyAutoDirty = true;
+      syncAutoDrawer();
+    });
+    $("daily-auto-schedules")?.addEventListener("click", (e) => {
+      const del = e.target.closest("button[data-sched-del]");
+      if (!del) return;
+      const idx = Number(del.dataset.schedDel);
+      if (Number.isInteger(idx) && idx >= 0 && idx < dailyScheduleDraft.length) {
+        dailyScheduleDraft.splice(idx, 1);
+        dailyAutoDirty = true;
+        renderScheduleDraftRows();
+        syncAutoDrawer();
+      }
+    });
+    $("daily-auto-test-webhook")?.addEventListener("click", async () => {
+      if (!bridge?.testWebhook) return;
+      await bridge.testWebhook($("daily-auto-webhook")?.value);
+      syncAutoDrawer();
+    });
+    $("daily-auto-save")?.addEventListener("click", () => void saveDailyAutomation());
 
     $("daily-btn-enqueue-only")?.addEventListener("click", () => void enqueueOnly());
     $("daily-btn-preflight")?.addEventListener("click", () => openPreflightDialog());
@@ -2563,7 +3273,9 @@
       pfDlg.classList.remove("prts-pointer-open");
     });
     pfDlg?.addEventListener("change", (e) => {
-      if (e.target.name === "pf-queue-action") updatePreflightConfirmDisabled();
+      if (e.target.name === "pf-queue-action" || e.target.id === "pf-infrast-confirm-check") {
+        updatePreflightConfirmDisabled();
+      }
     });
     $("pf-btn-confirm")?.addEventListener("click", () => void executePreflight());
 
@@ -2714,6 +3426,9 @@
     if ($("daily-tray-close-min")) $("daily-tray-close-min").checked = trayOn;
     void bridge?.setCloseToTray?.(trayOn);
     sync();
+    if (!countdownTimer) {
+      countdownTimer = setInterval(updateNextShiftBar, 1000);
+    }
     applyPerspectiveTransforms(false);
     window.MaaSplash?.playSplash?.(false);
     window.MaaOrbitEngine?.initSeedIfEmpty?.();

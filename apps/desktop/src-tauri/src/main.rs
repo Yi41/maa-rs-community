@@ -198,6 +198,7 @@ fn is_read_only_proxy_method(method: &str) -> bool {
             | "policy.status"
             | "diagnosis.export"
             | "automation.status"
+            | "infrast.preview_shift"
             | "control.coop_status"
             // Kill switch / privilege removal only: no lease required (one-click from the GUI).
             | "control.kill_switch"
@@ -222,6 +223,7 @@ fn is_leased_proxy_method(method: &str) -> bool {
             | "policy.grant"
             | "policy.revoke"
             | "automation.configure"
+            | "automation.test_webhook"
             | "control.coop_grant"
     )
 }
@@ -508,6 +510,8 @@ mod tests {
         assert!(!is_leased_proxy_method("frame.get"));
         assert!(is_read_only_proxy_method("observe.screenshot"));
         assert!(!is_leased_proxy_method("observe.screenshot"));
+        assert!(is_read_only_proxy_method("infrast.preview_shift"));
+        assert!(!is_leased_proxy_method("infrast.preview_shift"));
 
         for denied in [
             "control.acquire",
@@ -531,6 +535,7 @@ mod tests {
             "task.start",
             "policy.grant",
             "policy.revoke",
+            "automation.test_webhook",
         ] {
             assert!(
                 !is_read_only_proxy_method(leased),

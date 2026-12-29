@@ -14,14 +14,25 @@ use maa_task::daily_orchestrator::{
 };
 use maa_task::generic_fight::{FightBlockReason, GenericFightOutcome, GenericFightPlan};
 use maa_task::generic_fight_driver::{run_generic_fight_live, FightDriverConfig, FightDriverStop};
-use maa_task::infrast_shift::{InfrastBlockReason, InfrastShiftConfig, InfrastShiftOutcome};
+use maa_task::infrast_schedule::{
+    build_rotation_state, current_local_hm, load_rotation_state, preview_infrast_shift,
+    save_rotation_state, CommunityInfrastSchedule, SchedulePreviewMeta,
+};
+use maa_task::infrast_shift::{
+    BaseSnapshot, DronePolicy, InfrastBlockReason, InfrastShiftConfig, InfrastShiftOutcome,
+    ShiftOp, MAX_DRONES,
+};
 use maa_task::infrast_shift_driver::{
-    run_infrast_shift_live, InfrastDriverConfig, InfrastDriverStop,
+    run_infrast_shift_live, InfrastDriverConfig, InfrastDriverStop, InfrastOpAuditStatus,
 };
 use maa_task::infrast_shift_live::{
     execute_live_shift_op, read_live_riic_snapshot, InfrastLiveConfig, InfrastRoiProfile,
+    RIIC_DRONE_ROI,
 };
-use maa_task::{EngineContext, RunOutcome, RunStatus};
+use maa_task::{
+    run_annihilation, run_mall_auto, run_recruit_auto, AnnihilationParams, EngineContext,
+    MallAutoParams, RecruitAutoParams, RunOutcome, RunStatus,
+};
 use maa_types::error::{MaaCode, MaaError, MaaErrorData};
 use maa_types::trace::{Decision, NodeTrace, Observation, ObserveResult};
 use serde_json::{json, Map, Value};
@@ -239,14 +250,19 @@ fn parse_infrast_live_config(
     };
     if let Some(layout_val) = obj.get("layout") {
         let layout = layout_val.as_str().ok_or_else(|| {
-            invalid_params("layout must be a string ('243' or '153')", "invalid_params")
+            invalid_params(
+                "layout must be a string ('243', '153', '252', or '333')",
+                "invalid_params",
+            )
         })?;
         match layout.trim() {
             "243" => live_cfg = live_cfg.with_standard_243_anchors(),
             "153" => live_cfg = live_cfg.with_standard_153_anchors(),
+            "252" => live_cfg = live_cfg.with_standard_252_anchors(),
+            "333" => live_cfg = live_cfg.with_standard_333_anchors(),
             other => {
                 return Err(invalid_params(
-                    format!("unsupported RIIC layout `{other}` (expected '243' or '153')"),
+                    format!("unsupported RIIC layout `{other}` (expected '243', '153', '252', or '333')"),
                     "invalid_params",
                 ));
             }
@@ -272,6 +288,318 @@ fn parse_infrast_live_config(
         live_cfg.room_anchors.extend(extra);
     }
     Ok(live_cfg)
+}
+
+struct InfrastShiftBundle {
+    cfg: InfrastShiftConfig,
+    driver_cfg: InfrastDriverConfig,
+    live_cfg: InfrastLiveConfig,
+    layout: String,
+    schedule_meta: Option<SchedulePreviewMeta>,
+    rotation_schedule_id: Option<String>,
+    rotation_shift_index: usize,
+    rotation_shift_name: String,
+    extra_warnings: Vec<String>,
+}
+
+fn parse_infrast_shift_bundle(
+    obj: &Map<String, Value>,
+    state_dir: &Path,
+) -> Result<InfrastShiftBundle, MaaError> {
+    let mut cfg = parse_infrast_config(obj)?;
+    let driver_cfg = parse_infrast_driver_config(obj)?;
+    let mut live_cfg = parse_infrast_live_config(obj, &driver_cfg)?;
+
+    let explicit_layout = obj
+        .get("layout")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let shift_index_opt = match obj.get("shift_index") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    invalid_params(
+                        "shift_index must be a non-negative integer",
+                        "invalid_params",
+                    )
+                })?,
+        ),
+    };
+    let shift_name_opt = match obj.get("shift_name") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| invalid_params("shift_name must be a string", "invalid_params"))?,
+        ),
+    };
+    let auto_rotate = match obj.get("auto_rotate") {
+        None | Some(Value::Null) => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid_params("auto_rotate must be a boolean", "invalid_params"))?,
+    };
+    let drone_min = match obj.get("drone_min") {
+        None | Some(Value::Null) => 10u32,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .filter(|&x| x <= MAX_DRONES)
+                .ok_or_else(|| {
+                    invalid_params(
+                        format!("drone_min must be an integer in 0..={MAX_DRONES}"),
+                        "invalid_params",
+                    )
+                })?;
+            n
+        }
+    };
+    let drone_max_spend = match obj.get("drone_max_spend") {
+        None | Some(Value::Null) => MAX_DRONES,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .filter(|&x| (1..=MAX_DRONES).contains(&x))
+                .ok_or_else(|| {
+                    invalid_params(
+                        format!("drone_max_spend must be an integer in 1..={MAX_DRONES}"),
+                        "invalid_params",
+                    )
+                })?;
+            n
+        }
+    };
+    let use_drones_opt = match obj.get("use_drones") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| invalid_params("use_drones must be a boolean", "invalid_params"))?,
+        ),
+    };
+
+    let mut layout = explicit_layout.clone().unwrap_or_else(|| "243".to_string());
+    let mut schedule_meta = None;
+    let mut rotation_schedule_id = None;
+    let mut rotation_shift_index = 0usize;
+    let mut rotation_shift_name = String::new();
+    let mut extra_warnings = Vec::new();
+
+    if let Some(sched_val) = obj.get("schedule").filter(|v| !v.is_null()) {
+        let schedule: CommunityInfrastSchedule = serde_json::from_value(sched_val.clone())
+            .map_err(|e| {
+                invalid_params(
+                    format!("invalid InfrastShift `schedule`: {e}"),
+                    "invalid_infrast_schedule",
+                )
+            })?;
+        schedule.validate().map_err(|e| {
+            invalid_params(
+                format!("InfrastShift schedule failed validation: {e}"),
+                "invalid_infrast_schedule",
+            )
+        })?;
+        let inferred = schedule.infer_layout();
+        if explicit_layout.is_none() {
+            layout = inferred;
+            if live_cfg.room_anchors.is_empty() {
+                live_cfg = match layout.as_str() {
+                    "153" => live_cfg.with_standard_153_anchors(),
+                    "252" => live_cfg.with_standard_252_anchors(),
+                    "333" => live_cfg.with_standard_333_anchors(),
+                    _ => live_cfg.with_standard_243_anchors(),
+                };
+            }
+        }
+        let schedule_id = schedule.schedule_id();
+        let last_index = load_rotation_state(state_dir)
+            .filter(|st| st.schedule_id == schedule_id)
+            .map(|st| st.last_shift_index);
+        let (sel_idx, sel_reason) = schedule
+            .select_shift_index(
+                shift_index_opt,
+                shift_name_opt,
+                current_local_hm(),
+                auto_rotate,
+                last_index,
+            )
+            .map_err(|e| invalid_params(e, "invalid_infrast_schedule"))?;
+        let use_drones = use_drones_opt.unwrap_or(true);
+        let (resolved, sched_drone_policy) = schedule
+            .resolve_shift(sel_idx, use_drones, drone_min, drone_max_spend)
+            .map_err(|e| invalid_params(e, "invalid_infrast_schedule"))?;
+        extra_warnings.extend(resolved.warnings.iter().cloned());
+        if use_drones_opt == Some(false) {
+            cfg.drone_policy = DronePolicy::Disabled;
+        } else if cfg.drone_policy == DronePolicy::Disabled {
+            if let Some(dp) = sched_drone_policy {
+                cfg.drone_policy = dp;
+            }
+        }
+        rotation_schedule_id = Some(schedule_id.clone());
+        rotation_shift_index = sel_idx;
+        rotation_shift_name = resolved.shift_name.clone();
+        schedule_meta = Some(SchedulePreviewMeta {
+            schedule_id,
+            title: schedule.title,
+            author: schedule.author,
+            shift_index: sel_idx,
+            shift_count: schedule.plans.len(),
+            shift_name: resolved.shift_name.clone(),
+            selection_reason: sel_reason.to_string(),
+        });
+        cfg.custom_shift = Some(resolved);
+    } else if use_drones_opt == Some(false) {
+        cfg.drone_policy = DronePolicy::Disabled;
+    }
+
+    cfg.validate().map_err(|e| {
+        invalid_params(
+            format!("InfrastShift config failed validation: {e}"),
+            "invalid_infrast_config",
+        )
+    })?;
+
+    Ok(InfrastShiftBundle {
+        cfg,
+        driver_cfg,
+        live_cfg,
+        layout,
+        schedule_meta,
+        rotation_schedule_id,
+        rotation_shift_index,
+        rotation_shift_name,
+        extra_warnings,
+    })
+}
+
+/// Pure read-only dry-run preview builder for `infrast.preview_shift` (zero device clicks).
+pub fn preview_infrast_shift_params(
+    params: &Value,
+    state_dir: &Path,
+    observed_drones: Option<u32>,
+    observation_mode: &str,
+) -> Result<Value, MaaError> {
+    let empty = Map::new();
+    let obj = match params {
+        Value::Null => &empty,
+        Value::Object(m) => m,
+        _ => {
+            return Err(invalid_params(
+                "infrast.preview_shift params must be an object",
+                "invalid_params",
+            ))
+        }
+    };
+    let bundle = parse_infrast_shift_bundle(obj, state_dir)?;
+    let caller_snapshot: Option<BaseSnapshot> = match obj.get("snapshot").filter(|v| !v.is_null()) {
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
+            invalid_params(
+                format!("invalid InfrastShift preview `snapshot`: {e}"),
+                "invalid_params",
+            )
+        })?),
+        None => None,
+    };
+    let mode = if caller_snapshot.is_some() {
+        "caller_snapshot"
+    } else {
+        observation_mode
+    };
+    let preview = preview_infrast_shift(
+        caller_snapshot.as_ref(),
+        &bundle.cfg,
+        bundle.schedule_meta,
+        &bundle.layout,
+        mode,
+        observed_drones,
+        bundle.extra_warnings,
+    )
+    .map_err(|e| {
+        invalid_params(
+            format!("InfrastShift preview failed: {e}"),
+            "invalid_infrast_config",
+        )
+    })?;
+    Ok(serde_json::to_value(preview).unwrap_or(Value::Null))
+}
+
+impl crate::CoreService {
+    /// Strictly read-only `InfrastShift` preview (zero clicks, zero queue/state mutations).
+    pub fn infrast_preview_shift(&self, params: &Value) -> Result<Value, MaaError> {
+        let mut observed_drones: Option<u32> = None;
+        let mut mode = "offline_dry_run";
+        let has_caller_snapshot = params.get("snapshot").is_some_and(|v| !v.is_null());
+        if !has_caller_snapshot {
+            if let Ok(_op) = self.operation.try_lock() {
+                let surface_opt = {
+                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if inner.current_run.is_none()
+                        && !inner.run_finish_pending
+                        && inner.connection.state == "connected"
+                    {
+                        inner.active_surface.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(surface) = surface_opt {
+                    if let Ok(frame) = surface.capture() {
+                        let resolver = maa_task::TaskResolver::new(&self.resources);
+                        let cancel = std::sync::atomic::AtomicBool::new(false);
+                        let ctx = EngineContext {
+                            run_id: "preview",
+                            task_id: 0,
+                            task_type: "InfrastShift",
+                            resources: &self.resources,
+                            surface: maa_controller::SurfaceRef::from_surface(surface.as_ref()),
+                            ocr: None,
+                            templates: &self.vision.templates,
+                            cancel: &cancel,
+                            max_steps: 1,
+                            max_wall_ms: 0,
+                            boundary: None,
+                        };
+                        let obs = maa_task::infrast_shift_vision::observe_infrast_frame(
+                            &ctx, &resolver, &frame,
+                        );
+                        let on_riic = matches!(
+                            obs.screen,
+                            maa_task::infrast_shift::InfrastScreen::OverviewReady
+                        );
+                        if on_riic {
+                            if let Ok(vp) = maa_vision::ViewportTransform::from_frame(&frame) {
+                                if let Ok(Some(ocr)) = self.vision.ensure_ocr(&self.config().ocr) {
+                                    if let Some(drone_roi) = vp.baseline_rect_to_source_clamped(
+                                        RIIC_DRONE_ROI,
+                                        frame.width as i32,
+                                        frame.height as i32,
+                                    ) {
+                                        if let Ok(res) = ocr.ocr_region(&frame, drone_roi) {
+                                            if let Some(d) = res.lines.iter().find_map(|l| {
+                                                maa_task::infrast_shift_vision::parse_drone_count(
+                                                    &l.text,
+                                                )
+                                            }) {
+                                                observed_drones = Some(d);
+                                                mode = "live_drone_only";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        preview_infrast_shift_params(params, &self.state_dir(), observed_drones, mode)
+    }
 }
 
 fn parse_daily_plan(obj: &Map<String, Value>) -> Result<(DailyPlan, Option<String>), MaaError> {
@@ -393,7 +721,8 @@ fn parse_daily_runtime_params(obj: &Map<String, Value>) -> Result<DailyRuntimePa
     })
 }
 
-/// Validate parameters for PC-first live tasks (`GenericFight`, `InfrastShift`, `DailyRun`).
+/// Validate parameters for PC-first live tasks (`GenericFight`, `InfrastShift`, `DailyRun`,
+/// `RecruitAuto`, `MallAuto`, `Annihilation`).
 pub fn validate_pc_task_params(task_type: &str, obj: &Map<String, Value>) -> Result<(), MaaError> {
     match task_type {
         "GenericFight" => {
@@ -402,13 +731,41 @@ pub fn validate_pc_task_params(task_type: &str, obj: &Map<String, Value>) -> Res
             Ok(())
         }
         "InfrastShift" => {
-            let _ = parse_infrast_config(obj)?;
-            let driver_cfg = parse_infrast_driver_config(obj)?;
-            let _ = parse_infrast_live_config(obj, &driver_cfg)?;
+            let _ = parse_infrast_shift_bundle(obj, Path::new("."))?;
             Ok(())
         }
         "DailyRun" => {
             let _ = parse_daily_runtime_params(obj)?;
+            Ok(())
+        }
+        "RecruitAuto" => {
+            let p: RecruitAutoParams =
+                serde_json::from_value(Value::Object(obj.clone())).map_err(|e| {
+                    invalid_params(format!("invalid RecruitAuto params: {e}"), "invalid_params")
+                })?;
+            p.validate()
+                .map_err(|e| invalid_params(e, "invalid_params"))?;
+            Ok(())
+        }
+        "MallAuto" => {
+            let p: MallAutoParams =
+                serde_json::from_value(Value::Object(obj.clone())).map_err(|e| {
+                    invalid_params(format!("invalid MallAuto params: {e}"), "invalid_params")
+                })?;
+            p.validate()
+                .map_err(|e| invalid_params(e, "invalid_params"))?;
+            Ok(())
+        }
+        "Annihilation" => {
+            let p: AnnihilationParams = serde_json::from_value(Value::Object(obj.clone()))
+                .map_err(|e| {
+                    invalid_params(
+                        format!("invalid Annihilation params: {e}"),
+                        "invalid_params",
+                    )
+                })?;
+            p.validate()
+                .map_err(|e| invalid_params(e, "invalid_params"))?;
             Ok(())
         }
         _ => Err(invalid_params(
@@ -612,15 +969,15 @@ fn run_generic_fight_task(
 
 fn run_infrast_shift_task(
     ctx: &EngineContext<'_>,
-    cfg: InfrastShiftConfig,
-    driver_cfg: InfrastDriverConfig,
-    live_cfg: InfrastLiveConfig,
+    bundle: InfrastShiftBundle,
+    state_dir: &Path,
     on_trace: &mut dyn FnMut(NodeTrace),
 ) -> RunOutcome {
+    let live_cfg = bundle.live_cfg;
     let report = match run_infrast_shift_live(
         ctx,
-        cfg,
-        driver_cfg,
+        bundle.cfg,
+        bundle.driver_cfg,
         |c, targets| read_live_riic_snapshot(c, targets, &live_cfg),
         |c, targets, op| execute_live_shift_op(c, targets, op, &live_cfg),
     ) {
@@ -642,7 +999,32 @@ fn run_infrast_shift_task(
         }
     };
 
-    let (status, outcome_label, reason_code, reason_text, err_code) = match &report.stop {
+    let mut drones_spent: u32 = 0;
+    let mut drone_target: Option<String> = None;
+    for entry in &report.audit {
+        if entry.op_status == Some(InfrastOpAuditStatus::Succeeded) {
+            if let Some(maa_task::infrast_shift::InfrastShiftAction::ExecuteOp(
+                ShiftOp::SpendDrones {
+                    room_id, amount, ..
+                },
+            )) = &entry.action
+            {
+                drones_spent = drones_spent.saturating_add(*amount);
+                drone_target = Some(room_id.clone());
+            }
+        }
+    }
+
+    let (
+        status,
+        outcome_label,
+        reason_code,
+        reason_text,
+        err_code,
+        ops_executed,
+        evicted_fatigued,
+        rested_in_dorm,
+    ) = match &report.stop {
         InfrastDriverStop::Outcome(InfrastShiftOutcome::Completed {
             ops_executed,
             evicted_fatigued,
@@ -655,6 +1037,9 @@ fn run_infrast_shift_task(
                 "completed: ops={ops_executed}, evicted={evicted_fatigued}, rested={rested_in_dorm}"
             ),
             None,
+            *ops_executed,
+            *evicted_fatigued,
+            *rested_in_dorm,
         ),
         InfrastDriverStop::Outcome(InfrastShiftOutcome::Blocked {
             reason,
@@ -671,6 +1056,9 @@ fn run_infrast_shift_task(
                 },
                 format!("blocked ({reason:?}): ops={ops_executed}"),
                 Some(MaaCode::VisionError),
+                *ops_executed,
+                0,
+                0,
             )
         }
         InfrastDriverStop::Cancelled => (
@@ -679,6 +1067,9 @@ fn run_infrast_shift_task(
             "cancelled",
             "infrast shift cancelled".to_string(),
             None,
+            0,
+            0,
+            0,
         ),
         InfrastDriverStop::RedlineBlocked { node, detail } => (
             RunStatus::Failed,
@@ -686,6 +1077,9 @@ fn run_infrast_shift_task(
             "redline_blocked",
             format!("redline blocked ({node}): {detail}"),
             Some(MaaCode::VisionError),
+            0,
+            0,
+            0,
         ),
         InfrastDriverStop::CaptureFailed(msg) => (
             RunStatus::Failed,
@@ -693,6 +1087,9 @@ fn run_infrast_shift_task(
             "capture_failed",
             format!("capture failed: {msg}"),
             Some(MaaCode::DeviceError),
+            0,
+            0,
+            0,
         ),
         InfrastDriverStop::SnapshotFailed(msg) => (
             RunStatus::Failed,
@@ -700,6 +1097,9 @@ fn run_infrast_shift_task(
             "snapshot_failed",
             format!("infrast snapshot failed: {msg}"),
             Some(MaaCode::VisionError),
+            0,
+            0,
+            0,
         ),
         InfrastDriverStop::ExecutorFailed { op, detail } => (
             RunStatus::Failed,
@@ -707,6 +1107,9 @@ fn run_infrast_shift_task(
             "executor_failed",
             format!("infrast shift op {op:?} failed: {detail}"),
             Some(MaaCode::VisionError),
+            0,
+            0,
+            0,
         ),
         InfrastDriverStop::MaxTicksExceeded { max_ticks } => (
             RunStatus::Failed,
@@ -714,9 +1117,24 @@ fn run_infrast_shift_task(
             "max_ticks_exceeded",
             format!("infrast shift exceeded max_ticks={max_ticks}"),
             Some(MaaCode::Timeout),
+            0,
+            0,
+            0,
         ),
     };
 
+    if status == RunStatus::Completed {
+        if let Some(sched_id) = bundle.rotation_schedule_id.as_deref() {
+            let rot = build_rotation_state(
+                sched_id,
+                bundle.rotation_shift_index,
+                &bundle.rotation_shift_name,
+            );
+            let _ = save_rotation_state(state_dir, &rot);
+        }
+    }
+
+    let schedule_title = bundle.schedule_meta.as_ref().map(|m| m.title.clone());
     emit_summary_trace(
         ctx,
         "InfrastShiftSummary",
@@ -727,6 +1145,15 @@ fn run_infrast_shift_task(
         json!({
             "ticks": report.ticks,
             "ops_dispatched": report.ops_dispatched,
+            "ops_executed": ops_executed,
+            "evicted_fatigued": evicted_fatigued,
+            "rested_in_dorm": rested_in_dorm,
+            "shift_index": bundle.rotation_schedule_id.as_ref().map(|_| bundle.rotation_shift_index),
+            "shift_name": (!bundle.rotation_shift_name.is_empty()).then_some(bundle.rotation_shift_name.clone()),
+            "schedule_title": schedule_title,
+            "layout": bundle.layout,
+            "drone_target": drone_target,
+            "drones_spent": drones_spent,
         }),
         on_trace,
     );
@@ -888,6 +1315,9 @@ fn run_daily_task(
                 DailyStepKind::InfrastCollect => maa_task::run_infrast_collect(ctx, on_trace),
                 DailyStepKind::MallCredit => maa_task::run_mall_buy_credit(ctx, on_trace),
                 DailyStepKind::Recruit => maa_task::run_recruit_start(ctx, on_trace),
+                DailyStepKind::Annihilation => {
+                    run_annihilation(ctx, AnnihilationParams::default(), on_trace)
+                }
                 DailyStepKind::Award => maa_task::run_award(ctx, on_trace),
                 DailyStepKind::GenericFight => match fight_plan.clone() {
                     Some(fp) => run_generic_fight_task(ctx, fp, fight_driver_cfg.clone(), on_trace),
@@ -906,9 +1336,18 @@ fn run_daily_task(
                 },
                 DailyStepKind::InfrastShift => run_infrast_shift_task(
                     ctx,
-                    infrast_cfg.clone().unwrap_or_default(),
-                    infrast_driver_cfg.clone(),
-                    infrast_live_cfg.clone(),
+                    InfrastShiftBundle {
+                        cfg: infrast_cfg.clone().unwrap_or_default(),
+                        driver_cfg: infrast_driver_cfg.clone(),
+                        live_cfg: infrast_live_cfg.clone(),
+                        layout: "243".to_string(),
+                        schedule_meta: None,
+                        rotation_schedule_id: None,
+                        rotation_shift_index: 0,
+                        rotation_shift_name: String::new(),
+                        extra_warnings: Vec::new(),
+                    },
+                    state_dir,
                     on_trace,
                 ),
             };
@@ -1048,19 +1487,9 @@ pub fn run_pc_task(
                 reason: Some(e.message),
             },
         },
-        "InfrastShift" => match (parse_infrast_config(obj), parse_infrast_driver_config(obj)) {
-            (Ok(cfg), Ok(driver_cfg)) => match parse_infrast_live_config(obj, &driver_cfg) {
-                Ok(live_cfg) => run_infrast_shift_task(ctx, cfg, driver_cfg, live_cfg, on_trace),
-                Err(e) => RunOutcome {
-                    status: RunStatus::Failed,
-                    last_node: Some("InfrastShift".to_string()),
-                    steps: 0,
-                    traces: 0,
-                    error: Some(e.data()),
-                    reason: Some(e.message),
-                },
-            },
-            (Err(e), _) | (_, Err(e)) => RunOutcome {
+        "InfrastShift" => match parse_infrast_shift_bundle(obj, state_dir) {
+            Ok(bundle) => run_infrast_shift_task(ctx, bundle, state_dir, on_trace),
+            Err(e) => RunOutcome {
                 status: RunStatus::Failed,
                 last_node: Some("InfrastShift".to_string()),
                 steps: 0,
@@ -1089,6 +1518,58 @@ pub fn run_pc_task(
                 reason: Some(e.message),
             },
         },
+        "RecruitAuto" => {
+            match serde_json::from_value::<RecruitAutoParams>(Value::Object(obj.clone())) {
+                Ok(p) => run_recruit_auto(ctx, p, on_trace),
+                Err(e) => RunOutcome {
+                    status: RunStatus::Failed,
+                    last_node: Some("RecruitAuto".to_string()),
+                    steps: 0,
+                    traces: 0,
+                    error: Some(
+                        invalid_params(
+                            format!("invalid RecruitAuto params: {e}"),
+                            "invalid_params",
+                        )
+                        .data(),
+                    ),
+                    reason: Some(format!("invalid RecruitAuto params: {e}")),
+                },
+            }
+        }
+        "MallAuto" => match serde_json::from_value::<MallAutoParams>(Value::Object(obj.clone())) {
+            Ok(p) => run_mall_auto(ctx, p, on_trace),
+            Err(e) => RunOutcome {
+                status: RunStatus::Failed,
+                last_node: Some("MallAuto".to_string()),
+                steps: 0,
+                traces: 0,
+                error: Some(
+                    invalid_params(format!("invalid MallAuto params: {e}"), "invalid_params")
+                        .data(),
+                ),
+                reason: Some(format!("invalid MallAuto params: {e}")),
+            },
+        },
+        "Annihilation" => {
+            match serde_json::from_value::<AnnihilationParams>(Value::Object(obj.clone())) {
+                Ok(p) => run_annihilation(ctx, p, on_trace),
+                Err(e) => RunOutcome {
+                    status: RunStatus::Failed,
+                    last_node: Some("Annihilation".to_string()),
+                    steps: 0,
+                    traces: 0,
+                    error: Some(
+                        invalid_params(
+                            format!("invalid Annihilation params: {e}"),
+                            "invalid_params",
+                        )
+                        .data(),
+                    ),
+                    reason: Some(format!("invalid Annihilation params: {e}")),
+                },
+            }
+        }
         other => RunOutcome {
             status: RunStatus::Failed,
             last_node: None,

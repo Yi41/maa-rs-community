@@ -175,6 +175,28 @@ pub fn standard_153_room_anchors() -> HashMap<String, Rect> {
     map
 }
 
+/// Canonical 1280x720 RIIC overview room anchors for a standard 252 base layout
+/// (Control Center, Reception, Office, 4 Dorms, 2 Trading, 5 Manufacturing, 2 Power).
+/// Intentionally excludes the protected Training room.
+pub fn standard_252_room_anchors() -> HashMap<String, Rect> {
+    let mut map = standard_243_room_anchors();
+    if let Some(rect) = map.remove("power_3") {
+        map.insert("mfg_5".to_string(), rect);
+    }
+    map
+}
+
+/// Canonical 1280x720 RIIC overview room anchors for a standard 333 base layout
+/// (Control Center, Reception, Office, 4 Dorms, 3 Trading, 3 Manufacturing, 3 Power).
+/// Intentionally excludes the protected Training room.
+pub fn standard_333_room_anchors() -> HashMap<String, Rect> {
+    let mut map = standard_243_room_anchors();
+    if let Some(rect) = map.remove("mfg_4") {
+        map.insert("trade_3".to_string(), rect);
+    }
+    map
+}
+
 /// Tuning bounds and ROI calibration for live RIIC snapshot reading and shift execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InfrastLiveConfig {
@@ -220,6 +242,18 @@ impl InfrastLiveConfig {
         self.room_anchors = standard_153_room_anchors();
         self
     }
+
+    /// Pre-populate multi-room 1280x720 anchors for a standard 252 RIIC layout.
+    pub fn with_standard_252_anchors(mut self) -> Self {
+        self.room_anchors = standard_252_room_anchors();
+        self
+    }
+
+    /// Pre-populate multi-room 1280x720 anchors for a standard 333 RIIC layout.
+    pub fn with_standard_333_anchors(mut self) -> Self {
+        self.room_anchors = standard_333_room_anchors();
+        self
+    }
 }
 
 /// Default operator capacity for a standard max-level RIIC facility room.
@@ -232,9 +266,16 @@ pub fn default_room_capacity(kind: FacilityKind) -> usize {
     }
 }
 
-/// Parse an OCR morale string such as `"18/24"`, `"24 / 24"`, or `"12.5/24"` into `0.0..=24.0`.
+/// Parse an OCR morale string such as `"18/24"`, `"24 / 24"`, `"心情24/24"`, or `"12.5/24"`
+/// into a validated morale value in `0.0..=24.0`.
 pub fn parse_morale_ratio(raw: &str) -> Option<f32> {
-    let compact = normalize_ocr_text(raw);
+    let mut compact = normalize_ocr_text(raw);
+    for prefix in ["心情", "morale", "MORALE", "Morale"] {
+        if let Some(rest) = compact.strip_prefix(prefix) {
+            compact = rest.to_string();
+        }
+    }
+    let compact = compact.trim_start_matches([':', '：']);
     let (num_str, den_str) = compact.split_once('/')?;
     let num: f32 = num_str.parse().ok()?;
     let den: f32 = den_str.parse().ok()?;
@@ -339,6 +380,25 @@ fn is_ui_chrome_token(norm: &str) -> bool {
             | "确认"
             | "无人机"
             | "设施"
+            | "点击空位选择干员"
+            | "设施信息"
+            | "装扮模式"
+            | "好友"
+            | "效率"
+            | "等级"
+            | "已满"
+            | "空闲"
+            | "进驻人数"
+            | "线索交流"
+            | "线索交流开启中"
+            | "访问人数"
+            | "信用奖励"
+            | "剩余时间"
+            | "联络中"
+            | "联络完成"
+            | "生产中"
+            | "贸易中"
+            | "发电中"
     ) {
         return true;
     }
@@ -699,6 +759,10 @@ fn sleep_poll(ctx: &EngineContext<'_>, interval: Duration) -> Result<(), Infrast
 
 /// Resolve the overview click rectangle for a [`FacilityKind`].
 ///
+/// Re-observes the room anchor on the **current** `frame` first so camera panning after exiting
+/// a room never sends clicks to stale coordinates; falls back to cached `targets.*` only when
+/// fresh detection returns `None`.
+///
 /// `FacilityKind::Training` is structurally protected and always returns `None`.
 pub fn resolve_facility_anchor(
     ctx: &EngineContext<'_>,
@@ -710,10 +774,22 @@ pub fn resolve_facility_anchor(
 ) -> Option<Rect> {
     match kind {
         FacilityKind::Training => None,
-        FacilityKind::ControlCenter => targets.control,
-        FacilityKind::Dormitory => targets.dorm,
-        FacilityKind::Office => targets.office,
-        FacilityKind::Reception => targets.reception,
+        FacilityKind::ControlCenter => {
+            try_node_rect(ctx, resolver, "InfrastControl", frame, prepared)
+                .or_else(|| try_node_rect(ctx, resolver, "InfrastControlMini", frame, prepared))
+                .or(targets.control)
+        }
+        FacilityKind::Dormitory => try_node_rect(ctx, resolver, "InfrastDorm", frame, prepared)
+            .or_else(|| try_node_rect(ctx, resolver, "InfrastDormMini", frame, prepared))
+            .or(targets.dorm),
+        FacilityKind::Office => try_node_rect(ctx, resolver, "InfrastOffice", frame, prepared)
+            .or_else(|| try_node_rect(ctx, resolver, "InfrastOfficeMini", frame, prepared))
+            .or(targets.office),
+        FacilityKind::Reception => {
+            try_node_rect(ctx, resolver, "InfrastReception", frame, prepared)
+                .or_else(|| try_node_rect(ctx, resolver, "InfrastReceptionMini", frame, prepared))
+                .or(targets.reception)
+        }
         FacilityKind::Manufacturing => try_node_rect(ctx, resolver, "InfrastMfg", frame, prepared)
             .or_else(|| try_node_rect(ctx, resolver, "InfrastMfgMini", frame, prepared)),
         FacilityKind::Trading => try_node_rect(ctx, resolver, "InfrastTrade", frame, prepared)
@@ -883,11 +959,19 @@ pub fn read_live_riic_snapshot(
 
     let mut rooms = Vec::new();
     let mut roster_map: HashMap<String, OperatorState> = HashMap::new();
+    let mut raw_panels: Vec<String> = Vec::new();
+    let mut visited_any_room = false;
+    let empty_targets = InfrastTargets::default();
 
     let max_room_polls = live_cfg.max_step_polls.max(1);
     for (kind, room_id) in &scan_targets {
         let kind = *kind;
         let room_id = room_id.as_str();
+        let active_targets = if visited_any_room {
+            &empty_targets
+        } else {
+            targets
+        };
         let anchor = {
             let overview_prep = prepare_template_frame(&overview_frame).ok();
             resolve_room_anchor(
@@ -895,7 +979,7 @@ pub fn read_live_riic_snapshot(
                 &resolver,
                 &overview_frame,
                 overview_prep.as_ref(),
-                targets,
+                active_targets,
                 live_cfg,
                 room_id,
                 kind,
@@ -906,11 +990,17 @@ pub fn read_live_riic_snapshot(
         };
 
         tap_rect_checked(ctx, anchor, room_id)?;
+        visited_any_room = true;
         sleep_poll(ctx, live_cfg.poll_interval)?;
 
-        // Poll until the room panel finishes transitioning out of the overview screen
-        // and yields readable panel content (bounded by `max_step_polls`).
+        // Poll until the room panel finishes transitioning out of the overview screen.
+        // In Arknights RIIC rooms, entering a room lands on the animated interior first; we must
+        // click `进驻信息` (`InfrastStationedInfo`) on the left rail to slide open the right-side
+        // stationed operator/morale panel before OCRing `stationed_panel_roi`.
         let mut parsed_room: Option<(FacilityRoom, Vec<OperatorState>)> = None;
+        let mut clicked_stationed_info = false;
+        let mut saw_room_controls = false;
+        let mut panel_settle_polls = 0usize;
         for poll_idx in 0..max_room_polls {
             let room_frame = ctx
                 .surface
@@ -920,23 +1010,36 @@ pub fn read_live_riic_snapshot(
             check_frame_safe(ctx, &resolver, &room_frame, room_prep.as_ref())?;
 
             let is_last_poll = poll_idx + 1 >= max_room_polls;
-            let room_panel_visible = try_node_rect(
+            let enter_oper_visible = try_node_rect(
                 ctx,
                 &resolver,
-                "InfrastStationedInfo",
+                "InfrastEnterOperList",
                 &room_frame,
                 room_prep.as_ref(),
             )
-            .is_some()
-                || try_node_rect(
+            .is_some();
+            if enter_oper_visible {
+                saw_room_controls = true;
+            }
+            if !enter_oper_visible && !clicked_stationed_info {
+                if let Some(info_rect) = try_node_rect(
                     ctx,
                     &resolver,
-                    "InfrastEnterOperList",
+                    "InfrastStationedInfo",
                     &room_frame,
                     room_prep.as_ref(),
-                )
-                .is_some();
-            let still_on_overview = !room_panel_visible
+                ) {
+                    saw_room_controls = true;
+                    tap_rect_checked(ctx, info_rect, "InfrastStationedInfo")?;
+                    clicked_stationed_info = true;
+                    if !is_last_poll {
+                        sleep_poll(ctx, live_cfg.poll_interval)?;
+                        continue;
+                    }
+                }
+            }
+            let still_on_overview = !enter_oper_visible
+                && !clicked_stationed_info
                 && try_node_rect(
                     ctx,
                     &resolver,
@@ -948,6 +1051,24 @@ pub fn read_live_riic_snapshot(
             if still_on_overview && !is_last_poll {
                 sleep_poll(ctx, live_cfg.poll_interval)?;
                 continue;
+            }
+            if !enter_oper_visible && !saw_room_controls && !is_last_poll {
+                sleep_poll(ctx, live_cfg.poll_interval)?;
+                continue;
+            }
+            if clicked_stationed_info
+                && !enter_oper_visible
+                && panel_settle_polls < 2
+                && !is_last_poll
+            {
+                panel_settle_polls += 1;
+                sleep_poll(ctx, live_cfg.poll_interval)?;
+                continue;
+            }
+            if !saw_room_controls && !enter_oper_visible {
+                // Neither `InfrastStationedInfo` nor `InfrastEnterOperList` ever appeared
+                // (e.g. unbuilt/empty room): skip without fabricating operators.
+                break;
             }
 
             let room_vt = ViewportTransform::from_frame(&room_frame)
@@ -963,29 +1084,38 @@ pub fn read_live_riic_snapshot(
             let ocr_res = ocr
                 .ocr_region(&room_frame, panel_roi)
                 .map_err(|e| format!("OCR failed for room `{room_id}`: {e}"))?;
-            if ocr_res.lines.is_empty() && !room_panel_visible && !is_last_poll {
+            if ocr_res.lines.is_empty() && !enter_oper_visible && !is_last_poll {
                 sleep_poll(ctx, live_cfg.poll_interval)?;
                 continue;
             }
-            parsed_room = Some(parse_room_snapshot_from_ocr_with_viewport(
+            let (room, ops) = parse_room_snapshot_from_ocr_with_viewport(
                 room_id,
                 kind,
                 &ocr_res.lines,
                 live_cfg.min_ocr_score,
                 Some(&room_vt),
-            ));
+            );
+            if ops.is_empty() && !ocr_res.lines.is_empty() && raw_panels.len() < 4 {
+                let sample: String = ocr_res
+                    .lines
+                    .iter()
+                    .take(8)
+                    .map(|l| l.text.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("|");
+                raw_panels.push(format!("{room_id}:[{sample}]"));
+            }
+            parsed_room = Some((room, ops));
             break;
         }
 
-        let (room, ops) = parsed_room.ok_or_else(|| {
-            InfrastLiveError::Failed(format!(
-                "timed out waiting for room `{room_id}` panel to become ready"
-            ))
-        })?;
-        for op in ops {
-            roster_map.insert(op.id.clone(), op);
+        if let Some((room, ops)) = parsed_room {
+            for op in ops {
+                roster_map.insert(op.id.clone(), op);
+            }
+            rooms.push(room);
         }
-        rooms.push(room);
 
         // Refresh `overview_frame` from the confirmed return-to-overview capture so
         // subsequent rooms never reuse a stale overview frame.
@@ -993,9 +1123,18 @@ pub fn read_live_riic_snapshot(
     }
 
     if rooms.is_empty() || roster_map.is_empty() {
-        return Err(InfrastLiveError::Failed(
-            "no readable RIIC rooms or operators detected during live snapshot scan".to_string(),
-        ));
+        let mut raw_summary = raw_panels.join("; ");
+        if raw_summary.chars().count() > 180 {
+            raw_summary = raw_summary.chars().take(180).collect();
+            raw_summary.push('…');
+        }
+        return Err(InfrastLiveError::Failed(if raw_summary.is_empty() {
+            "no readable RIIC rooms or operators detected during live snapshot scan".to_string()
+        } else {
+            format!(
+                "no readable RIIC rooms or operators detected during live snapshot scan (raw_panels=[{raw_summary}])"
+            )
+        }));
     }
 
     let mut roster: Vec<OperatorState> = roster_map.into_values().collect();
@@ -1377,6 +1516,9 @@ mod tests {
     fn parse_morale_ratio_accepts_valid_and_rejects_invalid() {
         assert_eq!(parse_morale_ratio("24/24"), Some(24.0));
         assert_eq!(parse_morale_ratio(" 18 / 24 "), Some(18.0));
+        assert_eq!(parse_morale_ratio("心情24/24"), Some(24.0));
+        assert_eq!(parse_morale_ratio("心情 18/24"), Some(18.0));
+        assert_eq!(parse_morale_ratio("Morale: 15/24"), Some(15.0));
         assert_eq!(parse_morale_ratio("0/24"), Some(0.0));
         assert_eq!(parse_morale_ratio("12.5/24"), Some(12.5));
         assert_eq!(parse_morale_ratio("25/24"), None);
@@ -2225,5 +2367,146 @@ mod tests {
 
         let caps = mock.caps.lock().unwrap().clone();
         assert_eq!(caps, vec!["tap:infrast:collect", "swipe:infrast:collect"]);
+    }
+
+    #[test]
+    fn read_live_riic_snapshot_clicks_stationed_info_before_panel_ocr() {
+        use maa_controller::{
+            FrameSource, FrameSourceHealth, InputDispatchResult, InputSink, Supervisor,
+            SupervisorReport, SurfaceRef,
+        };
+        use maa_resource::{ClientVariant, ResourceSet};
+        use maa_types::error::{MaaCode, MaaError};
+        use maa_vision::TemplateLibrary;
+        use std::collections::VecDeque;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        let vendor = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/MaaAssistantArknights/resource");
+        if !vendor.is_dir() {
+            eprintln!("skip: vendored resource snapshot not present");
+            return;
+        }
+        let drone_fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../artifacts/maa-state/frames/run-1798526424147-05/win32-19.png");
+        let room_fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../artifacts/maa-state/frames/run-1798526424147-05/win32-21.png");
+        if !drone_fixture.is_file() || !room_fixture.is_file() {
+            eprintln!("skip: live RIIC fixture frames absent");
+            return;
+        }
+        let load_png = |path: &std::path::Path, id: &str| {
+            let img = image::open(path).unwrap().to_rgba8();
+            let (w, h) = img.dimensions();
+            Frame::new(id, w, h, img.into_raw())
+        };
+        let overview = load_png(&drone_fixture, "ov");
+        let room_closed = load_png(&room_fixture, "room_closed");
+
+        struct SeqSurface {
+            frames: Mutex<VecDeque<Frame>>,
+            taps: Mutex<Vec<(String, f64, f64)>>,
+        }
+        impl FrameSource for SeqSurface {
+            fn capture(&self) -> Result<Frame, MaaError> {
+                self.frames
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| MaaError::new(MaaCode::DeviceError, "out of frames"))
+            }
+            fn health(&self) -> FrameSourceHealth {
+                FrameSourceHealth {
+                    connected: true,
+                    captures: 0,
+                    failures: 0,
+                    consecutive_failures: 0,
+                    last_capture_ms: None,
+                    last_frame_age_ms: None,
+                    last_frame_width: None,
+                    last_frame_height: None,
+                }
+            }
+        }
+        impl InputSink for SeqSurface {
+            fn tap(&self, _x: f64, _y: f64) -> Result<(), MaaError> {
+                Ok(())
+            }
+            fn swipe(&self, _f: (f64, f64), _t: (f64, f64), _ms: u64) -> Result<(), MaaError> {
+                Ok(())
+            }
+            fn dispatch_tap_with_capability(
+                &self,
+                capability: &str,
+                x: f64,
+                y: f64,
+            ) -> InputDispatchResult {
+                self.taps
+                    .lock()
+                    .unwrap()
+                    .push((capability.to_string(), x, y));
+                InputDispatchResult::accepted()
+            }
+        }
+        impl Supervisor for SeqSurface {
+            fn supervise(&self) -> SupervisorReport {
+                SupervisorReport::disconnected()
+            }
+        }
+        // Overview -> enter room -> room_closed (sees `进驻信息`, clicks it!) -> room_closed -> return overview.
+        let mock = SeqSurface {
+            frames: Mutex::new(VecDeque::from(vec![
+                overview.clone(),
+                room_closed.clone(),
+                room_closed.clone(),
+                overview.clone(),
+            ])),
+            taps: Mutex::new(Vec::new()),
+        };
+        let resources = ResourceSet::load(&vendor, ClientVariant::Cn, None).expect("vendor");
+        let ocr_assets = resources.ocr.as_ref().expect("ocr assets");
+        let ocr = maa_vision::OcrEngine::load(
+            &ocr_assets.det_model,
+            &ocr_assets.rec_model,
+            &ocr_assets.rec_keys,
+            1,
+        )
+        .expect("ocr load");
+        let templates = TemplateLibrary::new();
+        let cancel = AtomicBool::new(false);
+        let ctx = EngineContext {
+            run_id: "riic-stationed-click",
+            task_id: 1,
+            task_type: "InfrastShift",
+            resources: &resources,
+            surface: SurfaceRef::from_surface(&mock),
+            ocr: Some(&ocr),
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 20,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let targets = InfrastTargets {
+            reception: Some(Rect::new(1050, 200, 80, 60)),
+            ..InfrastTargets::default()
+        };
+        let cfg = InfrastLiveConfig {
+            max_step_polls: 3,
+            poll_interval: Duration::ZERO,
+            room_anchors: HashMap::from([(
+                "reception_1".to_string(),
+                Rect::new(1050, 200, 80, 60),
+            )]),
+            ..InfrastLiveConfig::default()
+        };
+        let _ = read_live_riic_snapshot(&ctx, &targets, &cfg);
+        let taps = mock.taps.lock().unwrap().clone();
+        assert!(
+            taps.iter().any(|(_, x, _)| *x < 160.0 && *x > 10.0),
+            "expected click on left-rail InfrastStationedInfo (`进驻信息`), got taps={taps:?}"
+        );
+        assert!(taps.iter().all(|(cap, _, _)| cap == "infrast:collect"));
     }
 }

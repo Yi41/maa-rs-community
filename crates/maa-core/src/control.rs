@@ -412,7 +412,19 @@ impl CoreService {
     /// Internal scheduler client: never steals a lease, never starts a non-empty foreign queue.
     /// Holds admission across append+start so a human/AI takeover cannot race the queue mutation.
     pub fn automation_start(self: &Arc<Self>, task_type: &str) -> Result<Value, MaaError> {
-        if !matches!(task_type, "StartUp" | "Award") {
+        self.automation_start_with_params(task_type, None, None)
+    }
+
+    pub fn automation_start_with_params(
+        self: &Arc<Self>,
+        task_type: &str,
+        schedule_id: Option<&str>,
+        params: Option<Value>,
+    ) -> Result<Value, MaaError> {
+        if !matches!(
+            task_type,
+            "StartUp" | "Award" | "InfrastCollect" | "InfrastShift"
+        ) {
             return Err(MaaError::new(
                 MaaCode::InvalidParams,
                 "automation task is not explicitly allowed",
@@ -445,7 +457,10 @@ impl CoreService {
             ));
         }
         let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let command_id = automation_command_id(task_type, &date);
+        let command_id = match schedule_id {
+            Some(sid) if !sid.trim().is_empty() => format!("automation:{sid}:{task_type}:{date}"),
+            _ => automation_command_id(task_type, &date),
+        };
         self.policy.enforce(&PolicyRequest {
             capability: "task:start".into(),
             actor: "automation".into(),
@@ -469,7 +484,13 @@ impl CoreService {
             g.cache.clear();
             self.coop.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        let appended = match self.task_append(task_type, json!({"start_game_enabled": false})) {
+        let task_params = match task_type {
+            "StartUp" => json!({"start_game_enabled": false}),
+            "Award" | "InfrastCollect" => json!({}),
+            "InfrastShift" => params.unwrap_or_else(|| json!({})),
+            _ => unreachable!(),
+        };
+        let appended = match self.task_append(task_type, task_params) {
             Ok(v) => v,
             Err(e) => {
                 if new_lease {
@@ -859,7 +880,9 @@ impl CoreService {
             let capability = match method {
                 "input.tap" => "input:tap",
                 "input.swipe" => "input:swipe",
-                "config.patch" | "automation.configure" => "config:write",
+                "config.patch" | "automation.configure" | "automation.test_webhook" => {
+                    "config:write"
+                }
                 "core.connect" => "device:connect",
                 "core.screenshot" => "capture",
                 "task.pause" => "task:pause",

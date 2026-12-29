@@ -277,32 +277,38 @@ impl PolicyStore {
                                 let mall_pending = if grant.capability == "mall:buy_credit" {
                                     let cost = request.cost_units.round() as u64;
                                     let cmd = request.command_id.clone().unwrap_or_default();
-                                    let Some(run_key) = request
-                                        .run_id
-                                        .as_deref()
-                                        .and_then(|rid| encode_run_lock_key(&grant.id, rid).ok())
-                                    else {
-                                        return Err(policy_error(
-                                            "mall_run_untrusted",
-                                            "mall purchase requires a valid bounded grant_id+run_id identity",
-                                        ));
-                                    };
                                     inner.daily_ledger.normalize(&day);
-                                    let previous =
-                                        inner.daily_ledger.mall_run_states.get(&run_key).cloned();
                                     inner.daily_ledger.mall_pending.insert(cmd.clone(), cost);
-                                    inner.daily_ledger.mall_run_states.insert(
-                                        run_key.clone(),
-                                        MallRunRecord {
-                                            state: PurchaseRunState::Reserved,
-                                            command_id: cmd.clone(),
-                                            cost,
-                                        },
-                                    );
+                                    if !is_human_mall_auto(request) {
+                                        let Some(run_key) =
+                                            request.run_id.as_deref().and_then(|rid| {
+                                                encode_run_lock_key(&grant.id, rid).ok()
+                                            })
+                                        else {
+                                            inner.daily_ledger.mall_pending.remove(&cmd);
+                                            return Err(policy_error(
+                                                "mall_run_untrusted",
+                                                "mall purchase requires a valid bounded grant_id+run_id identity",
+                                            ));
+                                        };
+                                        let previous = inner
+                                            .daily_ledger
+                                            .mall_run_states
+                                            .get(&run_key)
+                                            .cloned();
+                                        inner.daily_ledger.mall_run_states.insert(
+                                            run_key.clone(),
+                                            MallRunRecord {
+                                                state: PurchaseRunState::Reserved,
+                                                command_id: cmd.clone(),
+                                                cost,
+                                            },
+                                        );
+                                        mall_undo = Some((run_key.clone(), previous));
+                                        mall_run_key = Some(run_key);
+                                    }
                                     inner.persist_revision =
                                         inner.persist_revision.saturating_add(1);
-                                    mall_undo = Some((run_key.clone(), previous));
-                                    mall_run_key = Some(run_key);
                                     persist_extra = true;
                                     Some((cmd, cost))
                                 } else {
@@ -716,6 +722,19 @@ impl PolicyStore {
                             .daily_ledger
                             .mall_pending
                             .insert(cmd.to_string(), cost);
+                        daily_persist = true;
+                    }
+                } else if let Some(cmd) = res.mall_pending_key.as_deref() {
+                    // Human-authorized `MallAuto`: no single-purchase-per-run lock, still
+                    // durably commits against `mall_credit_commands` and `mall_credit_spent`.
+                    let pending_matches = inner.daily_ledger.mall_pending.remove(cmd).is_some();
+                    if pending_matches && cost > 0 {
+                        inner
+                            .daily_ledger
+                            .mall_credit_commands
+                            .insert(cmd.to_string(), cost);
+                        inner.daily_ledger.mall_credit_spent =
+                            inner.daily_ledger.mall_credit_spent.saturating_add(cost);
                         daily_persist = true;
                     }
                 }

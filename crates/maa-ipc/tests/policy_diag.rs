@@ -750,3 +750,144 @@ fn trace_failure_summary_and_redacted_diagnostic_bundle() {
     .unwrap_err();
     assert_eq!(err["message"], "run_not_found");
 }
+
+#[test]
+fn infrast_preview_local_schedule_and_test_webhook_enforce_boundaries() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let (core, ctrl, _res, _state) = connected_core(false);
+    let mut sess = ConnSession::default();
+
+    // 1. `infrast.preview_shift` is strictly read-only: works without lease and issues zero clicks.
+    let sched = json!({
+        "title": "Test 243",
+        "buildingType": 243,
+        "plans": [{
+            "name": "Morning",
+            "drones": { "room": "manufacture", "index": 1, "enable": true, "order": "post" },
+            "rooms": {
+                "manufacture": [{ "operators": ["Amiya"] }],
+                "dormitory": [{ "autofill": true }]
+            }
+        }]
+    });
+    let preview = read(
+        &core,
+        &mut sess,
+        "infrast.preview_shift",
+        json!({ "schedule": sched, "use_drones": true }),
+    )
+    .unwrap();
+    assert_eq!(preview["ok"], true);
+    assert_eq!(preview["read_only"], true);
+    assert_eq!(preview["clicks_dispatched"], 0);
+    assert_eq!(preview["layout"], "243");
+    assert_eq!(preview["drone_plan"]["room_id"], "mfg_1");
+    assert!(preview["protected_rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "training_1"));
+    assert!(ctrl.clicks().is_empty());
+
+    // 2. Grant config:write for automation.configure / automation.test_webhook.
+    write_ok(
+        &core,
+        &mut sess,
+        101,
+        "policy.grant",
+        json!({"capability":"config:write","subject":"gui","scope":"session","budget":{"count":6,"daily_limit":6}}),
+    );
+
+    // 3. Configure local-time InfrastShift schedule -> grants bounded infrast:collect & exposes next_shift.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            let s = String::from_utf8_lossy(&buf);
+            if let Some((head, body)) = s.split_once("\r\n\r\n") {
+                let cl = head
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("Content-Length: ")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if body.len() >= cl {
+                    break;
+                }
+            }
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        String::from_utf8_lossy(&buf).to_string()
+    });
+    let hook_url = format!("http://127.0.0.1:{port}/hook");
+    let saved = write_ok(
+        &core,
+        &mut sess,
+        102,
+        "automation.configure",
+        json!({
+            "config": {
+                "notifications_enabled": true,
+                "webhook_url": hook_url,
+                "schedules": [{
+                    "id": "shift-1",
+                    "enabled": true,
+                    "time_utc": "00:00",
+                    "time_local": "09:15",
+                    "task_type": "InfrastShift",
+                    "params": { "layout": "243" }
+                }]
+            }
+        }),
+    );
+    assert_eq!(saved["next_shift"]["task_type"], "InfrastShift");
+    assert_eq!(saved["next_shift"]["timezone"], "local");
+    assert_eq!(saved["next_shift"]["trigger_time"], "09:15");
+    assert!(core.policy().status(200).grants.iter().any(|g| {
+        !g.revoked
+            && g.subject == "automation"
+            && g.capability == "infrast:collect"
+            && g.conditions.allowed_task_types == vec!["InfrastShift".to_string()]
+    }));
+
+    // 4. `automation.test_webhook` rejects public hosts and succeeds on loopback listener.
+    let bad = write(
+        &core,
+        &mut sess,
+        103,
+        "automation.test_webhook",
+        json!({ "webhook_url": "http://8.8.8.8/hook" }),
+    )
+    .unwrap_err();
+    assert!(
+        bad["message"].as_str().unwrap_or("").contains("loopback")
+            || bad["message"].as_str().unwrap_or("").contains("private"),
+        "{bad}"
+    );
+    let ok = write_ok(&core, &mut sess, 104, "automation.test_webhook", json!({}));
+    assert_eq!(ok["ok"], true);
+    let req = srv.join().unwrap();
+    assert!(req.contains("\"event\":\"webhook.test\""), "{req}");
+
+    // 5. Kill switch revokes automation infrast:collect grant too.
+    core.kill_switch().unwrap();
+    assert!(core
+        .policy()
+        .status(200)
+        .grants
+        .iter()
+        .filter(|g| g.subject == "automation")
+        .all(|g| g.revoked));
+    assert!(ctrl.clicks().is_empty());
+}

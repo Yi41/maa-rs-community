@@ -2639,4 +2639,230 @@ mod w7_p2_slice_tests {
             serde_json::json!(["可收获"])
         );
     }
+
+    #[test]
+    fn startup_allows_bounded_return_button_and_blocks_start_button1() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tasks")).unwrap();
+        std::fs::create_dir_all(dir.path().join("template")).unwrap();
+        let ret_rgb = vec![240u8; 24 * 16 * 3];
+        let home_rgb = vec![90u8; 24 * 16 * 3];
+        let mut start_rgb = vec![0u8; 24 * 16 * 3];
+        for i in 0..(24 * 16) {
+            start_rgb[i * 3] = (i % 250) as u8;
+            start_rgb[i * 3 + 1] = ((i * 3) % 250) as u8;
+            start_rgb[i * 3 + 2] = 200;
+        }
+        // Make distinct patterns so template matching cannot cross-match.
+        let mut ret_pat = ret_rgb;
+        for y in 0..16 {
+            for x in 0..24 {
+                let idx = (y * 24 + x) * 3;
+                ret_pat[idx] = if x < 12 { 250 } else { 20 };
+                ret_pat[idx + 1] = if y < 8 { 240 } else { 40 };
+                ret_pat[idx + 2] = ((x + y) * 8) as u8;
+            }
+        }
+        let mut home_pat = home_rgb;
+        for y in 0..16 {
+            for x in 0..24 {
+                let idx = (y * 24 + x) * 3;
+                home_pat[idx] = if (x / 4 + y / 4) % 2 == 0 { 220 } else { 30 };
+                home_pat[idx + 1] = 180;
+                home_pat[idx + 2] = if x % 2 == 0 { 200 } else { 60 };
+            }
+        }
+        image::RgbImage::from_raw(24, 16, ret_pat.clone())
+            .unwrap()
+            .save(dir.path().join("template/ret.png"))
+            .unwrap();
+        image::RgbImage::from_raw(24, 16, home_pat.clone())
+            .unwrap()
+            .save(dir.path().join("template/home.png"))
+            .unwrap();
+        image::RgbImage::from_raw(24, 16, start_rgb.clone())
+            .unwrap()
+            .save(dir.path().join("template/start1.png"))
+            .unwrap();
+        let tasks_json = r#"{
+          "StartAtHome": { "algorithm": "MatchTemplate", "template": "home.png", "templThreshold": 0.9, "roi": [20, 20, 40, 30], "action": "Stop", "next": [] },
+          "StartWithSanity": { "algorithm": "MatchTemplate", "template": "start1.png", "templThreshold": 0.95, "roi": [400, 400, 40, 30], "action": "DoNothing", "next": [] },
+          "SwitchTheme@ToggleSettingsMenu": { "algorithm": "MatchTemplate", "template": "home.png", "templThreshold": 0.9, "roi": [20, 20, 40, 30], "action": "Stop", "next": [] },
+          "StartUpBegin": { "algorithm": "JustReturn", "next": ["StartButton1", "ReturnButton"] },
+          "StartButton1": { "algorithm": "MatchTemplate", "template": "start1.png", "templThreshold": 0.9, "roi": [100, 100, 40, 30], "action": "ClickSelf", "next": [] },
+          "ReturnButton": { "algorithm": "MatchTemplate", "template": "ret.png", "templThreshold": 0.9, "roi": [200, 200, 40, 30], "action": "ClickSelf", "next": ["StartAtHome"] }
+        }"#;
+        std::fs::write(dir.path().join("tasks/tasks.json"), tasks_json).unwrap();
+        let ocr = dir.path().join("PaddleOCR");
+        std::fs::create_dir_all(ocr.join("det")).unwrap();
+        std::fs::create_dir_all(ocr.join("rec")).unwrap();
+        std::fs::write(ocr.join("det/inference.onnx"), b"d").unwrap();
+        std::fs::write(ocr.join("det/version.txt"), "v1\n").unwrap();
+        std::fs::write(ocr.join("rec/inference.onnx"), b"r").unwrap();
+        std::fs::write(ocr.join("rec/keys.txt"), "a\n").unwrap();
+        std::fs::write(ocr.join("rec/version.txt"), "v1\n").unwrap();
+        std::fs::write(dir.path().join("ocr_config.json"), "{}\n").unwrap();
+
+        let res = ResourceSet::load(dir.path(), ClientVariant::Cn, None).unwrap();
+        let templates = TemplateLibrary::new();
+        let paint = |id: &str, x: usize, y: usize, pat: &[u8]| {
+            let mut f = solid_frame(1280, 720);
+            for py in 0..16 {
+                for px in 0..24 {
+                    let s = (py * 24 + px) * 3;
+                    let d = ((y + py) * 1280 + (x + px)) * 4;
+                    f.rgba[d..d + 3].copy_from_slice(&pat[s..s + 3]);
+                    f.rgba[d + 3] = 255;
+                }
+            }
+            f.id = id.to_string();
+            f
+        };
+
+        // ReturnButton on subpage clicks once and lands on StartAtHome (Stop).
+        // Round 1 evaluates the 4 StartUp entries (`StartUpBegin` JustReturn); Round 2 sees `sub`
+        // and clicks `ReturnButton`; Round 3 sees `home` and completes via `StartAtHome`.
+        let ctrl_ret = MockController::new(vec![
+            paint("sub-1", 205, 205, &ret_pat),
+            paint("sub-2", 205, 205, &ret_pat),
+            paint("home", 25, 25, &home_pat),
+        ]);
+        let cancel_ret = AtomicBool::new(false);
+        let ctx_ret = EngineContext {
+            run_id: "startup-ret-ok",
+            task_id: 1,
+            task_type: "StartUp",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl_ret),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel_ret,
+            max_steps: 20,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let mut traces_ret = Vec::new();
+        let out_ret = run_startup(&ctx_ret, &mut |t| traces_ret.push(t));
+        assert_eq!(out_ret.status, RunStatus::Completed, "{:?}", out_ret.reason);
+        assert_eq!(ctrl_ret.clicks().len(), 1, "ReturnButton clicked once");
+        assert!(traces_ret
+            .iter()
+            .any(|t| t.node == "ReturnButton" && t.action.is_some()));
+
+        // StartButton1 remains structurally blocked at limit 0 (zero clicks).
+        let ctrl_start = MockController::new(vec![
+            paint("battle-1", 105, 105, &start_rgb),
+            paint("battle-2", 105, 105, &start_rgb),
+        ]);
+        let cancel_start = AtomicBool::new(false);
+        let ctx_start = EngineContext {
+            run_id: "startup-block-start1",
+            task_id: 2,
+            task_type: "StartUp",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl_start),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel_start,
+            max_steps: 10,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let mut traces_start = Vec::new();
+        let out_start = run_startup(&ctx_start, &mut |t| traces_start.push(t));
+        assert_eq!(
+            ctrl_start.clicks().len(),
+            0,
+            "StartButton1 must never be clicked by StartUp"
+        );
+        assert!(
+            traces_start
+                .iter()
+                .any(|t| t.node == "StartButton1" && t.decision.reason_code == "max_times_exceeded"),
+            "expected StartButton1 max_times_exceeded, got {:?}",
+            out_start.reason
+        );
+    }
+
+    #[test]
+    fn recruit_lobby_anchor_uses_mask_for_badge_and_ocr_fallback() {
+        let vendor = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/MaaAssistantArknights/resource");
+        if !vendor.is_dir() {
+            eprintln!("skip: vendored resource snapshot not present");
+            return;
+        }
+        let res = ResourceSet::load(&vendor, ClientVariant::Cn, None).expect("load vendor");
+        let templates = TemplateLibrary::new();
+        let resolver = TaskResolver::new(&res);
+        let recruit_tpl = image::open(vendor.join("template/UiTheme/Default/Recruit.png"))
+            .unwrap()
+            .to_rgb8();
+        let (tw, th) = recruit_tpl.dimensions();
+
+        // Paint Recruit.png inside [925, 425, 200, 150] and cover its black corner cutout with orange badge.
+        let mut frame = solid_frame(1280, 720);
+        let ox = 950usize;
+        let oy = 470usize;
+        for py in 0..th as usize {
+            for px in 0..tw as usize {
+                let p = recruit_tpl.get_pixel(px as u32, py as u32);
+                let dst = ((oy + py) * 1280 + (ox + px)) * 4;
+                if p[0] == 0 && p[1] == 0 && p[2] == 0 {
+                    // Bright orange notification badge over masked corner.
+                    frame.rgba[dst] = 245;
+                    frame.rgba[dst + 1] = 105;
+                    frame.rgba[dst + 2] = 25;
+                } else {
+                    frame.rgba[dst] = p[0];
+                    frame.rgba[dst + 1] = p[1];
+                    frame.rgba[dst + 2] = p[2];
+                }
+                frame.rgba[dst + 3] = 255;
+            }
+        }
+        let ctrl = MockController::new(vec![]);
+        let cancel = AtomicBool::new(false);
+        let ctx = EngineContext {
+            run_id: "recruit-mask-test",
+            task_id: 1,
+            task_type: "RecruitInspect",
+            resources: &res,
+            surface: SurfaceRef::from_controller(&ctrl),
+            ocr: None,
+            templates: &templates,
+            cancel: &cancel,
+            max_steps: 5,
+            max_wall_ms: 0,
+            boundary: None,
+        };
+        let (obs, fatal) =
+            crate::slices::nav::nav_observe_node(&ctx, &resolver, "RecruitDefault", &frame);
+        assert!(fatal.is_none(), "{fatal:?}");
+        assert!(
+            obs.result.matched,
+            "masked RecruitDefault should match despite orange badge corner: score={:?}",
+            obs.result.score
+        );
+        assert!(obs.result.score.unwrap_or(0.0) >= 0.90);
+
+        // Blank frame fails closed (no match even with OCR enabled).
+        let ocr_assets = res.ocr.as_ref().expect("vendor OCR assets");
+        let ocr = maa_vision::OcrEngine::load(
+            &ocr_assets.det_model,
+            &ocr_assets.rec_model,
+            &ocr_assets.rec_keys,
+            1,
+        )
+        .expect("load OCR");
+        let ctx_ocr = EngineContext {
+            ocr: Some(&ocr),
+            ..ctx
+        };
+        let blank = solid_frame(1280, 720);
+        let (blank_obs, blank_fatal) =
+            crate::slices::nav::nav_observe_node(&ctx_ocr, &resolver, "RecruitDefault", &blank);
+        assert!(blank_fatal.is_none());
+        assert!(!blank_obs.result.matched, "blank frame must fail closed");
+    }
 }

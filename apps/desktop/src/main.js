@@ -587,9 +587,20 @@ function renderPolicy() {
       $("auto-schedule").checked = (a.schedules || []).some((s) => s.enabled);
       $("auto-webhook").value = a.webhook_url || "";
       const s = (a.schedules || [])[0];
-      if (s) { $("auto-time").value = s.time_utc || "08:00"; $("auto-task").value = s.task_type || "StartUp"; }
+      if (s) {
+        $("auto-time").value = s.time_local || s.time_utc || "08:00";
+        $("auto-task").value = s.task_type || "StartUp";
+      }
     }
-    $("automation-status").textContent = `reconnect=${!!a.reconnect_enabled} notify=${!!a.notifications_enabled} schedules=${(a.schedules || []).filter((s) => s.enabled).length} · ${a.last_result || "未执行"}`;
+    const nextShiftText = a.next_shift?.trigger_time
+      ? ` · 下次换班=${a.next_shift.trigger_time}(${a.next_shift.timezone})`
+      : a.next_run?.trigger_time
+        ? ` · 下次=${a.next_run.trigger_time}(${a.next_run.timezone})`
+        : "";
+    const whText = a.last_webhook
+      ? ` · webhook=${a.last_webhook.ok ? "OK" : "ERR"}`
+      : "";
+    $("automation-status").textContent = `reconnect=${!!a.reconnect_enabled} notify=${!!a.notifications_enabled} schedules=${(a.schedules || []).filter((s) => s.enabled).length}${nextShiftText}${whText} · ${a.last_result || "未执行"}`;
   }
   $("diagnosis-export-result").textContent = state.diagnosisExport;
   window.MaaDailyUI?.sync?.();
@@ -642,10 +653,12 @@ async function saveAutomation() {
     const prev = state.automation || {};
     const { last_result: _ignoredLastResult, ...prevConfig } = prev;
     const prevSchedules = Array.isArray(prev.schedules) ? prev.schedules : [];
+    const localHm = $("auto-time").value || "08:00";
     const firstSchedule = {
-      ...(prevSchedules[0] || { id: "default" }),
+      ...(prevSchedules[0] || { id: "default", time_utc: "00:00" }),
       enabled,
-      time_utc: $("auto-time").value || "08:00",
+      time_local: localHm,
+      time_utc: prevSchedules[0]?.time_utc || "00:00",
       task_type: $("auto-task").value,
     };
     const config = {
@@ -658,7 +671,7 @@ async function saveAutomation() {
     try {
       if (config.notifications_enabled && "Notification" in window && Notification.permission === "default") await Notification.requestPermission();
       const r = await rpc("automation.configure", { config });
-      state.automation = { ...r.config, last_result: r.last_result };
+      state.automation = { ...r.config, last_result: r.last_result, next_run: r.next_run, next_shift: r.next_shift, next_infrast: r.next_infrast, upcoming: r.upcoming, last_webhook: r.last_webhook, local_timezone: r.local_timezone };
       state.automationDirty = false;
       toast("自动化配置已保存；执行仍受 Policy/租约/预算限制", "ok");
       await pollCoreNow();
@@ -667,6 +680,22 @@ async function saveAutomation() {
       toast(`保存自动化失败：${errText(e)}。若是 policy_approval_required，请先在策略区批准 config:write`, "err");
     }
   });
+}
+
+async function testWebhook(overrideUrl) {
+  if (!canWrite()) { toast("请先获取 GUI 控制权", "err"); return null; }
+  let res = null;
+  await runExclusiveOp("auto-test-webhook", async () => {
+    try {
+      const payload = overrideUrl && String(overrideUrl).trim() ? { webhook_url: String(overrideUrl).trim() } : {};
+      res = await rpc("automation.test_webhook", payload);
+      toast("测试战报 Webhook 已发送（2xx）", "ok");
+      await pollCoreNow();
+    } catch (e) {
+      toast(`测试战报发送失败：${errText(e)}`, "err");
+    }
+  });
+  return res;
 }
 
 // ------------------------------------------------------------------ diagnosis
@@ -1636,7 +1665,7 @@ async function pollCoreNow() {
     const st = await safeRpc("core.status", {});
     if (st) {
       state.status = st;
-      if (st.automation?.config) state.automation = { ...st.automation.config, last_result: st.automation.last_result };
+      if (st.automation?.config) state.automation = { ...st.automation.config, last_result: st.automation.last_result, next_run: st.automation.next_run, next_shift: st.automation.next_shift, next_infrast: st.automation.next_infrast, upcoming: st.automation.upcoming, last_webhook: st.automation.last_webhook, local_timezone: st.automation.local_timezone };
     }
     const tasks = await safeRpc("task.list", {});
     if (Array.isArray(tasks)) state.tasks = tasks;
@@ -2323,6 +2352,7 @@ function bindEvents() {
     el.addEventListener("change", () => { state.automationDirty = true; });
   }
   $("auto-save").addEventListener("click", () => saveAutomation());
+  $("auto-test-webhook")?.addEventListener("click", () => void testWebhook($("auto-webhook")?.value));
   $("btn-export-diagnosis").addEventListener("click", () => {
     void runExclusiveOp("export-diagnosis", async () => {
       try {
@@ -2543,6 +2573,7 @@ window.MaaDesktopBridge = {
   syncProviderFields,
   buildGenericFightParams,
   saveAutomation,
+  testWebhook,
   setCloseToTray,
   findTraceBySeq,
   visibleTraces,

@@ -155,5 +155,6 @@ pub const WRITES: &[&str] = &[
     "policy.grant",
     "policy.revoke",
     "automation.configure",
+    "automation.test_webhook",
     "control.coop_grant",
 ];

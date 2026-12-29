@@ -282,8 +282,10 @@ pub(crate) fn mail_action_safe(action: &str) -> bool {
     matches!(action, "ClickSelf" | "ClickRect" | "DoNothing")
 }
 
+const STARTUP_MAX_RETURN_CLICKS: u64 = 8;
+
 /// Runs upstream-style StartUp ProcessTask (initial 4 entry tasks, retry_times=50,
-/// task_delay=Config.task_delay*2 = 1000ms, `ReturnButton`/`StartButton1` Pre limit 0).
+/// task_delay=Config.task_delay*2 = 1000ms, bounded `ReturnButton` limit 8, `StartButton1` limit 0).
 /// Falls back to the legacy single-chain runner only when fixture resources do not define
 /// the StartUp entry list (e.g. M0 tests with a single synthetic `StartUp` node).
 pub fn run_startup(ctx: &EngineContext<'_>, on_trace: &mut dyn FnMut(NodeTrace)) -> RunOutcome {
@@ -297,7 +299,7 @@ pub fn run_startup(ctx: &EngineContext<'_>, on_trace: &mut dyn FnMut(NodeTrace))
     let has_entries = entries.iter().all(|n| resolver.resolve(n).is_ok());
     if has_entries {
         let mut times_limits = BTreeMap::new();
-        times_limits.insert("ReturnButton".to_string(), 0);
+        times_limits.insert("ReturnButton".to_string(), STARTUP_MAX_RETURN_CLICKS);
         times_limits.insert("StartButton1".to_string(), 0);
         let opts = ProcessTaskOptions {
             initial_tasks: entries.iter().map(|s| s.to_string()).collect(),

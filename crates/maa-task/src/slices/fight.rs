@@ -1750,7 +1750,9 @@ fn sanity_inspect_frame(
     )
 }
 
-/// Match a lobby anchor by its exact resource-relative template path.
+/// Match a lobby anchor by its exact resource-relative template path(s) using upstream
+/// `maskRange: [1, 255]` semantics so `#000000` badge-cutout corners on `UiTheme/Default/*.png`
+/// do not degrade matching when orange notification badges appear.
 ///
 /// The generic node resolver falls back to basename matching, where short names like
 /// `Default/Terminal.png` can collide with another directory's `Terminal.png`. Lobby
@@ -1763,6 +1765,20 @@ pub(crate) fn sanity_observe_lobby_anchor(
     frame: &Frame,
     min_score: f64,
 ) -> (Observation, Option<FatalObservation>) {
+    sanity_observe_lobby_anchor_variants(ctx, name, &[template_rel], roi_arr, frame, min_score)
+}
+
+/// Multi-variant sibling of [`sanity_observe_lobby_anchor`] (e.g. primary `Recruit.png` plus
+/// optional scaled `Recruit-90.png`). Missing secondary variants are non-fatal when at least
+/// one variant exists; returns the best matched score/rect or best unmatched score/rect.
+pub(crate) fn sanity_observe_lobby_anchor_variants(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    template_rels: &[&str],
+    roi_arr: [i32; 4],
+    frame: &Frame,
+    min_score: f64,
+) -> (Observation, Option<FatalObservation>) {
     let started = Instant::now();
     let fw = frame.width as i32;
     let fh = frame.height as i32;
@@ -1770,9 +1786,10 @@ pub(crate) fn sanity_observe_lobby_anchor(
         .scale_from_baseline_clamped(fw, fh)
         .unwrap_or_else(|| fight_roi_from_array(roi_arr));
     let mut params = serde_json::Map::new();
-    params.insert("templates".to_string(), json!([template_rel]));
+    params.insert("templates".to_string(), json!(template_rels));
     params.insert("thresholds".to_string(), json!([min_score]));
     params.insert("method".to_string(), json!("Ccoeff"));
+    params.insert("maskRange".to_string(), json!([1, 255]));
     let mut result = ObserveResult {
         matched: false,
         score: None,
@@ -1782,14 +1799,15 @@ pub(crate) fn sanity_observe_lobby_anchor(
         alternatives: vec![],
         error: None,
     };
-    let paths = ctx.resources.resolve_template_paths(template_rel);
-    let path = if paths.iter().any(|p| p.ends_with(template_rel)) {
-        paths.into_iter().find(|p| p.ends_with(template_rel))
-    } else {
-        None
-    };
-    let Some(path) = path else {
-        let msg = format!("template `{template_rel}` not found for lobby anchor `{name}`");
+    let mut resolved: Vec<(&str, std::path::PathBuf)> = Vec::new();
+    for &rel in template_rels {
+        let paths = ctx.resources.resolve_template_paths(rel);
+        if let Some(path) = paths.into_iter().find(|p| p.ends_with(rel)) {
+            resolved.push((rel, path));
+        }
+    }
+    if resolved.is_empty() {
+        let msg = format!("template(s) {template_rels:?} not found for lobby anchor `{name}`");
         result.error = Some(msg.clone());
         let obs = Observation {
             algorithm: "MatchTemplate".to_string(),
@@ -1806,7 +1824,7 @@ pub(crate) fn sanity_observe_lobby_anchor(
                 message: msg,
             }),
         );
-    };
+    }
     if frame.width < MIN_USABLE_FRAME_WIDTH || frame.height < MIN_USABLE_FRAME_HEIGHT {
         result.score = Some(0.0);
         result.error = Some(format!("frame_too_small: {}x{}", frame.width, frame.height));
@@ -1844,62 +1862,83 @@ pub(crate) fn sanity_observe_lobby_anchor(
     let norm_roi = prepared
         .transform()
         .baseline_roi_to_normalized_clamped(fight_roi_from_array(roi_arr));
-    let key = path.to_string_lossy().to_string();
-    match ctx.templates.get_or_load(&key, &path) {
-        Ok(tpl) => {
-            let opts = TemplateMatchOptions::default();
-            match match_template_ex(prepared.frame(), norm_roi, &tpl, min_score, &opts) {
-                Ok(m) => {
-                    result.matched = m.matched;
-                    result.score = Some(m.score);
-                    result.rect = m.rect.map(|r| prepared.transform().rect_to_source(r));
-                    result.alternatives.push(Alternative {
-                        name: template_rel.to_string(),
-                        score: m.score,
-                        matched: m.matched,
-                    });
+    let opts = TemplateMatchOptions {
+        method: MatchMethod::Ccoeff,
+        mask_range: Some((1, 255)),
+        color_scales: Vec::new(),
+        color_with_close: true,
+        pure_color: false,
+    };
+    let mut best_any: Option<(f64, Option<Rect>, String)> = None;
+    let mut best_matched: Option<(f64, Option<Rect>, String)> = None;
+    let mut first_fatal: Option<FatalObservation> = None;
+    for (rel, path) in resolved {
+        let key = path.to_string_lossy().to_string();
+        match ctx.templates.get_or_load(&key, &path) {
+            Ok(tpl) => {
+                match match_template_ex(prepared.frame(), norm_roi, &tpl, min_score, &opts) {
+                    Ok(m) => {
+                        let rect = m.rect.map(|r| prepared.transform().rect_to_source(r));
+                        result.alternatives.push(Alternative {
+                            name: rel.to_string(),
+                            score: m.score,
+                            matched: m.matched,
+                        });
+                        if best_any
+                            .as_ref()
+                            .is_none_or(|(best_s, _, _)| m.score > *best_s)
+                        {
+                            best_any = Some((m.score, rect, rel.to_string()));
+                        }
+                        if m.matched
+                            && best_matched
+                                .as_ref()
+                                .is_none_or(|(best_s, _, _)| m.score > *best_s)
+                        {
+                            best_matched = Some((m.score, rect, rel.to_string()));
+                        }
+                    }
+                    Err(e) => {
+                        if first_fatal.is_none() {
+                            let msg = format!("vision error: {}", e.message);
+                            result.error = Some(msg.clone());
+                            first_fatal = Some(FatalObservation {
+                                code: MaaCode::VisionError,
+                                reason_code: "recognition_error".to_string(),
+                                message: msg,
+                            });
+                        }
+                    }
                 }
-                Err(e) => {
-                    let msg = format!("vision error: {}", e.message);
+            }
+            Err(e) => {
+                if first_fatal.is_none() {
+                    let msg = format!("template load error: {}", e.message);
                     result.error = Some(msg.clone());
-                    let obs = Observation {
-                        algorithm: "MatchTemplate".to_string(),
-                        roi: Some(roi),
-                        params: Value::Object(params),
-                        result,
-                        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    };
-                    return (
-                        obs,
-                        Some(FatalObservation {
-                            code: MaaCode::VisionError,
-                            reason_code: "recognition_error".to_string(),
-                            message: msg,
-                        }),
-                    );
+                    first_fatal = Some(FatalObservation {
+                        code: MaaCode::VisionError,
+                        reason_code: "recognition_error".to_string(),
+                        message: msg,
+                    });
                 }
             }
         }
-        Err(e) => {
-            let msg = format!("template load error: {}", e.message);
-            result.error = Some(msg.clone());
-            let obs = Observation {
-                algorithm: "MatchTemplate".to_string(),
-                roi: Some(roi),
-                params: Value::Object(params),
-                result,
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            };
-            return (
-                obs,
-                Some(FatalObservation {
-                    code: MaaCode::VisionError,
-                    reason_code: "recognition_error".to_string(),
-                    message: msg,
-                }),
-            );
-        }
     }
+    let fatal = if let Some((score, rect, best_rel)) = best_matched {
+        result.matched = true;
+        result.score = Some(score);
+        result.rect = rect;
+        result.error = None;
+        params.insert("bestTemplate".to_string(), json!(best_rel));
+        None
+    } else if let Some((score, rect, best_rel)) = best_any {
+        result.score = Some(score);
+        result.rect = rect;
+        params.insert("bestTemplate".to_string(), json!(best_rel));
+        None
+    } else {
+        first_fatal
+    };
     (
         Observation {
             algorithm: "MatchTemplate".to_string(),
@@ -1908,7 +1947,7 @@ pub(crate) fn sanity_observe_lobby_anchor(
             result,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         },
-        None,
+        fatal,
     )
 }
 

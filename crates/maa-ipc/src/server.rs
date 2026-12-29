@@ -264,12 +264,22 @@ fn catalog() -> Value {
         ),
         catalog_entry(
             "InfrastShift",
-            "基建换班 / InfrastShift（多分辨率基建排班驱动，不消耗理智，需人工授权 infrast:collect）",
+            "基建换班 / InfrastShift（支持社区排班 JSON 导入、多班倒、心情阈值进宿舍与无人机定向加速，需人工授权 infrast:collect）",
             json!({
                 "type": "object",
                 "properties": {
+                    "schedule": {"type": "object", "description": "可选社区标准 MAA/一图流基建排班 JSON"},
+                    "shift_index": {"type": "integer", "minimum": 0, "description": "可选显式班次下标（0-based）"},
+                    "shift_name": {"type": "string", "description": "可选显式班次名称"},
+                    "auto_rotate": {"type": "boolean", "default": true, "description": "无 period 命中时自动按上次记录轮换下一班"},
+                    "use_drones": {"type": "boolean", "description": "是否按排班/策略执行无人机加速（false 强制禁用）"},
+                    "drone_min": {"type": "integer", "minimum": 0, "maximum": 200, "default": 10},
+                    "drone_max_spend": {"type": "integer", "minimum": 1, "maximum": 200, "default": 200},
+                    "layout": {"type": "string", "enum": ["243", "153", "252", "333"], "description": "基建布局，省略时随排班自动推断"},
                     "config": {"type": "object", "description": "可选 InfrastShiftConfig，省略时使用默认配置"},
-                    "max_ticks": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "rois": {"type": "object", "description": "可选 1280x720 ROI 校准覆盖"},
+                    "room_anchors": {"type": "object", "description": "可选房间锚点覆盖"},
+                    "max_ticks": {"type": "integer", "minimum": 1, "maximum": 2000},
                     "poll_interval_ms": {"type": "integer", "minimum": 0, "maximum": 10000}
                 },
                 "additionalProperties": false
@@ -284,6 +294,52 @@ fn catalog() -> Value {
                 "properties": {
                     "plan": {"type": "object", "description": "显式 DailyPlan 对象（fail-closed：拒绝空参数）"},
                     "checkpoint_id": {"type": "string", "minLength": 1, "description": "可选断点续跑 checkpoint ID"}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        catalog_entry(
+            "RecruitAuto",
+            "公开招募自动收发 / RecruitAuto（多槽位收取已完成并按 09:00 派遣普通标签，跳过稀有/高资）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "collect_finished": {"type": "boolean", "default": true},
+                    "dispatch_empty": {"type": "boolean", "default": true},
+                    "max_slots": {"type": "integer", "minimum": 1, "maximum": 4, "default": 4},
+                    "allow_lobby_navigation": {"type": "boolean", "default": true}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        catalog_entry(
+            "MallAuto",
+            "信用商店自动领信购买 / MallAuto（仅人工授权：领每日信用 + 普通白名单材料多件购买 <=200/500）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "claim_daily_credit": {"type": "boolean", "default": true},
+                    "max_purchases": {"type": "integer", "minimum": 1, "maximum": 10, "default": 10},
+                    "max_unit_price": {"type": "integer", "minimum": 1, "maximum": 200, "default": 200},
+                    "max_total_spend": {"type": "integer", "minimum": 1, "maximum": 500, "default": 500},
+                    "allow_lobby_navigation": {"type": "boolean", "default": true}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        catalog_entry(
+            "Annihilation",
+            "每周剿灭代理 / Annihilation（优先 PRTS 全权委托代理卡，无卡默认安全跳过）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "max_runs": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                    "use_proxy_card": {"type": "boolean", "default": true},
+                    "allow_full_battle": {"type": "boolean", "default": false},
+                    "allow_lobby_navigation": {"type": "boolean", "default": true},
+                    "min_remaining_sanity": {"type": "integer", "minimum": 0, "default": 0},
+                    "max_ticks": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 600},
+                    "poll_interval_ms": {"type": "integer", "minimum": 0, "maximum": 10000, "default": 800}
                 },
                 "additionalProperties": false
             }),
@@ -348,8 +404,10 @@ fn discover_doc(core: &CoreService) -> Value {
         {"name":"control.coop_grant","introduced":"P0-SEC","needs_lease":true,"human_only":true,"description":"Human GUI only: issue a CoopGrant {grantee?=ai, allowed_caps?=[input:tap,input:swipe], max_actions?=1, ttl_seconds?=300 (max 1800)} bound to current lease epoch; any takeover/revoke/expiry/kill switch invalidates it"},
         {"name":"control.coop_revoke","introduced":"P0-SEC","read_only":false,"needs_lease":false,"description":"Revoke the active CoopGrant immediately (no lease required; removal of privileges only)"},
         {"name":"control.coop_status","introduced":"P0-SEC","read_only":true,"needs_lease":false,"description":"Active CoopGrant status (redacted; no tokens or keys)"},
-        {"name":"automation.status","introduced":"P1","read_only":true,"description":"Default-off automation config, schedules and last result; read_only_status_endpoint is reported as not_implemented"},
-        {"name":"automation.configure","introduced":"P1","needs_lease":true,"description":"Configure bounded ADB reconnect / notification / UTC StartUp|Award schedules; capability config:write; never bypasses lease or Policy"}
+        {"name":"automation.status","introduced":"P1","read_only":true,"description":"Default-off automation config, schedules, local next-shift countdown and last webhook delivery; read_only_status_endpoint is reported as not_implemented"},
+        {"name":"automation.configure","introduced":"P1","needs_lease":true,"description":"Configure bounded ADB reconnect / notification / local or UTC StartUp|Award|InfrastCollect|InfrastShift schedules; capability config:write; never bypasses lease or Policy"},
+        {"name":"automation.test_webhook","introduced":"P1","needs_lease":true,"description":"Send a redacted loopback/private HTTP test battle-report webhook; capability config:write"},
+        {"name":"infrast.preview_shift","introduced":"P2","read_only":true,"description":"Strictly read-only InfrastShift dry-run preview (zero clicks, no lease required); optionally reads passive drone count when connected on RIIC overview"}
     ]);
     if let (Some(list), Value::Array(more)) = (methods.as_array_mut(), extra) {
         list.extend(more);
@@ -663,6 +721,15 @@ fn execute(
                 .configure(core, config, &owner)
                 .map_err(|e| maa_error_to_rpc(&e))?)
         }
+        "automation.test_webhook" => {
+            let m = parse_params_obj(&params)?;
+            let url = opt_str(&m, "webhook_url")?;
+            core.automation_test_webhook(url)
+                .map_err(|e| maa_error_to_rpc(&e))
+        }
+        "infrast.preview_shift" => core
+            .infrast_preview_shift(&params)
+            .map_err(|e| maa_error_to_rpc(&e)),
         "diagnosis.export" => {
             core.policy()
                 .enforce(&PolicyRequest {

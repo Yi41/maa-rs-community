@@ -1233,6 +1233,113 @@ fn mall_policy_requires_validated_credit_proof_and_dedupes_command_id() {
 }
 
 #[test]
+fn human_mall_auto_allows_multi_item_up_to_200_500_and_blocks_ai_and_non_whitelist() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = PolicyStore::load(dir.path(), true);
+    let g = GrantRequest {
+        capability: "mall:buy_credit".into(),
+        subject: "human".into(),
+        scope: GrantScope::Session,
+        budget: PolicyBudget {
+            count: Some(10),
+            cooldown_ms: None,
+            ..PolicyBudget::default()
+        },
+        conditions: GrantConditions {
+            allowed_task_types: vec!["MallAuto".into()],
+            ..GrantConditions::default()
+        },
+        ..GrantRequest::default()
+    };
+    p.grant_bound(
+        g,
+        "human",
+        None,
+        Some(GrantLeaseBinding {
+            lease_holder: "human".into(),
+            epoch: 1,
+        }),
+    )
+    .unwrap();
+    let mk = |cmd: &str, product: &str, cost: f64| PolicyRequest {
+        capability: "mall:buy_credit".into(),
+        actor: "human".into(),
+        source: "task_engine".into(),
+        run_id: Some("mall-auto-run-1".into()),
+        task_id: Some(1),
+        task_type: Some("MallAuto".into()),
+        command_id: Some(cmd.into()),
+        cost_units: cost,
+        resource_kind: Some("credit_points".into()),
+        mall_product: Some(product.into()),
+        mall_currency: Some("CreditPoint".into()),
+        lease_holder: Some("human".into()),
+        epoch: Some(1),
+        ..PolicyRequest::default()
+    };
+    // Multiple purchases within one run succeed (200 + 180 + 120 = 500).
+    for (cmd, prod, cost) in [
+        ("ma-1", "中级作战记录", 200.0),
+        ("ma-2", "龙门币", 180.0),
+        ("ma-3", "固源岩", 120.0),
+    ] {
+        let (d, t) = p.reserve(&mk(cmd, prod, cost), None).unwrap();
+        assert!(d.allowed, "{cmd} {prod} should allow: {d:?}");
+        p.commit(t.unwrap());
+    }
+    assert_eq!(p.mall_daily_ledger_snapshot().1, 500);
+    // Duplicate command_id rejected.
+    let dup = p.reserve(&mk("ma-1", "固源岩", 20.0), None).unwrap();
+    assert!(!dup.0.allowed);
+    assert_eq!(dup.0.reason_code, "mall_command_id_duplicate");
+    // Daily cap > 500 rejected.
+    let over_daily = p.reserve(&mk("ma-4", "糖", 10.0), None).unwrap();
+    assert!(!over_daily.0.allowed);
+    assert_eq!(over_daily.0.reason_code, "policy_budget_exhausted");
+    // Unit price > 200 rejected (before daily cap).
+    let dir2 = tempfile::tempdir().unwrap();
+    let p2 = PolicyStore::load(dir2.path(), true);
+    let g2 = GrantRequest {
+        capability: "mall:buy_credit".into(),
+        subject: "human".into(),
+        scope: GrantScope::Session,
+        budget: PolicyBudget {
+            count: Some(5),
+            cooldown_ms: None,
+            ..PolicyBudget::default()
+        },
+        conditions: GrantConditions {
+            allowed_task_types: vec!["MallAuto".into()],
+            ..GrantConditions::default()
+        },
+        ..GrantRequest::default()
+    };
+    p2.grant_bound(
+        g2,
+        "human",
+        None,
+        Some(GrantLeaseBinding {
+            lease_holder: "human".into(),
+            epoch: 1,
+        }),
+    )
+    .unwrap();
+    let over_unit = p2.reserve(&mk("u-over", "糖", 201.0), None).unwrap();
+    assert!(!over_unit.0.allowed);
+    assert_eq!(over_unit.0.reason_code, "mall_price_untrusted");
+    let non_wl = p2.reserve(&mk("u-exp", "加急许可", 50.0), None).unwrap();
+    assert!(!non_wl.0.allowed);
+    assert_eq!(non_wl.0.reason_code, "mall_product_untrusted");
+    let mut ai_req = mk("u-ai", "糖", 50.0);
+    ai_req.actor = "ai".into();
+    ai_req.actor_kind = Some("ai".into());
+    ai_req.lease_holder = Some("ai".into());
+    let ai_denied = p2.reserve(&ai_req, None).unwrap();
+    assert!(!ai_denied.0.allowed);
+    assert_eq!(ai_denied.0.reason_code, "mall_proof_untrusted");
+}
+
+#[test]
 fn multi_run_fight_grant_requires_flag_metadata_and_dedupes_by_grant_run() {
     let dir = tempfile::tempdir().unwrap();
     let p = PolicyStore::load(dir.path(), true);

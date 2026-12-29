@@ -111,7 +111,8 @@ impl CoreService {
                 }
                 return Ok(());
             }
-            "GenericFight" | "InfrastShift" | "DailyRun" => {
+            "GenericFight" | "InfrastShift" | "DailyRun" | "RecruitAuto" | "MallAuto"
+            | "Annihilation" => {
                 return pc_tasks::validate_pc_task_params(task_type, obj);
             }
             "StartUp" => {}
@@ -129,7 +130,7 @@ impl CoreService {
             _ => {
                 return Err(MaaError::new(
                     MaaCode::InvalidParams,
-                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart, RecruitInspect, RecruitStart, MallInspect, MallBuyCredit, InfrastInspect, InfrastCollect, SanityInspect, AwardInspect, GenericFight, InfrastShift, DailyRun)"),
+                    format!("unsupported_capability: task type `{task_type}` is not supported in the M2 slice (StartUp, Award, MailInspect, MailClaim, FightInspect, FightStart, RecruitInspect, RecruitStart, RecruitAuto, MallInspect, MallBuyCredit, MallAuto, Annihilation, InfrastInspect, InfrastCollect, SanityInspect, AwardInspect, GenericFight, InfrastShift, DailyRun)"),
                 )
                 .context(json!({"reason_code": "unsupported_capability", "task_type": task_type})));
             }
@@ -724,7 +725,8 @@ impl CoreService {
                 "InfrastCollect" => maa_task::run_infrast_collect(&ctx, &mut on_trace),
                 "SanityInspect" => maa_task::run_sanity_inspect(&ctx, &mut on_trace),
                 "AwardInspect" => maa_task::run_award_inspect(&ctx, &mut on_trace),
-                "GenericFight" | "InfrastShift" | "DailyRun" => pc_tasks::run_pc_task(
+                "GenericFight" | "InfrastShift" | "DailyRun" | "RecruitAuto" | "MallAuto"
+                | "Annihilation" => pc_tasks::run_pc_task(
                     entry.task_type.as_str(),
                     &entry.params,
                     &self.state_dir(),

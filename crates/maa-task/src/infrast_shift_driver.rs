@@ -146,6 +146,11 @@ where
     let mut last_wait_key: Option<(u32, u32, u64)> = None;
     let mut unchanged_wait_streak = 0u32;
     let mut last_applied_room: Option<String> = None;
+    let mut lobby_nav_clicks = 0u32;
+    let has_lobby_templates = !ctx
+        .resources
+        .resolve_template_paths("UiTheme/Default/Terminal.png")
+        .is_empty();
 
     for tick in 1..=max_ticks {
         if ctx.cancel.load(Ordering::SeqCst) {
@@ -186,6 +191,67 @@ where
         };
         let matched_node = obs.matched_node.clone();
         let targets = obs.targets.clone();
+
+        // Safe Lobby -> RIIC entry before ScanBase when running against full CN resources.
+        // Synthetic test fixtures omit `UiTheme/Default/Terminal.png`, keeping offline tests untouched.
+        if machine.state() == InfrastShiftState::ScanBase
+            && matches!(obs.screen, InfrastScreen::Unknown { .. })
+            && lobby_nav_clicks < 3
+            && has_lobby_templates
+            && matches!(
+                crate::slices::nav::nav_probe_lobby(ctx, &frame),
+                crate::slices::nav::LobbyProbe::Confirmed { .. }
+            )
+        {
+            let (entry_obs, entry_fatal) = crate::slices::nav::nav_observe_node(
+                ctx,
+                &resolver,
+                crate::slices::nav::NAV_INFRAST_LOBBY_NODE,
+                &frame,
+            );
+            if entry_fatal.is_none() && entry_obs.result.matched {
+                if let Some(rect) = entry_obs.result.rect {
+                    let (cx, cy) = rect.center();
+                    let res = ctx
+                        .surface
+                        .dispatch_tap_with_capability("infrast:collect", cx, cy);
+                    if res.status != maa_controller::InputDispatchStatus::Accepted {
+                        return Ok(InfrastDriverReport {
+                            stop: InfrastDriverStop::SnapshotFailed(format!(
+                                "lobby->RIIC nav tap rejected ({:?}): {}",
+                                res.status,
+                                res.detail.unwrap_or_default()
+                            )),
+                            ticks: tick,
+                            ops_dispatched,
+                            audit,
+                        });
+                    }
+                    lobby_nav_clicks += 1;
+                    cache.clear();
+                    audit.push(InfrastDriverAuditEntry {
+                        tick,
+                        frame_id,
+                        frame_size,
+                        matched_node: Some(crate::slices::nav::NAV_INFRAST_LOBBY_NODE.to_string()),
+                        action: Some(InfrastShiftAction::Wait),
+                        op_status: None,
+                    });
+                    if !crate::generic_fight_driver::sleep_cancellable(
+                        ctx.cancel,
+                        Duration::from_millis(crate::slices::nav::NAV_POST_CLICK_SETTLE_MS),
+                    ) {
+                        return Ok(InfrastDriverReport {
+                            stop: InfrastDriverStop::Cancelled,
+                            ticks: tick,
+                            ops_dispatched,
+                            audit,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
 
         let screen = if machine.state() == InfrastShiftState::ScanBase
             && matches!(obs.screen, InfrastScreen::OverviewReady)

@@ -148,6 +148,9 @@ pub(crate) fn nav_validate_common(
     Ok(())
 }
 
+const NAV_RECRUIT_ENTRY_ROI: [i32; 4] = [925, 425, 200, 150];
+const NAV_RECRUIT_OCR_FALLBACK_MIN_SCORE: f64 = 0.80;
+
 pub(crate) fn nav_observe_node(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
@@ -155,37 +158,88 @@ pub(crate) fn nav_observe_node(
     frame: &Frame,
 ) -> (Observation, Option<FatalObservation>) {
     // Lobby entries are standard UiTheme templates. Resolve their exact resource-relative
-    // paths instead of the generic basename fallback (which can collide across themes).
-    let exact = match node {
+    // paths (plus optional `-90.png` variants) with upstream `maskRange: [1, 255]` instead
+    // of the generic basename fallback (which can collide across themes).
+    let exact: Option<(&[&str], [i32; 4], f64)> = match node {
         NAV_TERMINAL_LOBBY_NODE => Some((
-            LOBBY_TERMINAL_TEMPLATE,
+            &[LOBBY_TERMINAL_TEMPLATE, "UiTheme/Default/Terminal-90.png"],
             LOBBY_TERMINAL_ROI,
             FIGHT_OCR_MIN_SCORE,
         )),
         NAV_INFRAST_LOBBY_NODE => Some((
-            LOBBY_INFRAST_TEMPLATE,
+            &[
+                LOBBY_INFRAST_TEMPLATE,
+                "UiTheme/Default/EnterInfrast-90.png",
+            ],
             LOBBY_INFRAST_MATCH_ROI,
             FIGHT_OCR_MIN_SCORE,
         )),
         NAV_RECRUIT_ENTRY_NODE => Some((
-            "UiTheme/Default/Recruit.png",
-            [925, 425, 200, 150],
+            &[
+                "UiTheme/Default/Recruit.png",
+                "UiTheme/Default/Recruit-90.png",
+            ],
+            NAV_RECRUIT_ENTRY_ROI,
             NAV_RECRUIT_ENTRY_MIN_SCORE,
         )),
         NAV_MALL_ENTRY_NODE => Some((
-            "UiTheme/Default/Mall.png",
+            &["UiTheme/Default/Mall.png", "UiTheme/Default/Mall-90.png"],
             [772, 407, 186, 171],
             FIGHT_OCR_MIN_SCORE,
         )),
         NAV_TASK_ENTRY_NODE => Some((
-            "UiTheme/Default/Task.png",
+            &["UiTheme/Default/Task.png", "UiTheme/Default/Task-90.png"],
             [700, 530, 230, 190],
             FIGHT_OCR_MIN_SCORE,
         )),
         _ => None,
     };
-    if let Some((template_rel, roi, min_score)) = exact {
-        return sanity_observe_lobby_anchor(ctx, node, template_rel, roi, frame, min_score);
+    if let Some((template_rels, roi, min_score)) = exact {
+        let (obs, fatal) =
+            sanity_observe_lobby_anchor_variants(ctx, node, template_rels, roi, frame, min_score);
+        if node == NAV_RECRUIT_ENTRY_NODE
+            && fatal.is_none()
+            && !obs.result.matched
+            && ctx.ocr.is_some()
+        {
+            // Custom lobby theme / oversized badge fallback: accept ONLY exact `公开招募`
+            // OCR inside the canonical Recruit button ROI with score >= 0.80.
+            let roi_rect = fight_roi_from_array(NAV_RECRUIT_ENTRY_ROI);
+            let mapped_roi = map_baseline_roi_to_frame(roi_rect, frame);
+            let (mut ocr_obs, ocr_fatal) = fight_ocr_read(ctx, &[], roi_rect, frame);
+            if ocr_fatal.is_none() {
+                let best_hit = ocr_obs.result.ocr.as_ref().and_then(|ocr| {
+                    ocr.regions
+                        .iter()
+                        .filter(|r| {
+                            r.score.is_finite()
+                                && r.score >= NAV_RECRUIT_OCR_FALLBACK_MIN_SCORE
+                                && maa_vision::normalize_ocr_text(&r.text) == "公开招募"
+                        })
+                        .max_by(|a, b| a.score.total_cmp(&b.score))
+                        .map(|r| (r.score, r.rect))
+                });
+                if let Some((score, hit_rect)) = best_hit {
+                    let rx0 = hit_rect.x.max(mapped_roi.x);
+                    let ry0 = hit_rect.y.max(mapped_roi.y);
+                    let rx1 = (hit_rect.x + hit_rect.w).min(mapped_roi.x + mapped_roi.w);
+                    let ry1 = (hit_rect.y + hit_rect.h).min(mapped_roi.y + mapped_roi.h);
+                    if rx1 > rx0 && ry1 > ry0 {
+                        let clamped = Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0);
+                        ocr_obs.result.matched = true;
+                        ocr_obs.result.score = Some(score);
+                        ocr_obs.result.threshold = Some(NAV_RECRUIT_OCR_FALLBACK_MIN_SCORE);
+                        ocr_obs.result.rect = Some(clamped);
+                        ocr_obs.result.error = None;
+                        if let Value::Object(map) = &mut ocr_obs.params {
+                            map.insert("fallback".to_string(), json!("ocr_公开招募"));
+                        }
+                        return (ocr_obs, None);
+                    }
+                }
+            }
+        }
+        return (obs, fatal);
     }
     let task = match resolver.resolve(node) {
         Ok(t) => t,

@@ -408,6 +408,18 @@ pub(super) fn recruit_time_denial(request: &PolicyRequest) -> Option<(String, St
     None
 }
 
+/// Returns `true` only for a human-authorized built-in `MallAuto` task execution.
+/// AI/automation actors can never claim `MallAuto` bounds; they remain locked to `MallBuyCredit`
+/// (50/100/1-per-run).
+pub(super) fn is_human_mall_auto(request: &PolicyRequest) -> bool {
+    request.source == "task_engine"
+        && request.task_type.as_deref() == Some("MallAuto")
+        && request.actor != "ai"
+        && request.actor != "automation"
+        && request.lease_holder.as_deref() != Some("ai")
+        && request.actor_kind.as_deref() != Some("ai")
+}
+
 pub(super) fn mall_proof_denial(
     request: &PolicyRequest,
     inner: &PolicyInner,
@@ -416,10 +428,14 @@ pub(super) fn mall_proof_denial(
     if request.capability != "mall:buy_credit" {
         return None;
     }
-    if request.source != "task_engine" || request.task_type.as_deref() != Some("MallBuyCredit") {
+    let human_auto = is_human_mall_auto(request);
+    if !human_auto
+        && (request.source != "task_engine"
+            || request.task_type.as_deref() != Some("MallBuyCredit"))
+    {
         return Some((
             "mall_proof_untrusted".into(),
-            "mall:buy_credit is only accepted from the validated built-in MallBuyCredit task"
+            "mall:buy_credit is only accepted from the validated built-in MallBuyCredit/MallAuto task"
                 .into(),
         ));
     }
@@ -435,10 +451,25 @@ pub(super) fn mall_proof_denial(
             "mall:buy_credit requires validated CreditPoint payment currency".into(),
         ));
     }
+    let whitelist = if human_auto {
+        MALL_AUTO_WHITELIST_PRODUCTS
+    } else {
+        MALL_CREDIT_WHITELIST_PRODUCTS
+    };
+    let max_unit = if human_auto {
+        MALL_AUTO_MAX_UNIT_PRICE
+    } else {
+        MALL_MAX_UNIT_PRICE
+    };
+    let daily_cap = if human_auto {
+        MALL_AUTO_DAILY_CREDIT_CAP
+    } else {
+        MALL_DAILY_CREDIT_CAP
+    };
     let product_ok = request
         .mall_product
         .as_deref()
-        .is_some_and(|p| MALL_CREDIT_WHITELIST_PRODUCTS.contains(&p));
+        .is_some_and(|p| whitelist.contains(&p));
     if !product_ok {
         return Some((
             "mall_product_untrusted".into(),
@@ -462,21 +493,19 @@ pub(super) fn mall_proof_denial(
     {
         return Some((
             "mall_run_untrusted".into(),
-            "mall:buy_credit requires a daemon run_id for one-purchase-per-run enforcement".into(),
+            "mall:buy_credit requires a daemon run_id for durable purchase tracking".into(),
         ));
     }
     let cost = request.cost_units;
     if !cost.is_finite()
         || cost <= 0.0
-        || cost > MALL_MAX_UNIT_PRICE as f64
+        || cost > max_unit as f64
         || (cost - cost.round()).abs() > f64::EPSILON
     {
         // Preserve an already-exhausted daemon-persisted daily budget as the denial
         // reason for integer credit amounts (still denied, zero-click) instead of
         // masking it behind the unit-price bound.
-        if cost.is_finite()
-            && cost > MALL_MAX_UNIT_PRICE as f64
-            && (cost - cost.round()).abs() <= f64::EPSILON
+        if cost.is_finite() && cost > max_unit as f64 && (cost - cost.round()).abs() <= f64::EPSILON
         {
             let committed = if inner.daily_ledger.day == day {
                 inner.daily_ledger.mall_credit_spent
@@ -491,18 +520,21 @@ pub(super) fn mall_proof_denial(
             if committed
                 .saturating_add(pending)
                 .saturating_add(cost.round() as u64)
-                > MALL_DAILY_CREDIT_CAP
+                > daily_cap
             {
                 return Some((
                     "policy_budget_exhausted".into(),
-                    "mall daily credit budget exhausted (max 100 credit/day, daemon-persisted)"
-                        .into(),
+                    format!(
+                        "mall daily credit budget exhausted (max {daily_cap} credit/day, daemon-persisted)"
+                    ),
                 ));
             }
         }
         return Some((
             "mall_price_untrusted".into(),
-            "mall:buy_credit requires a validated positive integer credit price in 1..=50".into(),
+            format!(
+                "mall:buy_credit requires a validated positive integer credit price in 1..={max_unit}"
+            ),
         ));
     }
     let cost = cost.round() as u64;
@@ -529,6 +561,9 @@ pub(super) fn mall_proof_denial(
 /// One trusted grant may authorize at most one Mall purchase run, and each run at most one
 /// effective purchase. Different command_id/task_id values on the same trusted
 /// `grant_id:run_id` are rejected before any reservation, checkpoint or device dispatch.
+/// Human-approved `MallAuto` runs are explicitly allowed to purchase multiple whitelisted
+/// items within one run, still bounded by grant count, per-`command_id` idempotency, and
+/// `MALL_AUTO_DAILY_CREDIT_CAP` (500/day).
 pub(super) fn mall_run_denial(
     inner: &PolicyInner,
     grant_id: &str,
@@ -543,6 +578,9 @@ pub(super) fn mall_run_denial(
             "persisted mall daily ledger/run state is unreadable; refusing all mall purchases"
                 .into(),
         ));
+    }
+    if is_human_mall_auto(request) {
+        return None;
     }
     let Some(run_id) = request.run_id.as_deref().filter(|r| !r.trim().is_empty()) else {
         return Some((
@@ -872,16 +910,28 @@ pub(super) fn daily_budget_denial(
             }
         }
         "mall:buy_credit" => {
+            let human_auto = is_human_mall_auto(request);
+            let max_unit = if human_auto {
+                MALL_AUTO_MAX_UNIT_PRICE
+            } else {
+                MALL_MAX_UNIT_PRICE
+            };
+            let daily_cap = if human_auto {
+                MALL_AUTO_DAILY_CREDIT_CAP
+            } else {
+                MALL_DAILY_CREDIT_CAP
+            };
             let cost = request.cost_units;
             if !cost.is_finite()
                 || cost <= 0.0
-                || cost > MALL_MAX_UNIT_PRICE as f64
+                || cost > max_unit as f64
                 || (cost - cost.round()).abs() > f64::EPSILON
             {
                 return Some((
                     "mall_price_untrusted".into(),
-                    "mall:buy_credit requires a validated positive integer credit price in 1..=50"
-                        .into(),
+                    format!(
+                        "mall:buy_credit requires a validated positive integer credit price in 1..={max_unit}"
+                    ),
                 ));
             }
             let cost = cost.round() as u64;
@@ -895,11 +945,12 @@ pub(super) fn daily_budget_denial(
             } else {
                 0
             };
-            if committed.saturating_add(pending).saturating_add(cost) > MALL_DAILY_CREDIT_CAP {
+            if committed.saturating_add(pending).saturating_add(cost) > daily_cap {
                 Some((
                     "policy_budget_exhausted".into(),
-                    "mall daily credit budget exhausted (max 100 credit/day, daemon-persisted)"
-                        .into(),
+                    format!(
+                        "mall daily credit budget exhausted (max {daily_cap} credit/day, daemon-persisted)"
+                    ),
                 ))
             } else {
                 None

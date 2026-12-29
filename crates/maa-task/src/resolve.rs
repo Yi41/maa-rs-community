@@ -16,7 +16,7 @@ use maa_resource::ResourceSet;
 use maa_vision::{ColorRange, MatchMethod};
 use serde_json::{Map, Value};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ResolvedTask {
     pub name: String,
     pub algorithm: String,

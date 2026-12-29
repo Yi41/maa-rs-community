@@ -11,6 +11,7 @@ pub mod daily_orchestrator;
 pub mod generic_fight;
 pub mod generic_fight_driver;
 pub mod generic_fight_vision;
+pub mod infrast_schedule;
 pub mod infrast_shift;
 pub mod infrast_shift_driver;
 pub mod infrast_shift_live;
@@ -136,6 +137,7 @@ enum CachedOcr {
 
 type OcrCacheMap = HashMap<(i32, i32, i32, i32), CachedOcr>;
 
+#[derive(Debug)]
 struct FatalObservation {
     code: MaaCode,
     reason_code: String,
@@ -1739,9 +1741,11 @@ mod slices;
 
 pub use process_runner::run_task_list;
 pub use slices::{
-    run_award, run_award_inspect, run_fight_inspect, run_fight_start, run_infrast_collect,
-    run_infrast_inspect, run_mail_claim, run_mail_inspect, run_mall_buy_credit, run_mall_inspect,
-    run_recruit_inspect, run_recruit_start, run_sanity_inspect, run_startup,
+    run_annihilation, run_award, run_award_inspect, run_fight_inspect, run_fight_start,
+    run_infrast_collect, run_infrast_inspect, run_mail_claim, run_mail_inspect, run_mall_auto,
+    run_mall_buy_credit, run_mall_inspect, run_recruit_auto, run_recruit_inspect,
+    run_recruit_start, run_sanity_inspect, run_startup, AnnihilationParams, MallAutoParams,
+    RecruitAutoParams,
 };
 
 // Crate-internal re-exports consumed by sibling modules (`generic_fight_vision`,

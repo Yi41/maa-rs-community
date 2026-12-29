@@ -37,21 +37,21 @@ struct MallProductCandidate {
     card_score: Option<f64>,
 }
 
-const MALL_INPUT_CAPABILITY: &str = "mall:buy_credit";
-const MALL_POLL_MS: u64 = 500;
-const MALL_PURCHASE_MAX_WAIT_MS: u64 = 12_000;
+pub(crate) const MALL_INPUT_CAPABILITY: &str = "mall:buy_credit";
+pub(crate) const MALL_POLL_MS: u64 = 500;
+pub(crate) const MALL_PURCHASE_MAX_WAIT_MS: u64 = 12_000;
 
 /// Shared with `maa_types::policy::MALL_CREDIT_WHITELIST_PRODUCTS` so the built-in task and the
 /// daemon Policy enforce the exact same ordinary-material whitelist.
 const MALL_MAX_UNIT_PRICE: u64 = maa_types::policy::MALL_MAX_UNIT_PRICE;
 /// 1280x720 credit-store card grid measured from verified CN frames (5 columns x 2 rows).
-const MALL_CARD_COLS: [i32; 5] = [16, 270, 522, 777, 1030];
-const MALL_CARD_ROWS: [i32; 2] = [146, 394];
-const MALL_CARD_SIZE: [i32; 2] = [239, 238];
+pub(crate) const MALL_CARD_COLS: [i32; 5] = [16, 270, 522, 777, 1030];
+pub(crate) const MALL_CARD_ROWS: [i32; 2] = [146, 394];
+pub(crate) const MALL_CARD_SIZE: [i32; 2] = [239, 238];
 /// Detail overlay: product name pill, current price digits, and CreditPoint currency icon.
-const MALL_DETAIL_NAME_ROI: [i32; 4] = [176, 172, 160, 48];
-const MALL_DETAIL_PRICE_ROI: [i32; 4] = [934, 180, 84, 50];
-const MALL_DETAIL_CURRENCY_ROI: [i32; 4] = [895, 192, 50, 44];
+pub(crate) const MALL_DETAIL_NAME_ROI: [i32; 4] = [176, 172, 160, 48];
+pub(crate) const MALL_DETAIL_PRICE_ROI: [i32; 4] = [934, 180, 84, 50];
+pub(crate) const MALL_DETAIL_CURRENCY_ROI: [i32; 4] = [895, 192, 50, 44];
 
 /// Only dialogs that must immediately freeze the slice. `CreditShop-NoMoney` and
 /// `CreditShop-SoldOut` are checked separately because they are buy preconditions.
@@ -336,7 +336,11 @@ pub(crate) fn mall_resolve_or_error(
     }
 }
 
-fn mall_watch_popups(ctx: &EngineContext<'_>, resolver: &TaskResolver, frame: &Frame) -> MallWatch {
+pub(crate) fn mall_watch_popups(
+    ctx: &EngineContext<'_>,
+    resolver: &TaskResolver,
+    frame: &Frame,
+) -> MallWatch {
     let prepared =
         if frame.width >= MIN_USABLE_FRAME_WIDTH && frame.height >= MIN_USABLE_FRAME_HEIGHT {
             prepare_template_frame(frame).ok()
@@ -474,7 +478,7 @@ pub(crate) fn mall_execute_action(
     Ok(rec)
 }
 
-fn mall_parse_credit(text: &str) -> Option<u64> {
+pub(crate) fn mall_parse_credit(text: &str) -> Option<u64> {
     let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         None
@@ -483,19 +487,20 @@ fn mall_parse_credit(text: &str) -> Option<u64> {
     }
 }
 
-fn mall_norm_name(text: &str) -> String {
+pub(crate) fn mall_norm_name(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_whitespace() && *c != '\u{3000}')
         .collect()
 }
 
 #[allow(clippy::result_large_err)]
-fn mall_ocr_roi_obs(
+pub(crate) fn mall_ocr_roi_obs_with_list(
     ctx: &EngineContext<'_>,
     base: &ResolvedTask,
     node: &str,
     roi: [i32; 4],
     digits_only: bool,
+    whitelist: &[&str],
     frame: &Frame,
 ) -> Result<Observation, Observation> {
     let mut task = base.clone();
@@ -506,10 +511,7 @@ fn mall_ocr_roi_obs(
     task.text = if digits_only {
         (0..=9).map(|d| d.to_string()).collect()
     } else {
-        MALL_WHITELIST_PRODUCTS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()
+        whitelist.iter().map(|s| (*s).to_string()).collect()
     };
     task.full_match = !digits_only;
     let (obs, fatal) = mall_observe(ctx, node, &task, frame);
@@ -521,7 +523,27 @@ fn mall_ocr_roi_obs(
 }
 
 #[allow(clippy::result_large_err)]
-fn mall_template_roi_obs(
+fn mall_ocr_roi_obs(
+    ctx: &EngineContext<'_>,
+    base: &ResolvedTask,
+    node: &str,
+    roi: [i32; 4],
+    digits_only: bool,
+    frame: &Frame,
+) -> Result<Observation, Observation> {
+    mall_ocr_roi_obs_with_list(
+        ctx,
+        base,
+        node,
+        roi,
+        digits_only,
+        MALL_WHITELIST_PRODUCTS,
+        frame,
+    )
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn mall_template_roi_obs(
     ctx: &EngineContext<'_>,
     base: &ResolvedTask,
     node: &str,
@@ -538,7 +560,7 @@ fn mall_template_roi_obs(
     }
 }
 
-fn mall_card_obs_params(obs: &mut Observation, product: &str, price: u64, entry: &str) {
+pub(crate) fn mall_card_obs_params(obs: &mut Observation, product: &str, price: u64, entry: &str) {
     if !matches!(obs.params, Value::Object(_)) {
         obs.params = json!({});
     }
@@ -561,7 +583,7 @@ fn mall_card_obs_params(obs: &mut Observation, product: &str, price: u64, entry:
 /// not sold out. Returns `Err(obs)` only when an observation itself fails (fail-closed).
 /// Detects the green discount tag at the top-left of a shop card, which shifts the
 /// current (discounted) price to the right of the struck-through original price.
-fn mall_card_has_discount_tag(frame: &Frame, x: i32, y: i32) -> bool {
+pub(crate) fn mall_card_has_discount_tag(frame: &Frame, x: i32, y: i32) -> bool {
     let base_rect = Rect::new(x + 4, y + 30, 106, 45);
     let rect = super::fight::map_baseline_roi_to_frame(base_rect, frame);
     if rect.w <= 0 || rect.h <= 0 {
@@ -1323,7 +1345,7 @@ pub(crate) fn mall_credit_tab_should_poll(
         && transition_polls < NAV_TRANSITION_MAX_POLLS
 }
 
-fn mall_navigate_to_credit_store(
+pub(crate) fn mall_navigate_to_credit_store(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
     chain: &str,

@@ -12,7 +12,7 @@ enum RecruitMode {
     Start,
 }
 
-enum RecruitWatch {
+pub(crate) enum RecruitWatch {
     Clear,
     Matched(String, Observation),
     Fatal(String, Observation, String),
@@ -30,7 +30,7 @@ pub(crate) struct RecruitTagAnalysis {
 pub(crate) const RECRUIT_INPUT_CAPABILITY: &str = "recruit:start";
 const RECRUIT_TIMER_TARGET_HOUR: &str = "09";
 const RECRUIT_TIMER_TARGET_MINUTE: &str = "00";
-const RECRUIT_POLL_MS: u64 = 500;
+pub(crate) const RECRUIT_POLL_MS: u64 = 500;
 const RECRUIT_CONFIRM_MAX_WAIT_MS: u64 = 10_000;
 
 /// Exact 30-tag closed set from upstream `resource/recruitment.json`.
@@ -305,7 +305,7 @@ fn recruit_validate_resource(resolver: &TaskResolver) -> Result<(), (String, Str
     Ok(())
 }
 
-fn recruit_unknown_obs(reason: String) -> Observation {
+pub(crate) fn recruit_unknown_obs(reason: String) -> Observation {
     Observation {
         algorithm: "Unknown".to_string(),
         roi: None,
@@ -323,7 +323,7 @@ fn recruit_unknown_obs(reason: String) -> Observation {
     }
 }
 
-fn recruit_candidates(node: &str, obs: &Observation) -> Vec<Candidate> {
+pub(crate) fn recruit_candidates(node: &str, obs: &Observation) -> Vec<Candidate> {
     vec![Candidate {
         index: 0,
         target: node.to_string(),
@@ -333,7 +333,7 @@ fn recruit_candidates(node: &str, obs: &Observation) -> Vec<Candidate> {
     }]
 }
 
-fn recruit_cancel_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
+pub(crate) fn recruit_cancel_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
     RunOutcome {
         status: RunStatus::Cancelled,
         last_node: sink.last_node.clone(),
@@ -344,7 +344,11 @@ fn recruit_cancel_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
     }
 }
 
-fn recruit_failed_outcome(sink: &TraceSink<'_>, reason: &str, error: MaaErrorData) -> RunOutcome {
+pub(crate) fn recruit_failed_outcome(
+    sink: &TraceSink<'_>,
+    reason: &str,
+    error: MaaErrorData,
+) -> RunOutcome {
     RunOutcome {
         status: RunStatus::Failed,
         last_node: sink.last_node.clone(),
@@ -355,7 +359,7 @@ fn recruit_failed_outcome(sink: &TraceSink<'_>, reason: &str, error: MaaErrorDat
     }
 }
 
-fn recruit_completed_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
+pub(crate) fn recruit_completed_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
     RunOutcome {
         status: RunStatus::Completed,
         last_node: sink.last_node.clone(),
@@ -367,7 +371,7 @@ fn recruit_completed_outcome(sink: &TraceSink<'_>, reason: &str) -> RunOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn recruit_error_outcome(
+pub(crate) fn recruit_error_outcome(
     ctx: &EngineContext<'_>,
     sink: &mut TraceSink<'_>,
     chain: &str,
@@ -396,7 +400,7 @@ fn recruit_error_outcome(
     recruit_failed_outcome(sink, run_reason, MaaError::new(code, reason).data())
 }
 
-fn recruit_blocked_outcome(
+pub(crate) fn recruit_blocked_outcome(
     ctx: &EngineContext<'_>,
     sink: &mut TraceSink<'_>,
     chain: &str,
@@ -420,7 +424,7 @@ fn recruit_blocked_outcome(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn recruit_emit_matched(
+pub(crate) fn recruit_emit_matched(
     ctx: &EngineContext<'_>,
     sink: &mut TraceSink<'_>,
     chain: &str,
@@ -441,7 +445,7 @@ fn recruit_emit_matched(
     sink.emit(ctx, chain, node, 1, frame_id, obs, decision, None);
 }
 
-fn recruit_observe(
+pub(crate) fn recruit_observe(
     ctx: &EngineContext<'_>,
     name: &str,
     task: &ResolvedTask,
@@ -451,7 +455,7 @@ fn recruit_observe(
     observe_resolved(ctx, name, task, frame, &mut no_cache)
 }
 
-fn recruit_watch_popups(
+pub(crate) fn recruit_watch_popups(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
     frame: &Frame,
@@ -507,7 +511,7 @@ fn recruit_watch_popups(
     RecruitWatch::Clear
 }
 
-fn recruit_capture_frame(
+pub(crate) fn recruit_capture_frame(
     ctx: &EngineContext<'_>,
     sink: &mut TraceSink<'_>,
     chain: &str,
@@ -539,7 +543,7 @@ fn recruit_capture_frame(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn recruit_execute_action(
+pub(crate) fn recruit_execute_action(
     ctx: &EngineContext<'_>,
     sink: &mut TraceSink<'_>,
     chain: &str,
@@ -999,14 +1003,14 @@ fn recruit_observe_flag_and_page(
     }
 }
 
-fn recruit_observe_and_parse_tags(
+pub(crate) fn recruit_observe_and_parse_tags(
     ctx: &EngineContext<'_>,
     resolver: &TaskResolver,
     chain: &str,
     sink: &mut TraceSink<'_>,
     frame: &Frame,
     frame_id: &str,
-    mode: RecruitMode,
+    emit_next: Option<&str>,
 ) -> Result<(Observation, RecruitTagAnalysis), Box<RunOutcome>> {
     let mut tags_task = match resolver.resolve("RecruitTags") {
         Ok(t) => t,
@@ -1123,11 +1127,7 @@ fn recruit_observe_and_parse_tags(
         analysis.manual_review_required,
         analysis.recommended
     );
-    let next = if mode == RecruitMode::Inspect {
-        None
-    } else {
-        Some("StartRecruit")
-    };
+    let next = emit_next;
     let candidates = recruit_candidates("RecruitTags", &obs);
     recruit_emit_matched(
         ctx,
@@ -1143,7 +1143,7 @@ fn recruit_observe_and_parse_tags(
     Ok((obs, analysis))
 }
 
-fn recruit_timer_observed_lines(obs: &Observation) -> Vec<String> {
+pub(crate) fn recruit_timer_observed_lines(obs: &Observation) -> Vec<String> {
     obs.result
         .ocr
         .as_ref()
@@ -1278,15 +1278,7 @@ fn run_recruit_inspect_body(
         Ok(v) => v,
         Err(out) => return *out,
     };
-    match recruit_observe_and_parse_tags(
-        ctx,
-        resolver,
-        chain,
-        sink,
-        &frame,
-        &frame_id,
-        RecruitMode::Inspect,
-    ) {
+    match recruit_observe_and_parse_tags(ctx, resolver, chain, sink, &frame, &frame_id, None) {
         Ok(_) => recruit_completed_outcome(sink, "recruit_inspected"),
         Err(out) => *out,
     }
@@ -1309,7 +1301,7 @@ fn run_recruit_start_body(
         sink,
         &frame,
         &frame_id,
-        RecruitMode::Start,
+        Some("StartRecruit"),
     ) {
         Ok(v) => v,
         Err(out) => return *out,

@@ -228,6 +228,39 @@ pub const MALL_MAX_UNIT_PRICE: u64 = 50;
 pub const MALL_DAILY_CREDIT_CAP: u64 = 100;
 pub const MALL_CURRENCY_CREDIT_POINT: &str = "CreditPoint";
 
+/// Human-approved `MallAuto` bounds (leaves frozen `MallBuyCredit` 50/100 redlines intact).
+pub const MALL_AUTO_MAX_UNIT_PRICE: u64 = 200;
+pub const MALL_AUTO_DAILY_CREDIT_CAP: u64 = 500;
+/// Ordinary credit-store materials allowed in human-authorized `MallAuto` runs.
+/// Sensitive items (expedite permits, recruit permits, operators, currencies, paid items)
+/// are strictly excluded.
+pub const MALL_AUTO_WHITELIST_PRODUCTS: &[&str] = &[
+    "聚酸酯",
+    "糖",
+    "固源岩",
+    "酮凝集",
+    "赤金",
+    "家具零件",
+    "异铁",
+    "装置",
+    "酯原料",
+    "代糖",
+    "异铁碎片",
+    "双酮",
+    "源岩",
+    "龙门币",
+    "基础作战记录",
+    "初级作战记录",
+    "中级作战记录",
+    "技巧概要·卷1",
+    "技巧概要·卷2",
+    "技巧概要卷1",
+    "技巧概要卷2",
+    "碳",
+    "碳素",
+    "碳素组",
+];
+
 /// Hard-redline capability classes that can never be auto-allowed, even when a grant was
 /// explicitly configured. Unclassified or consuming task capabilities fail closed here too.
 pub const HARD_REDLINE_CAPABILITIES: &[&str] = &["task:consuming"];
@@ -292,8 +325,11 @@ pub fn is_hard_redline_request(request: &PolicyRequest) -> bool {
                     | "FightStart"
                     | "RecruitInspect"
                     | "RecruitStart"
+                    | "RecruitAuto"
                     | "MallInspect"
                     | "MallBuyCredit"
+                    | "MallAuto"
+                    | "Annihilation"
                     | "InfrastInspect"
                     | "InfrastCollect"
                     // Exact name only: the `sanity` marker still redlines every other task

@@ -157,6 +157,7 @@
                     <button type="button" class="prts-preset-btn" data-daily-preset="readonly">只读体检</button>
                     <button type="button" class="prts-preset-btn" data-daily-preset="safe">推荐日常</button>
                     <button type="button" class="prts-preset-btn" data-daily-preset="fight">日常 + 刷图</button>
+                    <button type="button" class="prts-preset-btn" data-daily-preset="full_daily">完整全日常</button>
                     <span id="daily-custom-presets" class="prts-custom-presets" role="group" aria-label="自定义方案"></span>
                     <button type="button" id="daily-btn-save-preset" class="prts-btn-ghost" title="保存当前勾选任务与刷图参数为本地方案（最多 6 个）">存为方案</button>
                   </div>
@@ -370,9 +371,17 @@
                   <li class="prts-empty-note">暂无记录</li>
                 </ul>
 
+                <div id="daily-next-shift-bar" class="prts-next-shift-bar" hidden>
+                  <div class="prts-next-shift-main">
+                    <span class="prts-lamp is-idle" aria-hidden="true"></span>
+                    <span id="daily-next-shift-label" class="prts-next-shift-label">下次换班 / 定时</span>
+                  </div>
+                  <span id="daily-next-shift-countdown" class="prts-next-shift-cd prts-mono">--:--:--</span>
+                </div>
+
                 <details id="daily-auto-drawer" class="prts-auto-drawer">
                   <summary class="prts-auto-summary">
-                    <span class="prts-auto-summary-title">无人值守与托盘</span>
+                    <span class="prts-auto-summary-title">基建定时管家与通知</span>
                     <span id="daily-auto-summary-meta" class="prts-kicker prts-mono">默认关闭</span>
                   </summary>
                   <div class="prts-auto-body">
@@ -389,26 +398,25 @@
                         <input type="checkbox" id="daily-tray-close-min" />
                         <span>关闭窗口最小化到托盘</span>
                       </label>
-                      <label class="prts-auto-check">
-                        <input type="checkbox" id="daily-auto-schedule" />
-                        <span>每日定时执行</span>
-                      </label>
                     </div>
-                    <div class="prts-auto-sched-row">
-                      <label class="prts-field" for="daily-auto-time" title="按 UTC 时间（HH:MM）触发，非本地时区">
-                        <span>UTC 时间</span>
-                        <input id="daily-auto-time" type="time" value="08:00" />
+                    <div class="prts-auto-sched-head">
+                      <span class="prts-kicker prts-mono">LOCAL SCHEDULES (≤8)</span>
+                      <div class="prts-auto-sched-tools">
+                        <button type="button" id="daily-auto-gen-shift" class="prts-btn-ghost" title="按已导入多班倒的 period 或均分生成本地定时草稿（不会自动保存）">按当前多班倒生成定时</button>
+                        <button type="button" id="daily-auto-add-sched" class="prts-btn-ghost">＋ 添加定时</button>
+                      </div>
+                    </div>
+                    <div id="daily-auto-schedules" class="prts-auto-sched-list"></div>
+                    <div class="prts-auto-webhook-row">
+                      <label class="prts-field" for="daily-auto-webhook">
+                        <span>回环 / 内网 HTTP Webhook（战报推送，脱敏）</span>
+                        <input id="daily-auto-webhook" type="text" spellcheck="false" placeholder="http://127.0.0.1:8765/hook" />
                       </label>
-                      <label class="prts-field" for="daily-auto-task">
-                        <span>定时任务</span>
-                        <select id="daily-auto-task">
-                          <option value="StartUp">StartUp</option>
-                          <option value="Award">Award</option>
-                          <option value="InfrastCollect">InfrastCollect</option>
-                          <option value="MallInspect">MallInspect</option>
-                          <option value="SanityInspect">SanityInspect</option>
-                        </select>
-                      </label>
+                      <button type="button" id="daily-auto-test-webhook">发送测试战报</button>
+                    </div>
+                    <div id="daily-auto-webhook-status" class="prts-empty-note prts-auto-status" hidden></div>
+                    <div class="prts-auto-save-row">
+                      <span class="prts-empty-note">启用 InfrastCollect/InfrastShift 定时将签发有界 infrast:collect 授权（可随时撤销或急停失效）。</span>
                       <button type="button" id="daily-auto-save">保存配置</button>
                     </div>
                     <div id="daily-auto-status" class="prts-empty-note prts-auto-status">默认关闭；保存仍受 config:write 策略门控。</div>
@@ -702,9 +710,9 @@
             <summary><span class="dbg-fold-title"><span class="dbg-rack-no" aria-hidden="true">R5</span><h2>无人值守</h2></span><span class="pill small">默认关闭</span></summary>
             <label><input id="auto-reconnect" type="checkbox"> ADB 安全自愈（不抢租约）</label>
             <label><input id="auto-notify" type="checkbox"> 完成/失败本地通知</label>
-            <label><input id="auto-schedule" type="checkbox"> 每日定时 StartUp/Award</label>
+            <label><input id="auto-schedule" type="checkbox"> 每日定时 StartUp/Award/Infrast</label>
             <label class="field"><span>回环 HTTP Webhook（可选，脱敏）</span><input id="auto-webhook" type="text" placeholder="http://127.0.0.1:8765/hook"></label>
-            <div class="row"><label class="inline" for="auto-time" title="按 UTC 时间（HH:MM）触发，例如北京时间 08:00 对应 UTC 00:00">UTC 时间</label><input id="auto-time" type="time" value="08:00" title="按 UTC 时间（HH:MM）触发，非本地时区"><select id="auto-task"><option>StartUp</option><option>Award</option><option>InfrastCollect</option><option>MallInspect</option><option>SanityInspect</option></select><button id="auto-save">保存配置</button></div>
+            <div class="row"><label class="inline" for="auto-time" title="按本地时间（HH:MM）触发">本地时间</label><input id="auto-time" type="time" value="08:00" title="按 daemon 本地时区触发"><select id="auto-task"><option>StartUp</option><option>Award</option><option>InfrastCollect</option><option>InfrastShift</option></select><button id="auto-test-webhook" type="button">测试战报</button><button id="auto-save">保存配置</button></div>
             <div id="automation-status" class="hint small">不会自动恢复危险写；仅回环 HTTP Webhook。</div>
           </details>
         </div>
@@ -909,6 +917,20 @@
             <span class="prts-kicker prts-mono" aria-hidden="true">02 // OPS QUEUE</span>
           </h3>
           <ol id="pf-task-summary" class="prts-pf-list"></ol>
+        </section>
+
+        <section id="pf-infrast-preview" class="prts-pf-block" hidden>
+          <h3 class="prts-pf-title">
+            <span>基建换班只读预演</span>
+            <span class="prts-kicker prts-mono" aria-hidden="true">02-B // RIIC DRY-RUN</span>
+          </h3>
+          <div id="pf-infrast-preview-body" class="prts-pf-infrast-body">
+            <div class="prts-empty-note">正在生成只读预演（零点击）…</div>
+          </div>
+          <label class="prts-pf-check-row">
+            <input type="checkbox" id="pf-infrast-confirm-check" />
+            <span>已核对上述只读预演清单，确认按此方案执行基建换班</span>
+          </label>
         </section>
 
         <section class="prts-pf-block">

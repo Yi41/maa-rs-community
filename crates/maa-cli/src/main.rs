@@ -168,6 +168,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AutomationCmd,
     },
+    /// RIIC infrastructure schedule inspection / read-only preview
+    Infrast {
+        #[command(subcommand)]
+        cmd: InfrastCmd,
+    },
     /// Export a redacted diagnostic bundle
     DiagnosisExport {
         run_id: Option<String>,
@@ -286,6 +291,26 @@ enum AutomationCmd {
     Configure {
         #[arg(default_value = "{}")]
         config: String,
+    },
+    /// Send a redacted loopback/private HTTP test battle-report webhook
+    TestWebhook {
+        #[arg(long)]
+        url: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum InfrastCmd {
+    /// Strictly read-only dry-run preview of an InfrastShift plan (zero clicks)
+    Preview {
+        #[arg(default_value = "{}")]
+        params: String,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        shift_index: Option<usize>,
+        #[arg(long)]
+        layout: Option<String>,
     },
 }
 
@@ -575,6 +600,40 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
                 "automation.configure",
                 json!({"config": parse_json_arg(config)?}),
             ),
+            AutomationCmd::TestWebhook { url } => {
+                let mut p = json!({});
+                if let Some(u) = url {
+                    p["webhook_url"] = json!(u);
+                }
+                call("automation.test_webhook", p)
+            }
+        },
+        Cmd::Infrast { cmd } => match cmd {
+            InfrastCmd::Preview {
+                params,
+                file,
+                shift_index,
+                layout,
+            } => {
+                let mut p = parse_json_arg(params)?;
+                if !p.is_object() {
+                    bail!("infrast preview params must be a JSON object");
+                }
+                if let Some(path) = file {
+                    let raw = std::fs::read_to_string(path)
+                        .with_context(|| format!("read schedule file {}", path.display()))?;
+                    let sched: Value = serde_json::from_str(&raw)
+                        .with_context(|| format!("parse schedule JSON {}", path.display()))?;
+                    p["schedule"] = sched;
+                }
+                if let Some(idx) = shift_index {
+                    p["shift_index"] = json!(idx);
+                }
+                if let Some(l) = layout {
+                    p["layout"] = json!(l);
+                }
+                call("infrast.preview_shift", p)
+            }
         },
         Cmd::DiagnosisExport { run_id, out } => {
             call("diagnosis.export", json!({"run_id": run_id, "out": out}))

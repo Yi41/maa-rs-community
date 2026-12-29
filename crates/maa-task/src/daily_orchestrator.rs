@@ -38,6 +38,7 @@ pub enum DailyStepKind {
     InfrastShift,
     MallCredit,
     Recruit,
+    Annihilation,
     GenericFight,
     Award,
 }
@@ -47,7 +48,11 @@ impl DailyStepKind {
     pub fn is_consuming(self) -> bool {
         matches!(
             self,
-            Self::MailClaim | Self::MallCredit | Self::Recruit | Self::GenericFight
+            Self::MailClaim
+                | Self::MallCredit
+                | Self::Recruit
+                | Self::Annihilation
+                | Self::GenericFight
         )
     }
 

@@ -10,7 +10,8 @@ use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use maa_types::policy::{
     is_hard_redline_request, AutoGrant, GrantEffect, GrantRequest, GrantScope, PolicyAudit,
     PolicyDecision, PolicyMode, PolicyRemaining, PolicyRequest, PolicyStatus, CAPABILITIES,
-    HARD_REDLINE_CAPABILITIES, MALL_CREDIT_WHITELIST_PRODUCTS, MALL_CURRENCY_CREDIT_POINT,
+    HARD_REDLINE_CAPABILITIES, MALL_AUTO_DAILY_CREDIT_CAP, MALL_AUTO_MAX_UNIT_PRICE,
+    MALL_AUTO_WHITELIST_PRODUCTS, MALL_CREDIT_WHITELIST_PRODUCTS, MALL_CURRENCY_CREDIT_POINT,
     MALL_DAILY_CREDIT_CAP, MALL_MAX_UNIT_PRICE,
 };
 use maa_types::{MaaCode, MaaError};

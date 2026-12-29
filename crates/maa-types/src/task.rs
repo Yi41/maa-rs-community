@@ -130,6 +130,27 @@ pub const TASK_POLICY_METADATA: &[TaskPolicyMetadata] = &[
         consuming: true,
         irreversible: true,
     },
+    // Multi-slot public recruitment collector & ordinary-tag 09h00m dispatcher.
+    TaskPolicyMetadata {
+        task_type: "RecruitAuto",
+        capability: "recruit:start",
+        consuming: true,
+        irreversible: true,
+    },
+    // Human-authorized credit-store daily claim + multi-item ordinary-material buyer (<=200/500).
+    TaskPolicyMetadata {
+        task_type: "MallAuto",
+        capability: "mall:buy_credit",
+        consuming: true,
+        irreversible: true,
+    },
+    // Weekly annihilation proxy-card / optional full-battle runner.
+    TaskPolicyMetadata {
+        task_type: "Annihilation",
+        capability: "fight:start",
+        consuming: true,
+        irreversible: true,
+    },
 ];
 
 pub fn task_policy_metadata(task_type: &str) -> Option<&'static TaskPolicyMetadata> {

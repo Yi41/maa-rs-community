@@ -79,24 +79,56 @@ impl PolicyStore {
                     .copied()
                     .unwrap_or(PolicyMode::Deny)
             };
-            let matching: Vec<usize> = inner
-                .grants
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| {
-                    !g.revoked
-                        && g.capability == request.capability
-                        && (g.subject == "any" || g.subject == request.actor)
-                        && scope_matches(g, request, now)
-                        && (!is_consuming_capability(&g.capability)
-                            || inner.grant_bindings.get(&g.id).is_some_and(|b| {
-                                request.lease_holder.as_deref() == Some(b.lease_holder.as_str())
-                                    && request.epoch == Some(b.epoch)
-                            }))
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if matches!(mode, PolicyMode::Ask | PolicyMode::AutoAllow) && !matching.is_empty() {
+            let req_profile = request
+                .profile_id
+                .as_deref()
+                .unwrap_or(inner.active_profile_id.as_str());
+            let mut matching: Vec<usize> = Vec::new();
+            let mut profile_mismatched: Vec<usize> = Vec::new();
+            for (i, g) in inner.grants.iter().enumerate() {
+                if !g.revoked
+                    && g.capability == request.capability
+                    && (g.subject == "any" || g.subject == request.actor)
+                    && scope_matches(g, request, now)
+                    && (!is_consuming_capability(&g.capability)
+                        || inner.grant_bindings.get(&g.id).is_some_and(|b| {
+                            request.lease_holder.as_deref() == Some(b.lease_holder.as_str())
+                                && request.epoch == Some(b.epoch)
+                        }))
+                {
+                    let g_profile = g
+                        .profile_id
+                        .as_deref()
+                        .unwrap_or(maa_types::profile::DEFAULT_PROFILE_ID);
+                    if g_profile == req_profile {
+                        matching.push(i);
+                    } else {
+                        profile_mismatched.push(i);
+                    }
+                }
+            }
+            if matches!(mode, PolicyMode::Ask)
+                && matching.is_empty()
+                && !profile_mismatched.is_empty()
+            {
+                let gid = inner.grants[*profile_mismatched.last().unwrap()].id.clone();
+                PolicyDecision {
+                    mode: PolicyMode::Ask,
+                    allowed: false,
+                    reason_code: "ERR_POLICY_PROFILE_MISMATCH".into(),
+                    reason: format!(
+                        "matching grant belongs to a different profile; active profile is `{req_profile}`"
+                    ),
+                    policy_id: "profile-scope".into(),
+                    grant_id: Some(gid),
+                    scope: None,
+                    remaining: PolicyRemaining::default(),
+                    used_count: None,
+                    audit_id,
+                }
+            } else if matches!(mode, PolicyMode::Ask | PolicyMode::AutoAllow)
+                && !matching.is_empty()
+            {
                 // AutoDeny wins over any matching AutoAllow grant, regardless of insertion order.
                 let deny_idx = matching
                     .iter()

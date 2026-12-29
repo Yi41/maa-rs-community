@@ -72,6 +72,10 @@ pub fn generate_all() -> BTreeMap<String, Value> {
         ))
         .unwrap(),
     );
+    out.insert(
+        "profile-config.schema.json".to_string(),
+        serde_json::to_value(schemars::schema_for!(maa_types::profile::ProfilesRegistry)).unwrap(),
+    );
     out
 }
 

@@ -396,6 +396,12 @@
         "observation": {
           "$ref": "#/definitions/Observation"
         },
+        "profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "run_id": {
           "type": "string"
         },
@@ -664,6 +670,12 @@
           "minimum": 0.0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "profile_id": {
+          "type": [
+            "string",
             "null"
           ]
         },

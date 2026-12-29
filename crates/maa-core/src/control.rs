@@ -223,6 +223,7 @@ impl CoreService {
     /// input off, clears CoopGrant, and if the AI holds the lease stops its run, drops pending
     /// tasks and revokes the lease. Afterwards `control.acquire{owner:"ai"}` is refused.
     pub fn kill_switch(&self) -> Result<Value, &'static str> {
+        self.rotation.request_stop("kill_switch");
         self.write_executor.latch_kill();
         let surface = self
             .inner
@@ -880,16 +881,21 @@ impl CoreService {
             let capability = match method {
                 "input.tap" => "input:tap",
                 "input.swipe" => "input:swipe",
-                "config.patch" | "automation.configure" | "automation.test_webhook" => {
-                    "config:write"
-                }
-                "core.connect" => "device:connect",
+                "config.patch"
+                | "automation.configure"
+                | "automation.test_webhook"
+                | "profile.upsert"
+                | "profile.delete" => "config:write",
+                "core.connect" | "profile.switch" => "device:connect",
                 "core.screenshot" => "capture",
                 "task.pause" => "task:pause",
                 "task.resume" => "task:resume",
-                "task.stop" | "core.disconnect" | "control.release" | "daemon.shutdown" => {
-                    "task:stop"
-                }
+                "task.stop"
+                | "profile.rotation.stop"
+                | "core.disconnect"
+                | "control.release"
+                | "daemon.shutdown" => "task:stop",
+                "profile.rotation.start" => "task:start",
                 "task.append" | "task.update" | "task.remove" | "task.start" => {
                     maa_types::task::task_control_capability(task_type.as_deref().unwrap_or(""))
                 }
@@ -923,6 +929,7 @@ impl CoreService {
                     "policy_cooldown" => "policy_cooldown",
                     "policy_denied" => "policy_denied",
                     "ERR_POLICY_DENY_HARD_REDLINE" => "ERR_POLICY_DENY_HARD_REDLINE",
+                    "ERR_POLICY_PROFILE_MISMATCH" => "ERR_POLICY_PROFILE_MISMATCH",
                     _ => "policy_approval_required",
                 });
             }

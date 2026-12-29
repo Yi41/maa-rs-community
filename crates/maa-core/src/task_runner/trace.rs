@@ -4,6 +4,9 @@ use super::*;
 
 impl CoreService {
     pub(super) fn ingest_trace(&self, run_id: &str, mut trace: NodeTrace) {
+        if trace.profile_id.is_none() {
+            trace.profile_id = Some(self.active_profile_id());
+        }
         // Redact any sensitive strings inside the trace before store/emit.
         if let Ok(v) = serde_json::to_value(&trace) {
             let rv = redact_value(&v);
@@ -114,6 +117,7 @@ impl CoreService {
                     run_id: run_id.to_string(),
                     task_id,
                     task_type: task_type.to_string(),
+                    profile_id: Some(self.active_profile_id()),
                     chain: task_type.to_string(),
                     status: "running".to_string(),
                     started_at: finished_at.clone(),

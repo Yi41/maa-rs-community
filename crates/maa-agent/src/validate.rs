@@ -309,6 +309,7 @@ pub fn validate(goal: &GoalSpec, state: &AccountState, plan: &Plan) -> Verdict {
                 sanity_cost: fight_plan.then_some(6),
                 sanity_floor: fight_plan.then_some(goal.constraints.sanity_floor),
                 stage: fight_plan.then(|| "1-7".into()),
+                profile_id: None,
             };
             let cli = format!(
                 "maa policy grant '{}'",

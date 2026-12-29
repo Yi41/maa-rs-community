@@ -66,6 +66,7 @@ pub fn canonical_error_code(code: &str) -> String {
         | "coop_grant_grantee_mismatch"
         | "coop_grant_owner_required" => "ERR_COOP_GRANT_DENIED".to_string(),
         "command_id_conflict" => "ERR_COMMAND_ID_CONFLICT".to_string(),
+        "ERR_POLICY_PROFILE_MISMATCH" => "ERR_POLICY_PROFILE_MISMATCH".to_string(),
         "stop_barrier" => "ERR_STOP_BARRIER".to_string(),
         "action_outcome_unknown" => "ERR_ACTION_OUTCOME_UNKNOWN".to_string(),
         "point_out_of_bounds" | "point_not_finite" => "ERR_COORDINATE_OUT_OF_BOUNDS".to_string(),
@@ -156,5 +157,10 @@ pub const WRITES: &[&str] = &[
     "policy.revoke",
     "automation.configure",
     "automation.test_webhook",
+    "profile.upsert",
+    "profile.delete",
+    "profile.switch",
+    "profile.rotation.start",
+    "profile.rotation.stop",
     "control.coop_grant",
 ];

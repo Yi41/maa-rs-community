@@ -132,6 +132,7 @@ mod tests {
             sanity_cost: None,
             sanity_floor: None,
             stage: None,
+            profile_id: None,
         }
     }
 

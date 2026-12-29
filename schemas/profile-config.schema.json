@@ -1,0 +1,207 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ProfileConfig": {
+      "properties": {
+        "daily_plan": {
+          "description": "Optional daily task plan (e.g. `{ \"steps\": [{ \"type\": \"SanityInspect\", \"params\": {} }] }`)."
+        },
+        "display_name": {
+          "default": "默认账号",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "id": {
+          "default": "default",
+          "type": "string"
+        },
+        "infrast_schedule_path": {
+          "description": "Optional path reference to a community `custom_infrast` JSON schedule file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "order": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "surface": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ProfileSurfaceBinding"
+            }
+          ],
+          "default": {
+            "provider": "adb"
+          }
+        },
+        "switch_strategy": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SurfaceSwitchStrategy"
+            }
+          ],
+          "default": "multi_surface"
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ProfileSurfaceBinding": {
+      "properties": {
+        "adb_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "address": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "default": "adb",
+          "description": "`adb` | `pc_window` | `mock`",
+          "type": "string"
+        },
+        "touch_mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variant": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RotationPolicy": {
+      "properties": {
+        "continue_on_error": {
+          "default": true,
+          "type": "boolean"
+        },
+        "disconnect_between_profiles": {
+          "default": true,
+          "type": "boolean"
+        },
+        "per_profile_timeout_secs": {
+          "default": 1800,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "post_switch_settle_ms": {
+          "default": 500,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "webhook_summary": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "SurfaceSwitchStrategy": {
+      "description": "Surface switching strategy reserved for Phase 3 multi-account evolution. Phase 3A implements `MultiSurface` only; the other variants fail closed as `unsupported_feature` until evaluated after Phase 3B/3C.",
+      "enum": [
+        "multi_surface",
+        "in_game_cached_list",
+        "manual_handoff"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "active_profile_id": {
+      "default": "default",
+      "type": "string"
+    },
+    "profiles": {
+      "default": [
+        {
+          "display_name": "默认账号",
+          "enabled": true,
+          "id": "default",
+          "order": 0,
+          "schema_version": 1,
+          "surface": {
+            "provider": "adb"
+          },
+          "switch_strategy": "multi_surface",
+          "tags": []
+        }
+      ],
+      "items": {
+        "$ref": "#/definitions/ProfileConfig"
+      },
+      "type": "array"
+    },
+    "rotation": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/RotationPolicy"
+        }
+      ],
+      "default": {
+        "continue_on_error": true,
+        "disconnect_between_profiles": true,
+        "per_profile_timeout_secs": 1800,
+        "post_switch_settle_ms": 500,
+        "webhook_summary": false
+      }
+    },
+    "schema_version": {
+      "default": 1,
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    }
+  },
+  "title": "ProfilesRegistry",
+  "type": "object"
+}

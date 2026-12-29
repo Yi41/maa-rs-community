@@ -11,6 +11,7 @@ pub mod event;
 pub mod frame;
 pub mod geometry;
 pub mod policy;
+pub mod profile;
 pub mod redact;
 pub mod status;
 pub mod task;

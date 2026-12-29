@@ -15,6 +15,7 @@ pub mod pc_tasks;
 pub mod policy;
 #[cfg(test)]
 mod policy_hardening_tests;
+pub mod profiles;
 mod recording_surface;
 mod surface_ops;
 mod task_runner;
@@ -194,6 +195,8 @@ pub struct CoreService {
     config: Mutex<CoreConfig>,
     artifacts: Arc<ArtifactStore>,
     policy: Arc<policy::PolicyStore>,
+    profiles: profiles::ProfileStore,
+    rotation: Arc<profiles::RotationController>,
     write_executor: Arc<DeviceWriteExecutor>,
     coop: Mutex<CoopStore>,
     automation: automation::AutomationStore,
@@ -314,7 +317,15 @@ impl CoreService {
         let started_at = now_ts();
         let state_dir = resolve_state_dir(&config);
         let artifacts = Arc::new(ArtifactStore::new(&state_dir));
-        let policy = Arc::new(policy::PolicyStore::load(&state_dir, true));
+        let profiles = profiles::ProfileStore::load(&state_dir);
+        let active_profile_id = profiles.active_profile_id();
+        let active_profile_dir = profiles.active_state_dir();
+        let policy = Arc::new(policy::PolicyStore::load_for_profile(
+            &active_profile_dir,
+            &active_profile_id,
+            true,
+        ));
+        let rotation = Arc::new(profiles::RotationController::default());
         let write_executor = Arc::new(DeviceWriteExecutor::new(policy.clone()));
         let vision = Arc::new(VisionRuntime::new(&resources));
         let preload = config.ocr.preload;
@@ -356,6 +367,8 @@ impl CoreService {
             config: Mutex::new(config),
             artifacts,
             policy,
+            profiles,
+            rotation,
             write_executor,
             coop: Mutex::new(CoopStore::default()),
             automation: automation::AutomationStore::load(&state_dir),
@@ -441,6 +454,14 @@ impl CoreService {
 
     pub fn state_dir(&self) -> PathBuf {
         self.artifacts.state_dir().to_path_buf()
+    }
+
+    pub fn active_profile_id(&self) -> String {
+        self.profiles.active_profile_id()
+    }
+
+    pub fn active_profile_state_dir(&self) -> PathBuf {
+        self.profiles.active_state_dir()
     }
 
     pub fn policy(&self) -> &policy::PolicyStore {
@@ -565,6 +586,7 @@ impl CoreService {
             seq: inner.seq,
             last_error,
             version: self.version().to_string(),
+            active_profile: Some(self.profiles.active_profile_id()),
         }
     }
 
@@ -787,14 +809,31 @@ impl CoreService {
     /// Retained runs, newest first (`trace.runs`). Lets an AI or the GUI pick a run_id
     /// without scanning trace rows or reading trace.jsonl.
     pub fn trace_runs(&self, limit: Option<usize>) -> Vec<RunSummary> {
+        self.trace_runs_filtered(limit, None)
+    }
+
+    pub fn trace_runs_filtered(
+        &self,
+        limit: Option<usize>,
+        profile_id: Option<&str>,
+    ) -> Vec<RunSummary> {
         let limit = limit.unwrap_or(20).clamp(1, 200);
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .run_order
             .iter()
             .rev()
-            .filter_map(|rid| inner.runs.get(rid).cloned())
+            .filter_map(|rid| inner.runs.get(rid))
+            .filter(|s| {
+                profile_id.is_none_or(|pid| {
+                    s.profile_id
+                        .as_deref()
+                        .unwrap_or(maa_types::profile::DEFAULT_PROFILE_ID)
+                        == pid
+                })
+            })
             .take(limit)
+            .cloned()
             .collect()
     }
 
@@ -811,25 +850,49 @@ impl CoreService {
         limit: Option<usize>,
         tail: bool,
     ) -> Result<TraceQueryResult, MaaError> {
+        self.trace_query_page_filtered(run_id, task_id, node, since_seq, limit, tail, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_query_page_filtered(
+        &self,
+        run_id: Option<&str>,
+        task_id: Option<i32>,
+        node: Option<&str>,
+        since_seq: Option<u64>,
+        limit: Option<usize>,
+        tail: bool,
+        profile_id: Option<&str>,
+    ) -> Result<TraceQueryResult, MaaError> {
         let limit = limit.unwrap_or(200).clamp(1, 2000);
         let (summary, device_state, run_traces, direct_page) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let matches_profile = |pid: Option<&str>| {
+                profile_id.is_none_or(|want| {
+                    pid.unwrap_or(maa_types::profile::DEFAULT_PROFILE_ID) == want
+                })
+            };
             let summary = if let Some(rid) = run_id {
                 Some(inner.runs.get(rid).cloned().ok_or_else(|| {
                     MaaError::new(MaaCode::NotFound, format!("run not found: {rid}"))
                         .context(json!({"hint": "omit run_id to query the latest run"}))
                 })?)
             } else if let Some(tid) = task_id {
-                inner
-                    .run_order
-                    .iter()
-                    .rev()
-                    .find_map(|rid| inner.runs.get(rid).filter(|s| s.task_id == tid).cloned())
+                inner.run_order.iter().rev().find_map(|rid| {
+                    inner
+                        .runs
+                        .get(rid)
+                        .filter(|s| s.task_id == tid && matches_profile(s.profile_id.as_deref()))
+                        .cloned()
+                })
             } else {
-                inner
-                    .run_order
-                    .last()
-                    .and_then(|rid| inner.runs.get(rid).cloned())
+                inner.run_order.iter().rev().find_map(|rid| {
+                    inner
+                        .runs
+                        .get(rid)
+                        .filter(|s| matches_profile(s.profile_id.as_deref()))
+                        .cloned()
+                })
             };
             let device_state = format!("{}/{}", inner.state.as_str(), inner.connection.state);
             if let Some(s) = summary.as_ref() {
@@ -837,6 +900,7 @@ impl CoreService {
                     .traces
                     .iter()
                     .filter(|t| t.run_id == s.run_id)
+                    .filter(|t| matches_profile(t.profile_id.as_deref()))
                     .cloned()
                     .collect();
                 (summary, device_state, Some(run_traces), None)
@@ -844,6 +908,7 @@ impl CoreService {
                 let matched: Vec<&NodeTrace> = inner
                     .traces
                     .iter()
+                    .filter(|t| matches_profile(t.profile_id.as_deref()))
                     .filter(|t| task_id.is_none_or(|tid| t.task_id == tid))
                     .filter(|t| node.is_none_or(|n| t.node == n))
                     .filter(|t| since_seq.is_none_or(|s| t.seq > s))
@@ -902,6 +967,9 @@ impl CoreService {
         }
         if let Some(n) = node {
             query.insert("node".to_string(), json!(n));
+        }
+        if let Some(pid) = profile_id {
+            query.insert("profile_id".to_string(), json!(pid));
         }
         if let Some(s) = since_seq {
             query.insert("since_seq".to_string(), json!(s));

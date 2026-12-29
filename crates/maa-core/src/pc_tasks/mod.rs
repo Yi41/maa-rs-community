@@ -59,6 +59,7 @@ pub(super) fn emit_summary_trace(
         run_id: ctx.run_id.to_string(),
         task_id: ctx.task_id,
         task_type: ctx.task_type.to_string(),
+        profile_id: None,
         chain: ctx.task_type.to_string(),
         node: node.to_string(),
         attempt: 1,

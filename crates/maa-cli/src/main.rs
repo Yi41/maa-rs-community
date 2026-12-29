@@ -173,6 +173,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: InfrastCmd,
     },
+    /// Multi-profile configs and sequential multi-surface rotation (zero credentials)
+    Profile {
+        #[command(subcommand)]
+        cmd: ProfileCmd,
+    },
     /// Export a redacted diagnostic bundle
     DiagnosisExport {
         run_id: Option<String>,
@@ -265,6 +270,8 @@ enum TraceCmd {
         #[arg(long)]
         node: Option<String>,
         #[arg(long)]
+        profile_id: Option<String>,
+        #[arg(long)]
         since_seq: Option<u64>,
         #[arg(long)]
         limit: Option<u64>,
@@ -312,6 +319,41 @@ enum InfrastCmd {
         #[arg(long)]
         layout: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum ProfileCmd {
+    /// List configured profiles, active profile, and rotation status
+    List,
+    /// Create or update a profile from JSON (forbids credential keys)
+    Upsert {
+        #[arg(default_value = "{}")]
+        profile: String,
+    },
+    /// Delete a non-default inactive profile
+    Delete { profile_id: String },
+    /// Switch active profile and isolated policy ledger
+    Switch {
+        profile_id: String,
+        #[arg(long)]
+        auto_connect: bool,
+        #[arg(long)]
+        no_disconnect: bool,
+    },
+    /// Read-only preflight across enabled or specified profiles (zero clicks)
+    RotatePreview {
+        #[arg(long, value_delimiter = ',')]
+        profile_ids: Vec<String>,
+    },
+    /// Run sequential multi-profile rotation
+    RotateStart {
+        #[arg(default_value = "{}")]
+        params: String,
+    },
+    /// Stop active sequential rotation
+    RotateStop,
+    /// Query current or last rotation status and report
+    RotateStatus,
 }
 
 #[derive(Subcommand, Debug)]
@@ -546,12 +588,16 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
                 run_id,
                 task_id,
                 node,
+                profile_id,
                 since_seq,
                 limit,
             } => {
                 let mut p = json!({});
                 if let Some(v) = run_id {
                     p["run_id"] = json!(v);
+                }
+                if let Some(v) = profile_id {
+                    p["profile_id"] = json!(v);
                 }
                 if let Some(v) = task_id {
                     p["task_id"] = json!(v);
@@ -634,6 +680,41 @@ fn request_spec(cmd: &Cmd) -> Result<RequestSpec> {
                 }
                 call("infrast.preview_shift", p)
             }
+        },
+        Cmd::Profile { cmd } => match cmd {
+            ProfileCmd::List => call("profile.list", json!({})),
+            ProfileCmd::Upsert { profile } => {
+                let p = parse_json_arg(profile)?;
+                call("profile.upsert", p)
+            }
+            ProfileCmd::Delete { profile_id } => {
+                call("profile.delete", json!({ "profile_id": profile_id }))
+            }
+            ProfileCmd::Switch {
+                profile_id,
+                auto_connect,
+                no_disconnect,
+            } => call(
+                "profile.switch",
+                json!({
+                    "profile_id": profile_id,
+                    "auto_connect": auto_connect,
+                    "disconnect": !no_disconnect,
+                }),
+            ),
+            ProfileCmd::RotatePreview { profile_ids } => {
+                let mut p = json!({});
+                if !profile_ids.is_empty() {
+                    p["profile_ids"] = json!(profile_ids);
+                }
+                call("profile.rotation.preview", p)
+            }
+            ProfileCmd::RotateStart { params } => {
+                let p = parse_json_arg(params)?;
+                call("profile.rotation.start", p)
+            }
+            ProfileCmd::RotateStop => call("profile.rotation.stop", json!({})),
+            ProfileCmd::RotateStatus => call("profile.rotation.status", json!({})),
         },
         Cmd::DiagnosisExport { run_id, out } => {
             call("diagnosis.export", json!({"run_id": run_id, "out": out}))

@@ -91,6 +91,8 @@ pub struct AutoGrant {
     pub lease_holder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     #[serde(default)]
     pub used_count: u64,
     #[serde(default)]
@@ -146,6 +148,9 @@ pub struct GrantRequest {
     pub sanity_floor: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
+    /// Optional target profile binding; rejected if it does not match the active profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 fn default_subject() -> String {
     "human".into()
@@ -204,6 +209,9 @@ pub struct PolicyRequest {
     /// immediately before the `recruit:start` tap (never accepted from Agent JSON).
     #[serde(default)]
     pub recruit_time_verified: Option<bool>,
+    /// Active profile scope for preventing cross-profile grant reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 /// Ordinary-material whitelist shared by the task validation and the daemon Policy gate.

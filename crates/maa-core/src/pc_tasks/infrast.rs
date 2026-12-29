@@ -140,7 +140,12 @@ impl crate::CoreService {
                 }
             }
         }
-        preview_infrast_shift_params(params, &self.state_dir(), observed_drones, mode)
+        preview_infrast_shift_params(
+            params,
+            &self.active_profile_state_dir(),
+            observed_drones,
+            mode,
+        )
     }
 }
 

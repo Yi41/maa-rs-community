@@ -66,6 +66,15 @@ impl AutomationStore {
         }
     }
 
+    pub(crate) fn webhook_url(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .webhook_url
+            .clone()
+    }
+
     pub fn status(&self) -> Value {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now_utc = Utc::now();
@@ -974,7 +983,7 @@ fn validate_config(cfg: &AutomationConfig) -> Result<(), MaaError> {
     Ok(())
 }
 
-fn webhook_endpoint(url: &str) -> Result<(SocketAddr, String, String), MaaError> {
+pub(crate) fn webhook_endpoint(url: &str) -> Result<(SocketAddr, String, String), MaaError> {
     if url.len() > 256
         || url.contains('@')
         || url.contains('?')
@@ -1030,7 +1039,7 @@ fn webhook_endpoint(url: &str) -> Result<(SocketAddr, String, String), MaaError>
     Ok((SocketAddr::new(ip, port), host_header, path))
 }
 
-fn post_webhook(url: &str, body: &Value) -> Result<(), String> {
+pub(crate) fn post_webhook(url: &str, body: &Value) -> Result<(), String> {
     let (addr, host, path) = webhook_endpoint(url).map_err(|e| e.message)?;
     let port = addr.port();
     let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;

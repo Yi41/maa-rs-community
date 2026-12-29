@@ -13,6 +13,8 @@ pub struct NodeTrace {
     pub run_id: String,
     pub task_id: i32,
     pub task_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     pub chain: String,
     pub node: String,
     pub attempt: u32,
@@ -108,6 +110,8 @@ pub struct RunSummary {
     pub run_id: String,
     pub task_id: i32,
     pub task_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     pub chain: String,
     /// `running` | `completed` | `failed` | `stopped`
     pub status: String,

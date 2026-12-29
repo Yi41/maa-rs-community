@@ -13,6 +13,8 @@
         "task.resumed",
         "node.entered",
         "node.trace",
+        "profile.switched",
+        "rotation.updated",
         "log"
       ],
       "type": "string"

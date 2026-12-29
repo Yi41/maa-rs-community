@@ -1057,6 +1057,7 @@ fn fight_approval_verdict(plan: &Plan, steps: Vec<String>) -> Verdict {
                 sanity_cost: Some(6),
                 sanity_floor: Some(20),
                 stage: Some("1-7".into()),
+                profile_id: None,
             },
             cli: String::new(),
         }],

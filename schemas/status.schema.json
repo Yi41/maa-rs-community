@@ -167,6 +167,12 @@
     }
   },
   "properties": {
+    "active_profile": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "connection": {
       "$ref": "#/definitions/ConnectionStatus"
     },

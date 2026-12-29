@@ -202,6 +202,8 @@ impl DailyLedger {
 
 #[derive(Default)]
 struct PolicyInner {
+    path: PathBuf,
+    active_profile_id: String,
     grants: Vec<AutoGrant>,
     /// In-memory only: consuming grants die with the process and never round-trip to disk.
     grant_bindings: HashMap<String, GrantLeaseBinding>,
@@ -239,7 +241,6 @@ struct PersistState {
 
 pub struct PolicyStore {
     inner: Mutex<PolicyInner>,
-    path: PathBuf,
     retain_persistent: bool,
     /// Serializes snapshot + write + atomic rename so an older snapshot can never overwrite a
     /// newer one under concurrent persists.
@@ -250,108 +251,132 @@ pub struct PolicyStore {
     allow_ai_multi_run: AtomicBool,
 }
 
-impl PolicyStore {
-    pub fn load(state_dir: &Path, retain_persistent: bool) -> Self {
-        let path = state_dir.join("policy.json");
-        let mut grants = Vec::new();
-        let mut persist_revision = 0u64;
-        let mut daily_ledger = DailyLedger::default();
-        let mut fight_start_runs: BTreeMap<String, FightStartRunRecord> = BTreeMap::new();
-        let mut fight_start_state_untrusted = false;
-        let mut daily_ledger_untrusted = false;
-        if retain_persistent && path.exists() {
-            let parsed = std::fs::metadata(&path)
-                .ok()
-                .filter(|meta| meta.len() <= MAX_POLICY_FILE)
-                .and_then(|_| std::fs::read_to_string(&path).ok())
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-            if let Some(value) = parsed {
-                persist_revision = value
-                    .get("persist_revision")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if let Some(v) = value.get("daily_ledger") {
-                    match serde_json::from_value::<DailyLedger>(v.clone()) {
-                        Ok(mut l) => {
-                            match (
-                                migrate_lock_key_map(std::mem::take(&mut l.mall_run_states)),
-                                migrate_lock_key_map(std::mem::take(&mut l.mall_credit_runs)),
-                            ) {
-                                (Some(states), Some(runs)) => {
-                                    l.mall_run_states = states;
-                                    l.mall_credit_runs = runs;
-                                    daily_ledger = l;
-                                }
-                                _ => daily_ledger_untrusted = true,
-                            }
+struct LoadedPolicySnapshot {
+    grants: Vec<AutoGrant>,
+    persist_revision: u64,
+    daily_ledger: DailyLedger,
+    daily_ledger_untrusted: bool,
+    fight_start_runs: BTreeMap<String, FightStartRunRecord>,
+    fight_start_state_untrusted: bool,
+}
+
+fn load_policy_snapshot(path: &Path, retain_persistent: bool) -> LoadedPolicySnapshot {
+    let mut snap = LoadedPolicySnapshot {
+        grants: Vec::new(),
+        persist_revision: 0,
+        daily_ledger: DailyLedger::default(),
+        daily_ledger_untrusted: false,
+        fight_start_runs: BTreeMap::new(),
+        fight_start_state_untrusted: false,
+    };
+    if !retain_persistent || !path.exists() {
+        return snap;
+    }
+    let parsed = std::fs::metadata(path)
+        .ok()
+        .filter(|meta| meta.len() <= MAX_POLICY_FILE)
+        .and_then(|_| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    if let Some(value) = parsed {
+        snap.persist_revision = value
+            .get("persist_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if let Some(v) = value.get("daily_ledger") {
+            match serde_json::from_value::<DailyLedger>(v.clone()) {
+                Ok(mut l) => {
+                    match (
+                        migrate_lock_key_map(std::mem::take(&mut l.mall_run_states)),
+                        migrate_lock_key_map(std::mem::take(&mut l.mall_credit_runs)),
+                    ) {
+                        (Some(states), Some(runs)) => {
+                            l.mall_run_states = states;
+                            l.mall_credit_runs = runs;
+                            snap.daily_ledger = l;
                         }
-                        Err(_) => daily_ledger_untrusted = true,
+                        _ => snap.daily_ledger_untrusted = true,
                     }
                 }
-                if let Some(v) = value.get("fight_start_runs") {
-                    match serde_json::from_value::<BTreeMap<String, FightStartRunRecord>>(v.clone())
-                    {
-                        Ok(r) => {
-                            let timestamps_valid = r.values().all(|rec| {
-                                rec.updated_at
-                                    .as_deref()
-                                    .is_none_or(|ts| DateTime::parse_from_rfc3339(ts).is_ok())
-                            });
-                            if let (true, Some(migrated)) =
-                                (timestamps_valid, migrate_lock_key_map(r))
-                            {
-                                let owners_consistent = migrated.iter().all(|(k, rec)| {
-                                    let decoded = decode_run_lock_key(k);
-                                    match (decoded, rec.grant_id.as_deref()) {
-                                        (Some((gid, _)), Some(rec_gid)) => gid == rec_gid,
-                                        (Some(_), None) => true,
-                                        (None, _) => false,
-                                    }
-                                });
-                                if owners_consistent {
-                                    fight_start_runs = migrated;
-                                } else {
-                                    fight_start_state_untrusted = true;
-                                }
-                            } else {
-                                fight_start_state_untrusted = true;
-                            }
-                        }
-                        Err(_) => fight_start_state_untrusted = true,
-                    }
-                }
-                if let Ok(saved) = serde_json::from_value::<Vec<AutoGrant>>(
-                    value.get("grants").cloned().unwrap_or(json!([])),
-                ) {
-                    grants = saved
-                        .into_iter()
-                        .filter(|g| {
-                            g.scope == GrantScope::Persistent
-                                && !g.revoked
-                                && !is_consuming_capability(&g.capability)
-                        })
-                        .take(MAX_GRANTS)
-                        .collect();
-                }
-            } else {
-                // policy.json exists but is unreadable or corrupt: persisted consuming state
-                // cannot be trusted, so consuming reservations fail closed rather than reset.
-                daily_ledger_untrusted = true;
-                fight_start_state_untrusted = true;
+                Err(_) => snap.daily_ledger_untrusted = true,
             }
         }
+        if let Some(v) = value.get("fight_start_runs") {
+            match serde_json::from_value::<BTreeMap<String, FightStartRunRecord>>(v.clone()) {
+                Ok(r) => {
+                    let timestamps_valid = r.values().all(|rec| {
+                        rec.updated_at
+                            .as_deref()
+                            .is_none_or(|ts| DateTime::parse_from_rfc3339(ts).is_ok())
+                    });
+                    if let (true, Some(migrated)) = (timestamps_valid, migrate_lock_key_map(r)) {
+                        let owners_consistent = migrated.iter().all(|(k, rec)| {
+                            let decoded = decode_run_lock_key(k);
+                            match (decoded, rec.grant_id.as_deref()) {
+                                (Some((gid, _)), Some(rec_gid)) => gid == rec_gid,
+                                (Some(_), None) => true,
+                                (None, _) => false,
+                            }
+                        });
+                        if owners_consistent {
+                            snap.fight_start_runs = migrated;
+                        } else {
+                            snap.fight_start_state_untrusted = true;
+                        }
+                    } else {
+                        snap.fight_start_state_untrusted = true;
+                    }
+                }
+                Err(_) => snap.fight_start_state_untrusted = true,
+            }
+        }
+        if let Ok(saved) = serde_json::from_value::<Vec<AutoGrant>>(
+            value.get("grants").cloned().unwrap_or(json!([])),
+        ) {
+            snap.grants = saved
+                .into_iter()
+                .filter(|g| {
+                    g.scope == GrantScope::Persistent
+                        && !g.revoked
+                        && !is_consuming_capability(&g.capability)
+                })
+                .take(MAX_GRANTS)
+                .collect();
+        }
+    } else {
+        // policy.json exists but is unreadable or corrupt: persisted consuming state
+        // cannot be trusted, so consuming reservations fail closed rather than reset.
+        snap.daily_ledger_untrusted = true;
+        snap.fight_start_state_untrusted = true;
+    }
+    snap
+}
+
+impl PolicyStore {
+    pub fn load(state_dir: &Path, retain_persistent: bool) -> Self {
+        Self::load_for_profile(
+            state_dir,
+            maa_types::profile::DEFAULT_PROFILE_ID,
+            retain_persistent,
+        )
+    }
+
+    pub fn load_for_profile(state_dir: &Path, profile_id: &str, retain_persistent: bool) -> Self {
+        let path = state_dir.join("policy.json");
+        let snap = load_policy_snapshot(&path, retain_persistent);
+        let persist_revision = snap.persist_revision;
         Self {
             inner: Mutex::new(PolicyInner {
-                grants,
+                path,
+                active_profile_id: profile_id.to_string(),
+                grants: snap.grants,
                 next_audit: 1,
                 persist_revision,
-                daily_ledger,
-                daily_ledger_untrusted,
-                fight_start_runs,
-                fight_start_state_untrusted,
+                daily_ledger: snap.daily_ledger,
+                daily_ledger_untrusted: snap.daily_ledger_untrusted,
+                fight_start_runs: snap.fight_start_runs,
+                fight_start_state_untrusted: snap.fight_start_state_untrusted,
                 ..PolicyInner::default()
             }),
-            path,
             retain_persistent,
             persist_lock: Mutex::new(PersistState {
                 last_revision: persist_revision,
@@ -359,6 +384,143 @@ impl PolicyStore {
             tmp_seq: AtomicU64::new(0),
             allow_ai_multi_run: AtomicBool::new(false),
         }
+    }
+
+    pub fn active_profile_id(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_profile_id
+            .clone()
+    }
+
+    /// Switch persistent policy backing storage (`policy.json`, daily ledger, fight locks)
+    /// to `profile_id` under `profile_state_dir`. Non-persistent grants remain in memory with
+    /// their original `profile_id` so cross-profile reuse fails with `ERR_POLICY_PROFILE_MISMATCH`.
+    pub fn switch_profile(
+        &self,
+        profile_id: &str,
+        profile_state_dir: &Path,
+    ) -> Result<u64, MaaError> {
+        let mut state = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let flush_payload = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.reservations.is_empty() {
+                return Err(policy_error(
+                    "ERR_POLICY_RESERVATIONS_ACTIVE",
+                    "cannot switch profile while policy reservations are in flight",
+                ));
+            }
+            if self.retain_persistent
+                && !inner.daily_ledger_untrusted
+                && !inner.fight_start_state_untrusted
+                && inner.persist_revision > state.last_revision
+            {
+                let grants: Vec<_> = inner
+                    .grants
+                    .iter()
+                    .filter(|g| g.scope == GrantScope::Persistent && !g.revoked)
+                    .cloned()
+                    .collect();
+                Some((
+                    inner.path.clone(),
+                    grants,
+                    inner.persist_revision,
+                    inner.daily_ledger.clone(),
+                    inner.fight_start_runs.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((old_path, grants, rev, ledger, fights)) = flush_payload {
+            self.write_policy_file(&old_path, &grants, rev, &ledger, &fights)?;
+            state.last_revision = rev;
+        }
+        let target_path = profile_state_dir.join("policy.json");
+        let snap = load_policy_snapshot(&target_path, self.retain_persistent);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.reservations.is_empty() {
+            return Err(policy_error(
+                "ERR_POLICY_RESERVATIONS_ACTIVE",
+                "cannot switch profile while policy reservations are in flight",
+            ));
+        }
+        let mut preserved: Vec<AutoGrant> = inner
+            .grants
+            .iter()
+            .filter(|g| g.scope != GrantScope::Persistent)
+            .cloned()
+            .collect();
+        preserved.extend(snap.grants);
+        inner.grants = preserved;
+        inner.path = target_path;
+        inner.active_profile_id = profile_id.to_string();
+        inner.daily_ledger = snap.daily_ledger;
+        inner.daily_ledger_untrusted = snap.daily_ledger_untrusted;
+        inner.fight_start_runs = snap.fight_start_runs;
+        inner.fight_start_state_untrusted = snap.fight_start_state_untrusted;
+        inner.persist_revision = snap.persist_revision;
+        inner.checkpoints.clear();
+        inner.run_authorizations.clear();
+        inner.policy_version = inner.policy_version.saturating_add(1);
+        state.last_revision = snap.persist_revision;
+        Ok(inner.policy_version)
+    }
+
+    /// Revoke all active non-persistent grants scoped to `profile_id`.
+    pub fn revoke_profile_grants(&self, profile_id: &str) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut revoked_ids = Vec::new();
+        for g in &mut inner.grants {
+            let gid_profile = g
+                .profile_id
+                .as_deref()
+                .unwrap_or(maa_types::profile::DEFAULT_PROFILE_ID);
+            if !g.revoked && g.scope != GrantScope::Persistent && gid_profile == profile_id {
+                g.revoked = true;
+                revoked_ids.push(g.id.clone());
+            }
+        }
+        if !revoked_ids.is_empty() {
+            for id in &revoked_ids {
+                inner.grant_bindings.remove(id);
+                inner.run_authorizations.remove(id);
+            }
+            inner.policy_version = inner.policy_version.saturating_add(1);
+            let policy_version = inner.policy_version;
+            let count = revoked_ids.len();
+            let audit_id = grants::next_audit_id(&mut inner);
+            inner.audits.push_back(PolicyAudit {
+                id: audit_id,
+                ts: Utc::now().to_rfc3339(),
+                capability: "profile:rotation".into(),
+                actor: "rotation".into(),
+                source: "profile_cleanup".into(),
+                decision: "revoked".into(),
+                reason_code: "profile_grants_revoked".into(),
+                reason: format!("revoked {count} temporary grant(s) for profile `{profile_id}`"),
+                policy_id: "profile-scope".into(),
+                grant_id: None,
+                scope: None,
+                run_id: None,
+                task_id: None,
+                task_type: None,
+                command_id: None,
+                cost_units: 0.0,
+                resource_kind: None,
+                remaining: PolicyRemaining::default(),
+                actor_kind: Some("rotation".into()),
+                lease_holder: None,
+                epoch: None,
+                policy_version: Some(policy_version),
+                used_count: None,
+            });
+            helpers::trim_audit(&mut inner);
+            grants::prune_revoked_grants(&mut inner);
+            return count;
+        }
+        0
     }
 
     /// Daemon-start opt-in for controlled multi-run fight grants (N in 2..=5). There is no
@@ -405,7 +567,7 @@ impl PolicyStore {
                 .take(audit_limit.clamp(1, MAX_AUDIT))
                 .cloned()
                 .collect(),
-            persistent_file: self.path.display().to_string(),
+            persistent_file: inner.path.display().to_string(),
             persistent_retained: self.retain_persistent,
             max_grants: MAX_GRANTS,
             policy_version: inner.policy_version,
@@ -420,12 +582,53 @@ impl PolicyStore {
             .policy_version
     }
 
+    fn write_policy_file(
+        &self,
+        path: &Path,
+        grants: &[AutoGrant],
+        revision: u64,
+        ledger: &DailyLedger,
+        fight_start_runs: &BTreeMap<String, FightStartRunRecord>,
+    ) -> Result<(), MaaError> {
+        let text = serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "persist_revision": revision,
+            "grants": grants,
+            "daily_ledger": ledger,
+            "fight_start_runs": fight_start_runs,
+        }))?;
+        if text.len() as u64 > MAX_POLICY_FILE {
+            return Err(policy_error(
+                "policy_file_too_large",
+                "persistent policy exceeds 256 KiB",
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("policy.json");
+        let tmp = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+        if let Err(e) = std::fs::write(&tmp, text) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
     fn persist(&self) -> Result<(), MaaError> {
         if !self.retain_persistent {
             return Ok(());
         }
         let mut state = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (grants, revision, ledger, fight_start_runs) = {
+        let (path, grants, revision, ledger, fight_start_runs) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.daily_ledger_untrusted || inner.fight_start_state_untrusted {
                 return Err(policy_error(
@@ -440,6 +643,7 @@ impl PolicyStore {
                 .cloned()
                 .collect();
             (
+                inner.path.clone(),
                 grants,
                 inner.persist_revision,
                 inner.daily_ledger.clone(),
@@ -452,39 +656,7 @@ impl PolicyStore {
         if revision < state.last_revision {
             return Ok(());
         }
-        let text = serde_json::to_string_pretty(&json!({
-            "schema_version": 1,
-            "persist_revision": revision,
-            "grants": grants,
-            "daily_ledger": ledger,
-            "fight_start_runs": fight_start_runs,
-        }))?;
-        if text.len() as u64 > MAX_POLICY_FILE {
-            return Err(policy_error(
-                "policy_file_too_large",
-                "persistent policy exceeds 256 KiB",
-            ));
-        }
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("policy.json");
-        let tmp =
-            self.path
-                .with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
-        if let Err(e) = std::fs::write(&tmp, text) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        if let Err(e) = std::fs::rename(&tmp, &self.path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        self.write_policy_file(&path, &grants, revision, &ledger, &fight_start_runs)?;
         state.last_revision = revision;
         Ok(())
     }

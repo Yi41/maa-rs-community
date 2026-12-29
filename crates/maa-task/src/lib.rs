@@ -181,6 +181,7 @@ impl<'a> TraceSink<'a> {
             run_id: ctx.run_id.to_string(),
             task_id: ctx.task_id,
             task_type: ctx.task_type.to_string(),
+            profile_id: None,
             chain: chain.to_string(),
             node: node.to_string(),
             attempt,

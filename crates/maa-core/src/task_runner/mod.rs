@@ -209,6 +209,7 @@ impl CoreService {
                 run_id: run_id.clone(),
                 task_id: entry.task_id,
                 task_type: entry.task_type.clone(),
+                profile_id: Some(self.active_profile_id()),
                 chain: chain.clone(),
                 status: "running".to_string(),
                 started_at: now_ts(),

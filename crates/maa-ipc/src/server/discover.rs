@@ -66,7 +66,15 @@ pub(super) fn discover_doc(core: &CoreService) -> Value {
         {"name":"automation.status","introduced":"P1","read_only":true,"description":"Default-off automation config, schedules, local next-shift countdown and last webhook delivery; read_only_status_endpoint is reported as not_implemented"},
         {"name":"automation.configure","introduced":"P1","needs_lease":true,"description":"Configure bounded ADB reconnect / notification / local or UTC StartUp|Award|InfrastCollect|InfrastShift schedules; capability config:write; never bypasses lease or Policy"},
         {"name":"automation.test_webhook","introduced":"P1","needs_lease":true,"description":"Send a redacted loopback/private HTTP test battle-report webhook; capability config:write"},
-        {"name":"infrast.preview_shift","introduced":"P2","read_only":true,"description":"Strictly read-only InfrastShift dry-run preview (zero clicks, no lease required); optionally reads passive drone count when connected on RIIC overview"}
+        {"name":"infrast.preview_shift","introduced":"P2","read_only":true,"description":"Strictly read-only InfrastShift dry-run preview (zero clicks, no lease required); optionally reads passive drone count when connected on RIIC overview"},
+        {"name":"profile.list","introduced":"P3-A","read_only":true,"description":"List multi-profile configs (zero credentials), active profile, rotation policy and status"},
+        {"name":"profile.upsert","introduced":"P3-A","needs_lease":true,"description":"Create/update a multi-profile config (multi_surface only, forbids credential keys); capability config:write"},
+        {"name":"profile.delete","introduced":"P3-A","needs_lease":true,"description":"Delete a non-default inactive profile; capability config:write"},
+        {"name":"profile.switch","introduced":"P3-A","needs_lease":true,"description":"Switch active profile, isolated policy ledger and state directory; capability device:connect"},
+        {"name":"profile.rotation.preview","introduced":"P3-A","read_only":true,"description":"Read-only zero-click preflight across selected/enabled profiles with rotation_plan_digest"},
+        {"name":"profile.rotation.start","introduced":"P3-A","needs_lease":true,"description":"Run enabled/selected profiles strictly sequentially with per-profile grant isolation and revocation; capability task:start"},
+        {"name":"profile.rotation.stop","introduced":"P3-A","needs_lease":true,"description":"Abort active sequential profile rotation and stop current task; capability task:stop"},
+        {"name":"profile.rotation.status","introduced":"P3-A","read_only":true,"description":"Current or last sequential multi-profile rotation progress and RotationReport"}
     ]);
     if let (Some(list), Value::Array(more)) = (methods.as_array_mut(), extra) {
         list.extend(more);

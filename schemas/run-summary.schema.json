@@ -157,6 +157,12 @@
         "null"
       ]
     },
+    "profile_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "reason": {
       "type": [
         "string",

@@ -551,6 +551,7 @@ mod tests {
             run_id: "run-1".into(),
             task_id: 1,
             task_type: "StartUp".into(),
+            profile_id: None,
             chain: "StartUp".into(),
             node: "NodeA".into(),
             attempt: 1,

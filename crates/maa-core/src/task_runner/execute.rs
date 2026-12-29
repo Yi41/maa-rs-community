@@ -94,7 +94,7 @@ impl CoreService {
                 | "Annihilation" => pc_tasks::run_pc_task(
                     entry.task_type.as_str(),
                     &entry.params,
-                    &self.state_dir(),
+                    &self.active_profile_state_dir(),
                     &ctx,
                     &mut on_trace,
                 ),

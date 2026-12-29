@@ -24,6 +24,10 @@ pub enum EventKind {
     NodeEntered,
     #[serde(rename = "node.trace")]
     NodeTraceEmitted,
+    #[serde(rename = "profile.switched")]
+    ProfileSwitched,
+    #[serde(rename = "rotation.updated")]
+    RotationUpdated,
     #[serde(rename = "log")]
     Log,
 }

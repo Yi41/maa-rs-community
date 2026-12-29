@@ -171,6 +171,13 @@
         "null"
       ]
     },
+    "profile_id": {
+      "description": "Optional target profile binding; rejected if it does not match the active profile.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "reason": {
       "default": "explicit human approval",
       "type": "string"

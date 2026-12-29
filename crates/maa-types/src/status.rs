@@ -81,6 +81,8 @@ pub struct StatusSnapshot {
     pub seq: u64,
     pub last_error: Option<MaaErrorData>,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

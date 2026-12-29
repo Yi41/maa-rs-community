@@ -236,6 +236,15 @@ impl PolicyStore {
             ));
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let active_profile = inner.active_profile_id.clone();
+        if let Some(ref pid) = request.profile_id {
+            if pid != &active_profile {
+                return Err(policy_error(
+                    "ERR_POLICY_PROFILE_MISMATCH",
+                    "grant profile_id does not match active profile",
+                ));
+            }
+        }
         if inner.grants.iter().filter(|g| !g.revoked).count() >= MAX_GRANTS {
             return Err(policy_error(
                 "grant_limit_reached",
@@ -285,6 +294,7 @@ impl PolicyStore {
                 .as_ref()
                 .map(|b| redact_reason(&b.lease_holder)),
             epoch: consuming_binding.as_ref().map(|b| b.epoch),
+            profile_id: Some(active_profile),
             used_count: 0,
             used_cost_units: 0.0,
             daily_used: BTreeMap::new(),
@@ -504,7 +514,7 @@ pub(super) fn next_audit_id(inner: &mut PolicyInner) -> u64 {
     id
 }
 
-fn prune_revoked_grants(inner: &mut PolicyInner) {
+pub(super) fn prune_revoked_grants(inner: &mut PolicyInner) {
     if inner.grants.len() <= MAX_GRANTS_TOTAL {
         return;
     }

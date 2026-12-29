@@ -316,18 +316,23 @@ fn execute(
             let run_id = opt_str(&m, "run_id")?;
             let task_id = opt_i32(&m, "task_id")?;
             let node = opt_str(&m, "node")?;
+            let profile_id = opt_str(&m, "profile_id")?;
             let since = opt_u64(&m, "since_seq")?;
             let limit = opt_u64(&m, "limit")?.map(|v| v as usize);
             let tail = opt_bool(&m, "tail")?.unwrap_or(false);
             let result = core
-                .trace_query_page(run_id, task_id, node, since, limit, tail)
+                .trace_query_page_filtered(run_id, task_id, node, since, limit, tail, profile_id)
                 .map_err(|e| maa_error_to_rpc(&e))?;
             Ok(serde_json::to_value(result).unwrap_or(Value::Null))
         }
         "trace.runs" => {
             let m = parse_params_obj(&params)?;
             let limit = opt_u64(&m, "limit")?.map(|v| v as usize);
-            Ok(serde_json::to_value(core.trace_runs(limit)).unwrap_or(Value::Null))
+            let profile_id = opt_str(&m, "profile_id")?;
+            Ok(
+                serde_json::to_value(core.trace_runs_filtered(limit, profile_id))
+                    .unwrap_or(Value::Null),
+            )
         }
         "input.tap" => {
             let m = parse_params_obj(&params)?;
@@ -409,6 +414,36 @@ fn execute(
         "infrast.preview_shift" => core
             .infrast_preview_shift(&params)
             .map_err(|e| maa_error_to_rpc(&e)),
+        "profile.list" => Ok(core.profile_list()),
+        "profile.upsert" => core
+            .profile_upsert(&params)
+            .map_err(|e| maa_error_to_rpc(&e)),
+        "profile.delete" => core
+            .profile_delete(&params)
+            .map_err(|e| maa_error_to_rpc(&e)),
+        "profile.switch" => core
+            .profile_switch(&params)
+            .map_err(|e| maa_error_to_rpc(&e)),
+        "profile.rotation.preview" => core
+            .profile_rotation_preview(&params)
+            .map_err(|e| maa_error_to_rpc(&e)),
+        "profile.rotation.start" => {
+            let lease_ctx = match ctx {
+                Some(c) => c.clone(),
+                None => core.local_write_context(
+                    "profile.rotation.start",
+                    "profile-rotation-start",
+                    "task:start",
+                    false,
+                ),
+            };
+            core.profile_rotation_start(&params, &lease_ctx)
+                .map_err(|e| maa_error_to_rpc(&e))
+        }
+        "profile.rotation.stop" => core
+            .profile_rotation_stop()
+            .map_err(|e| maa_error_to_rpc(&e)),
+        "profile.rotation.status" => Ok(core.profile_rotation_status()),
         "diagnosis.export" => {
             core.policy()
                 .enforce(&PolicyRequest {

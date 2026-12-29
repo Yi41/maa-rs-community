@@ -2,8 +2,7 @@
 
 本索引把仓库里的文档串成一条可读的线：**项目是什么 → 怎么设计 → 协议 / 数据长什么样 → 验证做到哪一步 → 还剩什么没做 → 发布前要核对什么**。
 
-> **事实口径（全文通用）**：只写实际执行过的验证；没执行的明确标为「未实现 / 未验证」。不使用「1:1 复刻」「全功能覆盖」这类说法。
-> 真机环境只有 Windows 11 + MuMu（1280×720）。**真机已验证（daemon / CLI / GUI 直接驱动任务或只读切片，不等同于 `maa-agent run`）**：`StartUp`、`Award`、`Mail` 无红点早退、`MailInspect` 自然红点 `mail_present`（`run-1797947678342-02`，1 次导航点击、零领取点击）、未授权 `MailClaim` 在 `ReceiveMail` 被 Ask 拒绝（`run-1797947729634-03`，零领奖点击）、`FightStart`（含 hardening 复验与 2026-12-22 CLI 单次 grant 复验 `run-1797933103665-03`，4 次点击、理智 `182→177`、grant `used_count=4/16` 用后立即 revoke 且有效 grant=0）、`RecruitStart`、`MallBuyCredit`、`InfrastInspect`（有通知 `run-1797921085626-08` `notificationVisible=true`；无通知 `run-1797930301012-03` `notificationVisible=false`）、`SanityInspect`（1-7 详情页 `run-1797909510422-01` `117/201` 与大厅 `run-1797947120868-01` `201/201`，均零点击）、`AwardInspect`（日常 `run-1797920875660-03` `claimable=true`、周常 `run-1797920906648-04` `claimable=false`、大厅 / 150ms 过渡帧 / 领取弹窗 `run-1797929382399-01` 失败关闭，均零点击）、通用控制 / Policy；2026-12-22 补齐 `InfrastInspect` / `RecruitInspect` / `MallInspect` / `AwardInspect` 从大厅自动只读导航到目标页（仅 `*:inspect` 点击，零领取/购买/招募开始；真机 `run-1797957296637-01` / `run-1797957236831-01` / `run-1797957258559-01` / `run-1797957278853-01` 均 PASS，离线 `inspect_nav` 9 tests PASS）。**`maa-agent` 目前只完成只读真机验证**：`state` / `plan` / `SanityInspect` / `AwardInspect` / `InfrastInspect` 通知字段 / `MailInspect`、`maa_agent_*` MCP 冒烟与 `diagnose`。**`maa-agent run` 尚未在真机执行任何任务**：Agent 未执行 `FightStart` / `Award` / `MailClaim` / `MallBuyCredit` / `RecruitStart`，且 Agent 使用 `ai` 租约，不能复用人类租约下签发的消耗类 grant（lease/epoch 绑定不变）。**仍未验证或未实现**：带红点普通低价值邮件的单次授权领取（当前唯一未读为 200 合成玉活动邮件且“收取所有邮件”会全领，未授权）、任务列表/按钮未加载完成的精确帧、通用 `Fight` / `Recruit` / `Mall` / `Infrast` 完整闭包；ADR-008 消耗授权实验路径已实现但默认关闭、仅离线验证（未真机执行 `maa-agent run` 消耗步骤）。`InfrastInspect` / `RecruitInspect` / `MallInspect` / `AwardInspect` 已支持大厅自动只读导航（详见 `docs/acceptance/` 与 `docs/STATUS.md`）；`SanityInspect` 仍要求 1-7 详情页或大厅。CI 已在 GitHub Actions 实际执行（[`51079866733`](https://github.com/Yi41/maa-rs-community/actions/runs/51079866733)，`main` @ `5a1341a`；Linux / Windows / Tauri 编译三个 job 通过），但真机、GUI 交互与 PC Window Surface 不在 hosted CI 范围内。
+> **事实口径（全文通用）**：只写实际执行过的验证；没执行的明确标为「未实现 / 未验证」。不使用「1:1 复刻」「全功能覆盖」这类说法。各模块当前状态与关键数字的唯一权威来源为 [`STATUS.md`](STATUS.md)（已覆盖 Win11 + MuMu 12 `1280×720` 与 Win11 + 《明日方舟》PC 原生客户端 `pc_window:明日方舟` `1269×713` 双真机平台，以及 v0.2.0 离线日常/基建/自动化切片与 4-job GitHub Actions CI）。
 
 如果你只读三份文档：本页 → [`../README.md`](../README.md) → [`STATUS.md`](STATUS.md)。
 
@@ -45,7 +44,7 @@
 | [`protocol.md`](protocol.md) | `maad` JSON-RPC 2.0 协议：方法表、发现文件、bearer token、错误码、订阅补发、退出码与降级语义 | 已实现部分与代码一致；未实现项在文内显式标注 |
 | [`schemas.md`](schemas.md) | **15 个** JSON Schema（draft-07）的生成与校验、强类型映射、诊断 JSONPath 约定、`NodeTrace` 字段与 `reason_code` 语义；含资源快照规模（91 文件 / 4076 节点 / 2918 模板） | schema 由代码生成，`xtask schemas --check` 保证同步 |
 | [`ai-quickstart.md`](ai-quickstart.md) | AI 客户端如何只靠 RPC / CLI 理解与操控 daemon（含 AI 写权限与 allowlist 说明） | 面向外部 AI 的最小上手路径 |
-| [`mcp.md`](mcp.md) | `maa-mcp` 薄网关：共 **25 个工具**，默认只读暴露 **15 个**；受控写（`--allow-write` + `MAA_RS_AI_WRITE_KEY`）/ 直写（`--direct-write` + `--direct-input`）两把钥匙、kill switch、审计与参数卫生、stdio 已实现 / HTTP·SSE 未实现 | 三档模式的权限闸门已真机验证；直写「实际点击下发」只覆盖 P0-SEC 的 CoopGrant 安全空白区用例 |
+| [`mcp.md`](mcp.md) | `maa-mcp` 薄网关：工具总数与分层暴露口径见 [`STATUS.md`](STATUS.md) §1；受控写 / 直写两把钥匙、kill switch、审计与参数卫生 | 三档模式的权限闸门已真机验证；直写「实际点击下发」只覆盖 P0-SEC 的 CoopGrant 安全空白区用例 |
 
 ## 5. 验收证据（`acceptance/`）
 
@@ -75,10 +74,11 @@
 | [`acceptance/m2-sanity-slice.md`](acceptance/m2-sanity-slice.md) | `SanityInspect` 只读理智切片与 `maa-agent` 只读验证 | 离线/门禁/CI PASS；Win11 1-7 详情页与大厅只读真机 PASS（`run-1797909510422-01` `117/201`；`run-1797947120868-01` `201/201`；均零点击，`state`/`plan` 解阻塞）；`maa-agent run` 未在真机执行，Agent 未执行 `FightStart` |
 | [`acceptance/m2-recruit-slice.md`](acceptance/m2-recruit-slice.md) | Recruit B3 单槽位最小切片（`RecruitInspect` / `RecruitStart`） | 离线/回放 PASS；真机 PASS（许可 `47→46`）；2026-12-22 `RecruitInspect` 大厅自动只读导航 `run-1797957236831-01` PASS（2 次导航点击，0 招募点击） |
 | [`acceptance/m2-mall-slice.md`](acceptance/m2-mall-slice.md) | Mall B4 信用商店最小切片（`MallInspect` / `MallBuyCredit`） | 离线/回放 PASS；真机 PASS（信用点 `679→629`）；2026-12-22 `MallInspect` 大厅自动只读导航 `run-1797957258559-01` PASS（2 次导航点击含信用交易所页签，0 购买点击，余额 `119`） |
-| [`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md) | Infrast B5 概览只读切片（`InfrastInspect`） | 离线/回放 + 真机只读 PASS（通知字段有图标 `true` / 无图标 `false`；2026-12-22 大厅自动只读导航 `run-1797957296637-01` PASS，1 次导航点击）；`InfrastShift` / 通用 `Infrast` 未实现 |
+| [`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md) | Infrast B5 概览只读切片（`InfrastInspect`） | 离线/回放 + 真机只读 PASS（通知字段有图标 `true` / 无图标 `false`；2026-12-22 大厅自动只读导航 `run-1797957296637-01` PASS，1 次导航点击）；当时基线尚未含 `InfrastShift`，v0.2.0 进度见 [`STATUS.md`](STATUS.md) §2 |
 | [`acceptance/m2-coverage.md`](acceptance/m2-coverage.md) | 日常任务资源覆盖扫描（`supported_m1` / `needs_m2_impl` / `unclassified`） | 生成文档，`--check` 保一致 |
 | [`acceptance/startup-coverage.md`](acceptance/startup-coverage.md) | `StartUp` 闭包资源覆盖扫描（M1-A0） | 生成文档，`--check` 保一致 |
-| [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md) | P0-SEC 写一致性（单写 executor、人类 lease / CoopGrant、Policy 硬红线 / 预算 / 撤销、停止屏障 / Unknown、审计、Surface 最小兼容增量） | 离线 170 tests + Win11 真机 PASS（MuMu 1280×720，真实 maad + GUI）；PC PoC 分支未接入 |
+| [`acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md`](acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) | Win11 PC 原生客户端全栈验收（`pc_window:明日方舟` `1269×713`，`0 P0 / 0 P1 / 0 P2`） | Win11 PC 真机 PASS（`Award`、`InfrastCollect`、`MallInspect`、`FightInspect`、`FightStart`、战前/战后 `SanityInspect`、`maa-desktop` 7/7 只读验收） |
+| [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md) | P0-SEC 写一致性（单写 executor、人类 lease / CoopGrant、Policy 硬红线 / 预算 / 撤销、停止屏障 / Unknown、审计、Surface 最小兼容增量） | 离线 170 tests + Win11 真机 PASS（MuMu 1280×720，真实 maad + GUI） |
 
 **P1 / P2 / P0 相关结论**主要落在 [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md)、[`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md)、[`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md)、[`adr/ADR-006-runtime-surface.md`](adr/ADR-006-runtime-surface.md) 与根 `README.md` §4/§5；P0-SEC 写一致性验收证据见 [`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)（对应真机日志在 `artifacts/windows-p0`、`artifacts/windows-p1`、`artifacts/windows-p2`、`artifacts/windows-policy`，gitignored）。
 
@@ -87,10 +87,10 @@
 | 文档 | 决策 | 状态 |
 | --- | --- | --- |
 | [`adr/ADR-002-m2-ux-gui-ai-observe.md`](adr/ADR-002-m2-ux-gui-ai-observe.md) | 引入只读 `observe.screenshot`（与写动作 `core.screenshot` 区分）、trace 查询分页与 `trace.runs`、GUI `reason_code` 映射、同 owner 接回租约、ADB 手动恢复 | 采纳（M2-UX 增量）；后置项含离线回放、持久化、可复现构建、合规、安全补测 |
-| [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md) | `maa-mcp` 薄网关；权限由 daemon 执行；`input.tap/swipe` 默认关闭需 `--direct-input`；AI 不能运行时提权；`control.kill_switch` 无需租约且幂等；消耗型动作默认拒绝 | 采纳（P1），两把钥匙与 kill switch 已真机验证；loopback HTTP/SSE 未实现 |
+| [`adr/ADR-003-mcp-gateway.md`](adr/ADR-003-mcp-gateway.md) | `maa-mcp` 薄网关；权限由 daemon 执行；`input.tap/swipe` 默认关闭需 `--direct-input`；AI 不能运行时提权；`control.kill_switch` 无需租约且幂等；消耗型动作默认拒绝 | 采纳（P1），两把钥匙与 kill switch 已真机验证；daemon 侧回环 HTTP/SSE 已实现离线 PASS（见 [`STATUS.md`](STATUS.md) §4），MCP 侧 HTTP/SSE 未实现 |
 | [`adr/ADR-004-p2-engineering.md`](adr/ADR-004-p2-engineering.md) | P2 工程化：`maa-replay` 离线回放 / 差分 / lint、session 持久化与重启降级、`diag-bundle`、`hash-manifest` / `release-check`、M2 矩阵、合规、安全补测 | 采纳；CI 已在 GitHub Actions 执行；`hash-manifest --check` 通过（24 个受控文件）；真机 OCR 黄金样例已固化并纳入 `hash-manifest` |
 | [`adr/ADR-005-policy-diagnosis-automation.md`](adr/ADR-005-policy-diagnosis-automation.md) | 统一 Policy / Capability Kernel（`deny/ask/auto_allow/auto_deny`、带 scope + budget + conditions + audit 的自动授权与撤销、`Admission::admit` 顺序）、`trace.query.failure` 失败诊断摘要 + 脱敏诊断包 `diagnosis.export`、默认全部关闭的 P1 ADB 自愈 / 通知 / 定时 | 采纳；离线验证通过（policy 8 / failure 2 / automation 2 / policy_diag 5 等）；P0-SEC 写一致性 / CoopGrant / 审计已在 Win11 真机验证（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)）；P1 自动化定时真机未验证 |
-| [`adr/ADR-006-runtime-surface.md`](adr/ADR-006-runtime-surface.md) | Runtime Surface 抽象（阶段 0 审计 + 阶段 1 实现）：`RuntimeProvider` / `SurfaceSession` / `FrameSource` / `InputSink` / `Supervisor` / `SurfaceLifecycle`；ADB / MuMu 内部迁入，默认 provider 仍为 `adb`，`core.connect` 仅新增可选 `provider` 与只读 `surface` 字段 | 采纳（阶段 1）；PC Window Surface 仅在 `feature/pc-surface-poc` PoC，未合入 `main`；VideoSurface 仅预留；多分辨率归一化未做 |
+| [`adr/ADR-006-runtime-surface.md`](adr/ADR-006-runtime-surface.md) | Runtime Surface 抽象（阶段 0 审计 + 阶段 1 实现）：`RuntimeProvider` / `SurfaceSession` / `FrameSource` / `InputSink` / `Supervisor` / `SurfaceLifecycle`；ADB / MuMu 内部迁入，默认 provider 仍为 `adb`，`core.connect` 仅新增可选 `provider` 与只读 `surface` 字段 | 采纳；PC Window Surface 已合入 `main` 并通过 Win11 `1269×713` 真机验收（PoC 已归档 `archive/pc-surface-poc`）；`ViewportTransform` 多分辨率归一化已离线实现；VideoSurface 仅预留（详见 [`STATUS.md`](STATUS.md) §7） |
 | [`adr/ADR-007-agent-layer.md`](adr/ADR-007-agent-layer.md) | 目标驱动 Agent 层（`GoalSpec` → `AccountState` → 确定性 `plan` / `validate` → 审批门槛 → `execute` / `verify`）；`SanityInspect`（详情页 + 大厅）/ `AwardInspect`（含领取弹窗 fail-closed）/ 基建通知有无字段 / `MailInspect` 与未授权 `MailClaim` Ask 拒绝只读真机验证、`maa-agent diagnose`、MCP 只读 `maa_agent_*`、消耗类 grant 绑定 / lease / epoch / kill switch 语义不变 | 采纳（MVP）；离线/门禁/CI 与 Win11 只读 PASS；人类 CLI 单次 grant `FightStart` 真机 PASS；**`maa-agent run` 未在真机执行**，Agent 未执行消耗步骤，低价值普通邮件单次授权领取与列表未加载完成帧待补验；ADR-008 仍为草案，默认人类主导执行 |
 | [`adr/ADR-008-ai-consuming-grant.md`](adr/ADR-008-ai-consuming-grant.md) | AI 执行消耗类动作的授权流程：三种方案对比、不可放松的条件、接口草案与测试计划 | **草案，未实现**；建议默认维持“人类执行、Agent 只规划” |
 
@@ -102,17 +102,16 @@
 | [`release/reproducible-build.md`](release/reproducible-build.md) | 版本锁定（`Cargo.lock`、`resource.lock`、`opencv` / `ort` 精确版本）、Windows 环境要点、CRLF / BOM 约定、发布前检查清单 | `scripts\windows\release-check.ps1` 已在本机全流程执行通过；CI job 已在 GitHub Actions 实际运行（真机步骤不在 hosted CI 内） |
 | [`release/hash-manifest.json`](release/hash-manifest.json) | 受控文件哈希清单（两个 lockfile、`resource.lock`、15 个 `schemas/*`、OCR / OCR 真机 golden / 模板 / 故障黄金数据，共 **24 个文件**；另有 3 个 `pins`：onnxruntime / opencv / resource），由 `cargo run -p xtask -- hash-manifest [--check]` 生成或校验 | 本机 `--check` 通过（24 个受控文件 / 3 个 pins） |
 
-### 已知风险与未验证项（汇总，详见 [`STATUS.md`](STATUS.md) 与根 [`README.md`](../README.md) §5）
+### 已知风险与未验证项（汇总，详见 [`STATUS.md`](STATUS.md) 与根 [`README.md`](../README.md)）
 
-1. **真机覆盖窄**：只有 Windows 11 + MuMu（1280×720）真机；Linux 为 Mock / fixture，macOS 未验证。
-2. **任务覆盖窄**：已实现 `StartUp`、`Award` 与 B1–B6 切片（`MailInspect` / `MailClaim`、`FightInspect` / `FightStart`、`SanityInspect`、`RecruitInspect` / `RecruitStart`、`MallInspect` / `MallBuyCredit`、`InfrastInspect` / `AwardInspect`）；`FightStart` 固定 1-7 切片已完成 hardening 与离线失败弹窗守卫（`PrtsErrorConfirm` / `FightMissionFailed` / `AbandonAction` / `OfflineConfirm` / 未知弹窗 / `agent_not_ready` 零后续点击）；`SanityInspect` 1-7 与大厅真机只读均 PASS；人类 CLI 单次 grant `FightStart` 真机 PASS；自然红点 `MailInspect` 与未授权 `MailClaim` Ask 拒绝真机 PASS；通用 `Fight` / `Recruit` / `Mall` / `Infrast`、肉鸽 / Copilot / SSS 未实现，接口显式 `unsupported`；普通低价值邮件单次授权领取、列表/按钮未加载完成帧待补验；`maa-agent run` 未在真机执行，Agent 未执行消耗步骤，且不能复用人类租约下签发的 grant。
-3. **PC Window Surface 未落地**：仅 `feature/pc-surface-poc`（`9b7a545`）PoC，未合 `main`，未装驱动，未使用 `SendInput`；VideoSurface 仅预留。
-4. **固定分辨率**：1280×720 基线，其它分辨率归一化未做。
-5. **OCR / 视觉栈冻结**：只支持 `MatchTemplate` + `OcrDetect`（PP-OCRv6）；不新增算法、不调参、不支持 `PaddleCharOCR` 与 `resource/onnx/*.onnx`。
-6. **OCR 真机黄金样例已固化**：`testdata/ocr_replay_golden/` 保存真机 `StartUp` 帧（SHA-256 `e9f69730…166d7`）、ROI `[500,50,300,150]`、预期文本「今日配给」、真机分数 `0.9992564` 与资源/模型哈希，纳入 `hash-manifest`；`xtask ocr-golden` 与 workspace 回归校验，`xtask replay --ocr` 回放真实 `StartUp` 139 条 trace 与录制逐条一致；`ocr=None` 仍会在 OCR 节点显式分叉。
-7. **直写效果验证有限**：直写权限闸门与参数校验已真机验证；真实下发只覆盖 P0-SEC 的 CoopGrant 安全空白区用例，未用于常规任务流程。
-8. **传输层**：stdio 已实现；loopback HTTP/SSE 未实现。
-9. **第三方再分发**：模板图含游戏美术，再分发需单独评估；`THIRD_PARTY.md` 为人工核对记录，不构成法律结论。
+1. **真机平台与分辨率**：已在 Windows 11 + MuMu 12（`1280×720`）与 Windows 11 + 《明日方舟》PC 原生客户端（`1269×713`，`foreground_only`）真机验证；`ViewportTransform` 多分辨率归一化已离线覆盖 `1600×900` / `1920×1080` / `2560×1440` / `21:9`，但更大尺寸真机窗口与 macOS / Linux 真机仍未验证。
+2. **新增切片待自然真机复验**：v0.2.0 新增的 `GenericFight`、`InfrastShift`、`DailyRun`、`RecruitAuto`、`MallAuto`、`Annihilation`、本地定时与 Webhook、`InfrastCollect` 多分类 toast 消散后复检（`a1d223b`）均已通过离线测试，尚待自然真机复验；上游聚合任务名 `Fight` / `Recruit` / `Mall` / `Infrast` 仍显式 `unsupported`。
+3. **PC Window Surface 焦点约束**：已合入 `main` 并通过 Win11 全栈验收（PoC 已归档为 `archive/pc-surface-poc`），主动操作要求目标窗口前台聚焦（`foreground_only`）；VideoSurface 仅预留接口。
+4. **OCR / 视觉栈冻结**：只支持 `MatchTemplate` + `OcrDetect`（PP-OCRv6）；不新增算法、不调参、不支持 `PaddleCharOCR` 与 `resource/onnx/*.onnx`。
+5. **OCR 真机黄金样例已固化**：`testdata/ocr_replay_golden/` 保存真机 `StartUp` 帧与资源/模型哈希并纳入 `hash-manifest`，`xtask replay --ocr` 回放真实 `StartUp` 139 条 trace 与录制逐条一致。
+6. **直写效果验证有限**：直写权限闸门与参数校验已真机验证；真实下发只覆盖 P0-SEC 的 CoopGrant 安全空白区用例，未用于常规任务流程。
+7. **传输层**：stdio、回环 WS 及回环 HTTP/SSE（`crates/maa-ipc/src/http/`）均已实现（HTTP/SSE 为离线 PASS）。
+8. **第三方再分发**：模板图含游戏美术，再分发需单独评估；`THIRD_PARTY.md` 为人工核对记录，不构成法律结论。
 
 ## 8. 仓库外的证据与 gitignore 约定
 

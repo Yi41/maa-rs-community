@@ -12,9 +12,9 @@ MaaAssistantArknights 的非官方社区重写 · 复用上游 <code>resource/</
 <a href="https://github.com/Yi41/maa-rs-community/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Yi41/maa-rs-community/actions/workflows/ci.yml/badge.svg?branch=main"></a>
 <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0--only-1f2937?style=flat-square">
 <img alt="Rust" src="https://img.shields.io/badge/rust-1.92%2B-b7410e?style=flat-square&logo=rust&logoColor=white">
-<img alt="Real device" src="https://img.shields.io/badge/real%20device-Win11%20%C2%B7%20MuMu%20%C2%B7%201280%C3%97720-15803d?style=flat-square">
+<img alt="Real device" src="https://img.shields.io/badge/real%20device-Win11%20%C2%B7%20MuMu%20%2B%20PC-15803d?style=flat-square">
 <img alt="Schemas" src="https://img.shields.io/badge/JSON%20Schema-15-2563eb?style=flat-square">
-<img alt="Status" src="https://img.shields.io/badge/status-M2%20slices-7c3aed?style=flat-square">
+<img alt="Status" src="https://img.shields.io/badge/milestone-v0.2.0-7c3aed?style=flat-square">
 </p>
 
 <p>
@@ -88,21 +88,27 @@ MaaAssistantArknights 的非官方社区重写 · 复用上游 <code>resource/</
 
 ## 能力矩阵
 
-<sub>● Win11 真机验证 &nbsp;·&nbsp; ◐ 最小切片（范围受限） &nbsp;·&nbsp; ○ 未实现，接口层显式 <code>unsupported</code></sub>
+<sub>● Win11 真机验证 &nbsp;·&nbsp; ◐ 最小切片 / 离线跨层 PASS（待自然真机复验） &nbsp;·&nbsp; ○ 未实现，接口层显式 <code>unsupported</code></sub>
 
 | 任务 | 状态 | 范围 | 证据 |
 | :-- | :-: | :-- | :-- |
 | `StartUp` | ● | 完整闭包（含 `StartWithSanity` 等）；冷启动与切换账号未验证 | [m1-a3](docs/acceptance/m1-a3-report.md) · [m1-b](docs/acceptance/m1-b-report.md) |
 | `Award` | ● | 默认领奖，空参数；`Mission` 在接口层显式映射为 `Award`；低风险奖励领取，`input:tap/swipe` 保持 AutoAllow；Win11 PC `1269×713` 已真机验证（`5/5` 点击 accepted） | [m2-award](docs/acceptance/m2-award-slice.md) · [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
-| `AwardInspect` | ● | 只读当前任务页/标签；日常、周常、大厅、150ms 过渡帧与领取弹窗打开均零点击（异常场景 fail-closed）；不自行导航、不领取 | [m2-award-inspect](docs/acceptance/m2-award-inspect-slice.md) |
+| `AwardInspect` | ● | 只读当前任务页/标签（支持从大厅自动只读导航）；日常、周常、大厅、150ms 过渡帧与领取弹窗打开均零领取点击（异常场景 fail-closed） | [m2-award-inspect](docs/acceptance/m2-award-inspect-slice.md) |
 | `MailInspect` / `MailClaim` | ◐ | 无红点早退、自然红点 `MailInspect` 只读与未授权 `MailClaim` 在 `ReceiveMail` 被 Ask 拒绝均真机 PASS（零领奖点击）；**普通低价值邮件单次授权领取待补验**（不领高价值/活动歧义项） | [m2-mail](docs/acceptance/m2-mail-slice.md) |
-| `FightInspect` / `FightStart` | ◐ | 自动安全导航到**固定 1-7** + 单关单次；Win11 MuMu（`182→177`）与 PC 原生 `1269×713`（`2c6bdd2` 扩宽标题 ROI 后 `196→190`，`5/5` 点击 accepted，战前/战后 `SanityInspect` 精确扣减 `-6`）均真机 PASS；离线 `PrtsErrorConfirm` / `FightMissionFailed` / `AbandonAction` / `OfflineConfirm` / 未知弹窗 / `agent_not_ready` 守卫零后续点击 | [m2-fight](docs/acceptance/m2-fight-slice.md) · [coverage](docs/acceptance/m2-fight-coverage.md) · [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
+| `FightInspect` / `FightStart` | ◐ | 自动安全导航到**固定 1-7** + 单关单次；Win11 MuMu（`182→177`）与 PC 原生 `1269×713`（`2c6bdd2` 扩宽标题 ROI 后 `196→190`，`5/5` 点击 accepted，战前/战后 `SanityInspect` 精确扣减 `-6`）均真机 PASS；离线失败/掉线/撤退守卫零后续点击 | [m2-fight](docs/acceptance/m2-fight-slice.md) · [coverage](docs/acceptance/m2-fight-coverage.md) · [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
+| `GenericFight` | ◐ | v0.2.0 通用关卡/资源本/活动导航与单/多局战斗切片；不碎石/不吃药/代理失败即停；离线跨层测试 PASS（待自然真机复验） | [STATUS](docs/STATUS.md) |
 | `SanityInspect` | ● | 1-7 详情页（`117/201`）与大厅（`201/201`；PC `1269×713` 战后 `190/201`）零点击只读；严格解析、双锚点确认大厅，其他界面 fail-closed | [m2-sanity](docs/acceptance/m2-sanity-slice.md) · [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
-| `RecruitInspect` / `RecruitStart` | ◐ | 公开招募**单槽位单次**，只用普通标签；高资 / 资深 / 稀有一律 fail-closed（实测许可 `47 → 46`）；Inspect 不自行导航 | [m2-recruit](docs/acceptance/m2-recruit-slice.md) |
-| `MallInspect` / `MallBuyCredit` | ◐ | 信用商店总览只读 + **单次**信用点购买普通商品（MuMu 实测 `679 → 629`；Win11 PC `1269×713` `MallInspect` 实测 `14/300` 售罄安全跳过购买）；Inspect 不自行导航 | [m2-mall](docs/acceptance/m2-mall-slice.md) · [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
-| `InfrastInspect` | ◐ | 基建概览**只读**识别，零换班点击；通知字段有图标 `true` / 无图标 `false` 均真机验证；不自行导航 | [m2-infrast](docs/acceptance/m2-infrast-slice.md) |
+| `RecruitInspect` / `RecruitStart` | ◐ | 公开招募**单槽位单次**，只用普通标签；高资 / 资深 / 稀有一律 fail-closed（实测许可 `47 → 46`）；`RecruitInspect` 支持大厅自动只读导航 | [m2-recruit](docs/acceptance/m2-recruit-slice.md) |
+| `RecruitAuto` | ◐ | v0.2.0 多槽位收菜 + 普通标签 `09:00` 实时 OCR 核验派发；高资/资深/稀有零点击拦回人工复核；离线跨层测试 PASS（待自然真机复验） | [STATUS](docs/STATUS.md) |
+| `MallInspect` / `MallBuyCredit` | ◐ | 信用商店总览只读（支持大厅自动只读导航）+ **单次**信用点购买普通商品（MuMu 实测 `679 → 629`；Win11 PC `1269×713` `MallInspect` 实测 `14/300` 售罄安全跳过购买） | [m2-mall](docs/acceptance/m2-mall-slice.md) · [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
+| `MallAuto` | ◐ | v0.2.0 每日免费信用领取 + 多件白名单普通材料购买（**仅人类授权，AI 拒绝**，单件 `≤200` / 每日 `≤500`）；离线跨层测试 PASS（待自然真机复验） | [STATUS](docs/STATUS.md) |
+| `InfrastInspect` | ◐ | 基建概览**只读**识别（支持大厅自动只读导航），零换班点击；通知字段有图标 `true` / 无图标 `false` 均真机验证 | [m2-infrast](docs/acceptance/m2-infrast-slice.md) |
 | `InfrastCollect` | ◐ | 仅基建铃铛通知收取（不换班）；Win11 PC `1269×713` 真机 `6 → 2`（`4/4` 点击 accepted，单轮制造 toast 短暂遮挡贸易站）；多分类收取与 toast 消散后复检修复已合入 `a1d223b`（离线单测覆盖，多分类全清待真机复验） | [win11-pc](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) |
-| 通用 `Fight` / `Recruit` / `Mall` / `Infrast` | ○ | 完整闭包、`InfrastShift`、`custom_infrast` 均未实现 | [m2-matrix](docs/acceptance/m2-matrix.md) |
+| `InfrastShift` | ◐ | v0.2.0 基建排班与换班（支持 MAA / 一图流 JSON 导入、`243`/`153`/`252`/`333`、多班次轮转持久化、心情阈值宿舍轮换、定向无人机加速与零点击只读预演 `infrast.preview_shift`）；离线跨层测试 PASS（待自然真机复验） | [STATUS](docs/STATUS.md) |
+| `Annihilation` | ◐ | v0.2.0 每周剿灭（PRTS 代理卡优先，无代理卡干净跳过，满额/低于理智下限停机）；离线跨层测试 PASS（待自然真机复验） | [STATUS](docs/STATUS.md) |
+| `DailyRun` | ◐ | v0.2.0 持久化日常编排执行器，逐项过 Policy 门禁并审计跳过/失败；离线跨层测试 PASS（待自然真机复验） | [STATUS](docs/STATUS.md) |
+| 通用聚合名 `Fight` / `Recruit` / `Mall` / `Infrast` | ○ | 上游聚合任务名仍显式 `unsupported`（请使用上方具体切片） | [m2-matrix](docs/acceptance/m2-matrix.md) |
 | 肉鸽 / Copilot / SSS | ○ | 不在当前范围 | [ROADMAP](docs/ROADMAP.md) |
 
 消耗资源或不可逆的动作（`fight:start`、`recruit:start`、`mall:buy_credit`、`mail:claim`）默认 **Ask**，必须由人工授权并带预算；只读检查（`*:inspect`）默认在内建预算内自动放行。
@@ -126,7 +132,7 @@ MaaAssistantArknights 的非官方社区重写 · 复用上游 <code>resource/</
 | 资源校验：官方快照 `bf524a2`，4076 节点 / 2918 模板，0 error | 通过 |
 | 模板匹配对照 cv2 oracle 54 例（分数差 ≤ 6e-6）；PP-OCRv6 离线评估 95/95 | 通过 |
 | 真机 `StartUp` 139 条 trace 在 `xtask replay --ocr` 下 `identical=true` | 通过 |
-| `hash-manifest --check`、`release-check.ps1`、GitHub Actions 三个 job | 通过 |
+| `hash-manifest --check`、`release-check.ps1`、GitHub Actions 4 个 job（`ci hygiene` / `linux` / `windows` / `desktop-windows`） | 通过 |
 
 完整证据见 [`docs/STATUS.md`](docs/STATUS.md) 与 [`docs/acceptance/`](docs/acceptance/)。
 
@@ -199,7 +205,7 @@ flowchart LR
 
 - **权限只来自启动参数。** 没有任何 RPC 或 MCP 工具能提升权限，AI 也不能调用 `policy.grant` / `policy.revoke`。
 - **kill switch 一键拔线。** `control.kill_switch` 不需要租约、幂等，CLI 与 GUI 都能触发：停止 AI 的运行、撤销其租约，daemon 重启前 AI 无法重新获取。人类租约不受影响。
-- **MCP 工具逐层可见。** 共 25 个工具：默认只读暴露 15 个；`--allow-write` 后 22 个；再加 `--direct-write` 为 24 个；再加 `--allow-config-patch` 为 25 个。
+- **MCP 工具逐层可见。** 共 **28** 个工具：默认只读暴露 **18** 个；`--allow-write` 后 **25** 个；再加 `--direct-write` 为 **27** 个；再加 `--allow-config-patch` 为 **26** 个（与 `--direct-write` 叠加时为 **28** 个，详见 [`docs/STATUS.md`](docs/STATUS.md) §1）。
 
 > [!NOTE]
 > 仓库与文档中不包含 bearer token、`write_key`、`daemon*.json`、发现文件或任何个人凭据，这些文件都在 `.gitignore` 中。
@@ -225,7 +231,10 @@ cargo run -p maa-cli -- status
 cargo run -p maa-cli -- rpc rpc.discover
 ```
 
-### 一键启动桌面端（Windows）
+### 便携发行包与一键启动桌面端（Windows）
+
+- **便携发行包**：GitHub Releases 已发布 `v0.1.0`；`.github/workflows/release-windows.yml` 自动打包 `maa-rs-windows-x64.zip`（含 `maad.exe`、`maa.exe`、`maa-desktop.exe`、`LICENSE`、`NOTICE`、`resource.lock`、`start-maa-desktop.ps1`、`bootstrap-vendor.ps1`）与 `SHA256SUMS.txt`，并通过 clean-PATH 冒烟测试。解压后运行 `bootstrap-vendor.ps1` 拉取固定快照资源，再运行 `start-maa-desktop.ps1` 即可启动。
+- **PRTS 桌面端**：含日常主页 / 工程遥测调试台双视图、一键预检授权弹窗、只读实时帧追踪 + 光学目标锁定 HUD、自定义日常方案、**原生系统托盘与关闭最小化到托盘**，以及**本地基建管家**（社区 MAA / 一图流排班 JSON 导入、零点击只读预演 `infrast.preview_shift`、本地定时倒计时与默认关闭的脱敏回环 Webhook 战报）。
 
 使用 [scripts/windows/start-maa-desktop.ps1](scripts/windows/start-maa-desktop.ps1) 自动检测并复用在线 `maad`；若未运行，则以默认**只读安全模式**在后台启动 `maad` 并打开 `maa-desktop`（同时支持源码仓库布局与便携发布包同目录布局）：
 
@@ -279,14 +288,14 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\start-maa-desktop.ps1 -
 | :-- | :-- |
 | 任务覆盖 | 只有上表中的任务与切片；远未达到原版覆盖，不使用"1:1 复刻""全功能"之类的说法 |
 | 平台 | 已在 **Windows 11 + MuMu（ADB）** 与 **Windows 11 + 《明日方舟》PC 原生客户端**（`pc_window:明日方舟` `1269×713`、`foreground_only`）完成真机验证；Linux 只有 Mock / fixture 离线验收；macOS 未验证 |
-| 分辨率 | 以 **1280×720** 为基线；PC 原生客户端已真机验证 **1269×713**（16:9，见 [Win11 PC 验收报告](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md)），其他分辨率归一化未做 |
+| 分辨率 | 以 **1280×720** 为基线；`ViewportTransform` 多分辨率归一化已通过离线测试（`1600×900` / `1920×1080` / `2560×1440` / `21:9`），PC 原生客户端已真机验证 **1269×713**（16:9，见 [Win11 PC 验收报告](docs/acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md)） |
 | 客户端与资源 | 只验证过国服与官方资源快照 `bf524a2`；不追上游最新资源 |
 | 视觉栈 | 冻结为 `MatchTemplate` + `OcrDetect`（PP-OCRv6）；`PaddleCharOCR`、`resource/onnx/*` 不支持 |
 | 直写 | 权限闸门已真机验证；真实下发只覆盖 P0 安全空白区用例，**没有用于常规任务流程** |
-| PC Window Surface | **已合入 `main`**（`crates/maa-controller/src/pc_window.rs`、`win32_backend.rs`）并完成 Win11 `1269×713` 真机全栈验收（含 `PrintWindow` 挂起防护 `b14a825` 与 `foreground_only` 焦点守卫） |
-| 传输层 | stdio、回环 WS 及回环 **HTTP/SSE**（`crates/maa-ipc/src/http.rs`：`POST /rpc`、`GET /health`、`GET /events`）均已实现 |
-| 基线状态 | `origin/main @ a1d223b` 已包含 `0 P0 / 0 P1 / 0 P2` 收敛、Win11 PC 全栈验收（`e74e90c`）、桌面 UI 打磨（`fde5b0a`）与 `InfrastCollect` 多分类收取 + toast 消散复检修复（`a1d223b`） |
-| GUI | 最小闭环控制台，不是原版 GUI 的等价实现 |
+| PC Window Surface | **已合入 `main`**（`crates/maa-controller/src/pc_window.rs`、`crates/maa-controller/src/win32_backend/`）并完成 Win11 `1269×713` 真机全栈验收（含 `PrintWindow` 挂起防护 `b14a825` 与 `foreground_only` 焦点守卫）；原 PoC 分支归档为 tag `archive/pc-surface-poc` |
+| 传输层 | stdio、回环 WS 及回环 **HTTP/SSE**（`crates/maa-ipc/src/http/`：`POST /rpc`、`GET /health`、`GET /events`，离线 5 tests PASS）均已实现 |
+| 基线状态 | v0.2.0 分支 `feat/pc-full-daily-closure`（`edabddb`）在 `0 P0 / 0 P1 / 0 P2` 收敛基线之上新增完整日常切片、本地基建排班管家与只读预演；新增切片仍待自然真机复验，详见 [`docs/STATUS.md`](docs/STATUS.md) |
+| GUI | PRTS 桌面端（Tauri 2，双视图 + 系统托盘 + 社区排班预演与定时倒计时；Win11 只读 7/7 UIA 验收 PASS，v0.2.0 新增交互已做离线校验）；不是原版 GUI 的等价实现 |
 
 <br>
 

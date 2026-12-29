@@ -11,10 +11,11 @@
 | M0 | 工程骨架 + 资源 / 识别底座 | 已关闭（[`acceptance/m0-report.md`](acceptance/m0-report.md)） |
 | M1-A | 核心引擎 + `StartUp` 真机闭环 | 已关闭（[`acceptance/m1-a-report.md`](acceptance/m1-a-report.md)） |
 | M1-B | 最小 GUI 真机验证 | 已关闭（[`acceptance/m1-b-report.md`](acceptance/m1-b-report.md)） |
-| M2 | 日常任务覆盖 + `Award` 切片 | 进行中：`Award`、`AwardInspect`（含领取弹窗 fail-closed）、`SanityInspect`（1-7 详情页 + 大厅只读）、`FightInspect` / `FightStart`（固定 1-7 + hardening + CLI 单次 grant 复验 + 离线失败弹窗守卫）、`RecruitInspect` / `RecruitStart`（单槽位）、`MallInspect` / `MallBuyCredit`（单次）、`InfrastInspect`（含通知/无通知字段）、`MailInspect`（自然红点只读）与未授权 `MailClaim` Ask 拒绝均已在 Win11 真机验证，证据见 [`acceptance/`](acceptance/)；普通低价值邮件单次授权领取、通用 `Fight` / `Recruit` / `Mall` / `Infrast`（含 `InfrastShift`）完整闭包及其余日常任务未开始；`InfrastInspect` / `RecruitInspect` / `MallInspect` / `AwardInspect` 大厅自动只读导航已于 2026-12-22 补齐并真机 PASS；2026-12-23 新增独立 `InfrastCollect`（`infrast:collect` Ask，离线测试 PASS，仅确认通知面板一键收取，无换班/无人机，真机待自然样本）；M4 `MailClaim` 奖励文本守卫离线实现（高价值/删除/忽略/未知跳过零写，普通及活动安全奖励在人类授权后允许，OCR 缺失保留合成夹具路径），真机待自然样本 |
+| M2 | 日常任务覆盖 + `Award` 切片 | 主体切片已验证：`Award`、`AwardInspect`（含领取弹窗 fail-closed）、`SanityInspect`（1-7 详情页 + 大厅只读）、`FightInspect` / `FightStart`（固定 1-7 + hardening + CLI 单次 grant 复验 + PC `1269×713`）、`RecruitInspect` / `RecruitStart`（单槽位）、`MallInspect` / `MallBuyCredit`（单次）、`InfrastInspect`（含通知/无通知字段）、`InfrastCollect`（PC `1269×713` 单轮 `6→2`）、`MailInspect`（自然红点只读）与未授权 `MailClaim` Ask 拒绝均已在 Win11 真机验证，证据见 [`acceptance/`](acceptance/)；普通低价值邮件单次授权领取与上游聚合任务名完整闭包待补/保持 `unsupported`（v0.2.0 显式切片进展见下方 v0.2.0 行与 [`STATUS.md`](STATUS.md)） |
 | P0-SEC | 写一致性与安全边界 | 已完成（[`acceptance/p0-write-consistency.md`](acceptance/p0-write-consistency.md)） |
-| P1 | MCP 网关 + Policy | 主体已完成；loopback HTTP/SSE 与部分真机项未做 |
-| P2 | 工程化 / 可复现构建 / 合规 | 主体已完成；真机 OCR 黄金样例已固化并接入 `xtask replay --ocr` / `xtask ocr-golden`（真实 `StartUp` 139 条 trace 回放 `identical=true`），macOS、打包未做 |
+| P1 | MCP 网关 + Policy | 主体已完成；loopback HTTP/SSE 已实现离线 PASS（见 [`STATUS.md`](STATUS.md) §4），部分真机项待补 |
+| P2 | 工程化 / 可复现构建 / 合规 | 主体已完成；Windows 便携发行包与 GitHub Release 工作流已就绪（`v0.1.0` 已发布），真机 OCR 黄金样例已固化并接入 `xtask replay --ocr` / `xtask ocr-golden`；macOS、代码签名与自动更新未做 |
+| v0.2.0（`feat/pc-full-daily-closure`） | PC 原生全栈 + 日常/基建/自动化扩展 | 进行中：PC Window Surface、`ViewportTransform` 多分辨率归一化、loopback HTTP/SSE、Windows 便携发行包、`GenericFight` / `InfrastShift` / `DailyRun` / `RecruitAuto` / `MallAuto` / `Annihilation` / 本地定时与 Webhook 均已实现并离线通过（见 [`STATUS.md`](STATUS.md)）；**v0.2.0 新增切片的自然真机端到端复验待完成** |
 
 ## 1. 任务覆盖（M2 之后的最大缺口）
 
@@ -36,11 +37,13 @@
 
 ### 1.3 `Infrast`（基建）
 
-- **已完成**：`InfrastInspect`（`infrast:inspect`）**基建概览只读切片**已真机 PASS（[`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)）：只读匹配 `InfrastEnteredFlag` 并识别 `dorm` / `office` / `reception` / `processing` 等房间模板，零点击/零换班、`infrast:inspect` 单次预算计数；通知字段有图标 `run-1797921085626-08` `notificationVisible=true` / `0.95389`，无图标 `run-1797930301012-03` `notificationVisible=false` / `0.198393`，均零点击；危险弹窗与未知页面 fail-closed。2026-12-22 起支持从大厅经 `InfrastDefault` 自动只读导航到基建概览（`run-1797957296637-01`，1 次导航点击）；计划仍以 `StartUp` 回大厅为前提。
-- **剩余目标**：`InfrastShift`（`infrast:shift`）与上游通用 `Infrast` 仍**未实现**（`task.append` 显式 `unsupported_capability` / `task:consuming`）；`custom_infrast` 明确不支持；制造站/贸易站/发电站纯色多目标识别、干员与状态识别、单房间/多房间换班、`InfrastNotification`/`InfrastReward` 一键收获链均未实现。
-- **前置条件**：真机固化房间入口与干员列表筛选/选择/确认稳定节点集，确认无费/无误撤换班路径；`RGBCount` 多目标或等价识别评估；`custom_infrast` 排班文件解析失败时显式 `unsupported`。
-- **验收**：`InfrastInspect` 真机 PASS 已由 `acceptance/m2-infrast-slice.md` 记录；`InfrastShift` 需在节点稳定且无风险时另行实现，默认 Ask、单次授权并在结束后立即 `policy.revoke`；后续换班真机需覆盖确认无异常干员撤换与资源变动。
-- **风险**：干员名 OCR 依赖字体渲染一致性，可能需要固化黄金样例；误触换班/收获链会影响基建产出与心情，必须保持零点击 fail-closed。
+- **已完成**：`InfrastInspect`（`infrast:inspect`）真机只读 PASS（[`acceptance/m2-infrast-slice.md`](acceptance/m2-infrast-slice.md)）；`InfrastCollect`（`infrast:collect`）Win11 PC `1269×713` 单轮收取 `6→2` 真机 PASS（[`acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md`](acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md)），`a1d223b` 已补齐多分类收取与 toast 消散后复检（离线 PASS）；v0.2.0 `InfrastShift` 离线排班引擎、`custom_infrast` / 一图流 JSON 导入、`243`/`153`/`252`/`333` 布局、多班次轮转持久化、心情阈值宿舍轮换、前后置 `AccelerateRoom` 无人机加速与只读零点击预演 `infrast.preview_shift` 已实现并离线 PASS（详见 [`STATUS.md`](STATUS.md) §2）。
+- **剩余目标**：
+  - 上游聚合任务名 `Infrast` 仍保持 `unsupported`（不静默降级）。
+  - **自然真机复验**：PC / MuMu 上验证 `InfrastCollect` 多分类全清（无 toast 遗漏）与 `InfrastShift` 真机房间 OCR、干员选择/确认与换班链路（含异常弹窗零点击退回）。
+- **前置条件**：连接真机客户端，准备可复核的社区排班 JSON 与预演确认结果；先只读执行 `infrast.preview_shift`，再在人工确认下授有界 `infrast:collect` 权限。
+- **验收**：真机留存 `trace.jsonl` 与换班前后房间/心情截图，无误撤训练室干员、无意外资源变动，回写 `docs/acceptance/` 并更新 [`STATUS.md`](STATUS.md)。
+- **风险**：干员名 OCR 依赖字体渲染一致性，误触换班/收获链会影响基建产出与心情，必须保持低置信度与未知界面零点击 fail-closed。
 
 ### 1.4 `Mall`（信用商店）
 
@@ -57,12 +60,14 @@
 
 ## 2. Runtime Surface 与跨平台
 
-### 2.1 PC Window Surface（合入 `main`）
+### 2.1 PC Window Surface（已合入 `main`）
 
-- **现状**：仅 `feature/pc-surface-poc`（`29146e5`）PoC；登录标题帧 WGC 10–11ms，需要 PC Resource Overlay，单次前台 SendInput 稳定响应但会移动光标；仍未合入 `main`，缺已登录大厅帧，未装驱动。
-- **前置条件**：补采已登录大厅帧验证 Award 兼容度与 PC Resource Overlay；确定输入注入方式（显式前台通道或免驱动后台方案）；窗口矩形 / DPI 缩放与 1280×720 基线的映射规则；反作弊与合规评审。
-- **验收**：真机在 PC 窗口上完成 `StartUp`；`core.connect` 的 `surface` 只读字段稳定；ADR-006 增补记录。
-- **风险**：这是**合规风险最高**的一项；前台 SendInput 依赖窗口焦点并移动系统光标，若评审不通过就保持不合并。
+- **状态**：已合入 `main` 并完成 Win11 PC 原生客户端（`1269×713`，`foreground_only`）全栈验收（`0 P0 / 0 P1 / 0 P2`，见 [`acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md`](acceptance/windows-11-pc-fullstack-acceptance-2026-12-27.md) 与 [`STATUS.md`](STATUS.md) §7）；原 PoC 分支已归档为 tag `archive/pc-surface-poc`。
+- **剩余可选增强**：
+  - MuMu 12 **后台双轨复验**（验证 `adb` 后台路径与 PC `foreground_only` 路径回归无漂移）。
+  - PC 原生客户端下对 v0.2.0 新增切片（`RecruitAuto` / `MallAuto` / `Annihilation` / `InfrastShift` 房间 OCR / `InfrastCollect` 多分类全清）的真机 E2E 复验。
+- **前置条件**：具备在线 Win11 PC 原生客户端与/或 MuMu 12 实例、可观察的自然样本；严禁伪造设备或截图。
+- **验收**：每项新增切片留存 `run_id`、`trace.jsonl` 与关键资源前后对照，确认授权用后撤销（`active_grants=0`），并回写 `docs/acceptance/`。
 
 ### 2.2 VideoSurface（仅预留接口）
 
@@ -70,16 +75,20 @@
 - **前置条件**：`FrameSource` 时间戳与去重语义；无输入通道时的「只观测」模式。
 - **验收**：离线视频跑通一次完整回放并输出 trace。
 
-### 2.3 多分辨率归一化
+### 2.3 多分辨率归一化（已实现，待更多真机尺寸复验）
 
-- **现状**：固定 1280×720 基线。
-- **前置条件**：ROI 缩放规则统一（当前已有 1280×720 基线缩放逻辑，需扩展到任意分辨率）；模板缩放误差阈值重新标定。
-- **验收**：至少 1600×900 与 1920×1080 各跑通一次 `StartUp`，识别分数不低于 720p 基线。
+- **状态**：`ViewportTransform` / `FrameScale` 与离线多分辨率测试（`1600×900` / `1920×1080` / `2560×1440` / `21:9` 黑边检测）已实现通过，真机已验 `1280×720` 与 PC `1269×713`（见 [`STATUS.md`](STATUS.md) §7）。
+- **剩余验收**：在 `1600×900` / `1920×1080` / 带黑边比例的真机窗口各跑通一次 `StartUp` 或核心检查，核对识别分数不低于 720p 基线。
 
 ### 2.4 macOS / Linux 真机
 
 - **前置条件**：macOS 上 OpenCV / ORT 链接与 Tauri 打包；Linux 上的模拟器连接方案（当前只有 Mock）。
 - **验收**：macOS 至少构建 + Mock 跑通；Linux 有真实设备路径或明确「仅 Mock」结论写入 `STATUS.md`。
+
+### 2.5 `StartUp` 冷启动（`start_game_enabled=true`）
+
+- **前置条件**：模拟器或 PC 客户端侧启动 App 权限与冷启动路径评审。
+- **验收**：在真机从关闭状态启动游戏并稳定抵达大厅，回写 `docs/acceptance/`。
 
 ## 3. 识别与可复现
 
@@ -91,10 +100,10 @@
 
 ## 4. 协议与 AI 接入
 
-### 4.1 loopback HTTP / SSE 传输
+### 4.1 loopback HTTP / SSE 传输（已实现，离线 PASS）
 
-- **前置条件**：MCP 客户端对 HTTP 的实际需求；鉴权与 CSRF 边界；ADR-003 后置项。
-- **验收**：同一方法表在 HTTP 与 WS 下行为一致；安全评审记录。
+- **状态**：已在 `crates/maa-ipc/src/http/` 实现（`POST /rpc`、`GET /health`、`GET /events`，含回环 Host/Origin 校验、常量时间鉴权、限流、连接上限与 slowloris 超时防护），`crates/maa-ipc/tests/http_sse.rs` 5 tests PASS（见 [`STATUS.md`](STATUS.md) §4）。
+- **剩余项**：如需面向外部 MCP HTTP/SSE 客户端正式开放，需补齐独立安全评审与真实客户端联调记录。
 
 ### 4.1a Agent 层
 
@@ -116,11 +125,11 @@
 
 ## 5. 交付与分发
 
-### 5.1 打包与签名
+### 5.1 代码签名与自动更新
 
-- **现状**：`scripts\windows\build-desktop.ps1` 可出包；无发布流程、无签名、无自动更新。
-- **前置条件**：确定分发范围（是否随仓库发布二进制）；法律与许可复审（AGPL-3.0-only 下的分发义务）。
-- **验收**：一次完整发布演练：`release-check.ps1 -Bundle` → 产物校验 → 哈希清单一致。
+- **现状**：Windows 便携发行包流水线（`.github/workflows/release-windows.yml`）已就绪并发布 `v0.1.0`（含 `maa-rs-windows-x64.zip`、`SHA256SUMS.txt` 与 clean-PATH 冒烟测试，见 [`STATUS.md`](STATUS.md) §8）；**代码签名与自动更新仍未实现**。
+- **前置条件**：确定证书/签名托管方案（如 EV/OV 或开源项目签名服务）；完成 AGPL-3.0-only 下自动更新分发义务复审。
+- **验收**：签发带有效 Authenticode 签名的 release 包并通过 `Get-AuthenticodeSignature` 与哈希校验；自动更新支持回滚与校验失败拒装。
 
 ### 5.2 文档站 / 在线索引
 
@@ -150,6 +159,19 @@
 4. **风险**：合规、稳定性或维护成本上的已知代价。
 
 状态变化后回写 [`STATUS.md`](STATUS.md)，本页删除对应条目。
+
+### 8.1 v0.2.0 新增切片自然真机端到端复验清单
+
+- **前置条件**：在线 Win11 PC 原生客户端（`pc_window:明日方舟`）与/或 MuMu 12 实例；存在对应的自然样本（普通低价值邮件、无稀有标签公开招募槽位、可购白名单信用商品、有 PRTS 代理卡的剿灭、多分类基建通知）。
+- **待复验项**：
+  - `RecruitAuto`：多槽位收菜、普通标签 `09:00` 实时 OCR 验证与派发、高资/稀有标签零点击拦回。
+  - `MallAuto`：每日免费信用领取 + 人类授权下多件白名单普通材料购买（单件 `≤200` / 每日 `≤500`）与售罄/余额不足跳过。
+  - `Annihilation`：PRTS 代理卡优先执行、无代理卡干净跳过与合成玉满额停机。
+  - `InfrastShift`：真机房间 OCR、干员选择/确认、心情阈值宿舍轮换、定向 `AccelerateRoom` 与多班次轮转持久化。
+  - `InfrastCollect`：`a1d223b` 修复后的多分类全清（确认 toast 消散后复检无漏收）。
+  - `GenericFight` / `DailyRun` / 本地定时 + 回环 Webhook 战报（`automation.test_webhook`）真机联调。
+  - MuMu 12 后台双轨复验（`adb` 路径回归）、普通低价值 `MailClaim` 自然样本与 `StartUp` 冷启动。
+- **验收**：逐项留存 `run_id`、`trace.jsonl`、前后资源数值与 `active_grants=0` 证明，补写 `docs/acceptance/` 并回写 [`STATUS.md`](STATUS.md)。
 
 ## 8. Daily Tasks MVP（feature/daily-mvp，外部审计前不合 main）
 

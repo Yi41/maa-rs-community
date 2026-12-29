@@ -1,0 +1,727 @@
+/* maa-desktop Phase 1 v2 — .prts-ui-scoped split of daily-ui.css (part 4/4: transition stage, Phase 2 telemetry, butler & media).
+   Keep load order: daily-ui.css -> daily-cards.css -> daily-overlays.css -> daily-butler.css. */
+/* ---------------------------------------------------------------- channel transition stage (no overlays, no .prts-ui leak) */
+.prts-stage {
+  --bg: #111317;
+  --e-mech: cubic-bezier(0.18, 0.96, 0.24, 1);
+
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--bg);
+}
+
+.prts-stage.is-tx-active > #daily-home,
+.prts-stage.is-tx-active > #debug-workspace {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.prts-stage.is-tx-active > .is-tx-out {
+  z-index: 1;
+  pointer-events: none;
+}
+
+.prts-stage.is-tx-active > .is-tx-in {
+  z-index: 2;
+  background-color: transparent;
+  background-image: none;
+}
+
+.prts-stage.is-tx-active > .is-tx-in::after {
+  opacity: 0;
+}
+
+.prts-stage.is-tx-active > .is-tx-in > .prts-plane-far,
+.prts-stage.is-tx-active > .is-tx-in > .dbg-plane-far,
+.prts-stage.is-tx-active > .is-tx-in > .prts-plane-optics,
+.prts-stage.is-tx-active > .is-tx-in > .dbg-plane-optics,
+.prts-stage.is-tx-active > .is-tx-in > .prts-foreglass-hud,
+.prts-stage.is-tx-active > .is-tx-in > .dbg-foreglass-hud {
+  opacity: 0;
+}
+
+.prts-stage.is-tx-active .prts-sight-coords,
+.prts-stage.is-tx-active .dbg-sight-coords {
+  opacity: 0;
+}
+
+/* Mode 1: Directional Staggered Bay Choreography (左栏 -> 右上 -> 右下, ~370ms, zero overlays) */
+.prts-stage.is-tx-stagger > .is-tx-out > .prts-conn-bar,
+.prts-stage.is-tx-stagger > .is-tx-out .prts-panel,
+.prts-stage.is-tx-stagger > .is-tx-out .dbg-r0-wrap,
+.prts-stage.is-tx-stagger > .is-tx-out .sidebar-scroll,
+.prts-stage.is-tx-stagger > .is-tx-out .dbg-telemetry-bar,
+.prts-stage.is-tx-stagger > .is-tx-out .panel {
+  animation: prts-tx-bay-out 90ms ease-in forwards;
+}
+
+.prts-stage.is-tx-stagger > .is-tx-out .prts-panel-base,
+.prts-stage.is-tx-stagger > .is-tx-out .dbg-panel-base {
+  animation: prts-tx-tray-out 75ms ease-in forwards;
+}
+
+/* Beat 0: Conn bar (top) + Left bay (from left) */
+.prts-stage.is-tx-stagger > .is-tx-in > .prts-conn-bar {
+  animation: prts-tx-bay-in-top 190ms var(--e-mech) 40ms both;
+}
+
+.prts-stage.is-tx-stagger > .is-tx-in #daily-col-left .prts-panel,
+.prts-stage.is-tx-stagger > .is-tx-in > .sidebar .dbg-r0-wrap,
+.prts-stage.is-tx-stagger > .is-tx-in > .sidebar > .sidebar-scroll {
+  animation: prts-tx-bay-in-left 210ms var(--e-mech) 50ms both;
+}
+
+.prts-stage.is-tx-stagger > .is-tx-in #daily-col-left .prts-panel-base,
+.prts-stage.is-tx-stagger > .is-tx-in > .sidebar .dbg-panel-base {
+  animation: prts-tx-tray-in 160ms ease-out 85ms both;
+}
+
+/* Beat 1: Top-right bay (WB from top, Monitor/D1 from right) */
+.prts-stage.is-tx-stagger > .is-tx-in > .content > .dbg-panel-slot:nth-child(1) .dbg-telemetry-bar {
+  animation: prts-tx-bay-in-top 190ms var(--e-mech) 85ms both;
+}
+
+.prts-stage.is-tx-stagger > .is-tx-in #daily-col-right > .prts-panel-slot:nth-child(1) .prts-panel,
+.prts-stage.is-tx-stagger > .is-tx-in > .content > .dbg-panel-slot:nth-child(2) .panel {
+  animation: prts-tx-bay-in-right 210ms var(--e-mech) 105ms both;
+}
+
+.prts-stage.is-tx-stagger > .is-tx-in #daily-col-right > .prts-panel-slot:nth-child(1) .prts-panel-base,
+.prts-stage.is-tx-stagger > .is-tx-in > .content > .dbg-panel-slot:nth-child(1) .dbg-panel-base,
+.prts-stage.is-tx-stagger > .is-tx-in > .content > .dbg-panel-slot:nth-child(2) .dbg-panel-base {
+  animation: prts-tx-tray-in 160ms ease-out 140ms both;
+}
+
+/* Beat 2: Bottom-right bay (from bottom) */
+.prts-stage.is-tx-stagger > .is-tx-in #daily-col-right > .prts-panel-slot:nth-child(2) .prts-panel,
+.prts-stage.is-tx-stagger > .is-tx-in > .content > .dbg-panel-slot:nth-child(3) .panel {
+  animation: prts-tx-bay-in-up 210ms var(--e-mech) 160ms both;
+}
+
+.prts-stage.is-tx-stagger > .is-tx-in #daily-col-right > .prts-panel-slot:nth-child(2) .prts-panel-base,
+.prts-stage.is-tx-stagger > .is-tx-in > .content > .dbg-panel-slot:nth-child(3) .dbg-panel-base {
+  animation: prts-tx-tray-in 160ms ease-out 195ms both;
+}
+
+/* ---------------------------------------------------------------- Phase 2: quick-picks, custom presets, card telemetry & unattended drawer */
+.prts-ui input[type="time"] {
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  min-width: 0;
+  color-scheme: dark;
+}
+
+.prts-ui .prts-presets-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: none;
+}
+
+.prts-ui .prts-custom-presets {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.prts-ui .prts-custom-preset-chip {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+  overflow: hidden;
+}
+
+.prts-ui .prts-custom-preset-apply {
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.prts-ui .prts-custom-preset-apply:hover:not(:disabled) {
+  background-color: var(--surface-hi);
+  color: var(--white);
+}
+
+.prts-ui .prts-custom-preset-del {
+  padding: 4px 8px;
+  border: 0;
+  border-left: 1px solid var(--line);
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.prts-ui .prts-custom-preset-del:hover:not(:disabled) {
+  background-color: var(--red-bg);
+  color: var(--red-text);
+}
+
+.prts-ui .prts-preset-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+}
+
+.prts-ui .prts-preset-bar input[type="text"] {
+  flex: 1 1 auto;
+}
+
+.prts-ui .prts-stage-picks {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.prts-ui .prts-stage-picks-label {
+  font-size: 11px;
+  color: var(--text-faint);
+  margin-right: 4px;
+}
+
+.prts-ui .prts-stage-chip {
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.5;
+  transition: background-color var(--t) ease, border-color var(--t) ease, color var(--t) ease;
+}
+
+.prts-ui .prts-stage-chip:hover:not(:disabled) {
+  border-color: var(--text-dim);
+  color: var(--white);
+  background-color: var(--surface-hi);
+}
+
+.prts-ui .prts-stage-chip.is-active {
+  border-color: var(--ice);
+  background-color: var(--ice-tint);
+  color: var(--white);
+  font-weight: 700;
+}
+
+.prts-ui .prts-task-card.is-running-card .prts-card-bar {
+  background-color: var(--ice);
+  animation: prts-breathe 2s ease-in-out infinite;
+}
+
+.prts-ui .prts-task-card.is-queued-card .prts-card-edge {
+  background-color: var(--text-dim);
+}
+
+.prts-ui .prts-task-card.is-done-card .prts-card-edge {
+  background-color: var(--white);
+}
+
+.prts-ui .prts-task-card.is-failed-card .prts-card-edge {
+  background-color: var(--red);
+}
+
+.prts-ui .prts-task-telemetry {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--text-dim);
+  min-width: 0;
+}
+
+.prts-ui .prts-ttel-state {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--white);
+  white-space: nowrap;
+  flex: none;
+}
+
+.prts-ui .prts-ttel-qbadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+  color: var(--white);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  flex: none;
+}
+
+.prts-ui .prts-ttel-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.prts-ui .prts-ttel-jump {
+  margin-left: auto;
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  flex: none;
+}
+
+.prts-ui .prts-ttel-jump.is-err {
+  border-color: var(--red);
+  color: var(--red-text);
+  background-color: var(--red-bg);
+}
+
+.prts-ui .prts-activity-btn {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 400;
+  text-align: left;
+  transition: background-color var(--t) ease, color var(--t) ease;
+}
+
+.prts-ui .prts-activity-btn:hover:not(:disabled) {
+  background-color: var(--stripe);
+  color: var(--white);
+}
+
+.prts-ui .prts-auto-drawer {
+  margin-top: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background-color: var(--surface-metric);
+  flex: none;
+}
+
+.prts-ui .prts-auto-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text);
+  list-style: none;
+  user-select: none;
+}
+
+.prts-ui .prts-auto-summary::-webkit-details-marker {
+  display: none;
+}
+
+.prts-ui .prts-auto-summary:hover {
+  background-color: var(--stripe);
+  color: var(--white);
+}
+
+.prts-ui .prts-auto-summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.prts-ui .prts-auto-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.prts-ui .prts-auto-summary-title::before {
+  content: "+";
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-dim);
+  width: 12px;
+  text-align: center;
+}
+
+.prts-ui .prts-auto-drawer[open] .prts-auto-summary-title::before {
+  content: "−";
+}
+
+.prts-ui .prts-auto-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px 12px 12px;
+  border-top: 1px solid var(--line);
+}
+
+.prts-ui .prts-auto-toggles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.prts-ui .prts-auto-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.prts-ui .prts-auto-check span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prts-ui .prts-auto-sched-row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.prts-ui .prts-auto-status {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+/* ---------------------------------------------------------------- infrast schedule & timer butler */
+.prts-ui .prts-infrast-params {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  background-color: var(--surface-metric);
+}
+
+.prts-ui .prts-infrast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.prts-ui .prts-infrast-head-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.prts-ui .prts-infrast-meta {
+  font-size: 11px;
+  color: var(--text-dim);
+  line-height: 1.4;
+}
+
+.prts-ui .prts-infrast-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.prts-ui .prts-infrast-drone-row {
+  display: grid;
+  grid-template-columns: auto repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.prts-ui .prts-infrast-drone-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+  padding-bottom: 4px;
+  cursor: pointer;
+}
+
+.prts-ui .prts-infrast-preview-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.prts-ui .prts-infrast-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.prts-ui .prts-pf-infrast-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.prts-ui .prts-pf-infrast-table-wrap {
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.prts-ui .prts-pf-infrast-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  color: var(--text);
+}
+
+.prts-ui .prts-pf-infrast-table th,
+.prts-ui .prts-pf-infrast-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.prts-ui .prts-pf-infrast-table th {
+  font-weight: 700;
+  color: var(--text-dim);
+  background-color: var(--surface-hi);
+}
+
+.prts-ui .prts-next-shift-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background-color: var(--surface-metric);
+  font-size: 12px;
+}
+
+.prts-ui .prts-next-shift-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.prts-ui .prts-next-shift-label {
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prts-ui .prts-next-shift-cd {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--white);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.prts-ui .prts-auto-sched-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.prts-ui .prts-auto-sched-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.prts-ui .prts-auto-sched-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.prts-ui .prts-auto-sched-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 0.85fr) minmax(0, 1.15fr) auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.prts-ui .prts-auto-sched-attach {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.prts-ui .prts-auto-webhook-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.prts-ui .prts-auto-save-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ---------------------------------------------------------------- silence & reduced motion */
+.prts-ui.is-paused-anim .prts-scanline,
+.prts-ui.is-paused-anim .prts-lamp.is-running,
+.prts-ui.is-paused-anim .prts-task-card.is-running-card .prts-card-bar,
+.prts-ui.is-paused-anim .prts-btn-primary::after,
+.prts-ui.is-paused-anim .prts-emblem-orbit,
+.prts-ui.is-paused-anim .prts-emblem-orbit-rev,
+.prts-ui.is-task-running .prts-scanline {
+  animation: none !important;
+}
+
+.prts-ui.is-paused-anim .prts-bg-orbit-ring,
+.prts-ui.is-paused-anim .prts-bg-orbit-curve,
+.prts-ui.is-paused-anim .prts-bg-orbit-sat,
+.prts-ui.is-paused-anim .prts-hangar-orbit .prts-orbit-accent,
+.prts-ui.is-task-running .prts-bg-orbit-ring,
+.prts-ui.is-task-running .prts-bg-orbit-curve,
+.prts-ui.is-task-running .prts-bg-orbit-sat,
+.prts-ui.is-task-running .prts-hangar-orbit .prts-orbit-accent {
+  animation-play-state: paused;
+}
+
+@media (max-width: 1120px) {
+  .prts-ui .prts-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .prts-ui .prts-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .prts-ui .prts-splash-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .prts-ui .prts-splash-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .topbar.prts-ui .ui-mode-switch .prts-switch-thumb,
+  .topbar.prts-ui .prts-ch-gauge {
+    transition-duration: 0ms;
+  }
+  .topbar.prts-ui .prts-ch-num.is-up,
+  .topbar.prts-ui .prts-ch-num.is-down,
+  .prts-stage.is-tx-active > .is-tx-in *,
+  .prts-stage.is-tx-active > .is-tx-out * {
+    animation: none !important;
+  }
+  .prts-ui.prts-dialog::backdrop,
+  .prts-ui.prts-lightbox::backdrop {
+    background-color: var(--backdrop-solid);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .prts-ui .prts-lamp.is-running,
+  .prts-ui .prts-task-card.is-running-card .prts-card-bar,
+  .prts-ui .prts-scanline,
+  .prts-ui .prts-btn-primary::after,
+  .prts-ui .prts-emblem-orbit,
+  .prts-ui .prts-emblem-orbit-rev,
+  .prts-ui .prts-bg-orbit-ring,
+  .prts-ui .prts-bg-orbit-curve,
+  .prts-ui .prts-bg-orbit-sat,
+  .prts-ui .prts-hangar-orbit .prts-orbit-accent {
+    animation: none !important;
+  }
+  .prts-ui .prts-plane-far.is-smooth-flatten,
+  .prts-ui .prts-plane-optics.is-smooth-flatten,
+  .prts-ui .prts-panel-base.is-smooth-flatten,
+  .prts-ui .prts-glass-sheen.is-smooth-flatten,
+  .prts-ui .prts-foreglass-corners.is-smooth-flatten,
+  .prts-ui .prts-vernier-x.is-smooth-flatten,
+  .prts-ui .prts-vernier-y.is-smooth-flatten,
+  .prts-ui .prts-vernier-y2.is-smooth-flatten,
+  .prts-ui .prts-decay-fill,
+  .prts-ui .prts-debrief,
+  .prts-ui .prts-splash-door,
+  .prts-ui .prts-splash-seam,
+  .prts-ui .prts-splash-stage,
+  .prts-ui .prts-srail-bar,
+  .prts-ui .prts-stile-dot,
+  .prts-ui .prts-card-wrap,
+  .prts-ui button,
+  .prts-ui input,
+  .prts-ui select,
+  .prts-ui .prts-task-card,
+  .prts-ui .prts-task-card::before,
+  .prts-ui .prts-card-bar,
+  .prts-ui .prts-task-name,
+  .prts-ui .prts-task-desc,
+  .prts-ui .prts-vhud-pin,
+  .prts-ui .prts-vstrip-row,
+  .prts-ui .prts-rlbar-fill,
+  .prts-ui .prts-lb-idx-row,
+  .prts-ui .prts-lb-idx-bar,
+  .prts-ui .prts-stage-chip,
+  .prts-ui .prts-activity-btn {
+    transition-duration: 0ms;
+  }
+}

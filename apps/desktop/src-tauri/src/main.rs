@@ -199,6 +199,9 @@ fn is_read_only_proxy_method(method: &str) -> bool {
             | "diagnosis.export"
             | "automation.status"
             | "infrast.preview_shift"
+            | "profile.list"
+            | "profile.rotation.preview"
+            | "profile.rotation.status"
             | "control.coop_status"
             // Kill switch / privilege removal only: no lease required (one-click from the GUI).
             | "control.kill_switch"
@@ -224,6 +227,11 @@ fn is_leased_proxy_method(method: &str) -> bool {
             | "policy.revoke"
             | "automation.configure"
             | "automation.test_webhook"
+            | "profile.upsert"
+            | "profile.delete"
+            | "profile.switch"
+            | "profile.rotation.start"
+            | "profile.rotation.stop"
             | "control.coop_grant"
     )
 }

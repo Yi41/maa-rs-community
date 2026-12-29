@@ -1133,6 +1133,7 @@
     syncPreviewControls();
     window.MaaDailyButler.syncAutoDrawer();
     window.MaaDailyButler.checkStandaloneDebrief();
+    window.MaaDailyProfiles?.sync?.();
     void window.MaaDailyPreflight.tickSession();
   }
 
@@ -1162,6 +1163,11 @@
       syncTaskCardTelemetry: () => window.MaaDailyButler.syncTaskCardTelemetry(),
       setRunning3d,
       wasLastInputKeyboard: () => lastInputWasKeyboard,
+      onSync: sync,
+    });
+    window.MaaDailyProfiles?.init?.({
+      getBridge: () => bridge,
+      esc,
       onSync: sync,
     });
     const savedFight = window.MaaDailyPresets?.loadFightPrefs?.();

@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="daily-cards.css" />
     <link rel="stylesheet" href="daily-overlays.css" />
     <link rel="stylesheet" href="daily-butler.css" />
+    <link rel="stylesheet" href="daily-profiles.css" />
     <link rel="stylesheet" href="debug-ui.css" />
   </head>
   <body>
@@ -129,6 +130,7 @@
           <button type="button" id="daily-btn-connect">连接</button>
           <button type="button" id="daily-btn-disconnect">断开</button>
           <button type="button" id="daily-btn-probe">自检</button>
+          <button type="button" id="daily-profile-btn" class="prts-profile-capsule" title="多账号配置档与串行轮换"><span class="prts-profile-capsule-dot" aria-hidden="true"></span><span id="daily-profile-label">ACC // 默认</span><span aria-hidden="true">▾</span></button>
           <button type="button" id="daily-btn-replay-splash" class="prts-btn-ghost" title="重播 PRTS 接入握手序列">握手</button>
         </div>
         <div id="daily-focus-notice" class="prts-focus-notice" hidden>
@@ -1162,6 +1164,71 @@
       </div>
     </div>
 
+    <aside id="daily-profiles-drawer" class="prts-ui prts-profile-drawer" aria-label="多账号配置档与轮换" hidden>
+      <div class="prts-pd-head">
+        <div class="prts-pd-title-wrap">
+          <span class="prts-num-block" aria-hidden="true">ACC</span>
+          <h2 class="prts-pd-title">多账号配置档 · 串行轮换</h2>
+        </div>
+        <div class="prts-pd-card-actions">
+          <button type="button" id="pd-btn-refresh">刷新</button>
+          <button type="button" id="pd-btn-close">关闭</button>
+        </div>
+      </div>
+      <div class="prts-pd-body">
+        <div class="prts-pd-security-note">零凭据设计：仅绑定设备 / 窗口地址与独立账本目录，严禁填写密码、手机号或 Token。消耗型授权严格按账号 + 租约隔离。</div>
+        <div id="pd-rotation-strip" class="prts-rot-strip" hidden>
+          <div class="prts-rot-strip-top">
+            <span id="pd-rot-status-text" class="prts-mono">ROTATION // IDLE</span>
+            <button type="button" id="pd-btn-rot-stop" class="prts-pd-btn-danger" hidden>中止轮换</button>
+          </div>
+          <div id="pd-rot-outcomes" class="prts-rot-outcomes"></div>
+        </div>
+        <div id="pd-list" class="prts-pd-list"></div>
+        <div class="prts-pd-form" aria-label="新增或编辑配置档">
+          <div class="prts-pd-card-top">
+            <span class="prts-pd-card-name">编辑 / 新增配置档</span>
+            <button type="button" id="pd-btn-new">清空新建</button>
+          </div>
+          <div class="prts-pd-row">
+            <label class="prts-pd-field">配置档 ID（小写字母/数字/-/_）<input id="pd-id" type="text" maxlength="32" spellcheck="false" placeholder="alt-1" /></label>
+            <label class="prts-pd-field">显示名称<input id="pd-name" type="text" maxlength="64" placeholder="小号 1" /></label>
+          </div>
+          <div class="prts-pd-row">
+            <label class="prts-pd-field">表面类型<select id="pd-provider"><option value="adb">ADB 模拟器</option><option value="pc_window">PC 桌面窗口</option><option value="mock">Mock 测试</option></select></label>
+            <label class="prts-pd-field">顺序<input id="pd-order" type="number" min="0" max="999" value="1" /></label>
+          </div>
+          <label class="prts-pd-field">从已发现设备选择<select id="pd-surface-pick"><option value="">（无已发现目标）</option></select></label>
+          <label class="prts-pd-field">绑定地址 / 窗口标题<input id="pd-address" type="text" spellcheck="false" placeholder="127.0.0.1:16384 或 明日方舟" /></label>
+          <label class="prts-pd-field">日常步骤 JSON 数组<textarea id="pd-plan" spellcheck="false">[{"type":"SanityInspect","params":{}}]</textarea></label>
+          <label class="prts-pd-check"><input id="pd-enabled" type="checkbox" checked /> 纳入串行轮换队列</label>
+          <button type="button" id="pd-btn-save" class="prts-pd-btn-primary">保存配置档（需 config:write）</button>
+        </div>
+      </div>
+      <div class="prts-pd-foot">
+        <span class="prts-kicker">MULTI_SURFACE // SERIAL</span>
+        <button type="button" id="pd-btn-rot-preview" class="prts-pd-btn-primary">多号轮换预检…</button>
+      </div>
+    </aside>
+
+    <dialog id="rotation-preflight-dialog" class="prts-ui prts-rot-dialog" aria-label="多号轮换预检确认">
+      <div class="prts-pd-head">
+        <div class="prts-pd-title-wrap">
+          <span class="prts-num-block" aria-hidden="true">PRE</span>
+          <h2 class="prts-pd-title">多号轮换只读预检</h2>
+        </div>
+        <span id="rd-digest" class="prts-pd-card-meta">—</span>
+      </div>
+      <div class="prts-pd-body">
+        <div id="rd-targets" class="prts-rd-targets"></div>
+        <label class="prts-pd-check"><input id="rd-continue-on-error" type="checkbox" checked /> 单号失败时隔离并继续后续账号（仍立即撤销失败账号授权）</label>
+      </div>
+      <div class="prts-pd-foot">
+        <button type="button" id="rd-btn-cancel">取消</button>
+        <button type="button" id="rd-btn-confirm" class="prts-pd-btn-primary">确认开始串行轮换</button>
+      </div>
+    </dialog>
+
     <div id="toasts" class="toasts" aria-live="polite"></div>
 
     <script src="sfx.js"></script>
@@ -1175,6 +1242,7 @@
     <script src="daily-infrast.js"></script>
     <script src="daily-butler.js"></script>
     <script src="daily-preflight.js"></script>
+    <script src="daily-profiles.js"></script>
     <script src="daily-ui.js"></script>
     <script src="debug-ui.js"></script>
   </body>

@@ -11,8 +11,9 @@
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use maa_desktop_core::{
     daemon_status as core_daemon_status, discovery_path, ensure_daemon_running, follow_events_at,
@@ -20,6 +21,20 @@ use maa_desktop_core::{
     DiscoveryFile, PROXY_RPC_TIMEOUT,
 };
 use serde_json::{json, Value};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, WindowEvent};
+
+static TRAY_CMD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_tray_command_id(prefix: &str) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = TRAY_CMD_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{ts}-{seq}")
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct DaemonIdentity {
@@ -91,6 +106,27 @@ struct StreamState {
 struct AppState {
     lease: Arc<Mutex<Option<CachedLease>>>,
     stream: Arc<Mutex<StreamState>>,
+    close_to_tray: Arc<AtomicBool>,
+}
+
+impl AppState {
+    fn is_close_to_tray(&self) -> bool {
+        self.close_to_tray.load(Ordering::Relaxed)
+    }
+
+    fn set_close_to_tray(&self, enabled: bool) {
+        self.close_to_tray.store(enabled, Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+fn get_close_to_tray(state: tauri::State<'_, AppState>) -> bool {
+    state.is_close_to_tray()
+}
+
+#[tauri::command]
+fn set_close_to_tray(state: tauri::State<'_, AppState>, enabled: bool) {
+    state.set_close_to_tray(enabled);
 }
 
 /// Polled by the frontend every 2 s. Re-reads the discovery file each time, so a restarted
@@ -190,10 +226,9 @@ fn is_leased_proxy_method(method: &str) -> bool {
     )
 }
 
-#[tauri::command]
-async fn rpc_call_proxy(
-    state: tauri::State<'_, AppState>,
-    method: String,
+async fn execute_rpc_proxy(
+    state: &AppState,
+    method: &str,
     params: Option<Value>,
     command_id: Option<String>,
 ) -> Result<Value, String> {
@@ -206,9 +241,9 @@ async fn rpc_call_proxy(
         return Err("daemon ws_url is not loopback".into());
     }
     let current_daemon = DaemonIdentity::from_discovery(&disc);
-    if is_read_only_proxy_method(&method) {
+    if is_read_only_proxy_method(method) {
         // Default read-only / privilege-removal methods require no lease.
-    } else if is_leased_proxy_method(&method) {
+    } else if is_leased_proxy_method(method) {
         let mut guard = state.lease.lock().unwrap_or_else(|e| e.into_inner());
         let mut lease = match guard.as_ref() {
             Some(cached) if cached.daemon == current_daemon => cached.lease.clone(),
@@ -224,13 +259,23 @@ async fn rpc_call_proxy(
     } else {
         return Err("method not exposed by desktop".into());
     }
-    let result = rpc_call_with_timeout(&disc.ws_url, &disc.token, &method, p, PROXY_RPC_TIMEOUT)
+    let result = rpc_call_with_timeout(&disc.ws_url, &disc.token, method, p, PROXY_RPC_TIMEOUT)
         .await
         .map_err(|e| e.message)?;
     if method == "control.release" {
         *state.lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     Ok(result)
+}
+
+#[tauri::command]
+async fn rpc_call_proxy(
+    state: tauri::State<'_, AppState>,
+    method: String,
+    params: Option<Value>,
+    command_id: Option<String>,
+) -> Result<Value, String> {
+    execute_rpc_proxy(&state, &method, params, command_id).await
 }
 
 /// Drains buffered `event` / `log` notifications pushed by the daemon subscription worker.
@@ -314,11 +359,116 @@ async fn stream_worker(stream: Arc<Mutex<StreamState>>) {
     }
 }
 
+fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn hide_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let hide_item = MenuItem::with_id(app, "tray_hide", "隐藏到托盘", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let stop_item = MenuItem::with_id(app, "tray_stop", "停止当前任务", true, None::<&str>)?;
+    let kill_item = MenuItem::with_id(
+        app,
+        "tray_kill_switch",
+        "紧急停机 (释放控制权)",
+        true,
+        None::<&str>,
+    )?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "tray_quit",
+        "退出桌面端 (保持 maad 运行)",
+        true,
+        None::<&str>,
+    )?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item, &hide_item, &sep1, &stop_item, &kill_item, &sep2, &quit_item,
+        ],
+    )?;
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .menu(&menu)
+        .tooltip("MAA-RS 桌面端")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_show" => show_main_window(app),
+            "tray_hide" => hide_main_window(app),
+            "tray_stop" => {
+                let handle = app.clone();
+                let state = app.state::<AppState>().inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    let cmd_id = next_tray_command_id("tray-stop");
+                    if execute_rpc_proxy(&state, "task.stop", None, Some(cmd_id))
+                        .await
+                        .is_err()
+                    {
+                        show_main_window(&handle);
+                    }
+                });
+            }
+            "tray_kill_switch" => {
+                let handle = app.clone();
+                let state = app.state::<AppState>().inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    if execute_rpc_proxy(&state, "control.kill_switch", None, None)
+                        .await
+                        .is_err()
+                    {
+                        show_main_window(&handle);
+                    }
+                });
+            }
+            "tray_quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(AppState::default())
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if window.state::<AppState>().is_close_to_tray() {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .setup(|app| {
-            use tauri::Manager;
+            setup_tray(app)?;
             let stream = app.state::<AppState>().stream.clone();
             tauri::async_runtime::spawn(stream_worker(stream));
             Ok(())
@@ -328,7 +478,9 @@ fn main() {
             start_daemon,
             take_control,
             rpc_call_proxy,
-            stream_drain
+            stream_drain,
+            get_close_to_tray,
+            set_close_to_tray
         ])
         .run(tauri::generate_context!())
         .expect("error while running maa-desktop");
@@ -336,7 +488,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_leased_proxy_method, is_loopback_ws_url, is_read_only_proxy_method};
+    use super::{is_leased_proxy_method, is_loopback_ws_url, is_read_only_proxy_method, AppState};
 
     #[test]
     fn loopback_ws_url_validation_rejects_spoofed_and_non_loopback_hosts() {
@@ -386,5 +538,21 @@ mod tests {
             );
             assert!(is_leased_proxy_method(leased), "{leased} must be leased");
         }
+    }
+
+    #[test]
+    fn close_to_tray_defaults_false_and_toggles() {
+        let state = AppState::default();
+        let cloned = state.clone();
+        assert!(!state.is_close_to_tray());
+        assert!(!cloned.is_close_to_tray());
+
+        state.set_close_to_tray(true);
+        assert!(state.is_close_to_tray());
+        assert!(cloned.is_close_to_tray());
+
+        cloned.set_close_to_tray(false);
+        assert!(!state.is_close_to_tray());
+        assert!(!cloned.is_close_to_tray());
     }
 }
